@@ -294,50 +294,56 @@ export function VideoPlayer({
       </div>
 
       <div className="player__controls">
-        <div
-          ref={track}
-          className="scrub"
-          role="slider"
-          tabIndex={0}
-          aria-label="Seek"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(time)}
-          aria-valuetext={`${formatClock(time)} of ${formatClock(duration)}`}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerLeave={() => setHover(null)}
-        >
-          <div className="scrub__rail">
-            <span className="scrub__buffered" style={{ width: `${bufPct}%` }} />
-            <span className="scrub__played" style={{ width: `${pct}%` }} />
+        {/* Highlight markers are buttons, so they sit beside the seek slider rather than inside
+            it (an ARIA slider cannot contain interactive children). */}
+        <div className="scrub-wrap">
+          <div
+            ref={track}
+            className="scrub"
+            role="slider"
+            tabIndex={0}
+            aria-label="Seek"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(time)}
+            aria-valuetext={`${formatClock(time)} of ${formatClock(duration)}`}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerLeave={() => setHover(null)}
+          >
+            <div className="scrub__rail">
+              <span className="scrub__buffered" style={{ width: `${bufPct}%` }} />
+              <span className="scrub__played" style={{ width: `${pct}%` }} />
+            </div>
+            <span className="scrub__head" style={{ left: `${pct}%` }} aria-hidden />
+            {hover !== null && (
+              <span
+                className="scrub__tip tabular"
+                style={{ left: `${(hover / (duration || 1)) * 100}%` }}
+                aria-hidden
+              >
+                {formatClock(hover)}
+              </span>
+            )}
           </div>
-          {markers.map((m) => (
-            <button
-              key={`${m.label}-${m.at}`}
-              type="button"
-              className="scrub__marker"
-              style={{ left: `${duration > 0 ? (m.at / duration) * 100 : 0}%` }}
-              aria-label={`Jump to ${m.label} at ${formatClock(m.at)}`}
-              title={m.label}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                seek(Math.max(0, m.at - 3));
-              }}
-            />
-          ))}
-          <span className="scrub__head" style={{ left: `${pct}%` }} aria-hidden />
-          {hover !== null && (
-            <span
-              className="scrub__tip tabular"
-              style={{ left: `${(hover / (duration || 1)) * 100}%` }}
-              aria-hidden
-            >
-              {formatClock(hover)}
-            </span>
-          )}
+          <div className="scrub__markers">
+            {markers.map((m) => (
+              <button
+                key={`${m.label}-${m.at}`}
+                type="button"
+                className="scrub__marker"
+                style={{ left: `${duration > 0 ? (m.at / duration) * 100 : 0}%` }}
+                aria-label={`Jump to ${m.label} at ${formatClock(m.at)}`}
+                title={m.label}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seek(Math.max(0, m.at - 3));
+                }}
+              />
+            ))}
+          </div>
         </div>
 
         <div className="player__bar">

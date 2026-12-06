@@ -378,3 +378,225 @@ no API URL configured.
 1. Run a Windows smoke test of the installer and the recorder pipe.
 2. Do the CSL brand pass (docs/brand/CSL-BRAND.md).
 3. Add a retry queue for thumbnail uploads.
+
+## 2026-12-06 — T2.7b: desktop CSL / 8v8.gg rebrand (+ T2.8 follow-ups)
+
+Branch `worktree-agent-a812a4f6a86248552`, fast-forwarded to `claude/csl-capture-multi-agent-9c4sq9`
+at 0e1feb5 (includes the T2.7a admin rebrand and T2.8 F-19/F-25). No conflicts. Not pushed.
+
+Commits:
+
+- 2919fae `desktop: add F-19 map field and reauth_required to the UI contracts`
+- c8cc5d4 `desktop: rebrand the UI to CSL / 8v8.gg (tokens, fonts, art, motion)`
+- 486cc2e `desktop: regenerate app and tray icons in the CSL palette`
+- 66d57f1 `desktop: refresh screenshots, design doc and bundle checks for the CSL brand`
+
+### Tasks completed
+
+1. **Shared tokens.** `src/styles/csl-tokens.css` is a verbatim copy of
+   `apps/admin/src/styles/csl-tokens.css`. `src/styles/tokens.node.test.ts` checks that the two
+   files are byte-identical and that the import order is csl-tokens → fonts → tokens → base. The app
+   layer (`tokens.css`) now only adds desktop tokens (type scale, spacing, layout), and a test
+   checks that it never redefines a brand token.
+   - All `--volt*` tokens became `--accent*`; `--rec*` became `--live*` / `--danger*`.
+   - The AA variants are kept: accent text `#ff5964`, secondary `#6f9bff`, text-3 `#8b93a1`,
+     white ink on red / hover / pressed / danger, and a red-hot focus outline with a 45 % halo.
+   - The test computes contrast for every text token on every surface (including red and blue
+     tinted rows), for ink on accents, and for focus (≥ 3:1).
+   - The test fails on any `volt|lime|#cbf23d|notch|barlow|'Press Start|medal` in the sources,
+     index.html, package.json or the icon script. It also fails on any `var(--x)` that is not
+     defined.
+2. **Fonts.** `@fontsource-variable/inter`, `@fontsource/roboto-condensed` (700, 800) and
+   `@fontsource/kaushan-script` are bundled, so there is no network fetch (CSP `font-src 'self'`).
+   Barlow and the vendored woff2 files and licences are removed. There is no Press Start 2P. A test
+   checks that fonts.css only uses `@fontsource…/files/*.woff2` URLs and that no other stylesheet
+   declares fonts or loads anything remote.
+3. **Art.** The `cslBrandAssets()` Vite plugin (`vite.config.ts`) copies an allowlist from
+   `assets/brand/csl` into the git-ignored `public/brand/` on dev and build. It throws if a file is
+   missing or over 400 KB, and it is skipped under Vitest. `check-prod-bundle.mjs` checks
+   `dist/brand` again (≤ 400 KB, .webp/.svg only). Usage:
+   - `league-background.webp`: the Tournament login hero (logged out) and the first-run dialog
+     backdrop.
+   - Format banners: the live scoreboard (Tournament) and the clip viewer match card.
+   - Map art (lead item 2) is shown only when `map` is present and normalises exactly to gobi,
+     boulderfields or deadmans. Normalising ignores case, spaces, `_`, `-` and apostrophes.
+     "Gobi Desert", "gobi2" and "Procedural Map" get no map art. Unknown maps fall back to the
+     format banner, with the map name shown as text ("Procedural Map · NA hub"). The map is never
+     guessed.
+   - `csl-operator.webp`: the empty library and the empty home highlights
+     (`EmptyState art="operator"`).
+   - All images use `alt=""`, `loading="lazy"` and `decoding="async"`; the hero also uses
+     `fetchpriority="low"`.
+4. **Components** (`src/components/brand/`):
+   - Crown and TopClipMark.
+   - TierBadge, ported from admin. It is never rendered: the desktop has no tier data source, and
+     a highlight score is never mapped to a tier.
+   - FormatBanner, OperatorArt, `assets.ts` and `partner.ts`.
+   - Elite score badges (≥ 85) carry the crown and read "Highlight score 95 of 100, top clip".
+5. **Partner line.** "Official CSL partner" appears on Settings › About (a brand card with the
+   wordmark), the login hero foot and the first-run dialog footer.
+   - **The tray tooltip is unchanged.** It is the live status line ("CSL Capture — Replay buffer
+     recording"). Windows truncates long tooltips, and the status is the useful part.
+   - There is no Medal or "moments" wording and no League Highlights / XP claim. A test on the
+     login screen checks this.
+6. **Terminology.**
+   - clan / roster, scrim / match / round, Highlights / clip.
+   - "NA hub" / "EU hub": `hubLabel()` replaces `regionLabel()`.
+   - "Login with Steam", "Logged in with Steam", "Log out".
+   - "Team wipe" is kept.
+7. **Performance and motion.** `src/lib/motion.ts` sets `<html data-motion="paused">` while the
+   document is hidden or the native window is hidden to the tray or minimised. base.css then
+   pauses every animation and turns off transitions.
+   - WebView2 does not report a hidden or minimised window through `visibilitychange` (I checked
+     this in the wry 0.58.2 and tauri-runtime-wry 2.13.0 sources). So the Tauri transport calls
+     `isVisible()` / `isMinimized()` on `onResized` / `onFocusChanged`. This is event driven, with
+     no polling. TitleBar pauses motion before it minimises or hides the window.
+   - The capabilities gained `core:window:allow-is-visible` and `core:window:allow-is-minimized`.
+     Both are read-only.
+   - Reduced motion is honoured. The ember glow is static, there are no particles, and hero art is
+     lazy-loaded.
+8. **Icons.** The new mark is our own, `src/assets/brand/app-icon.svg`: a red badge with a white C
+   and a record dot, a gold crown, on a black tile. `scripts/render-icons.cjs` regenerated
+   `src-tauri/icons/*` and the two tray variants: idle (grey) and recording (red-hot dot). No league
+   artwork is used in the icons. The window `backgroundColor` is now `#07080B`.
+9. **Tests, a11y and screenshots.**
+   - New tests:
+     - `brand.test.tsx`: TierBadge tiers, art and the no-tier case; FormatBanner formats; map art,
+       including case-insensitive matching and the unknown-map fallback; Crown a11y; the score
+       badge; the operator empty state.
+     - `motion.test.ts`, `brandAssets.node.test.ts` and `tokens.node.test.ts`.
+     - FirstRun brand assertions.
+     - Tournament league art, partner line, format banner and no-banner tests.
+   - `pnpm a11y` is new (`scripts/a11y.mjs`). It runs axe-core WCAG 2.1 A/AA on 9 screens. It found
+     three issues, which I fixed:
+     - The clip-card link name did not contain its visible text. The overlays now sit beside the
+       link.
+     - Buttons were nested in the seek slider. The markers now sit beside it.
+     - An inline link relied on colour alone. It is now underlined.
+   - Screenshots were regenerated with `pnpm screenshots`: 30 shots, including the new
+     09 login hero, 09b login dialog, 27 map art, 28 unknown map and 29 empty home. I reviewed them
+     and fixed what I found: a focus-halo frame around the main area, login-hero text running over
+     the art, and low contrast on the map-banner label.
+
+**Lead T2.8 items.**
+
+1. `map?: string | null` is added to `MatchContext` and `LiveMatch`, and `'reauth_required'` to
+   `ApiErrorCode`. The schemas in `contracts.test.ts` are updated. The core copies `live.map` into
+   the clip's match context, with a unit test.
+2. Done, as described in Art above.
+3. Uploader: the gaps are under "Dependencies on other agents". I did not edit
+   `crates/csl-uploader`.
+4. `samples.rs` already had `alive: None`. It failed only on the new `map` field, which is now
+   fixed: sample A has no map, B has "Boulderfields" and C has "Procedural Map". `clip_list.json`
+   is regenerated. `tests/fixtures_up_to_date.rs` compiles samples.rs and runs under `cargo test`;
+   `examples/gen_fixtures.rs` also compiles it and is built by `cargo clippy --all-targets`.
+
+### Files created / modified (apps/desktop)
+
+- Created:
+  - `src/styles/{csl-tokens.css,fonts.css,tokens.node.test.ts}`
+  - `src/components/brand/{Crown.tsx,TierBadge.tsx,FormatBanner.tsx,OperatorArt.tsx,assets.ts,partner.ts,brand.test.tsx,brandAssets.node.test.ts}`
+  - `src/lib/{motion.ts,motion.test.ts}`
+  - `src/assets/brand/app-icon.svg`
+  - `scripts/a11y.mjs`
+  - `tsconfig.test.json`
+  - Screenshots 09, 09b, 27, 28 and 29.
+- Deleted: `src/styles/tokens.test.ts`, `src/assets/fonts/*`, and the screenshot
+  `09-tournament-sign-in.png`.
+- Modified:
+  - All four stylesheets and `tokens.css`.
+  - `main.tsx`, `ui.tsx`, `Logo.tsx`, `Dialog.tsx`, `FirstRun.tsx`, `TitleBar.tsx`, `Sidebar.tsx`,
+    `LiveScore.tsx`, `ClipCard.tsx`, `VideoPlayer.tsx`, `clipBits.tsx` and all screens.
+  - `lib/{api,transport,format,contracts}.ts` and `dev/fixtureTransport.ts`.
+  - `vite.config.ts`, `package.json`, `pnpm-lock.yaml`, the tsconfigs, `.gitignore`,
+    `.prettierignore` and `DESIGN.md`.
+  - `scripts/{screenshots.mjs,check-prod-bundle.mjs,render-icons.cjs}`.
+  - `src-tauri/{tauri.conf.json,capabilities/main.json,src/core.rs,src/realtime.rs,fixtures/samples.rs,icons/*}`.
+
+### Tests and results
+
+```
+pnpm install                     Done in 792ms
+pnpm typecheck                   tsc -b --noEmit (clean)
+pnpm lint                        eslint --max-warnings 0 clean; All matched files use Prettier code style!
+pnpm test                        Test Files 14 passed (14)   Tests 142 passed (142)   (119 before the new tests)
+pnpm build                       built; OK: no dev fixture data in the production bundle.
+pnpm a11y                        9 screens, 0 serious/critical, 0 minor
+                                 OK: no serious or critical axe violations.
+pnpm screenshots                 30 captured, no browser errors
+src-tauri cargo fmt --check      clean
+src-tauri cargo clippy --all-targets -- -D warnings   Finished (clean)
+src-tauri cargo test             test result: ok. 48 passed; ... ok. 2 passed (fixtures_up_to_date); 0 failed
+scripts/check-windows.sh --all-targets   Finished `dev` profile (x86_64-pc-windows-msvc)
+```
+
+**Bundle size** (`scripts/check-prod-bundle.mjs`, raw / gzip):
+
+| | Before (Volt) | After (CSL) |
+|---|---|---|
+| JS | 366.9 / 110.9 KiB | 372.2 / 112.6 KiB |
+| CSS | 54.5 / 11.0 KiB | 64.8 / 12.7 KiB |
+| Fonts | 90.8 KiB (Inter latin, Barlow 600/700) | 233.2 KiB (Inter latin + latin-ext, Roboto Condensed 700/800 latin + latin-ext, Kaushan) |
+| App shell total | 513.2 / 213.3 KiB | 671.1 / 359.2 KiB |
+| Brand art (lazy, on demand) | 0 | 2073.8 KiB (largest file 358.5 KiB) |
+
+The fonts are split by `unicode-range`, so the latin-ext files load only for names that need them.
+Each piece of art loads only on the screen that shows it. Everything ships inside the installer;
+nothing is fetched from the network.
+
+### Outstanding issues
+
+- The idle-CPU claim for the motion gate holds by construction (paused animations and an
+  event-driven watcher), but it is not measured on Windows. BENCHMARKS.md still needs a measurement
+  on a real Windows machine: hide the window to the tray and compare CPU/GPU with and without the
+  gate.
+- The `Tournament.test.tsx` test "closes the device-code dialog…" failed once in about 9
+  full-suite runs under heavy parallel load. It passes in isolation and passed in the other 8 full
+  runs. The likely cause is the 1 s default `waitFor` against the fixture's timers; the rebrand did
+  not cause it. Watch it in CI.
+- In the clip viewer side card, the compact 2v2 / 5v5 banners show part of the painted title
+  behind our label, dimmed by the scrim. This is acceptable. A cropped compact variant of each
+  banner from the art owner would look cleaner.
+- TierBadge and the rank art (about 40 KiB) ship but stay unused until a ladder-tier source
+  exists.
+
+### Dependencies on other agents
+
+- **csl-uploader owner (lead item 3; gap report, crate not edited):**
+  - **`400 validation_failed` with `reason: not_mp4` at complete.** This is already permanent:
+    `BackendError::is_retryable` treats 400 as not retryable, so the item becomes
+    `Failed { retryable: false }`. There is no auto-retry, and the desktop disables "Retry upload"
+    for it.
+    - **Gap:** the `reason` field is dropped, because `ApiError` has only `code` and `message`. The
+      player sees the raw string "backend: backend returned 400: validation_failed: uploaded
+      object is not an MP4 video (…); upload discarded".
+    - **Request:** parse `reason`, either as a typed `UploadError::Rejected { reason }` or as an
+      optional `reason` on `ApiError` in csl-contracts. Then expose a player message such as "This
+      clip file is not a valid MP4, so CSL Capture cloud rejected it. Re-save the clip to upload
+      it." The desktop will map the reason once it is typed.
+  - **`429 rate_limited` with `reason: upload_capacity` and `Retry-After: 60`** (on create upload).
+    This is retryable today, but **Retry-After is ignored**: `HttpBackend::send` never reads
+    headers, and `BackendError::Api` has no `retry_after` field. The worker uses its own backoff
+    instead: 0.5 s → 30 s over 6 attempts, then auto-retry at 30 s → 600 s, 5 times. So it calls
+    the API several times inside the 60 s window and can use up its attempts early.
+    - **Request:** capture `Retry-After` (seconds or HTTP date) into
+      `BackendError::Api { retry_after }`. Use `max(backoff, retry_after)` in `retrying()` and for
+      `auto_retry.retry_at`, and do not count a capacity wait against `max_attempts`.
+    - **Desktop UI request:** add a distinct `UploadStatus` (or failure reason) so the Uploads
+      screen can show "Waiting for upload capacity" instead of "Upload failed".
+- **Lead / installer owner:** the installer and the Windows "Apps" entry could say "Official CSL
+  partner". I did not change them: the bundle metadata in `tauri.conf.json` is outside the UI
+  scope, and the wording needs a lead decision.
+- **Art owner (assets/brand/csl):** Diamond and Godly rank art are missing, so TierBadge shows a
+  text chip for them. Compact crops of the format banners would help the side-card layout.
+- **Contracts / API:** TierBadge needs a ladder-tier field, if CSL exposes one, before it can be
+  shown.
+
+### Recommended next steps
+
+1. Measure idle CPU/GPU on Windows with the window hidden to the tray and minimised, and record
+   the results in BENCHMARKS.md.
+2. Implement the two csl-uploader items above, then map the typed reasons in the Uploads screen.
+3. Run `pnpm a11y` in CI next to `pnpm test`.
+4. Smoke-test the new icons on Windows: the tray at 100 % and 150 % scaling, the taskbar and the
+   installer.

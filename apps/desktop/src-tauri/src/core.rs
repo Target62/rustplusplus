@@ -166,6 +166,8 @@ pub fn match_context(live: &LiveMatch) -> MatchContext {
         region: live.region,
         round: live.round,
         teams: teams.into_iter().map(|t| t.name.clone()).collect(),
+        // F-19: carried over exactly as the server reported it; never inferred.
+        map: live.map.clone(),
     }
 }
 
@@ -1054,6 +1056,7 @@ mod tests {
             round,
             started_at: 0,
             own_team_key: Some("b".into()),
+            map: None,
         }
     }
 
@@ -1099,6 +1102,14 @@ mod tests {
         let ctx = match_context(&live(Some(2)));
         assert_eq!(ctx.teams, vec!["Bravo", "Alpha"]);
         assert_eq!(ctx.round, Some(2));
+        // F-19: the map is copied as reported, and stays unknown when the server sent none.
+        assert_eq!(ctx.map, None);
+        let mut with_map = live(Some(2));
+        with_map.map = Some("Boulderfields".into());
+        assert_eq!(
+            match_context(&with_map).map.as_deref(),
+            Some("Boulderfields")
+        );
     }
 
     #[test]

@@ -18,6 +18,10 @@ const { chromium } = require('playwright');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'docs/screenshots');
 const FIRST_CLIP = '0193a5f0-0000-7005-8000-000000000001';
+/** 8v8 match on Boulderfields (F-19 map we have art for). */
+const MAP_CLIP = '0193a5f0-0000-7005-8000-000000000008';
+/** 2v2 match on a map without CSL art: format banner, map named as text. */
+const UNKNOWN_MAP_CLIP = '0193a5f0-0000-7005-8000-00000000000d';
 
 /** @type {{name: string, scenario?: string, query?: Record<string, string>, hash: string, act?: (page: import('playwright').Page) => Promise<void>}[]} */
 const SHOTS = [
@@ -47,12 +51,13 @@ const SHOTS = [
   { name: '06-clips-empty', scenario: 'empty', hash: '/clips' },
   { name: '07-clip-viewer', hash: `/clips/${FIRST_CLIP}` },
   { name: '08-tournament-live', hash: '/tournament' },
+  { name: '09-tournament-login', scenario: 'signed_out', hash: '/tournament' },
   {
-    name: '09-tournament-sign-in',
+    name: '09b-tournament-login-dialog',
     scenario: 'signed_out',
     hash: '/tournament',
     act: async (page) => {
-      await page.getByRole('button', { name: 'Sign in with Steam' }).click();
+      await page.getByRole('button', { name: 'Login with Steam' }).click();
       await page.getByRole('dialog').waitFor();
     },
   },
@@ -61,8 +66,8 @@ const SHOTS = [
     scenario: 'disconnected',
     hash: '/tournament',
     act: async (page) => {
-      await page.getByRole('button', { name: 'Sign in with Steam' }).click();
-      await page.getByText('Sign-in service not connected').waitFor();
+      await page.getByRole('button', { name: 'Login with Steam' }).click();
+      await page.getByText('Login service not connected').waitFor();
     },
   },
   { name: '11-uploads', hash: '/uploads' },
@@ -121,6 +126,9 @@ const SHOTS = [
       await page.getByRole('dialog').waitFor();
     },
   },
+  { name: '27-clip-viewer-map-art', hash: `/clips/${MAP_CLIP}` },
+  { name: '28-clip-viewer-unknown-map', hash: `/clips/${UNKNOWN_MAP_CLIP}` },
+  { name: '29-home-empty', scenario: 'empty', hash: '/' },
 ];
 
 async function settle(page) {
@@ -138,6 +146,12 @@ async function settle(page) {
       { timeout: 15_000 },
     )
     .catch(() => console.warn('  thumbnails not all ready'));
+  // Brand art is lazy-loaded; wait (bounded) until every image on screen has decoded.
+  await page
+    .waitForFunction(() => [...document.images].every((i) => i.complete), undefined, {
+      timeout: 10_000,
+    })
+    .catch(() => console.warn('  images not all loaded'));
   await page.waitForTimeout(400);
 }
 

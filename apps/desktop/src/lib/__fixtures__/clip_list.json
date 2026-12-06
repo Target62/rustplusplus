@@ -766,6 +766,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-008.mp4",
       "match_context": {
         "format": "8v8",
+        "map": "Boulderfields",
         "match_id": "0193a5f0-0000-7001-8000-000000000002",
         "region": "eu",
         "round": 11,
@@ -866,6 +867,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-009.mp4",
       "match_context": {
         "format": "8v8",
+        "map": "Boulderfields",
         "match_id": "0193a5f0-0000-7001-8000-000000000002",
         "region": "eu",
         "round": 9,
@@ -963,6 +965,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-010.mp4",
       "match_context": {
         "format": "8v8",
+        "map": "Boulderfields",
         "match_id": "0193a5f0-0000-7001-8000-000000000002",
         "region": "eu",
         "round": 8,
@@ -1066,6 +1069,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-011.mp4",
       "match_context": {
         "format": "8v8",
+        "map": "Boulderfields",
         "match_id": "0193a5f0-0000-7001-8000-000000000002",
         "region": "eu",
         "round": 6,
@@ -1165,6 +1169,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-012.mp4",
       "match_context": {
         "format": "8v8",
+        "map": "Boulderfields",
         "match_id": "0193a5f0-0000-7001-8000-000000000002",
         "region": "eu",
         "round": 4,
@@ -1261,6 +1266,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-013.mp4",
       "match_context": {
         "format": "2v2",
+        "map": "Procedural Map",
         "match_id": "0193a5f0-0000-7001-8000-000000000003",
         "region": "na",
         "round": 5,
@@ -1362,6 +1368,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-014.mp4",
       "match_context": {
         "format": "2v2",
+        "map": "Procedural Map",
         "match_id": "0193a5f0-0000-7001-8000-000000000003",
         "region": "na",
         "round": 3,
@@ -1461,6 +1468,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-015.mp4",
       "match_context": {
         "format": "2v2",
+        "map": "Procedural Map",
         "match_id": "0193a5f0-0000-7001-8000-000000000003",
         "region": "na",
         "round": 2,
@@ -1698,6 +1706,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-018.mp4",
       "match_context": {
         "format": "2v2",
+        "map": "Procedural Map",
         "match_id": "0193a5f0-0000-7001-8000-000000000003",
         "region": "na",
         "round": 1,

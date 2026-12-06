@@ -53,8 +53,14 @@ button:disabled {
 }
 
 a {
-  color: var(--volt-text);
+  color: var(--accent-text);
   text-decoration: none;
+}
+
+/* Links inside running text are underlined, not told apart by colour alone (WCAG 1.4.1). */
+:is(p, .subtle, .hint) > a:not([class]) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 img,
@@ -72,14 +78,16 @@ textarea {
   outline: none;
 }
 
+/* Focus: solid red-hot ring (>= 3:1 on every surface, WCAG 1.4.11) plus the brief's 45 % halo. */
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
   border-radius: var(--r-sm);
+  box-shadow: 0 0 0 5px var(--focus-halo);
 }
 
 ::selection {
-  background: rgb(203 242 61 / 35%);
+  background: rgb(224 30 43 / 35%);
   color: var(--text-1);
 }
 
@@ -109,8 +117,8 @@ textarea {
 
 .display {
   font-family: var(--font-display);
-  font-weight: 700;
-  letter-spacing: var(--tracking-display);
+  font-weight: var(--display-weight-heavy);
+  letter-spacing: var(--display-tracking);
   line-height: var(--lh-tight);
   text-transform: uppercase;
 }
@@ -149,13 +157,34 @@ textarea {
   top: -200px;
   z-index: 100;
   padding: var(--s-2) var(--s-3);
-  background: var(--volt);
-  color: var(--volt-ink);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
   border-radius: var(--r-sm);
 }
 .skip-link:focus-visible {
   top: calc(var(--titlebar-h) + var(--s-2));
+}
+
+/* Accent face (Kaushan Script): one word per screen at most (brief §2). */
+.accent-script {
+  font-family: var(--font-accent);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--accent-text);
+}
+
+/*
+ * The recorder runs next to the game: while the window is hidden to the tray or minimised,
+ * nothing animates (src/lib/motion.ts sets data-motion="paused" on <html>). Paused CSS
+ * animations stop producing frames, so a hidden window costs no compositor work.
+ */
+:root[data-motion='paused'] *,
+:root[data-motion='paused'] *::before,
+:root[data-motion='paused'] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

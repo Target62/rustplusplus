@@ -134,7 +134,7 @@ function UploadRow({ clip, live }: { clip: ClipMetadata; live: TrackedUpload | u
             <ProgressBar
               label={`Upload progress for ${clip.title}`}
               value={total > 0 ? sent / total : 0}
-              tone={u.type === 'failed' ? 'danger' : u.type === 'paused' ? 'muted' : 'volt'}
+              tone={u.type === 'failed' ? 'danger' : u.type === 'paused' ? 'muted' : 'accent'}
             />
             <p className="upload-row__meta subtle tabular">
               {formatBytes(sent)} of {formatBytes(total)}
@@ -223,8 +223,8 @@ export function Uploads() {
           <div>
             <p className="inline-note__title">Not connected to CSL Capture cloud</p>
             <p>
-              Uploads start once you are signed in. Clips stay safe on this PC in the meantime.{' '}
-              <a href="#/tournament">Sign in</a>
+              Uploads start once you are logged in. Clips stay safe on this PC in the meantime.{' '}
+              <a href="#/tournament">Login with Steam</a>
             </p>
           </div>
         </div>
@@ -236,7 +236,7 @@ export function Uploads() {
             id="queue-title"
             eyebrow="Queue"
             title="In progress"
-            actions={<Badge tone={active.length ? 'volt' : 'neutral'}>{active.length}</Badge>}
+            actions={<Badge tone={active.length ? 'accent' : 'neutral'}>{active.length}</Badge>}
           />
           {active.length === 0 ? (
             <EmptyState icon={CloudUpload} title="Nothing uploading" compact>

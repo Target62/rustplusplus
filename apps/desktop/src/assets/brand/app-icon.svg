@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="CSL Capture">
+  <!-- CSL Capture app icon: the source of the Tauri bundle and tray icons (scripts/render-icons.cjs).
+       Original artwork: a black tile, an outlined crown and the CSL-red capture badge (a "C" around
+       a record dot). Not derived from the 8v8.gg logo. -->
+  <rect x="0" y="0" width="64" height="64" rx="12" fill="#07080B"/>
+  <path fill="none" stroke="#F5C832" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" d="M20.5 18h23M21.2 15 19 6.8l7.3 4.6L32 4l5.7 7.4L45 6.8 42.8 15Z"/>
+  <rect x="9" y="22" width="46" height="36" rx="6" fill="#E01E2B"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="5.6" d="M41.4 33.2A11 11 0 1 0 41.4 46.8"/>
+  <circle cx="32" cy="40" r="3.7" fill="#FFFFFF"/>
+</svg>

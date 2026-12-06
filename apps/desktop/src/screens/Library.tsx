@@ -100,7 +100,7 @@ export function HowClipsAreMade({ hotkey }: { hotkey: string }) {
         </span>
         <span className="howto__title">Or clip it yourself</span>
         <span className="howto__body">
-          Press <Kbd>{hotkey}</Kbd> to save the moment you just played.
+          Press <Kbd>{hotkey}</Kbd> to save what just happened.
         </span>
       </li>
     </ol>
@@ -288,7 +288,7 @@ export function Library() {
             ref={searchRef}
             className="search__input"
             type="search"
-            placeholder="Search titles, teams, tournaments, tags"
+            placeholder="Search titles, clans, tournaments, tags"
             aria-label="Search clips"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -391,9 +391,10 @@ export function Library() {
             Try a lower minimum score or a different search.
           </EmptyState>
         ) : items.length === 0 ? (
-          <EmptyState icon={Video} title="Your highlights will live here">
+          <EmptyState icon={Video} title="Your highlights will live here" art="operator">
             <p>
-              Clips are created automatically during CSL matches, or whenever you save one yourself.
+              Clips are created automatically during CSL scrims and matches, or whenever you save
+              one yourself.
             </p>
             <HowClipsAreMade hotkey={settings?.hotkeys.save_clip ?? 'Alt+F10'} />
           </EmptyState>

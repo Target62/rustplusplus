@@ -10,7 +10,7 @@
 .hero {
   padding: var(--s-7);
   overflow: hidden;
-  background: linear-gradient(140deg, #13161b 0%, var(--surface-1) 55%, #0e1013 100%);
+  background: linear-gradient(140deg, var(--surface-2) 0%, var(--surface-1) 55%, var(--bg-1) 100%);
   grid-row: span 1;
 }
 
@@ -23,12 +23,18 @@
   pointer-events: none;
 }
 
+/* Ember: a static red glow while recording (brief §3: no particles, no animation). */
 .hero--buffering .hero__glow {
-  background: radial-gradient(closest-side, rgb(203 242 61 / 11%), transparent);
+  background: radial-gradient(
+    closest-side,
+    rgb(224 30 43 / 16%),
+    rgb(142 18 24 / 6%) 60%,
+    transparent
+  );
 }
 
 .hero--error .hero__glow {
-  background: radial-gradient(closest-side, rgb(255 71 87 / 10%), transparent);
+  background: radial-gradient(closest-side, rgb(255 43 58 / 10%), transparent);
 }
 
 .hero__top {
@@ -88,7 +94,7 @@
 
 .hero__meter-value {
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   font-size: var(--fs-xl);
   color: var(--text-1);
 }
@@ -138,7 +144,7 @@
 .storage__stats .stat__value {
   font-family: var(--font-display);
   font-size: var(--fs-2xl);
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
 }
 
 .storage__row-head {
@@ -189,7 +195,7 @@
 }
 
 .quick-facts__link a {
-  color: var(--volt-text);
+  color: var(--accent-text);
 }
 
 /* Live scoreboard */
@@ -215,8 +221,8 @@
 }
 
 .livescore__chip--round {
-  background: var(--volt-soft);
-  color: var(--volt-text);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .livescore__since {
@@ -237,6 +243,7 @@
   align-items: center;
   gap: 8px;
   font-size: 52px;
+  font-weight: var(--display-weight-heavy);
   color: var(--text-3);
 }
 
@@ -279,11 +286,29 @@
   max-width: 100%;
   font-family: var(--font-display);
   font-size: 22px;
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   text-transform: uppercase;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--display-tracking);
   color: var(--text-2);
   white-space: nowrap;
+}
+
+/* Red vs blue (brief §1): red is you / the first side, blue the opposing side. */
+.team__side {
+  display: block;
+  width: 36px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.team--red .team__side {
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent-glow);
+}
+
+.team--blue .team__side {
+  background: var(--secondary);
+  box-shadow: 0 0 10px rgb(32 88 224 / 45%);
 }
 
 .team__label {
@@ -316,8 +341,8 @@
   text-transform: uppercase;
   padding: 1px 6px;
   border-radius: 3px;
-  background: var(--volt);
-  color: var(--volt-ink);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-family: var(--font-ui);
   font-size: 10px;
   font-weight: 800;
@@ -395,9 +420,10 @@
 }
 
 .search__input:focus-visible {
-  outline: none;
-  border-color: var(--volt-line);
-  box-shadow: 0 0 0 3px var(--volt-soft);
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--focus-halo);
 }
 
 .search .kbd {
@@ -443,9 +469,9 @@
 }
 
 .filter-chip.is-active {
-  border-color: var(--volt-line);
-  background: var(--volt-soft);
-  color: var(--volt-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .selection-bar {
@@ -455,9 +481,9 @@
   gap: var(--s-2);
   margin-bottom: var(--s-3);
   padding: 7px 8px 7px 16px;
-  border: 1px solid var(--volt-line);
+  border: 1px solid var(--accent-line);
   border-radius: var(--r-md);
-  background: linear-gradient(90deg, var(--volt-soft), transparent 70%), var(--surface-1);
+  background: linear-gradient(90deg, var(--accent-soft), transparent 70%), var(--surface-1);
   animation: dialog-in var(--dur-2) var(--ease-out);
 }
 
@@ -494,7 +520,7 @@
   flex-direction: column;
   gap: 6px;
   padding: var(--s-5);
-  border: 1px solid var(--line-1);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-lg);
   background: var(--surface-1);
   counter-increment: step;
@@ -506,9 +532,9 @@
   top: 14px;
   right: 16px;
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   font-size: 22px;
-  color: var(--surface-4);
+  color: var(--line-3);
 }
 
 .howto__icon {
@@ -518,8 +544,8 @@
   height: 36px;
   margin-bottom: 6px;
   border-radius: var(--r-sm);
-  background: var(--volt-soft);
-  color: var(--volt-text);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .howto__title {
@@ -562,7 +588,7 @@
 
 .viewer__title {
   font-size: var(--fs-2xl);
-  font-weight: 700;
+  font-weight: 750;
   letter-spacing: -0.015em;
   line-height: 1.2;
   overflow: hidden;
@@ -667,17 +693,20 @@
 .versus {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 6px;
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   font-size: var(--fs-xl);
   text-transform: uppercase;
-  color: var(--text-2);
+  letter-spacing: var(--display-tracking);
+  color: var(--secondary-text);
 }
 
+/* Red vs blue: the first (own, when known) side is red, the other blue. */
 .versus__own {
-  color: var(--text-1);
+  color: var(--accent-text);
 }
 
 .versus__vs {
@@ -841,10 +870,90 @@
 
 .scoreboard {
   background:
-    radial-gradient(600px 200px at 50% 110%, rgb(203 242 61 / 6%), transparent 70%),
-    var(--surface-1);
+    radial-gradient(600px 200px at 50% 110%, rgb(224 30 43 / 6%), transparent 70%), var(--surface-1);
 }
 
+/* Live match format banner: full-bleed at the top of the scoreboard card. */
+.scoreboard > .format-banner {
+  margin: calc(-1 * var(--s-5)) calc(-1 * var(--s-5)) var(--s-5);
+  border: 0;
+  border-bottom: 1px solid var(--line-2);
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+}
+
+/* Login screen (signed out): CSL league art behind a two-way dark scrim, spanning the grid. */
+.login-hero {
+  position: relative;
+  isolation: isolate;
+  grid-column: 1 / -1;
+  order: -1;
+  display: flex;
+  align-items: center;
+  min-height: 360px;
+  padding: var(--s-10) var(--s-10);
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-top: 2px solid var(--accent);
+  border-radius: var(--r-lg);
+  background: var(--bg-0);
+  box-shadow:
+    var(--shadow-2),
+    0 -18px 60px -30px var(--accent-glow);
+}
+
+.login-hero__art {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 85% 30%;
+}
+
+.login-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(90deg, var(--bg-0) 0%, var(--scrim-art) 46%, rgb(7 8 11 / 30%) 100%),
+    linear-gradient(0deg, rgb(7 8 11 / 70%) 0%, transparent 45%);
+}
+
+.login-hero__content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s-4);
+  max-width: 460px;
+}
+
+.login-hero__title {
+  margin-top: var(--s-2);
+  font-size: var(--fs-3xl);
+  color: var(--text-1);
+}
+
+.login-hero__lede {
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.login-hero__lede .accent-script {
+  font-size: 1.25em;
+}
+
+.login-hero__foot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
 .account__body {
   display: flex;
   flex-direction: column;
@@ -874,7 +983,7 @@
 }
 
 .csl-link.is-linked {
-  border-color: rgb(61 220 151 / 24%);
+  border-color: rgb(55 208 90 / 24%);
   background: var(--success-soft);
 }
 
@@ -906,13 +1015,13 @@
 
 .device-code__code {
   padding: var(--s-5);
-  border: 1px dashed var(--volt-line);
+  border: 1px dashed var(--accent-line);
   border-radius: var(--r-md);
   background: var(--surface-1);
   font-size: 46px;
   letter-spacing: 0.14em;
   text-align: center;
-  color: var(--volt-text);
+  color: var(--accent-text);
   user-select: all;
 }
 
@@ -957,7 +1066,7 @@
   padding: 10px;
   border-radius: var(--r-sm);
   border-top-color: transparent;
-  background: var(--volt-soft);
+  background: var(--accent-soft);
 }
 
 .feed__time {
@@ -1007,7 +1116,7 @@
 }
 
 .readiness__bar span.is-ok {
-  background: var(--volt);
+  background: var(--success);
 }
 
 .checks {
@@ -1035,7 +1144,7 @@
 }
 
 .check.is-ok .check__icon {
-  color: var(--volt);
+  color: var(--success);
 }
 
 .check__text {
@@ -1209,7 +1318,7 @@
 }
 
 .settings__link.is-active svg {
-  color: var(--volt);
+  color: var(--accent);
 }
 
 .settings__err {
@@ -1220,8 +1329,8 @@
   display: grid;
   place-items: center;
   border-radius: var(--r-pill);
-  background: var(--rec);
-  color: #fff;
+  background: var(--danger);
+  color: var(--accent-ink);
   font-size: 11px;
   font-weight: 700;
 }
@@ -1295,7 +1404,7 @@
 }
 
 .srow--invalid .srow__label {
-  color: var(--rec-text);
+  color: var(--danger-text);
 }
 
 .inline-controls {
@@ -1386,6 +1495,33 @@
 
 .about dd {
   margin: 0;
+}
+
+.about-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s-3);
+  padding: var(--s-7) var(--s-6) var(--s-5);
+  background:
+    radial-gradient(420px 160px at 92% 0%, rgb(224 30 43 / 12%), transparent 70%), var(--surface-1);
+}
+
+.about-brand__partner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+  color: var(--text-1);
+}
+
+.about-brand__note {
+  max-width: 620px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
 }
 
 .licenses {

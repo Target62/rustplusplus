@@ -1,95 +1,102 @@
 # CSL Capture — desktop design system
 
-CSL Capture is the desktop recorder for CSL tournament players. It should feel like gear: dark, dense,
-fast and confident, closer to a hardware companion app than to a web dashboard. Everything here is
-original CSL artwork. We benchmark *function* against other clipping apps but borrow none of their
-names, layouts, colors or assets.
+CSL Capture is the desktop recorder for CSL (Competitive Scrim League, 8v8.gg) players. It should
+feel like gear: dark, dense, fast and confident, closer to a hardware companion app than to a web
+dashboard. It wears the CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md v2, task T2.7b), shared with
+the admin console. We benchmark *function* against other clipping apps but borrow none of their
+names, layouts, colours, wording or assets.
 
-Source of truth: `src/styles/tokens.css` (tokens), `src/styles/components.css` (primitives),
-`src/components/ui.tsx` (React primitives). Screenshots of every screen are in `docs/screenshots/`
-(`pnpm screenshots`).
+Source of truth:
+
+- `src/styles/csl-tokens.css`: shared brand tokens, a **byte-identical copy** of
+  `apps/admin/src/styles/csl-tokens.css` (asserted by `src/styles/tokens.node.test.ts`). Edit it in
+  admin first, then copy it here; never edit it in one app only.
+- `src/styles/fonts.css`: bundled `@fontsource` faces. `src/styles/tokens.css`: desktop-only
+  tokens (type scale, spacing, layout sizes). Import order in `main.tsx`: csl-tokens, fonts, tokens,
+  base, layout, components, screens.
+- `src/components/ui.tsx` (primitives) and `src/components/brand/` (Crown, FormatBanner, TierBadge,
+  OperatorArt, brand assets, partner descriptor).
+
+Screenshots of every screen are in `docs/screenshots/` (`pnpm screenshots`); `pnpm a11y` runs axe.
 
 ## Brand
 
-**Name.** "CSL Capture": "CSL" is set in the display face; "Capture" is set in light caps with wide
-tracking (`Wordmark` in `src/components/Logo.tsx`).
+**Name.** "CSL Capture": "CSL" in the heavy condensed display face, "Capture" in lighter caps with
+wide tracking, and a small gold crown over "CSL" (`Wordmark` in `src/components/Logo.tsx`).
 
-**Mark.** A volt badge whose top-right corner is cut at 45°: this is the *CSL notch*. A "C" arc wraps
-a record dot. It works at 16 px in the tray and is drawn in SVG (`Logo.tsx`, `src/assets/brand/mark.svg`).
-Tray and app icons are rendered from it by `scripts/render-icons.cjs`. The tray has an idle variant
-and a recording variant (red dot).
+**Mark.** A CSL-red rounded badge with a white "C" and record dot (`src/assets/brand/mark.svg`,
+`Mark` in `Logo.tsx`). The app icon (`src/assets/brand/app-icon.svg`) puts that badge on a black
+tile under a gold crown. `scripts/render-icons.cjs` renders the app icons and two tray variants:
+idle (grey crown and badge) and recording (red-hot dot). Our own mark: no CSL league artwork is
+used in icons.
 
-**Notch motif.** The cut corner recurs on brand surfaces, and that is how CSL screens become
-recognizable:
+**Motifs.**
 
-- Hero cards get a volt corner sliver (`.card--notch`).
-- Score badges have a notched top-right corner.
-- The active nav item has a volt rail.
+- **Red vs blue.** Your clan is red, the opponent blue (live scoreboard, clip versus line).
+- **Crown.** Gold crown = top placement: elite highlight scores ("top clip"), the wordmark, the
+  partner line. Never body text, never more than one per card.
+- **Ember.** A static soft red radial glow behind hero art (`--ember`). No particles, no animation.
+- **Accent rail.** Hero cards (`Card accent`) get a red top rail; the active nav item a red rail.
 
-Use the notch at most once per card. Never put it on every element.
+**League artwork** (owned by CSL, `assets/brand/csl/`). An allowlist (`BRAND_ASSETS` in
+`vite.config.ts`) is copied to the git-ignored `public/brand/` at dev/build; the build fails if a
+file is missing or over 400 KB, and `scripts/check-prod-bundle.mjs` re-checks `dist/brand`. Every
+image is decorative (`alt=""`), lazy and async-decoded.
 
-**Voice.**
+| Art | Where |
+|---|---|
+| `league-background.webp` | Login hero (Tournament, logged out) and the first-run dialog backdrop |
+| Format banners (1v1 Solos, 2v2 Duos, 5v5 Quintet, 8v8) | Live match scoreboard, clip viewer match card (`FormatBanner`) |
+| Map art (Gobi, Boulderfields, Dead Man's) | Instead of the format banner, only when the core reports `map` (F-19) and it matches one of these case-insensitively. Unknown maps are named as text over the format banner; we never guess a map. |
+| `csl-operator.webp` | Empty library / home highlights (`EmptyState art="operator"`) |
+| Rank badges | `TierBadge` (ported for parity). Not rendered: there is no ladder-tier data source on the desktop, and a highlight score is never shown as a tier. |
+
+**Partner line.** "Official CSL partner" (`PARTNER_DESCRIPTOR`) appears on Settings › About, the
+login hero and the first-run dialog footer. The tray tooltip stays a status line (see report).
+
+**Voice and terms.**
 
 - Short and direct, written for players ("Save last 30 s", "Recorder offline").
+- CSL terms: clan / roster, scrim / match / round, Highlights and clips, NA hub / EU hub,
+  "Login with Steam", "Team wipe". No Medal-style wording ("moments"), no XP or league claims.
 - Never fake success. A disconnected component says so and tells the player what will unlock it.
 
-## Color
+## Colour
 
-Surfaces are near-black with a faint cool tint. Elevation comes from lighter layers plus hairline
-borders, not from big shadows.
+Near-black surfaces layered by elevation with hairline `--line-2` borders, CSL red as the single
+primary accent, CSL blue as the secondary (opposing side, info), gold for the crown only.
 
 | Token | Value | Use |
 |---|---|---|
-| `--bg-0` | `#07080a` | Title bar, sidebar, deepest layer |
-| `--bg-1` | `#0b0d10` | App canvas |
-| `--surface-1` | `#111318` | Cards |
-| `--surface-2` | `#171a20` | Inputs, nested panels |
-| `--surface-3` | `#1e222a` | Hover, disabled primary buttons |
-| `--surface-4` | `#262b34` | Pressed, popovers, empty meter segments |
-| `--line-1..3` | white at 6 / 10 / 16 % | Hairlines, from subtle to strong |
+| `--bg-0` | `#07080b` | Title bar, sidebar, deepest layer |
+| `--bg-1` | `#0a0d13` | App canvas |
+| `--surface-1` / `-2` | `#0f1218` / `#12151c` | Cards / inputs, raised panels |
+| `--surface-3` / `-4` | `#181c24` / `#1f242d` | Hover / pressed, menus |
+| `--accent` | `#e01e2b` | Primary action, REC, active state; white ink (4.78:1) |
+| `--accent-text` | `#ff5964` | Red used as text |
+| `--secondary` / `-text` | `#2058e0` / `#6f9bff` | Blue side, info |
+| `--live` | `#ff2b3a` | Live / recording dot |
+| `--crown` | `#f5c832` | Crown motif only |
+| `--success` / `--warn` | `#37d05a` / `#e8b23c` | States, always with an icon or label |
 
-**Accent: CSL Volt `#CBF23D`.** It is an electric yellow-green: unmistakable on black and distinct
-from the usual purple/blue/red of gaming software.
+Each state also has a `-text` and a `-soft` variant. Red means primary, live or delete; it is always
+paired with a label or icon.
 
-- Use it for exactly one thing per view: the primary action, the active state, or the highlight score.
-- Text on volt is `--volt-ink` (`#0a0b0d`, 15.3:1).
-- When volt is used *as text* on dark surfaces, use `--volt-text` (`#d6f76a`).
-
-**Semantic colors.**
-
-| Token | Use |
-|---|---|
-| `--rec` `#ff4757` | Recording indicator and destructive actions. Red always means "recording" or "delete". |
-| `--success` `#3ddc97` | Success |
-| `--warn` `#ffb547` | Warnings, including "not connected yet" states |
-| `--info` `#5cc8ff` | Queued uploads and informational notices |
-
-Each semantic color also has a `-text` variant (text on dark surfaces) and a `-soft` variant (tinted
-background at about 13 % alpha).
-
-**Contrast.** `src/styles/tokens.test.ts` asserts that every text token is ≥ 4.5:1 on `bg-0`, `bg-1`
-and `surface-1..3`. Ratios on `surface-1` / `surface-3`:
-
-| Token | On `surface-1` | On `surface-3` |
-|---|---|---|
-| `text-1` | 17.0 | 14.6 |
-| `text-2` | 8.6 | 7.4 |
-| `text-3` | 5.6 | 4.8 |
-| `volt-text` | 15.4 | 13.2 |
-| `rec-text` | 7.4 | 6.4 |
-
-`--text-disabled` is the only token that is exempt, as WCAG allows for disabled controls.
+**Contrast.** `src/styles/tokens.node.test.ts` asserts every text token is ≥ 4.5:1 on every surface
+(including red/blue tinted rows), white ink on accent / hover / pressed / danger, and the focus
+colour ≥ 3:1. The brief's `#6b7280` is `--text-disabled` only; `--text-3` is `#8b93a1`.
 
 ## Typography
 
 | Role | Face | Notes |
 |---|---|---|
-| UI | Inter (variable) | 13–14 px body, 600–650 for labels |
-| Display | Barlow Condensed 600/700 | Uppercase page titles, hero state, scores, durations, score badges |
+| UI | Inter Variable | 13–14 px body, 600–650 for labels |
+| Display | Roboto Condensed 700 / 800 | Uppercase page titles, hero state, scores, durations, team names |
+| Accent | Kaushan Script | At most one word per screen (`.accent-script`, e.g. "Highlights" on the login hero) |
 | Mono | Cascadia Mono / Consolas (system) | File paths, keycaps |
 
-Both bundled faces are OFL-1.1 woff2 files with their license texts in `src/assets/fonts/`. They are
-served from the app itself, so there is no CDN and the strict CSP allows them.
+All faces are OFL-1.1 `@fontsource` packages bundled into the app (latin + latin-ext subsets, loaded
+per `unicode-range`), so there is no CDN and the strict CSP (`font-src 'self'`) allows them.
 
 Type scale (px): 11 / 12 / 13 / 14 / 16 / 20 / 26 / 34 / 48 (`--fs-2xs` … `--fs-4xl`).
 
@@ -100,15 +107,12 @@ Type scale (px): 11 / 12 / 13 / 14 / 16 / 20 / 26 / 34 / 48 (`--fs-2xs` … `--f
 
 - **Spacing:** 4 px grid (`--s-1` = 4 … `--s-16` = 64). Cards use 20–28 px padding. The page gutter
   is 32 px.
-- **Radii:** 4 (chips), 6 (buttons/inputs), 10 (thumbnails), 14 (cards), 18 (dialogs), pill (status).
-- **Shadows:**
-  - `--shadow-1`: hairline highlight plus a 1 px drop (cards).
-  - `--shadow-2`: raised (hover).
-  - `--shadow-3`: overlays (dialogs, toasts, save bar).
+- **Radii (hard-edged, brief §3):** 3 (chips, keycaps), 4 (buttons, inputs), 6 (thumbnails), 8
+  (cards, dialogs), pill (status).
+- **Shadows:** `--shadow-1` cards, `--shadow-2` raised, `--shadow-3` overlays. Hover on clip cards is
+  a red ring plus soft red glow (`--accent-shadow`).
 
 ## Motion
-
-Motion is fast and purposeful:
 
 | Token | Value | Use |
 |---|---|---|
@@ -116,70 +120,64 @@ Motion is fast and purposeful:
 | `--dur-2` | 160 ms | Small reveals |
 | `--dur-3` | 240 ms | Toasts, dialogs, save bar |
 
-Easing curves: `--ease-out` for entrances and `--ease-spring` for the save bar pop.
+Motion only ever confirms state, never decorates: the REC / LIVE dot pulses, toasts slide in, the
+buffer meter fills. Brand art and the ember glow are static.
 
-Motion only ever confirms state, never decorates:
-
-- The REC dot pulses.
-- Toasts slide in and show a countdown hairline.
-- The buffer meter fills.
-
-When `prefers-reduced-motion: reduce` is set, every duration collapses to about 0 ms and the pulse
-stops (`base.css`, `tokens.css`).
-
-**Idle cost is zero.** No timers run while the app is idle:
-
-- The video player's rAF loop runs only while playing.
-- Toasts use a single timeout each.
-- Status comes from pushed `app://status` events, never from polling.
+- `prefers-reduced-motion: reduce` collapses every duration to 0 and stops the pulse.
+- **Hidden means still.** `src/lib/motion.ts` sets `<html data-motion="paused">` while the document
+  is hidden or the native window is hidden to the tray or minimised (watched through Tauri window
+  events, because WebView2 does not report those through `visibilitychange`). `base.css` then pauses
+  every animation and disables transitions, so a hidden window renders no frames.
+- **Idle cost is zero.** No timers run while idle: the player's rAF loop runs only while playing,
+  toasts use one timeout each, status comes from pushed `app://status` events, never polling.
 
 ## Focus and accessibility
 
-- **Focus ring:** `--focus-ring` is a 2 px gap in the canvas color plus a 2 px volt ring. It appears
-  on `:focus-visible` only, so it is visible on every surface, including volt buttons.
+- **Focus ring:** 2 px solid red-hot (`--focus`) outline with a 45 % red halo, on `:focus-visible`
+  only.
 - **Keyboard:**
   - Everything is reachable in DOM order, and a skip link jumps to the main content.
   - Segmented controls are radiogroups that respond to arrow keys.
   - In the library, Ctrl+F focuses search and Esc clears the selection.
   - The player has J/K/L, arrows, `,` and `.` (frame step), `[` and `]` (speed), M, F, P (jump to
-    peak), and Home/End.
+    peak), and Home/End. Highlight markers are buttons beside (not inside) the seek slider.
   - The global hotkeys are configurable.
-- **Dialogs** (`Dialog.tsx`):
-  - Focus moves inside on open and is trapped there.
-  - Esc closes the dialog, and focus returns to the trigger.
-  - `aria-modal` is set and the dialog is labelled by its title and description.
-- **Live regions:** toasts are announced politely, as are the match feed and the library count. Form
-  errors use `role="alert"` and `aria-invalid`, and controls link to their description and error
-  text through `aria-describedby`.
+- **Dialogs** (`Dialog.tsx`): focus is trapped inside, Esc closes and focus returns to the trigger,
+  `aria-modal` is set and the dialog is labelled by its title and description.
+- **Live regions:** toasts, the match feed and the library count are announced politely. Form
+  errors use `role="alert"` and `aria-invalid`, linked through `aria-describedby`.
 - **Meters and progress bars** expose `role="meter"` / `progressbar` with a value text. An
   unavailable audio level reads "Level unavailable"; it never reports 0 dB.
+- **Score badges** are `role="img"` ("Highlight score 95 of 100, top clip").
+- Clip-card overlays sit beside the card link, so its name contains its visible text; links inside
+  running text are underlined.
 - **Page changes:** after navigation, focus moves to `<main>`.
+- `pnpm a11y` runs axe-core (WCAG 2.1 A/AA) on the main screens and fails on serious/critical issues.
 
 ## Layout and window chrome
 
-- **Frameless window** (`decorations: false`, minimum size 1120×720) with a custom 40 px title bar:
+- **Frameless window** (`decorations: false`, minimum size 1120×720, background `#07080b`) with a
+  custom 40 px title bar:
   - Wordmark on the left.
-  - Recorder status pill in the center (REC with time buffered, or "Recorder offline").
-  - Minimize / maximize / close on the right.
+  - Recorder status pill in the centre (REC with time buffered, or "Recorder offline").
+  - Minimize / maximize / close on the right; close turns red on hover.
   - Close hides the window to the tray; Quit is in the tray menu.
 - **Drag region:** a single `data-tauri-drag-region` element sits behind the bar. Interactive
   children opt out with `pointer-events`, and double-clicking toggles maximize.
-- **Sidebar** (236 px):
-  - Navigation with live badges (LIVE for a running match, upload count).
-  - A persistent "Save last 30 s" button. It is disabled with a reason while not buffering.
-  - The account chip.
+- **Sidebar** (236 px): navigation with live badges (LIVE, upload count), a persistent "Save last
+  30 s" button (disabled with a reason while not buffering) and the account chip.
 - **Content:** max 1480 px. Grids collapse to one column below 1280 px.
 
 ## Components
 
 All components are in `src/components/ui.tsx` unless noted.
 
-| Component | Variants and behavior |
+| Component | Variants and behaviour |
 |---|---|
-| Button | primary (volt), secondary, ghost, danger, rec. Optional icon, keycap and busy spinner. A disabled primary turns neutral rather than dim volt. |
+| Button | primary (red), secondary, ghost, danger, rec. Optional icon, keycap and busy spinner. A disabled primary turns neutral rather than dim red. |
 | IconButton | Always has an `aria-label`. |
-| Card | Optional notch, plus `CardHeader` (eyebrow + title + actions). |
-| Badge | Neutral, volt, success, warn, danger, info. |
+| Card | Optional `accent` (red top rail), plus `CardHeader` (eyebrow + title + actions). |
+| Badge | Neutral, accent, success, warn, danger, info. |
 | StatusDot | Optional pulse. |
 | SegmentMeter | Buffer fill, buffer memory and audio levels. |
 | ProgressBar | Uploads. |
@@ -188,19 +186,22 @@ All components are in `src/components/ui.tsx` unless noted.
 | Slider | Value readout and a `--pct` fill. |
 | NumberInput | Suffix. |
 | Select | Custom chevron. |
-| EmptyState | Every empty state explains *how* the content gets created (for example, the library's three-step "how clips are made"). |
+| EmptyState | Explains *how* the content gets created; `art="operator"` shows the CSL operator over the ember. |
+| Crown / TopClipMark | `brand/Crown.tsx` |
+| FormatBanner | `brand/FormatBanner.tsx`: format banner or known-map art, label "5v5 Quintet · EU hub"; `compact` in side cards. |
+| TierBadge | `brand/TierBadge.tsx`: CSL ladder tiers only; not rendered until a tier data source exists. |
 | ScoreBadge / KindChips / UploadIndicator | `clipBits.tsx` |
 | ClipCard | `ClipCard.tsx` |
 | VideoPlayer | `VideoPlayer.tsx` |
-| LiveScore | `LiveScore.tsx` |
+| LiveScore | `LiveScore.tsx` (red vs blue sides) |
 | FeedList | `FeedList.tsx` |
 
-**Score tiers** (badge color):
+**Score tiers** (badge colour):
 
 | Tier | Score | Badge |
 |---|---|---|
-| elite | ≥ 85 | Volt |
-| high | ≥ 65 | Pale volt |
+| elite | ≥ 85 | Red with glow and gold crown ("top clip") |
+| high | ≥ 65 | Deep red |
 | mid | ≥ 40 | `surface-4` |
 | low | below 40 | `surface-3` |
 

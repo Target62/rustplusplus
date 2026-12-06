@@ -21,5 +21,6 @@
     "noImplicitOverride": true,
     "useDefineForClassFields": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/**/*.node.test.ts"]
 }

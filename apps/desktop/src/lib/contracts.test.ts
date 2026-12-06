@@ -124,6 +124,7 @@ const clipMetadata = obj({
       region,
       round: nullable(int),
       teams: arr(str),
+      map: opt(nullable(str)),
     }),
   ),
   local_path: opt(str),
@@ -142,6 +143,7 @@ const liveMatchS = obj({
   round: nullable(int),
   started_at: int,
   own_team_key: nullable(str),
+  map: opt(nullable(str)),
 });
 
 const appStatus = obj({

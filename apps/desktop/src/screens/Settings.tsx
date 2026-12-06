@@ -15,7 +15,10 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { Crown } from '../components/brand/Crown';
+import { PARTNER_DESCRIPTOR } from '../components/brand/partner';
 import { Dialog } from '../components/Dialog';
+import { Wordmark } from '../components/Logo';
 import { HotkeyInput } from '../components/HotkeyInput';
 import { PLAYER_SHORTCUTS } from '../components/VideoPlayer';
 import {
@@ -933,7 +936,7 @@ function ClipsSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
         </Row>
         <Row
           label="Minimum score"
-          description="Skip smaller moments. 20 keeps most kills; 60+ keeps only the big plays."
+          description="Skip smaller highlights. 20 keeps most kills; 60+ keeps only the big ones."
           error={errors['clips.min_score']}
           stacked
         >
@@ -952,7 +955,7 @@ function ClipsSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
           )}
         </Row>
         <Row
-          label="Before the moment"
+          label="Before the highlight"
           description="Seconds kept before the highlight starts."
           error={errors['clips.pre_roll_ms']}
           stacked
@@ -972,7 +975,7 @@ function ClipsSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
           )}
         </Row>
         <Row
-          label="After the moment"
+          label="After the highlight"
           description="Seconds kept after the highlight ends."
           error={errors['clips.post_roll_ms']}
           stacked
@@ -1218,16 +1221,16 @@ function AccountSection() {
   return (
     <Group title="Account">
       <Row
-        label={me ? me.display_name : 'Not signed in'}
+        label={me ? me.display_name : 'Not logged in'}
         description={
           me
             ? `SteamID ${me.steam_id}${me.csl_account ? ` · CSL: ${me.csl_account.display_name}` : ' · no CSL account linked'}`
-            : 'Sign in with Steam to enable auto-clips from CSL matches and cloud uploads.'
+            : 'Login with Steam to enable auto-clips from CSL scrims and matches, and cloud uploads.'
         }
       >
         {() => (
           <Button variant={me ? 'secondary' : 'primary'} onClick={() => navigate('/tournament')}>
-            {me ? 'Manage account' : 'Sign in'}
+            {me ? 'Manage account' : 'Login with Steam'}
           </Button>
         )}
       </Row>
@@ -1341,7 +1344,8 @@ const LICENSES = [
   ['React', 'MIT'],
   ['Lucide icons', 'ISC'],
   ['Inter typeface', 'SIL OFL 1.1'],
-  ['Barlow Condensed typeface', 'SIL OFL 1.1'],
+  ['Roboto Condensed typeface', 'SIL OFL 1.1'],
+  ['Kaushan Script typeface', 'SIL OFL 1.1'],
 ] as const;
 
 function AboutSection() {
@@ -1354,6 +1358,16 @@ function AboutSection() {
     api.openFolder(kind).catch((e: unknown) => toastError('Could not open folder', e));
   return (
     <>
+      <Card className="about-brand" accent aria-label="About CSL Capture">
+        <Wordmark large />
+        <p className="about-brand__partner">
+          <Crown size={14} /> {PARTNER_DESCRIPTOR}
+        </p>
+        <p className="about-brand__note">
+          Replay buffer and auto-clipping for CSL scrims and matches. CSL artwork is supplied by the
+          Competitive Scrim League for use in CSL Capture.
+        </p>
+      </Card>
       <Group title="CSL Capture">
         {info ? (
           <dl className="about">

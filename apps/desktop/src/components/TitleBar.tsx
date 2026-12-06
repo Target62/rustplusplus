@@ -1,5 +1,6 @@
 import { getTransport } from '../lib/api';
 import { formatDuration, recorderStateLabel } from '../lib/format';
+import { pauseMotionForHide } from '../lib/motion';
 import { statusStore } from '../state/app';
 import { useStore } from '../state/store';
 import { Wordmark } from './Logo';
@@ -69,7 +70,10 @@ export function TitleBar() {
           type="button"
           className="winctl"
           aria-label="Minimize"
-          onClick={() => void win.minimize()}
+          onClick={() => {
+            pauseMotionForHide();
+            void win.minimize();
+          }}
         >
           <WinIcon kind="min" />
         </button>
@@ -86,7 +90,10 @@ export function TitleBar() {
           className="winctl winctl--close"
           aria-label="Close to tray"
           title="Close to tray — CSL Capture keeps running"
-          onClick={() => void win.hide()}
+          onClick={() => {
+            pauseMotionForHide();
+            void win.hide();
+          }}
         >
           <WinIcon kind="close" />
         </button>

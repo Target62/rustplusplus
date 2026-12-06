@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { FormatBanner } from '../components/brand/FormatBanner';
 import { Dialog } from '../components/Dialog';
 import { KindChips, ScoreBadge, UploadIndicator } from '../components/clipBits';
 import { PLAYER_SHORTCUTS, VideoPlayer, type PlayerMarker } from '../components/VideoPlayer';
@@ -34,7 +35,7 @@ import {
   isManual,
   kindLabel,
   peakOffsetSeconds,
-  regionLabel,
+  hubLabel,
   uploadLabel,
 } from '../lib/format';
 import { forgetThumbnail } from '../lib/thumbnails';
@@ -459,7 +460,8 @@ export function ClipViewer({ id }: { id: string }) {
           </Card>
 
           {ctx && (
-            <Card className="side-card">
+            <Card className="side-card side-card--match">
+              <FormatBanner format={ctx.format} region={ctx.region} map={ctx.map} compact />
               <p className="eyebrow">
                 <Trophy size={12} aria-hidden /> Match
               </p>
@@ -473,7 +475,7 @@ export function ClipViewer({ id }: { id: string }) {
               )}
               <div className="chips-row">
                 <span className="livescore__chip">{formatLabel(ctx.format)}</span>
-                <span className="livescore__chip">{regionLabel(ctx.region)}</span>
+                <span className="livescore__chip">{hubLabel(ctx.region)}</span>
                 {ctx.round !== null && <span className="livescore__chip">Round {ctx.round}</span>}
               </div>
             </Card>
@@ -520,7 +522,7 @@ export function ClipViewer({ id }: { id: string }) {
             {up.type === 'failed' && <p className="side-card__error">{up.error}</p>}
             {up.type === 'not_uploaded' && (
               <p className="side-card__hint">
-                Only on this PC. Upload to share it with CSL staff and your team.
+                Only on this PC. Upload to share it with CSL staff and your clan.
               </p>
             )}
             {up.type === 'uploaded' && (

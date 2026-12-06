@@ -9,6 +9,7 @@ import { api } from '../lib/api';
 import type { AppSettings } from '../lib/contracts';
 import { settingsStore, toastError } from '../state/app';
 import { useStore } from '../state/store';
+import { PARTNER_DESCRIPTOR } from './brand/partner';
 import { Dialog } from './Dialog';
 import { Button, Toggle } from './ui';
 
@@ -76,6 +77,8 @@ export function FirstRun() {
       description="CSL Capture records Rust's game audio only. Choose whether your comms are recorded too. You can change this any time in Settings."
       // Closing keeps the private defaults; the step is shown again on the next launch.
       onClose={() => setOpen(false)}
+      brand
+      footerNote={PARTNER_DESCRIPTOR}
       footer={
         <Button variant="primary" icon={ShieldCheck} busy={busy} onClick={finish}>
           Save and continue

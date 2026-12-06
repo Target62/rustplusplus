@@ -105,7 +105,7 @@ function BufferHero() {
   };
 
   return (
-    <Card className={cx('hero', `hero--${state.key}`)} notch aria-labelledby="hero-title">
+    <Card className={cx('hero', `hero--${state.key}`)} accent aria-labelledby="hero-title">
       <div className="hero__glow" aria-hidden />
       <div className="hero__top">
         <div>
@@ -119,7 +119,7 @@ function BufferHero() {
             {state.key === 'buffering' &&
               `Keeping the last ${formatDuration(capacityMs)} in memory. Highlights from your CSL match are clipped automatically.`}
             {state.key === 'waiting' &&
-              'Buffer armed. Capture starts the moment RustClient.exe opens.'}
+              'Buffer armed. Capture starts as soon as RustClient.exe opens.'}
             {state.key === 'idle' &&
               'The buffer is off. Turn it on before your match so highlights can be saved.'}
             {state.key === 'error' && 'The recorder reported an error and is trying to recover.'}
@@ -154,7 +154,7 @@ function BufferHero() {
         <SegmentMeter
           value={fill}
           segments={60}
-          tone={state.key === 'buffering' ? 'volt' : 'muted'}
+          tone={state.key === 'buffering' ? 'accent' : 'muted'}
           label="Replay buffer fill"
           valueText={
             connected && rec
@@ -242,8 +242,8 @@ function LiveMatchCard() {
           compact
         >
           {status?.signed_in
-            ? 'When a CSL server reports a match with you on the roster, teams, round and score appear here.'
-            : 'Sign in with Steam so CSL Capture can follow your tournament matches and auto-clip highlights.'}
+            ? 'When a CSL server reports a match with you on the clan roster, clans, round and score appear here.'
+            : 'Login with Steam so CSL Capture can follow your scrims and matches and auto-clip your highlights.'}
         </EmptyState>
       )}
     </Card>
@@ -281,10 +281,15 @@ function RecentHighlights() {
         </div>
       ) : (
         !loading && (
-          <EmptyState icon={Sparkles} title="No highlights yet" compact>
-            Play a CSL match with the replay buffer on. Multi-kills, clutches and team wipes
-            reported by the tournament server are saved here automatically — or press your save-clip
-            hotkey any time.
+          <EmptyState
+            icon={Sparkles}
+            title="No highlights yet. Go make some."
+            compact
+            art="operator"
+          >
+            Play a CSL scrim or match with the replay buffer on. Multi-kills, clutches and team
+            wipes reported by the tournament server are saved here automatically, or press your
+            save-clip hotkey any time.
           </EmptyState>
         )
       )}

@@ -1,5 +1,6 @@
-// Renders the CSL Capture mark (src/assets/brand/mark.svg) into the PNG sources used for the
-// Tauri bundle icons and the two tray icon states. Run: `node scripts/render-icons.cjs`, then
+// Renders the CSL Capture app icon (src/assets/brand/app-icon.svg: black tile, crown, CSL-red
+// capture badge) into the PNG sources used for the Tauri bundle icons and the two tray icon
+// states. Run: `node scripts/render-icons.cjs`, then
 // `pnpm tauri icon src-tauri/icons/source-1024.png` to regenerate the platform icon set.
 // Uses the preinstalled Playwright (resolved via NODE_PATH); never downloads browsers.
 'use strict';
@@ -9,18 +10,25 @@ const path = require('node:path');
 const { chromium } = require('playwright');
 
 const root = path.resolve(__dirname, '..');
-const mark = fs.readFileSync(path.join(root, 'src/assets/brand/mark.svg'), 'utf8');
+const icon = fs.readFileSync(path.join(root, 'src/assets/brand/app-icon.svg'), 'utf8');
 
-/** Tray "idle": desaturated mark so the buffer-off state is obvious in the notification area. */
-const idle = mark.replace('#CBF23D', '#8C939E');
-/** Tray "recording": full-colour mark with a red REC dot badge. */
-const recording = mark.replace(
+const RED = '#E01E2B';
+const GOLD = '#F5C832';
+for (const c of [RED, GOLD]) {
+  if (!icon.includes(c))
+    throw new Error(`app-icon.svg no longer uses ${c}; update render-icons.cjs`);
+}
+
+/** Tray "idle": grey badge and crown so the buffer-off state is obvious in the notification area. */
+const idle = icon.replaceAll(RED, '#5B6270').replaceAll(GOLD, '#9CA3AF');
+/** Tray "recording": full-colour icon plus a red-hot live dot on a black ring. */
+const recording = icon.replace(
   '</svg>',
-  '<circle cx="51" cy="51" r="12" fill="#0A0B0D"/><circle cx="51" cy="51" r="9" fill="#FF4757"/></svg>',
+  '<circle cx="52" cy="52" r="12" fill="#07080B"/><circle cx="52" cy="52" r="8.5" fill="#FF2B3A"/></svg>',
 );
 
 const jobs = [
-  { svg: mark, size: 1024, out: 'src-tauri/icons/source-1024.png' },
+  { svg: icon, size: 1024, out: 'src-tauri/icons/source-1024.png' },
   { svg: idle, size: 32, out: 'src-tauri/icons/tray/idle.png' },
   { svg: recording, size: 32, out: 'src-tauri/icons/tray/recording.png' },
   { svg: idle, size: 64, out: 'src-tauri/icons/tray/idle@2x.png' },
