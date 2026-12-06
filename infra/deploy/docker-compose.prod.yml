@@ -1,0 +1,98 @@
+# Single-VM production stack: csl-api + PostgreSQL 16 + Caddy (automatic TLS) + nightly backups.
+# Hosting is undecided (PROGRESS.md blocker 3); this is the "Hetzner VM + compose" option from
+# infra/deploy/README.md. Not tested here (no Docker daemon in the authoring container).
+#
+#   cp env.example .env   # fill CSL_SECRET_KEY, POSTGRES_PASSWORD, API_DOMAIN, ACME_EMAIL, CSL_R2_* ...
+#   docker compose -f docker-compose.prod.yml --env-file .env up -d
+#   docker compose -f docker-compose.prod.yml logs -f api
+#
+# DNS: an A/AAAA record for API_DOMAIN must point at this host before Caddy can get a certificate.
+name: csl
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: csl
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: csl
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U csl -d csl"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    # Not published to the host: only the api and backup containers can reach it.
+
+  api:
+    image: ${API_IMAGE:-ghcr.io/target62/csl-api:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Composed here so the password lives in one place; overrides any value from .env.
+      CSL_DATABASE_URL: postgres://csl:${POSTGRES_PASSWORD}@postgres:5432/csl
+      CSL_PUBLIC_BASE_URL: https://${API_DOMAIN:?set API_DOMAIN in .env}
+      CSL_TRUST_PROXY: "true" # safe: only Caddy can reach the container
+      CSL_BIND_ADDR: 0.0.0.0:8080
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # HEALTHCHECK is baked into the image (GET /health).
+    networks: [backend, edge]
+    stop_grace_period: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [api]
+    networks: [edge]
+
+  # Nightly pg_dump (custom format) with retention. Copy /backups off the host (rclone to R2/S3)
+  # - a backup on the same disk is not a backup. See README "Backups and restore".
+  backup:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: csl
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: csl
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-3}
+    volumes:
+      - ./backup-postgres.sh:/usr/local/bin/backup-postgres.sh:ro
+      - backups:/backups
+    entrypoint: ["/bin/bash", "/usr/local/bin/backup-postgres.sh", "--loop"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+
+networks:
+  backend:
+    internal: true
+  edge:
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+  backups:

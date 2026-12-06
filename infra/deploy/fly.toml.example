@@ -1,0 +1,50 @@
+# Fly.io example for csl-api (hosting is undecided; see infra/deploy/README.md). Not deployed or
+# validated here. Copy to the repo root as fly.toml, or pass `--config infra/deploy/fly.toml`.
+#
+#   fly apps create csl-api
+#   fly postgres create --name csl-api-db --region ams   # or Fly Managed Postgres / Neon / Supabase
+#   fly postgres attach csl-api-db                       # sets DATABASE_URL: map it, see below
+#   fly secrets set CSL_SECRET_KEY=$(openssl rand -hex 32) \
+#       CSL_DATABASE_URL='postgres://...' CSL_R2_ACCOUNT_ID=... CSL_R2_ACCESS_KEY_ID=... \
+#       CSL_R2_SECRET_ACCESS_KEY=... CSL_R2_BUCKET=... CSL_BOOTSTRAP_ADMIN_STEAM_IDS=...
+#   fly deploy --dockerfile services/api/Dockerfile --config infra/deploy/fly.toml
+#
+# The backend keeps rate limits and the realtime hub in process: run exactly ONE machine until a
+# shared limiter / pub-sub exists (services/api/README.md, "Operations notes").
+
+app = "csl-api"
+primary_region = "ams"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "services/api/Dockerfile"
+
+[env]
+  CSL_PUBLIC_BASE_URL = "https://csl-api.fly.dev" # set to the real domain once attached
+  CSL_BIND_ADDR = "0.0.0.0:8080"
+  CSL_TRUST_PROXY = "true"
+  RUST_LOG = "info,sqlx=warn"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"   # WebSockets + background maintenance must stay up
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 200
+    hard_limit = 250
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health/ready"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

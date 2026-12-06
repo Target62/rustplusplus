@@ -1,0 +1,28 @@
+# Reverse proxy for docker-compose.prod.yml. TLS certificates are obtained and renewed
+# automatically (Let's Encrypt / ZeroSSL). WebSocket upgrades (/v1/ws...) are proxied as is.
+{
+	email {$ACME_EMAIL}
+}
+
+{$API_DOMAIN} {
+	encode zstd gzip
+
+	# Clip bytes never pass through the API (presigned R2 URLs), so request bodies are small;
+	# telemetry batches are limited to 1 MiB by the API itself. Keep a generous proxy cap anyway.
+	request_body {
+		max_size 4MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy api:8080 {
+		# Caddy sets X-Forwarded-For; the API (CSL_TRUST_PROXY=true) uses its last entry.
+		health_uri /health
+		health_interval 15s
+	}
+}

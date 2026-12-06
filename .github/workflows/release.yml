@@ -1,0 +1,336 @@
+# Release pipeline: push a tag `vX.Y.Z` (or `vX.Y.Z-beta.N`) to build the Windows desktop app.
+# Produces a DRAFT GitHub Release with the NSIS installer, updater artifacts (.sig +
+# latest.json), SBOMs and SHA256SUMS. Nothing is published automatically: a human reviews the
+# draft, runs the hardware checklist in docs/release/release-checklist.md and clicks Publish.
+#
+# Code signing is optional and skipped gracefully (the release is then clearly labelled
+# UNSIGNED). Secrets / variables: docs/release/code-signing.md and docs/release/ci-cd.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate tag against the workspace version
+        id: meta
+        env:
+          RELEASE_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          .github/scripts/sync-version.sh --check --expect "$RELEASE_REF"
+          version="$(.github/scripts/sync-version.sh --print)"
+          {
+            echo "tag=$RELEASE_REF"
+            echo "version=$version"
+            if [[ "$version" == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi
+          } >>"$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------ Windows desktop build
+  desktop-windows:
+    name: desktop (windows, nsis)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write # create the draft release and upload assets
+    env:
+      # `secrets` cannot be used in `if:` expressions; surface presence as plain booleans.
+      HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+      HAS_PFX: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      HAS_AZURE: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_TENANT_ID != '' && vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_SIGNING_PROFILE != '' }}
+    outputs:
+      signing: ${{ steps.signing.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          prefix-key: v1-release-windows
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable pnpm
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          corepack enable
+          if ! grep -q '"packageManager"' package.json; then corepack prepare pnpm@10 --activate; fi
+          pnpm --version
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      # ---- recorder sidecar -------------------------------------------------------------
+      # Tauri `externalBin: ["binaries/csl-recorder"]` requires the file
+      # `binaries/csl-recorder-<target-triple>.exe` (see docs/release/tauri-bundle-config.md).
+      - name: Build csl-recorder (release)
+        run: cargo build --locked --release -p csl-capture --bin csl-recorder
+
+      - name: Stage recorder sidecar
+        shell: pwsh
+        run: |
+          $triple = "x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/binaries | Out-Null
+          Copy-Item target/release/csl-recorder.exe "apps/desktop/src-tauri/binaries/csl-recorder-$triple.exe"
+
+      # ---- code signing (optional) ------------------------------------------------------
+      - name: Select signing mode
+        id: signing
+        shell: pwsh
+        run: |
+          if ($env:HAS_AZURE -eq 'true') { $mode = 'azure' }
+          elseif ($env:HAS_PFX -eq 'true') { $mode = 'pfx' }
+          else { $mode = 'unsigned' }
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          if ($mode -eq 'unsigned') {
+            Write-Output "::warning::No code-signing credentials configured: this build is UNSIGNED (SmartScreen will warn users)."
+          }
+          if ($env:HAS_UPDATER_KEY -ne 'true') {
+            Write-Output "::warning::TAURI_SIGNING_PRIVATE_KEY is not set: updater artifacts (.sig, latest.json) are NOT produced."
+          }
+
+      - name: Import PFX certificate
+        if: steps.signing.outputs.mode == 'pfx'
+        id: pfx
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "csl-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $pw = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+          Remove-Item $pfx -Force
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+
+      - name: Install trusted-signing-cli (Azure)
+        if: steps.signing.outputs.mode == 'azure'
+        run: cargo install trusted-signing-cli --locked
+
+      # The sidecar is a separate PE file; sign it before it is embedded in the installer.
+      - name: Sign csl-recorder sidecar
+        if: steps.signing.outputs.mode != 'unsigned'
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          PFX_THUMBPRINT: ${{ steps.pfx.outputs.thumbprint }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          $exe = "apps/desktop/src-tauri/binaries/csl-recorder-x86_64-pc-windows-msvc.exe"
+          if ($env:SIGNING_MODE -eq 'azure') {
+            trusted-signing-cli -e "${{ vars.AZURE_SIGNING_ENDPOINT }}" -a "${{ vars.AZURE_SIGNING_ACCOUNT }}" -c "${{ vars.AZURE_SIGNING_PROFILE }}" -d "CSL Capture" $exe
+          } else {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName | Select-Object -Last 1
+            & $signtool.FullName sign /sha1 $env:PFX_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 $exe
+          }
+          if ($LASTEXITCODE -ne 0) { throw "signing csl-recorder failed" }
+
+      # Tauri CLI merges this JSON over tauri.conf.json (`--config`). Everything that depends on
+      # secrets lives here so the committed config stays valid for unsigned local builds.
+      - name: Write build overrides
+        id: overrides
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          PFX_THUMBPRINT: ${{ steps.pfx.outputs.thumbprint }}
+        run: |
+          $bundle = @{}
+          if ($env:HAS_UPDATER_KEY -ne 'true') { $bundle.createUpdaterArtifacts = $false }
+          if ($env:SIGNING_MODE -eq 'pfx') {
+            $bundle.windows = @{
+              certificateThumbprint = $env:PFX_THUMBPRINT
+              digestAlgorithm       = "sha256"
+              timestampUrl          = "http://timestamp.digicert.com"
+            }
+          } elseif ($env:SIGNING_MODE -eq 'azure') {
+            $cmd = 'trusted-signing-cli -e "${{ vars.AZURE_SIGNING_ENDPOINT }}" -a "${{ vars.AZURE_SIGNING_ACCOUNT }}" -c "${{ vars.AZURE_SIGNING_PROFILE }}" -d "CSL Capture" %1'
+            $bundle.windows = @{ signCommand = $cmd }
+          }
+          $path = Join-Path $env:RUNNER_TEMP "tauri-overrides.json"
+          @{ bundle = $bundle } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 $path
+          Get-Content $path
+          "path=$path" >> $env:GITHUB_OUTPUT
+
+      - name: Compose release notes header
+        id: notes
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          $lines = @("See CHANGELOG.md for the changes in this release.", "")
+          if ($env:SIGNING_MODE -eq 'unsigned') {
+            $lines += "**UNSIGNED BUILD - not for distribution.** The installer and executables carry no code-signing signature; Windows SmartScreen will warn. Do not publish to players."
+          } else {
+            $lines += "Code signing: $($env:SIGNING_MODE)."
+          }
+          $lines += ""
+          $lines += "Verify downloads against SHA256SUMS.txt. SBOMs (CycloneDX) are attached."
+          $body = $lines -join "`n"
+          "body<<EOF`n$body`nEOF" >> $env:GITHUB_OUTPUT
+
+      - name: Build and upload (tauri-action)
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: CSL Capture ${{ needs.prepare.outputs.tag }}
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          includeUpdaterJson: ${{ env.HAS_UPDATER_KEY == 'true' }}
+          args: --target x86_64-pc-windows-msvc --bundles nsis --config ${{ steps.overrides.outputs.path }}
+
+      - name: Checksums
+        shell: pwsh
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-meta | Out-Null
+          $paths = $env:ARTIFACT_PATHS | ConvertFrom-Json
+          $out = foreach ($p in $paths) {
+            if (Test-Path -PathType Leaf $p) {
+              $h = (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower()
+              "$h  $(Split-Path -Leaf $p)"
+            }
+          }
+          # LF endings, no BOM: `sha256sum -c` compatible.
+          [IO.File]::WriteAllText("dist-meta/SHA256SUMS.txt", (($out -join "`n") + "`n"))
+          Get-Content dist-meta/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist-meta/SHA256SUMS.txt
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ SBOM
+  sbom:
+    name: sbom (cyclonedx)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Generate CycloneDX SBOMs (Rust workspace + Tauri crate)
+        run: |
+          mkdir -p sbom
+          cargo cyclonedx --format json --spec-version 1.5
+          find crates services tests -name '*.cdx.json' -exec cp {} sbom/ \;
+          if [ -f apps/desktop/src-tauri/Cargo.toml ]; then
+            (cd apps/desktop/src-tauri && cargo cyclonedx --format json --spec-version 1.5)
+            cp apps/desktop/src-tauri/*.cdx.json sbom/
+          fi
+          ls -l sbom
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate CycloneDX SBOMs (npm, production deps)
+        continue-on-error: true
+        run: |
+          for app in desktop admin; do
+            if [ -f "apps/$app/package.json" ]; then
+              (cd "apps/$app" && npx --yes @cyclonedx/cyclonedx-npm --omit dev --output-format JSON \
+                --output-file "$GITHUB_WORKSPACE/sbom/csl-$app-npm.cdx.json" package.json)
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom/*.json
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ attach SBOM + checksums
+  finalize:
+    name: finalize draft release
+    needs: [prepare, desktop-windows, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: staged
+
+      - name: Attach SBOMs and checksums to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SIGNING_MODE: ${{ needs.desktop-windows.outputs.signing }}
+        run: .github/scripts/release-attach.sh "$RELEASE_TAG" staged/sbom/*.json staged/checksums/SHA256SUMS.txt
+
+      - name: Summary
+        env:
+          SIGNING_MODE: ${{ needs.desktop-windows.outputs.signing }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          {
+            echo "### Draft release $RELEASE_TAG ready"
+            echo "- Signing: **$SIGNING_MODE**"
+            echo "- Next: run docs/release/release-checklist.md, then publish the draft."
+          } >>"$GITHUB_STEP_SUMMARY"

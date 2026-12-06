@@ -1,0 +1,16 @@
+# Keeps pinned action versions, container base images and dependencies current.
+# Actions are pinned to major-version tags (see docs/release/ci-cd.md); Dependabot proposes bumps
+# (and can be switched to SHA pinning later without touching the workflows by hand).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /services/api
+    schedule:
+      interval: weekly

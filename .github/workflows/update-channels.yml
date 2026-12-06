@@ -1,0 +1,53 @@
+# Keeps the auto-update channel manifests in sync when a release is PUBLISHED.
+#
+#   stable: https://github.com/<repo>/releases/latest/download/latest.json
+#           (GitHub's "latest" never points at a pre-release, so nothing to do here)
+#   beta:   https://github.com/<repo>/releases/download/channel-beta/latest.json
+#           a rolling pre-release tagged `channel-beta` whose only asset is the manifest of the
+#           newest published pre-release (or stable release: beta users always get the newest).
+#
+# See docs/release/updates-and-rollback.md.
+name: Update channels
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-channels
+  cancel-in-progress: false
+
+jobs:
+  beta-manifest:
+    name: refresh channel-beta manifest
+    # Rolling channel releases must not trigger themselves.
+    if: github.event.release.tag_name != 'channel-beta'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Download latest.json of the published release
+        run: |
+          mkdir -p manifest
+          if ! gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir manifest; then
+            echo "::warning::$RELEASE_TAG has no latest.json (updater signing key was missing?); beta channel unchanged"
+            exit 0
+          fi
+          test -s manifest/latest.json
+
+      - name: Publish to the rolling channel-beta release
+        run: |
+          [ -f manifest/latest.json ] || exit 0
+          if ! gh release view channel-beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create channel-beta --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Beta update channel (manifest only)" \
+              --notes "Rolling pre-release holding latest.json for the beta update channel. Do not delete." \
+              --target "${GITHUB_SHA}"
+          fi
+          gh release upload channel-beta manifest/latest.json --repo "$GITHUB_REPOSITORY" --clobber
