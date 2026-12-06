@@ -5,14 +5,27 @@
 //! by a UTF-8 JSON document. Max frame 1 MiB. Every command carries a `request_id`; the
 //! recorder answers with `RecorderEvent::Ack`/`RecorderEvent::Nack` with the same id and
 //! may emit unsolicited events (status, clip saved, errors) at any time.
+//!
+//! Handshake (ADR-0011, C-12): the **first** frame the recorder writes on every connection is
+//! [`RecorderEvent::Hello`]. The desktop compares `protocol` with [`IPC_PROTOCOL_VERSION`] and,
+//! on mismatch (or if the first frame is not `Hello`), closes the connection and kills/restarts
+//! the recorder from its own install directory instead of sending commands — this catches
+//! desktop/recorder version skew after an update or a crash-restart. The desktop and recorder
+//! ship together, so the IPC enums have no `Unknown` catch-all: skew is rejected up front.
 
-use crate::clip::{AudioTrackInfo, VideoInfo};
+use crate::clip::{AudioRole, AudioTrackInfo, VideoInfo};
+use crate::highlight::InvalidRange;
 use crate::ids::ClipId;
 use crate::settings::{AudioSettings, ReplaySettings, VideoSettings};
 use crate::time::{CaptureMicros, UnixMillis};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
+
+/// Version of the desktop <-> recorder IPC protocol (independent of
+/// [`crate::PROTOCOL_VERSION`], which versions the network protocols). Bump on any breaking
+/// change to [`RecorderRequest`]/[`RecorderEvent`].
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecorderConfig {
@@ -30,6 +43,21 @@ pub struct SaveClipRequest {
     pub end_us: CaptureMicros,
     /// Absolute output path of the `.mp4` file to write.
     pub output_path: String,
+}
+
+impl SaveClipRequest {
+    /// Structural validation (C-14): `end_us > start_us`. The recorder answers an invalid
+    /// request with `Nack { InvalidRequest }`; the desktop should not send one.
+    pub fn validate(&self) -> Result<(), InvalidRange> {
+        if self.end_us > self.start_us {
+            Ok(())
+        } else {
+            Err(InvalidRange {
+                start: self.start_us,
+                end: self.end_us,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,9 +86,10 @@ pub struct RecorderRequest {
     pub command: RecorderCommand,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecorderState {
+    #[default]
     Idle,
     /// Buffering but the capture target is not present (game not running).
     WaitingForTarget,
@@ -68,7 +97,26 @@ pub enum RecorderState {
     Error,
 }
 
+/// Live state of one audio source, for the desktop VU meters (F-03b).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioSourceStatus {
+    /// `Game`, `Voice` or `Microphone` (`Mix` for the mixed output).
+    pub role: AudioRole,
+    /// RMS level over the last status interval, dBFS (>= [`crate::float::DB_FLOOR`]; silence
+    /// is the floor, never `-inf`).
+    #[serde(with = "crate::float::finite_db")]
+    pub level_db: f32,
+    /// Peak level over the last status interval, dBFS (>= [`crate::float::DB_FLOOR`]).
+    #[serde(with = "crate::float::finite_db")]
+    pub peak_db: f32,
+    /// Estimated clock drift of the source against the capture clock, ppm.
+    #[serde(default, with = "crate::float::finite")]
+    pub drift_ppm: f32,
+    /// The endpoint/process is present and delivering audio.
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RecorderStatus {
     pub state: RecorderState,
     #[serde(default)]
@@ -77,8 +125,9 @@ pub struct RecorderStatus {
     pub capture_width: u32,
     #[serde(default)]
     pub capture_height: u32,
-    /// Measured encoded frames per second over the last second.
-    #[serde(default)]
+    /// Measured encoded frames per second over the last second. Never non-finite on the wire
+    /// ([`crate::float`]).
+    #[serde(default, with = "crate::float::finite")]
     pub fps_actual: f32,
     #[serde(default)]
     pub frames_dropped: u64,
@@ -91,11 +140,23 @@ pub struct RecorderStatus {
     pub encode_latency_us: u64,
     #[serde(default)]
     pub target_process: Option<String>,
+    /// Per-source audio meters (empty when audio is off or not reported).
+    #[serde(default)]
+    pub audio: Vec<AudioSourceStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecorderEvent {
+    /// First frame on every connection (see module docs).
+    Hello {
+        /// [`IPC_PROTOCOL_VERSION`] of the recorder build.
+        protocol: u32,
+        /// Recorder build identifier, e.g. `"csl-recorder/0.1.0"`.
+        build: String,
+        /// OS process id of the recorder (lets the supervisor match/kill the right process).
+        pid: u32,
+    },
     Ack {
         request_id: u64,
     },
@@ -155,4 +216,120 @@ pub struct RecorderError {
     pub message: String,
     /// The recorder recovered (or will retry) on its own.
     pub recoverable: bool,
+}
+
+/// Why the desktop refused a recorder connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeError {
+    /// The first frame was not `Hello`.
+    MissingHello,
+    /// Different [`IPC_PROTOCOL_VERSION`].
+    ProtocolMismatch {
+        ours: u32,
+        theirs: u32,
+        build: String,
+    },
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingHello => f.write_str("recorder did not send Hello first"),
+            Self::ProtocolMismatch {
+                ours,
+                theirs,
+                build,
+            } => write!(
+                f,
+                "recorder {build} speaks IPC protocol {theirs}, desktop expects {ours}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeError {}
+
+/// Desktop side of the handshake: accept only `Hello` with our [`IPC_PROTOCOL_VERSION`];
+/// returns the recorder's `(build, pid)`.
+pub fn check_hello(first: &RecorderEvent) -> Result<(&str, u32), HandshakeError> {
+    match first {
+        RecorderEvent::Hello {
+            protocol,
+            build,
+            pid,
+        } if *protocol == IPC_PROTOCOL_VERSION => Ok((build, *pid)),
+        RecorderEvent::Hello {
+            protocol, build, ..
+        } => Err(HandshakeError::ProtocolMismatch {
+            ours: IPC_PROTOCOL_VERSION,
+            theirs: *protocol,
+            build: build.clone(),
+        }),
+        _ => Err(HandshakeError::MissingHello),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake() {
+        let hello = |protocol| RecorderEvent::Hello {
+            protocol,
+            build: "csl-recorder/0.1.0".into(),
+            pid: 42,
+        };
+        assert_eq!(
+            check_hello(&hello(IPC_PROTOCOL_VERSION)),
+            Ok(("csl-recorder/0.1.0", 42))
+        );
+        assert!(matches!(
+            check_hello(&hello(IPC_PROTOCOL_VERSION + 1)),
+            Err(HandshakeError::ProtocolMismatch { .. })
+        ));
+        assert_eq!(
+            check_hello(&RecorderEvent::Pong { request_id: 1 }),
+            Err(HandshakeError::MissingHello)
+        );
+        let json = serde_json::to_string(&hello(1)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"hello","protocol":1,"build":"csl-recorder/0.1.0","pid":42}"#
+        );
+    }
+
+    #[test]
+    fn save_clip_request_validation_and_status_compat() {
+        let mut r = SaveClipRequest {
+            clip_id: ClipId::new(),
+            start_us: 10,
+            end_us: 10,
+            output_path: "C:\\x.mp4".into(),
+        };
+        assert!(r.validate().is_err());
+        r.end_us = 11;
+        assert!(r.validate().is_ok());
+        // A status frame from an older recorder (no `audio`) and with a NaN-derived null.
+        let st: RecorderStatus =
+            serde_json::from_str(r#"{"state":"buffering","fps_actual":null}"#).unwrap();
+        assert_eq!(st.fps_actual, 0.0);
+        assert!(st.audio.is_empty());
+        let st = RecorderStatus {
+            fps_actual: f32::NAN,
+            audio: vec![AudioSourceStatus {
+                role: AudioRole::Microphone,
+                level_db: f32::NEG_INFINITY,
+                peak_db: -3.0,
+                drift_ppm: f32::NAN,
+                connected: true,
+            }],
+            ..RecorderStatus::default()
+        };
+        let back: RecorderStatus =
+            serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.fps_actual, 0.0);
+        assert_eq!(back.audio[0].level_db, crate::float::DB_FLOOR);
+        assert_eq!(back.audio[0].drift_ppm, 0.0);
+    }
 }

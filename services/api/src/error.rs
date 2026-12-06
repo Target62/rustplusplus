@@ -1,6 +1,7 @@
 //! Uniform API error type. Every non-2xx JSON response has the shape of
 //! [`csl_contracts::api::ApiError`] (`{code, message}`), optionally with extra fields
-//! (e.g. `existing` on a duplicate clip `409`).
+//! (e.g. `existing_clip_id`/`existing` on a duplicate clip `409`, i.e.
+//! [`csl_contracts::api::ClipConflict`]).
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -13,7 +14,7 @@ pub struct ApiErr {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
-    pub extra: Option<(&'static str, Value)>,
+    pub extra: Vec<(&'static str, Value)>,
     pub retry_after_s: Option<u64>,
 }
 
@@ -25,7 +26,7 @@ impl ApiErr {
             status,
             code,
             message: message.into(),
-            extra: None,
+            extra: Vec::new(),
             retry_after_s: None,
         }
     }
@@ -44,6 +45,10 @@ impl ApiErr {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
+    /// `409 duplicate_clip` (body completed to a `ClipConflict` by the caller).
+    pub fn duplicate_clip(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "duplicate_clip", message)
+    }
     pub fn too_large(message: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message)
     }
@@ -56,16 +61,7 @@ impl ApiErr {
         e.retry_after_s = Some(retry_after_s.max(1));
         e
     }
-    /// Device-flow polling too fast (RFC 8628 `slow_down`).
-    pub fn slow_down(retry_after_s: u64) -> Self {
-        let mut e = Self::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "slow_down",
-            "polling too fast; increase the interval",
-        );
-        e.retry_after_s = Some(retry_after_s.max(1));
-        e
-    }
+    // Device-flow `slow_down` is a 200 `DeviceTokenResponse::SlowDown` since ADR-0011.
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -77,7 +73,7 @@ impl ApiErr {
         Self::new(StatusCode::BAD_GATEWAY, "storage_error", message)
     }
     pub fn with_extra(mut self, key: &'static str, value: Value) -> Self {
-        self.extra = Some((key, value));
+        self.extra.push((key, value));
         self
     }
 }
@@ -85,7 +81,7 @@ impl ApiErr {
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
         let mut body = json!({ "code": self.code, "message": self.message });
-        if let Some((k, v)) = self.extra {
+        for (k, v) in self.extra {
             body[k] = v;
         }
         let mut resp = (self.status, Json(body)).into_response();

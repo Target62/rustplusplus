@@ -4,8 +4,8 @@ use crate::error::{ApiErr, ApiResult};
 use base64::Engine;
 use uuid::Uuid;
 
-pub const DEFAULT_LIMIT: u32 = 50;
-pub const MAX_LIMIT: u32 = 200;
+pub const DEFAULT_LIMIT: u32 = csl_contracts::api::DEFAULT_PAGE_LIMIT;
+pub const MAX_LIMIT: u32 = csl_contracts::api::MAX_PAGE_LIMIT;
 
 pub fn limit(requested: Option<u32>) -> i64 {
     i64::from(requested.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT))

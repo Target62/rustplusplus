@@ -1,6 +1,12 @@
 //! Backend -> desktop WebSocket protocol (`GET /v1/realtime`, bearer auth via
 //! `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` or `?access_token=`).
 //! JSON text frames, one message per frame.
+//!
+//! Forward compatibility (ADR-0011, C-4/C-13): both directions have an `Unknown` catch-all
+//! variant, so a peer one release ahead can add message types without breaking the older side;
+//! receivers ignore `Unknown` (it is not a protocol violation). Before closing a socket
+//! deliberately the server sends [`ServerMessage::Goodbye`] with a reason, so clients do not
+//! have to infer it from close codes.
 
 use crate::highlight::Highlight;
 use crate::ids::{EventId, MatchId};
@@ -18,6 +24,9 @@ pub enum ClientMessage {
         highlight_id: crate::ids::HighlightId,
         saved: bool,
     },
+    /// A message type this server build does not know (sent by a newer desktop). Ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +52,26 @@ pub struct LiveTeam {
     pub score: u32,
     pub alive: u32,
     pub size: u32,
+}
+
+/// Why the server is closing the socket (sent in [`ServerMessage::Goodbye`] right before the
+/// close frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoodbyeReason {
+    /// The token family was revoked (logout elsewhere, refresh-token reuse). Sign in again.
+    SessionRevoked,
+    /// The access token expired. Refresh and reconnect.
+    TokenExpired,
+    /// No inbound frame for too long. Reconnect.
+    IdleTimeout,
+    /// Too many invalid frames. Fix the client; reconnect with backoff.
+    ProtocolViolation,
+    /// Server shutting down / redeploying. Reconnect with backoff.
+    ServerShutdown,
+    /// Any other (or newer) reason. Reconnect with backoff.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,4 +100,34 @@ pub enum ServerMessage {
         text: String,
         occurred_at: UnixMillis,
     },
+    /// A client frame was rejected (unparsable / invalid). The socket stays open unless a
+    /// `Goodbye` follows. `code` uses the [`crate::api::ApiErrorCode`] vocabulary.
+    Error { code: String, message: String },
+    /// The server is about to close the socket.
+    Goodbye { reason: GoodbyeReason },
+    /// A message type this desktop build does not know (sent by a newer backend). Ignored.
+    #[serde(other)]
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_messages_are_tolerated_both_ways() {
+        let s: ServerMessage =
+            serde_json::from_str(r#"{"type":"tournament_update","x":1}"#).unwrap();
+        assert_eq!(s, ServerMessage::Unknown);
+        let c: ClientMessage = serde_json::from_str(r#"{"type":"subscribe","topic":"x"}"#).unwrap();
+        assert_eq!(c, ClientMessage::Unknown);
+        let g: ServerMessage =
+            serde_json::from_str(r#"{"type":"goodbye","reason":"maintenance_window"}"#).unwrap();
+        assert_eq!(
+            g,
+            ServerMessage::Goodbye {
+                reason: GoodbyeReason::Other
+            }
+        );
+    }
 }

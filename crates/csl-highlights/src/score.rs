@@ -126,6 +126,7 @@ pub(crate) fn kind_rank(k: &HighlightKind) -> u8 {
         HighlightKind::MatchWin => 7,
         HighlightKind::RoundWin => 8,
         HighlightKind::Manual => 9,
+        HighlightKind::Unknown => 10,
     }
 }
 

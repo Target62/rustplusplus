@@ -200,8 +200,10 @@ async fn link_match(
 pub async fn register(
     State(state): State<AppState>,
     user: AuthUser,
-    crate::state::AppJson(mut clip): crate::state::AppJson<RegisterClipRequest>,
+    crate::state::AppJson(req): crate::state::AppJson<RegisterClipRequest>,
 ) -> ApiResult<(StatusCode, Json<ClipMetadata>)> {
+    // Owner comes from the token; the DTO has no owner/local_path/upload (ADR-0011, C-5).
+    let mut clip = req.into_clip_metadata(user.user_id);
     validate(&state, &mut clip)?;
     let owner = user.user_id.0;
     let clip_id = clip.id.0;
@@ -334,11 +336,14 @@ pub async fn register(
     Ok((StatusCode::CREATED, Json(stored)))
 }
 
+/// `409` [`csl_contracts::api::ClipConflict`] body (`duplicate_clip`, F-06a).
 fn dup_error(existing: &ClipMetadata) -> ApiErr {
-    ApiErr::conflict("a clip with the same content is already registered").with_extra(
-        "existing",
-        serde_json::to_value(existing).unwrap_or_default(),
-    )
+    ApiErr::duplicate_clip("a clip with the same content is already registered")
+        .with_extra("existing_clip_id", json!(existing.id))
+        .with_extra(
+            "existing",
+            serde_json::to_value(existing).unwrap_or_default(),
+        )
 }
 
 pub async fn fetch_clip(state: &AppState, id: Uuid) -> ApiResult<Option<ClipMetadata>> {

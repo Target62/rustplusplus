@@ -23,6 +23,7 @@ pub fn class(k: &HighlightKind) -> &'static str {
         HighlightKind::Headshot => "headshot",
         HighlightKind::LongShot { .. } => "long_shot",
         HighlightKind::Manual => "manual",
+        HighlightKind::Unknown => "unknown",
     }
 }
 

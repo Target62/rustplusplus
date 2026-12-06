@@ -2,8 +2,9 @@ mod common;
 
 use common::*;
 use csl_contracts::api::{
-    ApiError, CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
-    Page, PresignPartsRequest, PresignPartsResponse, Role,
+    ApiError, ApiErrorCode, ClipConflict, CompleteUploadRequest, CompletedPart,
+    CreateUploadRequest, CreateUploadResponse, Page, PresignPartsRequest, PresignPartsResponse,
+    RegisterClipRequest, Role,
 };
 use csl_contracts::clip::{ClipMetadata, MatchContext, UploadStatus};
 use csl_contracts::highlight::HighlightSource;
@@ -35,7 +36,10 @@ async fn register_clip_is_idempotent_and_sanitised() {
     let app = TestApp::spawn().await;
     let s = app.login(P1).await;
     let clip = sample_clip(1, 40 * MIB);
-    let r = app.post_json(&s, "/v1/clips", &clip).await;
+    // The dedicated DTO (ADR-0011); later calls post a legacy full `ClipMetadata` body, which
+    // must still be accepted with owner/local_path/upload ignored.
+    let req = RegisterClipRequest::from_clip(&clip, clip.sha256.clone().unwrap());
+    let r = app.post_json(&s, "/v1/clips", &req).await;
     assert_eq!(r.status(), 201);
     let stored: ClipMetadata = r.json().await.unwrap();
     assert_eq!(stored.id, clip.id);
@@ -60,9 +64,12 @@ async fn register_clip_is_idempotent_and_sanitised() {
     let r = app.post_json(&s, "/v1/clips", &dup).await;
     assert_eq!(r.status(), 409);
     let body: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(body["code"], "conflict");
-    let existing: ClipMetadata = serde_json::from_value(body["existing"].clone()).unwrap();
-    assert_eq!(existing.id, clip.id);
+    assert_eq!(body["code"], "duplicate_clip");
+    let conflict: ClipConflict = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(conflict.existing_clip_id, clip.id);
+    assert_eq!(conflict.existing.map(|e| e.id), Some(clip.id));
+    let as_error: ApiError = serde_json::from_value(body).unwrap();
+    assert_eq!(as_error.kind(), ApiErrorCode::DuplicateClip);
     // ...but a different user may upload identical content
     let r = app.post_json(&other, "/v1/clips", &dup).await;
     assert_eq!(r.status(), 201);

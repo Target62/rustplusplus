@@ -8,10 +8,11 @@
 //! Intentional, ADR-approved change: `UPDATE_FIXTURES=1 cargo test -p csl-integration-tests
 //! --test contract_fixtures` rewrites the fixtures; review the diff like code.
 
-use csl_contracts::api::{DeviceTokenResponse, Role};
+use csl_contracts::api::{ApiErrorCode, DeviceTokenResponse, Role};
 use csl_contracts::clip::{AudioCodec, AudioRole, UploadStatus, VideoCodec};
+use csl_contracts::desktop::{AudioDeviceInfo, AudioDeviceKind, EncoderInfo, EncoderVendor};
 use csl_contracts::highlight::{HighlightKind, HighlightSource};
-use csl_contracts::realtime::{ClientMessage, ServerMessage};
+use csl_contracts::realtime::{ClientMessage, GoodbyeReason, ServerMessage};
 use csl_contracts::recorder::{RecorderCommand, RecorderErrorCode, RecorderEvent, RecorderState};
 use csl_contracts::settings::{CaptureTarget, EncoderPreference, RateControl, Resolution};
 use csl_contracts::telemetry::{Region, TeamFormat, TelemetryEvent, TelemetryEventKind};
@@ -173,6 +174,7 @@ fn every_telemetry_event_kind_has_a_fixture() {
             TelemetryEventKind::TeamEliminated { .. } => "team_eliminated",
             TelemetryEventKind::PlayerConnected { .. } => "player_connected",
             TelemetryEventKind::PlayerDisconnected { .. } => "player_disconnected",
+            TelemetryEventKind::Unknown => "unknown",
         }
     }
     let got = covered::<TelemetryEvent, _>("telemetry/event_", |e| n(&e.kind));
@@ -188,7 +190,8 @@ fn every_telemetry_event_kind_has_a_fixture() {
             "player_revived",
             "team_eliminated",
             "player_connected",
-            "player_disconnected"
+            "player_disconnected",
+            "unknown"
         ])
     );
 }
@@ -207,6 +210,7 @@ fn every_highlight_kind_and_source_has_a_fixture() {
             HighlightKind::Headshot => "headshot",
             HighlightKind::LongShot { .. } => "long_shot",
             HighlightKind::Manual => "manual",
+            HighlightKind::Unknown => "unknown",
         }
     }
     assert_eq!(
@@ -221,7 +225,8 @@ fn every_highlight_kind_and_source_has_a_fixture() {
             "match_win",
             "headshot",
             "long_shot",
-            "manual"
+            "manual",
+            "unknown"
         ])
     );
     let s = |s: &HighlightSource| match s {
@@ -264,6 +269,7 @@ fn every_recorder_message_has_a_fixture() {
     );
     fn e(e: &RecorderEvent) -> &'static str {
         match e {
+            RecorderEvent::Hello { .. } => "hello",
             RecorderEvent::Ack { .. } => "ack",
             RecorderEvent::Nack { .. } => "nack",
             RecorderEvent::Pong { .. } => "pong",
@@ -277,6 +283,7 @@ fn every_recorder_message_has_a_fixture() {
     assert_eq!(
         covered::<RecorderEvent, _>("recorder/event_", e),
         set([
+            "hello",
             "ack",
             "nack",
             "pong",
@@ -321,11 +328,12 @@ fn every_realtime_message_has_a_fixture() {
         match m {
             ClientMessage::Ping { .. } => "ping",
             ClientMessage::HighlightAck { .. } => "highlight_ack",
+            ClientMessage::Unknown => "unknown",
         }
     }
     assert_eq!(
         covered::<ClientMessage, _>("realtime/client_", cm),
-        set(["ping", "highlight_ack"])
+        set(["ping", "highlight_ack", "unknown"])
     );
     fn sm(m: &ServerMessage) -> &'static str {
         match m {
@@ -335,6 +343,9 @@ fn every_realtime_message_has_a_fixture() {
             ServerMessage::MatchEnded { .. } => "match_ended",
             ServerMessage::HighlightDetected { .. } => "highlight_detected",
             ServerMessage::FeedEvent { .. } => "feed_event",
+            ServerMessage::Error { .. } => "error",
+            ServerMessage::Goodbye { .. } => "goodbye",
+            ServerMessage::Unknown => "unknown",
         }
     }
     assert_eq!(
@@ -345,9 +356,28 @@ fn every_realtime_message_has_a_fixture() {
             "match_update",
             "match_ended",
             "highlight_detected",
-            "feed_event"
+            "feed_event",
+            "error",
+            "goodbye",
+            "unknown"
         ])
     );
+    fn gr(r: &GoodbyeReason) -> &'static str {
+        match r {
+            GoodbyeReason::SessionRevoked => "session_revoked",
+            GoodbyeReason::TokenExpired => "token_expired",
+            GoodbyeReason::IdleTimeout => "idle_timeout",
+            GoodbyeReason::ProtocolViolation => "protocol_violation",
+            GoodbyeReason::ServerShutdown => "server_shutdown",
+            GoodbyeReason::Other => "other",
+        }
+    }
+    let reasons = covered::<ServerMessage, _>("realtime/server_goodbye_", |m| match m {
+        ServerMessage::Goodbye { reason } => gr(reason),
+        _ => "not_goodbye",
+    });
+    assert_eq!(reasons.len(), 6, "{reasons:?}");
+    assert!(!reasons.contains("not_goodbye"));
 }
 
 #[test]
@@ -373,13 +403,48 @@ fn every_clip_api_and_settings_variant_has_a_fixture() {
     );
     let d = |d: &DeviceTokenResponse| match d {
         DeviceTokenResponse::Pending => "pending",
+        DeviceTokenResponse::SlowDown { .. } => "slow_down",
         DeviceTokenResponse::Expired => "expired",
         DeviceTokenResponse::Denied => "denied",
         DeviceTokenResponse::Complete { .. } => "complete",
     };
     assert_eq!(
         covered::<DeviceTokenResponse, _>("api/device_token_response_", d),
-        set(["pending", "expired", "denied", "complete"])
+        set(["pending", "slow_down", "expired", "denied", "complete"])
+    );
+    let ec = |c: &ApiErrorCode| match c {
+        ApiErrorCode::ValidationFailed => 0,
+        ApiErrorCode::Unauthorized => 1,
+        ApiErrorCode::Forbidden => 2,
+        ApiErrorCode::NotFound => 3,
+        ApiErrorCode::Conflict => 4,
+        ApiErrorCode::DuplicateClip => 5,
+        ApiErrorCode::TooLarge => 6,
+        ApiErrorCode::RateLimited => 7,
+        ApiErrorCode::SlowDown => 8,
+        ApiErrorCode::StorageError => 9,
+        ApiErrorCode::Internal => 10,
+        ApiErrorCode::Unknown => 11,
+    };
+    assert_eq!(covered::<ApiErrorCode, _>("api/error_code_", ec).len(), 12);
+    let dk = |k: &AudioDeviceKind| match k {
+        AudioDeviceKind::Input => 0,
+        AudioDeviceKind::Output => 1,
+    };
+    assert_eq!(
+        covered::<AudioDeviceInfo, _>("desktop/audio_device_info_", |d| dk(&d.kind)).len(),
+        2
+    );
+    let ev = |v: &EncoderVendor| match v {
+        EncoderVendor::Nvidia => 0,
+        EncoderVendor::Amd => 1,
+        EncoderVendor::Intel => 2,
+        EncoderVendor::Microsoft => 3,
+        EncoderVendor::Other => 4,
+    };
+    assert_eq!(
+        covered::<EncoderInfo, _>("desktop/encoder_info_", |e| ev(&e.vendor)).len(),
+        5
     );
     let r = |r: &Role| match r {
         Role::Player => "player",

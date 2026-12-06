@@ -437,6 +437,7 @@ fn recorder_status() -> impl Strategy<Value = RecorderStatus> {
                 buffered_bytes: bb,
                 encode_latency_us: lat,
                 target_process: target,
+                audio: vec![],
             },
         )
 }

@@ -263,6 +263,22 @@ pub fn sample_recorder_status() -> RecorderStatus {
         buffered_bytes: 402_653_184,
         encode_latency_us: 2_400,
         target_process: Some("RustClient.exe".into()),
+        audio: vec![
+            AudioSourceStatus {
+                role: AudioRole::Game,
+                level_db: -18.5,
+                peak_db: -3.25,
+                drift_ppm: 12.5,
+                connected: true,
+            },
+            AudioSourceStatus {
+                role: AudioRole::Microphone,
+                level_db: -120.0,
+                peak_db: -120.0,
+                drift_ppm: 0.0,
+                connected: false,
+            },
+        ],
     }
 }
 
@@ -564,6 +580,11 @@ pub fn all_cases() -> Vec<Case> {
             TelemetryEventKind::PlayerDisconnected { player: STEAM_C },
         ),
     ));
+    // Catch-all for kinds from a newer plugin (ADR-0011, C-4); never emitted by plugins.
+    c.push(case(
+        "telemetry/event_unknown",
+        ev(11, TelemetryEventKind::Unknown),
+    ));
     for (name, f) in [
         ("1v1", TeamFormat::OneVOne),
         ("2v2", TeamFormat::TwoVTwo),
@@ -583,7 +604,8 @@ pub fn all_cases() -> Vec<Case> {
     c.push(case("telemetry/team_roster", sample_roster().remove(0)));
 
     // ------------------------------------------------------------------ highlight
-    let kinds: [(&str, HighlightKind); 10] = [
+    let kinds: [(&str, HighlightKind); 11] = [
+        ("unknown", HighlightKind::Unknown),
         ("kill", HighlightKind::Kill),
         ("multi_kill", HighlightKind::MultiKill { count: 4 }),
         ("kill_streak", HighlightKind::KillStreak { count: 7 }),
@@ -696,6 +718,14 @@ pub fn all_cases() -> Vec<Case> {
         ),
         ("pong", RecorderEvent::Pong { request_id: 3 }),
         (
+            "hello",
+            RecorderEvent::Hello {
+                protocol: IPC_PROTOCOL_VERSION,
+                build: "csl-recorder/0.1.0".into(),
+                pid: 4242,
+            },
+        ),
+        (
             "status_solicited",
             RecorderEvent::Status {
                 request_id: Some(4),
@@ -772,18 +802,11 @@ pub fn all_cases() -> Vec<Case> {
     c.push(case("recorder/status_full", sample_recorder_status()));
     c.push(case(
         "recorder/status_idle_defaults",
-        RecorderStatus {
-            state: RecorderState::Idle,
-            encoder: None,
-            capture_width: 0,
-            capture_height: 0,
-            fps_actual: 0.0,
-            frames_dropped: 0,
-            buffered_ms: 0,
-            buffered_bytes: 0,
-            encode_latency_us: 0,
-            target_process: None,
-        },
+        RecorderStatus::default(),
+    ));
+    c.push(case(
+        "recorder/audio_source_status",
+        sample_recorder_status().audio.remove(0),
     ));
     c.push(case("recorder/config", sample_recorder_config()));
     c.push(case(
@@ -865,6 +888,28 @@ pub fn all_cases() -> Vec<Case> {
             occurred_at: T0 + 9_000,
         },
     ));
+    c.push(case(
+        "realtime/server_error",
+        ServerMessage::Error {
+            code: "validation_failed".into(),
+            message: "invalid message".into(),
+        },
+    ));
+    for (n, r) in [
+        ("session_revoked", GoodbyeReason::SessionRevoked),
+        ("token_expired", GoodbyeReason::TokenExpired),
+        ("idle_timeout", GoodbyeReason::IdleTimeout),
+        ("protocol_violation", GoodbyeReason::ProtocolViolation),
+        ("server_shutdown", GoodbyeReason::ServerShutdown),
+        ("other", GoodbyeReason::Other),
+    ] {
+        c.push(case(
+            &format!("realtime/server_goodbye_{n}"),
+            ServerMessage::Goodbye { reason: r },
+        ));
+    }
+    c.push(case("realtime/server_unknown", ServerMessage::Unknown));
+    c.push(case("realtime/client_unknown", ClientMessage::Unknown));
     c.push(case("realtime/live_match", sample_live_match()));
     c.push(case(
         "realtime/live_match_minimal",
@@ -977,11 +1022,22 @@ pub fn all_cases() -> Vec<Case> {
             tags: vec![],
         },
     ));
-    // The register-request alias is the same type; keep an explicit fixture because it is the
-    // body of POST /v1/clips (and must not carry a local path).
-    let mut reg: RegisterClipRequest = sample_clip_metadata();
-    reg.local_path = None;
-    c.push(case("api/register_clip_request", reg));
+    // Body of POST /v1/clips: a dedicated DTO without owner/local_path/upload (ADR-0011, C-5).
+    let meta = sample_clip_metadata();
+    let sha = meta.sha256.clone().expect("sample has a sha256");
+    c.push(case(
+        "api/register_clip_request",
+        RegisterClipRequest::from_clip(&meta, sha),
+    ));
+    c.push(case(
+        "api/clip_conflict",
+        ClipConflict {
+            code: "duplicate_clip".into(),
+            message: "a clip with the same content is already registered".into(),
+            existing_clip_id: clip_id(),
+            existing: None,
+        },
+    ));
 
     // ------------------------------------------------------------------ settings
     c.push(case(
@@ -1095,9 +1151,51 @@ pub fn all_cases() -> Vec<Case> {
         DeviceTokenResponse::Pending,
     ));
     c.push(case(
+        "api/device_token_response_slow_down",
+        DeviceTokenResponse::SlowDown { interval_s: 10 },
+    ));
+    c.push(case(
         "api/device_token_response_expired",
         DeviceTokenResponse::Expired,
     ));
+    for code in [
+        ApiErrorCode::ValidationFailed,
+        ApiErrorCode::Unauthorized,
+        ApiErrorCode::Forbidden,
+        ApiErrorCode::NotFound,
+        ApiErrorCode::Conflict,
+        ApiErrorCode::DuplicateClip,
+        ApiErrorCode::TooLarge,
+        ApiErrorCode::RateLimited,
+        ApiErrorCode::SlowDown,
+        ApiErrorCode::StorageError,
+        ApiErrorCode::Internal,
+        ApiErrorCode::Unknown,
+    ] {
+        c.push(case(&format!("api/error_code_{}", code.as_str()), code));
+    }
+    c.push(case(
+        "api/telemetry_ack",
+        TelemetryAck {
+            accepted: 480,
+            duplicates: 18,
+            ignored: 2,
+        },
+    ));
+    c.push(case(
+        "api/health",
+        Health {
+            status: "ok".into(),
+        },
+    ));
+    c.push(case(
+        "api/page_query",
+        PageQuery {
+            cursor: Some("OTUuMHwwMTky".into()),
+            limit: Some(100),
+        },
+    ));
+    c.push(case("api/page_query_empty", PageQuery::default()));
     c.push(case(
         "api/device_token_response_denied",
         DeviceTokenResponse::Denied,
@@ -1285,18 +1383,7 @@ pub fn all_cases() -> Vec<Case> {
     c.push(case(
         "desktop/app_status_idle",
         AppStatus {
-            recorder: RecorderStatus {
-                state: RecorderState::Idle,
-                encoder: None,
-                capture_width: 0,
-                capture_height: 0,
-                fps_actual: 0.0,
-                frames_dropped: 0,
-                buffered_ms: 0,
-                buffered_bytes: 0,
-                encode_latency_us: 0,
-                target_process: None,
-            },
+            recorder: RecorderStatus::default(),
             recorder_connected: false,
             signed_in: false,
             realtime_connected: false,
@@ -1357,6 +1444,70 @@ pub fn all_cases() -> Vec<Case> {
             bytes_sent: 10_485_760,
             bytes_total: 71_303_168,
             bytes_per_sec: 2_621_440,
+        },
+    ));
+    for (n, kind, is_default) in [
+        ("input", AudioDeviceKind::Input, true),
+        ("output", AudioDeviceKind::Output, false),
+    ] {
+        c.push(case(
+            &format!("desktop/audio_device_info_{n}"),
+            AudioDeviceInfo {
+                id: "{0.0.1.00000000}.{8f0c2b1e-0000-4000-8000-000000000001}".into(),
+                name: "Microphone (Elgato Wave:3)".into(),
+                kind,
+                is_default,
+            },
+        ));
+    }
+    for (n, vendor, hardware) in [
+        ("nvidia", EncoderVendor::Nvidia, true),
+        ("amd", EncoderVendor::Amd, true),
+        ("intel", EncoderVendor::Intel, true),
+        ("microsoft", EncoderVendor::Microsoft, false),
+        ("other", EncoderVendor::Other, false),
+    ] {
+        c.push(case(
+            &format!("desktop/encoder_info_{n}"),
+            EncoderInfo {
+                id: "{60f44560-5a20-4857-bfef-d29773cb8040}".into(),
+                name: "Hardware H.264 Encoder MFT".into(),
+                vendor,
+                codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+                hardware,
+            },
+        ));
+    }
+    c.push(case(
+        "desktop/update_clip_request_full",
+        UpdateClipRequest {
+            id: clip_id(),
+            title: Some("Triple kill".into()),
+            favorite: Some(true),
+            tags: Some(vec!["scrim".into(), "ak".into()]),
+        },
+    ));
+    c.push(case(
+        "desktop/update_clip_request_favorite_only",
+        UpdateClipRequest {
+            id: clip_id(),
+            title: None,
+            favorite: Some(false),
+            tags: None,
+        },
+    ));
+    c.push(case(
+        "desktop/delete_clip_request",
+        DeleteClipRequest {
+            id: clip_id(),
+            delete_file: true,
+        },
+    ));
+    c.push(case(
+        "settings/settings_error",
+        SettingsError {
+            field: "video.fps".into(),
+            message: "500 is outside 30..=240".into(),
         },
     ));
     for (n, l) in [

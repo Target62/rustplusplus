@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use csl_contracts::api::{ApiError, Role, TelemetryAck};
 use csl_contracts::ids::{HighlightId, MatchId, ServerId};
-use csl_contracts::realtime::{ClientMessage, LiveMatch, ServerMessage};
+use csl_contracts::realtime::{ClientMessage, GoodbyeReason, LiveMatch, ServerMessage};
 use csl_contracts::telemetry::{TelemetryEvent, TelemetryEventKind};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
@@ -67,7 +67,8 @@ async fn signed_batch_is_accepted_and_state_is_built() {
         a,
         TelemetryAck {
             accepted: 5,
-            duplicates: 0
+            duplicates: 0,
+            ignored: 0
         }
     );
     assert_eq!(count(&app, "telemetry_events").await, 5);
@@ -145,7 +146,8 @@ async fn replays_duplicates_and_late_events() {
         ack(app.send_batch_at(sid, &secret, &b, ts).await).await,
         TelemetryAck {
             accepted: 2,
-            duplicates: 0
+            duplicates: 0,
+            ignored: 0
         }
     );
     // byte-identical replay of a captured request
@@ -153,7 +155,8 @@ async fn replays_duplicates_and_late_events() {
         ack(app.send_batch_at(sid, &secret, &b, ts).await).await,
         TelemetryAck {
             accepted: 0,
-            duplicates: 2
+            duplicates: 2,
+            ignored: 0
         }
     );
     assert_eq!(count(&app, "telemetry_events").await, 2);
@@ -167,7 +170,8 @@ async fn replays_duplicates_and_late_events() {
         .await,
         TelemetryAck {
             accepted: 1,
-            duplicates: 0
+            duplicates: 0,
+            ignored: 0
         }
     );
     // same seq, different event -> duplicate by (server, seq)
@@ -180,7 +184,8 @@ async fn replays_duplicates_and_late_events() {
         ack(app.send_batch(sid, &secret, &mixed).await).await,
         TelemetryAck {
             accepted: 1,
-            duplicates: 2
+            duplicates: 2,
+            ignored: 0
         }
     );
     assert_eq!(count(&app, "telemetry_events").await, 4);
@@ -191,6 +196,69 @@ async fn replays_duplicates_and_late_events() {
             .accepted,
         0
     );
+}
+
+/// ADR-0011 C-10: the signature does not cover `X-CSL-Server`, so the backend must verify with
+/// the header server's secret **and** require `X-CSL-Server == body.server_id`.
+#[tokio::test]
+async fn server_header_must_match_body_and_signing_secret() {
+    let app = TestApp::spawn().await;
+    let (admin, sid_a, secret_a) = admin_and_server(&app).await;
+    let (sid_b, secret_b) = app.register_server(&admin, "eu-2").await;
+    let body_a = batch(sid_a, vec![kill(1, None, P1, P2)]);
+    let body_b = batch(sid_b, vec![kill(1, None, P1, P2)]);
+    // A's secret, header claims B, body claims A: verified with B's secret -> 401.
+    assert_eq!(
+        app.send_batch(sid_b, &secret_a, &body_a).await.status(),
+        401
+    );
+    // A's secret, header A, body claims B: authentic but mismatched -> 400.
+    let r = app.send_batch(sid_a, &secret_a, &body_b).await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<ApiError>().await.unwrap().code,
+        "validation_failed"
+    );
+    // B's secret, header B, body A -> 400 as well.
+    assert_eq!(
+        app.send_batch(sid_b, &secret_b, &body_a).await.status(),
+        400
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 0);
+    // Consistent triples work.
+    assert_eq!(
+        ack(app.send_batch(sid_b, &secret_b, &body_b).await)
+            .await
+            .accepted,
+        1
+    );
+}
+
+/// ADR-0011 C-4: a kind from a newer plugin is ignored and counted; the rest of the batch is
+/// processed.
+#[tokio::test]
+async fn unknown_event_kinds_are_ignored_not_rejected() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let known = kill(1, None, P1, P2);
+    let mut body = serde_json::to_value(batch(sid, vec![known])).unwrap();
+    body["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "event_id": uuid::Uuid::now_v7(), "seq": 2, "occurred_at": now_ms(),
+            "kind": {"type": "vehicle_destroyed", "vehicle": "minicopter"}
+        }));
+    let raw = serde_json::to_vec(&body).unwrap();
+    assert_eq!(
+        ack(app.send_raw_batch(sid, &secret, raw, now_s()).await).await,
+        TelemetryAck {
+            accepted: 1,
+            duplicates: 0,
+            ignored: 1
+        }
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 1);
 }
 
 #[tokio::test]
@@ -845,15 +913,39 @@ async fn ws_misbehaviour_and_session_lifecycle() {
     for _ in 0..3 {
         ws.send(Message::Text("not json".into())).await.unwrap();
     }
+    // each invalid frame is answered with an Error message (ADR-0011, C-13)
+    for _ in 0..3 {
+        match next_msg(&mut ws).await {
+            ServerMessage::Error { code, .. } => assert_eq!(code, "validation_failed"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+    // well-formed but unknown message types (newer desktop) are ignored, not counted
+    for _ in 0..20 {
+        ws.send(Message::Text("{\"type\":\"nope\"}".into()))
+            .await
+            .unwrap();
+    }
     send_client(&mut ws, &ClientMessage::Ping { client_time_ms: 1 }).await;
     assert!(matches!(
         next_msg(&mut ws).await,
         ServerMessage::Pong { .. }
     ));
     for _ in 0..11 {
-        ws.send(Message::Text("{\"type\":\"nope\"}".into()))
+        // known type, missing field: invalid
+        ws.send(Message::Text("{\"type\":\"ping\"}".into()))
             .await
             .unwrap();
+    }
+    loop {
+        match next_msg(&mut ws).await {
+            ServerMessage::Error { .. } => continue,
+            ServerMessage::Goodbye { reason } => {
+                assert_eq!(reason, GoodbyeReason::ProtocolViolation);
+                break;
+            }
+            other => panic!("expected Error/Goodbye, got {other:?}"),
+        }
     }
     assert_eq!(expect_close(&mut ws, 5).await, Some(1008));
 
@@ -876,6 +968,12 @@ async fn ws_misbehaviour_and_session_lifecycle() {
             .await
             .status(),
         204
+    );
+    assert_eq!(
+        next_msg(&mut ws).await,
+        ServerMessage::Goodbye {
+            reason: GoodbyeReason::SessionRevoked
+        }
     );
     assert_eq!(expect_close(&mut ws, 5).await, Some(1008));
 }

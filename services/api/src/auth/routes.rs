@@ -119,7 +119,10 @@ pub async fn device_token(
             .execute(&state.db)
             .await?;
             if too_fast {
-                return Err(ApiErr::slow_down(u64::try_from(new_interval).unwrap_or(5)));
+                // RFC 8628 `slow_down` as a 200 body (ADR-0011, F-08c).
+                return Ok(Json(DeviceTokenResponse::SlowDown {
+                    interval_s: u32::try_from(new_interval).unwrap_or(5),
+                }));
             }
             Ok(Json(DeviceTokenResponse::Pending))
         }

@@ -246,6 +246,8 @@ impl<B: MediaBackend> Engine<B> {
             buffered_bytes: b.bytes,
             encode_latency_us: self.stats.latency_ewma_us.load(Ordering::Relaxed),
             target_process,
+            // Per-source meters arrive with the csl-audio adapter (F-02a/F-03b, T2.1).
+            audio: Vec::new(),
         }
     }
 
@@ -494,11 +496,8 @@ impl<B: MediaBackend> Engine<B> {
                 ),
             ));
         }
-        if request.end_us <= request.start_us {
-            return Err(error(
-                RecorderErrorCode::InvalidRequest,
-                "end_us must be after start_us",
-            ));
+        if let Err(e) = request.validate() {
+            return Err(error(RecorderErrorCode::InvalidRequest, e.to_string()));
         }
         let buffering = self.buffering.load(Ordering::Acquire);
         let stats = self.ring.stats();
