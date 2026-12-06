@@ -162,6 +162,20 @@ impl InMemoryStore {
         self.state().uploads.len()
     }
 
+    /// Mirror of `R2Store::copy_object`.
+    pub fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
+        validate_object_key(src_key)?;
+        validate_object_key(dst_key)?;
+        let mut st = self.state();
+        let obj = st
+            .objects
+            .get(src_key)
+            .cloned()
+            .ok_or(StorageError::NotFound)?;
+        st.objects.insert(dst_key.to_owned(), obj);
+        Ok(())
+    }
+
     /// Insert an object directly (test setup).
     pub fn put_object(&self, key: &str, bytes: Vec<u8>, content_type: &str) {
         self.state()

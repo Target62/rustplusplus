@@ -97,6 +97,36 @@ impl R2Store {
         self
     }
 
+    /// Server-side copy within the bucket (`CopyObject`, objects up to 5 GiB). Used by the backend
+    /// to move an approved clip from `clips/` to `approved/` (then [`ObjectStore::delete`] the
+    /// source), which exempts it from the unreviewed-clip lifecycle expiry.
+    pub async fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
+        validate_object_key(src_key)?;
+        validate_object_key(dst_key)?;
+        let source = format!("/{}/{}", self.bucket.name(), encode_copy_source(src_key));
+        let mut action = self.bucket.put_object(Some(&self.credentials), dst_key);
+        action
+            .headers_mut()
+            .insert("x-amz-copy-source", source.clone());
+        let url = action.sign(CONTROL_URL_TTL);
+        let resp = self
+            .send(
+                Method::PUT,
+                url,
+                &[("x-amz-copy-source", source.as_str())],
+                None,
+            )
+            .await?;
+        if !resp.status.is_success() {
+            return Err(map_error(resp.status.as_u16(), &resp.body));
+        }
+        // Like CompleteMultipartUpload, CopyObject can fail inside a 200 response.
+        if xml_tag(&resp.body, "Code").is_some() {
+            return Err(map_error(resp.status.as_u16(), &resp.body));
+        }
+        Ok(())
+    }
+
     /// Build from the process environment (see [`crate::env`]).
     pub fn from_env() -> Result<Self, StorageError> {
         Self::new(&R2Config::from_env()?)
@@ -174,6 +204,20 @@ fn map_error(status: u16, body: &str) -> StorageError {
             }
         }
     }
+}
+
+/// Percent-encode an object key for `x-amz-copy-source` (keep `/`, unreserved characters).
+fn encode_copy_source(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// S3/R2 may answer `CompleteMultipartUpload` with `200 OK` and still report failure in the body
@@ -522,6 +566,15 @@ mod tests {
             check_complete_body(200, ""),
             Err(StorageError::Backend { .. })
         ));
+    }
+
+    #[test]
+    fn copy_source_encoding() {
+        assert_eq!(
+            encode_copy_source("clips/u/a b+c.mp4"),
+            "clips/u/a%20b%2Bc.mp4"
+        );
+        assert_eq!(encode_copy_source("clips/u/c.mp4"), "clips/u/c.mp4");
     }
 
     #[test]

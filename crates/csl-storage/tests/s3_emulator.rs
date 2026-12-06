@@ -272,3 +272,44 @@ async fn complete_rejects_bad_input() {
     assert!(matches!(err, StorageError::NotFound), "{err:?}");
     store.abort_multipart(key, &id).await.unwrap();
 }
+
+#[tokio::test]
+async fn copy_object_moves_clip_to_approved_prefix() {
+    let Some(ep) = endpoint() else { return };
+    let (store, _) = make_store(&ep).await;
+    let (user, clip) = (
+        csl_contracts::ids::UserId::new(),
+        csl_contracts::ids::ClipId::new(),
+    );
+    let src = clip_object_key(&user, &clip);
+    let dst = csl_storage::approved_object_key(&user, &clip);
+    let data = pattern(4096, 5);
+    let id = store.create_multipart(&src, "video/mp4").await.unwrap();
+    let url = store.presign_upload_part(&src, &id, 1, TTL).unwrap();
+    let etag = put(&url, data.clone()).await;
+    store
+        .complete_multipart(
+            &src,
+            &id,
+            &[PartEtag {
+                part_number: 1,
+                etag,
+            }],
+        )
+        .await
+        .unwrap();
+
+    store.copy_object(&src, &dst).await.unwrap();
+    assert_eq!(store.head(&dst).await.unwrap().unwrap().size_bytes, 4096);
+    store.delete(&src).await.unwrap();
+    assert!(store.head(&src).await.unwrap().is_none());
+    let get = store.presign_get(&dst, TTL).unwrap();
+    let bytes = reqwest::get(&get).await.unwrap().bytes().await.unwrap();
+    assert_eq!(sha(&bytes), sha(&data));
+
+    let err = store
+        .copy_object("clips/u/missing.mp4", &dst)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::NotFound), "{err:?}");
+}
