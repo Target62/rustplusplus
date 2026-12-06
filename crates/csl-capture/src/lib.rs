@@ -17,7 +17,9 @@
 pub mod audio;
 pub mod buffer;
 pub mod clock;
+pub mod ipc;
 pub mod mux;
+pub mod pacer;
 
 #[cfg(test)]
 mod testutil;
