@@ -1,38 +1,350 @@
-//! In-memory fixed-window rate limiter (single-instance deployment; see README for scaling).
+//! In-memory rate limiter and client-IP resolution (SEC-008). Single-instance deployment; a
+//! multi-instance deployment needs a shared (Redis) limiter (F-08d).
+//!
+//! * **Sliding-window counter**, one minute: `estimate = ceil(prev * remaining/window) + cur`.
+//!   The `ceil` keeps it at least as strict as "`limit` requests in any 60 s" for small counts.
+//! * **O(1) per request, bounded memory**: keys are spread over [`SHARDS`] independently locked
+//!   shards. A shard keeps only the current and the previous window; rolling the window is a
+//!   `mem::take` (amortised O(1): every entry is freed once, by the request that rolls). A
+//!   shard holds at most `max_keys / SHARDS` keys per window; keys beyond that share one
+//!   per-shard overflow counter with the same limit (an attacker flooding new keys throttles
+//!   only other *new* keys of that shard, never existing ones, and never grows memory).
+//! * **IPv6 /64 bucketing**: a key `"<prefix>:<ip>"` whose suffix is an IP address is counted
+//!   per IPv4 address or per IPv6 /64 (an end site gets a /64, so per-address limits would be
+//!   trivially bypassed). IPv4-mapped IPv6 addresses count as IPv4.
+//! * **Client IP** ([`client_ip`]): the TCP peer, unless the deployment configures trusted
+//!   proxies (`CSL_TRUSTED_PROXIES`, CIDR list) or the legacy `CSL_TRUST_PROXY=1`; see
+//!   [`ProxyConfig`].
 
+use axum::http::HeaderMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Mutex;
-
-#[derive(Default)]
-pub struct RateLimiter {
-    windows: Mutex<HashMap<String, (i64, u32)>>,
-}
+use std::hash::{BuildHasher, RandomState};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{LazyLock, Mutex};
 
 const WINDOW_MS: i64 = 60_000;
-const MAX_KEYS: usize = 50_000;
+/// Number of independently locked shards.
+pub const SHARDS: usize = 64;
+/// Default bound on tracked keys per window (all shards together).
+pub const DEFAULT_MAX_KEYS: usize = 100_000;
+
+#[derive(Default)]
+struct Shard {
+    /// Index of the current window (`now_ms / WINDOW_MS`).
+    window: i64,
+    cur: HashMap<Box<str>, u32>,
+    prev: HashMap<Box<str>, u32>,
+    overflow_cur: u32,
+    overflow_prev: u32,
+}
+
+impl Shard {
+    fn roll(&mut self, window: i64) {
+        if window == self.window {
+            return;
+        }
+        if window == self.window + 1 {
+            self.prev = std::mem::take(&mut self.cur);
+            self.overflow_prev = self.overflow_cur;
+        } else if window > self.window {
+            self.prev = HashMap::new();
+            self.cur = HashMap::new();
+            self.overflow_prev = 0;
+        } else {
+            // Clock went backwards: keep counting in the current window.
+            return;
+        }
+        self.overflow_cur = 0;
+        self.window = window;
+    }
+}
+
+pub struct RateLimiter {
+    shards: Box<[Mutex<Shard>]>,
+    max_keys_per_shard: usize,
+    hasher: RandomState,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_KEYS)
+    }
+}
+
+/// `prev` weighted by the part of the previous window still inside the sliding minute,
+/// rounded up, plus `cur`.
+fn estimate(prev: u32, cur: u32, elapsed_ms: i64) -> u64 {
+    let remaining = u64::try_from((WINDOW_MS - elapsed_ms).clamp(0, WINDOW_MS)).unwrap_or(0);
+    let window = u64::try_from(WINDOW_MS).unwrap_or(60_000);
+    (u64::from(prev) * remaining).div_ceil(window) + u64::from(cur)
+}
 
 impl RateLimiter {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Limiter tracking at most about `max_keys` keys per window.
+    pub fn with_capacity(max_keys: usize) -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+            max_keys_per_shard: max_keys.div_ceil(SHARDS).max(1),
+            hasher: RandomState::new(),
+        }
+    }
+
     /// Count one hit for `key`; `Err(retry_after_seconds)` when over `limit` per minute.
     pub fn check(&self, key: &str, limit: u32, now_ms: i64) -> Result<(), u64> {
-        let mut map = self.windows.lock().unwrap_or_else(|p| p.into_inner());
-        if map.len() > MAX_KEYS {
-            map.retain(|_, (start, _)| now_ms - *start < WINDOW_MS);
+        let key = bucket_key(key);
+        let shard_ix = usize::try_from(self.hasher.hash_one(key.as_ref()) % SHARDS as u64)
+            .unwrap_or(0);
+        let mut shard = self.shards[shard_ix]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let window = now_ms.div_euclid(WINDOW_MS);
+        shard.roll(window);
+        let elapsed = now_ms.rem_euclid(WINDOW_MS);
+        let retry = || {
+            let s = (WINDOW_MS - elapsed).div_euclid(1000);
+            u64::try_from(s).unwrap_or(1).max(1)
+        };
+        let prev = shard.prev.get(key.as_ref()).copied().unwrap_or(0);
+        let full = shard.cur.len() >= self.max_keys_per_shard;
+        match shard.cur.get_mut(key.as_ref()) {
+            Some(cur) => {
+                if estimate(prev, *cur, elapsed) >= u64::from(limit) {
+                    return Err(retry());
+                }
+                *cur += 1;
+            }
+            None if full => {
+                // Bounded memory: untracked keys share the shard's overflow counter.
+                let (p, c) = (shard.overflow_prev, shard.overflow_cur);
+                if estimate(p, c, elapsed) >= u64::from(limit) {
+                    return Err(retry());
+                }
+                shard.overflow_cur += 1;
+            }
+            None => {
+                if estimate(prev, 0, elapsed) >= u64::from(limit) {
+                    return Err(retry());
+                }
+                shard.cur.insert(key.into_owned().into_boxed_str(), 1);
+            }
         }
-        let entry = map.entry(key.to_owned()).or_insert((now_ms, 0));
-        if now_ms - entry.0 >= WINDOW_MS {
-            *entry = (now_ms, 0);
-        }
-        if entry.1 >= limit {
-            let retry_ms = WINDOW_MS - (now_ms - entry.0);
-            return Err(u64::try_from(retry_ms / 1000).unwrap_or(1).max(1));
-        }
-        entry.1 += 1;
         Ok(())
     }
+
+    /// Number of keys tracked in the current windows (tests / metrics).
+    pub fn tracked_keys(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).cur.len())
+            .sum()
+    }
+}
+
+/// Normalise `"<prefix>:<ip>"` keys: IPv6 to its /64, IPv4-mapped IPv6 to IPv4. Other keys
+/// (e.g. `"presign:<user uuid>"`) are returned unchanged.
+pub fn bucket_key(key: &str) -> Cow<'_, str> {
+    let Some((prefix, rest)) = key.split_once(':') else {
+        return Cow::Borrowed(key);
+    };
+    match rest.parse::<IpAddr>() {
+        Ok(ip) => Cow::Owned(format!("{prefix}:{}", ip_bucket(ip))),
+        Err(_) => Cow::Borrowed(key),
+    }
+}
+
+/// Rate-limit bucket of an address: IPv4 /32, IPv6 /64.
+pub fn ip_bucket(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                let net = Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                format!("{net}/64")
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ client IP
+
+/// An IP network (`10.0.0.0/8`, `2001:db8::/32`, or a single address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match p {
+            Some(p) => p.parse::<u8>().ok().filter(|p| *p <= max)?,
+            None => max,
+        };
+        Some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                u32::from(n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                u128::from(n) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// IPv4-mapped IPv6 (`::ffff:1.2.3.4`, dual-stack sockets) as IPv4.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Reverse-proxy topology. **Off by default**: the TCP peer is the client.
+///
+/// * `CSL_TRUSTED_PROXIES=10.0.0.0/8,2001:db8::/32,…` — proxies (CDN/LB ranges) whose
+///   forwarding headers are believed. Only when the TCP peer is in this set are headers read;
+///   direct connections to the origin cannot spoof their address. `X-Forwarded-For` is walked
+///   from the right, skipping trusted hops; the first untrusted address is the client (works
+///   for any number of trusted hops, e.g. Cloudflare → load balancer → API).
+/// * `CSL_CLIENT_IP_HEADER=cf-connecting-ip` — use this single-address header (set by the edge)
+///   instead of `X-Forwarded-For`, still only from trusted peers. With Cloudflare, list
+///   Cloudflare's published ranges in `CSL_TRUSTED_PROXIES` and lock the origin to them.
+/// * Legacy `CSL_TRUST_PROXY=1` without `CSL_TRUSTED_PROXIES`: exactly one trusted hop (the
+///   right-most `X-Forwarded-For` entry). Only correct behind a single proxy that the origin
+///   is locked to.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyConfig {
+    pub trusted: Vec<IpNet>,
+    pub client_ip_header: Option<String>,
+}
+
+impl ProxyConfig {
+    /// Parse the environment; invalid values are an error (call at startup to fail fast).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        if let Some(v) = get("CSL_TRUSTED_PROXIES") {
+            for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.trusted.push(
+                    IpNet::parse(item)
+                        .ok_or_else(|| format!("invalid CIDR {item:?} in CSL_TRUSTED_PROXIES"))?,
+                );
+            }
+        }
+        if let Some(h) = get("CSL_CLIENT_IP_HEADER").map(|h| h.trim().to_ascii_lowercase())
+            && !h.is_empty()
+        {
+            if axum::http::HeaderName::from_bytes(h.as_bytes()).is_err() {
+                return Err(format!("invalid CSL_CLIENT_IP_HEADER {h:?}"));
+            }
+            cfg.client_ip_header = Some(h);
+        }
+        Ok(cfg)
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.iter().any(|n| n.contains(ip))
+    }
+}
+
+/// Process-wide proxy configuration from the environment. An invalid value is logged and the
+/// safe default (no trusted proxies) is used; [`validate_proxy_env`] lets startup fail instead.
+static PROXY: LazyLock<ProxyConfig> = LazyLock::new(|| {
+    ProxyConfig::from_lookup(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "ignoring invalid trusted-proxy configuration");
+        ProxyConfig::default()
+    })
+});
+
+/// Validate `CSL_TRUSTED_PROXIES` / `CSL_CLIENT_IP_HEADER` (for the binary's startup checks).
+pub fn validate_proxy_env() -> Result<(), String> {
+    ProxyConfig::from_lookup(|k| std::env::var(k).ok()).map(|_| ())
+}
+
+/// Client address for rate limiting and audit, as a string (`"unknown"` without a peer).
+/// `legacy_trust_proxy` is `Config::trust_proxy` (`CSL_TRUST_PROXY`).
+pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, legacy_trust_proxy: bool) -> String {
+    resolve_client_ip(headers, peer, legacy_trust_proxy, &PROXY)
+}
+
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    legacy_trust_proxy: bool,
+    cfg: &ProxyConfig,
+) -> String {
+    let Some(peer) = peer.map(canonical) else {
+        return "unknown".to_owned();
+    };
+    let header_ip = |name: &str| -> Option<IpAddr> {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<IpAddr>()
+            .ok()
+            .map(canonical)
+    };
+    if !cfg.trusted.is_empty() {
+        if !cfg.is_trusted(peer) {
+            return peer.to_string();
+        }
+        if let Some(h) = &cfg.client_ip_header {
+            return header_ip(h).unwrap_or(peer).to_string();
+        }
+        let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        else {
+            return peer.to_string();
+        };
+        let mut client = peer;
+        for entry in xff.rsplit(',') {
+            match entry.trim().parse::<IpAddr>().map(canonical) {
+                Ok(ip) if cfg.is_trusted(ip) => client = ip,
+                Ok(ip) => return ip.to_string(),
+                // A malformed hop: nothing to its left can be trusted.
+                Err(_) => return client.to_string(),
+            }
+        }
+        return client.to_string();
+    }
+    if legacy_trust_proxy {
+        if let Some(h) = &cfg.client_ip_header {
+            return header_ip(h).unwrap_or(peer).to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+        {
+            return canonical(ip).to_string();
+        }
+    }
+    peer.to_string()
 }
 
 #[cfg(test)]
@@ -47,6 +359,183 @@ mod tests {
         }
         assert!(rl.check("a", 3, 1_500).is_err());
         assert!(rl.check("b", 3, 1_500).is_ok());
-        assert!(rl.check("a", 3, 1_000 + WINDOW_MS).is_ok());
+        // Sliding window: shortly after the boundary the previous window still counts ...
+        assert!(rl.check("a", 3, WINDOW_MS + 1_000).is_err());
+        // ... and is forgotten after a full window.
+        assert!(rl.check("a", 3, 2 * WINDOW_MS + 1).is_ok());
+    }
+
+    #[test]
+    fn boundary_burst_is_not_doubled() {
+        // 3 hits at the very end of a window, then a burst right after the boundary.
+        let rl = RateLimiter::new();
+        for _ in 0..3 {
+            assert!(rl.check("k", 3, WINDOW_MS - 10).is_ok());
+        }
+        assert!(rl.check("k", 3, WINDOW_MS + 10).is_err());
+        // Half a window later half of the previous count has decayed (ceil(1.5) = 2).
+        assert!(rl.check("k", 3, WINDOW_MS + WINDOW_MS / 2).is_ok());
+        assert!(rl.check("k", 3, WINDOW_MS + WINDOW_MS / 2).is_err());
+    }
+
+    #[test]
+    fn retry_after_is_positive() {
+        let rl = RateLimiter::new();
+        assert!(rl.check("r", 1, 59_900).is_ok());
+        assert_eq!(rl.check("r", 1, 59_950), Err(1));
+        let rl = RateLimiter::new();
+        assert!(rl.check("r", 1, 0).is_ok());
+        assert_eq!(rl.check("r", 1, 0), Err(60));
+    }
+
+    #[test]
+    fn ipv6_is_bucketed_per_64() {
+        let rl = RateLimiter::new();
+        // 3 different addresses inside one /64 share a budget of 2.
+        assert!(rl.check("auth:2001:db8:1:2::1", 2, 0).is_ok());
+        assert!(rl.check("auth:2001:db8:1:2:ffff::9", 2, 0).is_ok());
+        assert!(rl.check("auth:2001:db8:1:2:dead:beef:0:1", 2, 0).is_err());
+        // another /64 is independent
+        assert!(rl.check("auth:2001:db8:1:3::1", 2, 0).is_ok());
+        assert_eq!(bucket_key("auth:2001:db8:1:2::1"), "auth:2001:db8:1:2::/64");
+        assert_eq!(bucket_key("auth:::ffff:10.0.0.1"), "auth:10.0.0.1");
+        assert_eq!(bucket_key("auth:10.0.0.1"), "auth:10.0.0.1");
+        let uuid = "presign:0192b7a0-0000-7000-8000-000000000000";
+        assert_eq!(bucket_key(uuid), uuid);
+        assert_eq!(bucket_key("plain"), "plain");
+    }
+
+    #[test]
+    fn memory_is_bounded_and_overflow_is_limited() {
+        let rl = RateLimiter::with_capacity(640);
+        for i in 0..10_000 {
+            let _ = rl.check(&format!("auth:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), 5, 0);
+        }
+        assert!(rl.tracked_keys() <= 640, "{}", rl.tracked_keys());
+        // Keys tracked before the flood keep their own budget.
+        let rl = RateLimiter::with_capacity(64);
+        assert!(rl.check("auth:192.0.2.1", 2, 0).is_ok());
+        for i in 0..5_000 {
+            let _ = rl.check(&format!("auth:198.51.{}.{}", i >> 8, i & 255), 2, 0);
+        }
+        assert!(rl.check("auth:192.0.2.1", 2, 0).is_ok());
+        assert!(rl.check("auth:192.0.2.1", 2, 0).is_err());
+        // Overflowed new keys are throttled as a group, not tracked individually.
+        assert!(rl.check("auth:203.0.113.77", 2, 0).is_err());
+        // The next window starts clean.
+        assert!(rl.check("auth:203.0.113.77", 2, 2 * WINDOW_MS).is_ok());
+    }
+
+    #[test]
+    fn sec_008_many_keys_then_checks_are_fast() {
+        // Regression for SEC-008 (2): 60 001 distinct keys, then 1 000 checks < 50 ms.
+        let rl = RateLimiter::new();
+        for i in 0..60_001u32 {
+            let _ = rl.check(&format!("auth:2001:db8:{:x}:{:x}::1", i >> 16, i & 0xffff), 60, 1);
+        }
+        let start = std::time::Instant::now();
+        for i in 0..1_000u32 {
+            let _ = rl.check(&format!("auth:10.0.{}.{}", i >> 8, i & 255), 60, 2);
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(50), "{took:?}");
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn client_ip_defaults_to_peer() {
+        let cfg = ProxyConfig::default();
+        let peer = Some("203.0.113.9".parse().unwrap());
+        let h = hm(&[("x-forwarded-for", "1.1.1.1"), ("cf-connecting-ip", "2.2.2.2")]);
+        assert_eq!(resolve_client_ip(&h, peer, false, &cfg), "203.0.113.9");
+        assert_eq!(resolve_client_ip(&h, None, false, &cfg), "unknown");
+        // dual-stack socket peer
+        let mapped = Some("::ffff:203.0.113.9".parse().unwrap());
+        assert_eq!(resolve_client_ip(&h, mapped, false, &cfg), "203.0.113.9");
+    }
+
+    #[test]
+    fn client_ip_legacy_single_hop() {
+        let cfg = ProxyConfig::default();
+        let peer = Some("10.0.0.2".parse().unwrap());
+        let h = hm(&[("x-forwarded-for", "6.6.6.6, 198.51.100.7")]);
+        assert_eq!(resolve_client_ip(&h, peer, true, &cfg), "198.51.100.7");
+        let junk = hm(&[("x-forwarded-for", "not-an-ip")]);
+        assert_eq!(resolve_client_ip(&junk, peer, true, &cfg), "10.0.0.2");
+    }
+
+    #[test]
+    fn client_ip_trusted_proxy_chain() {
+        let cfg = ProxyConfig::from_lookup(|k| match k {
+            "CSL_TRUSTED_PROXIES" => Some("10.0.0.0/8, 173.245.48.0/20".into()),
+            _ => None,
+        })
+        .unwrap();
+        let lb = Some("10.1.2.3".parse().unwrap());
+        // client -> Cloudflare (173.245.48.5) -> LB (10.1.2.3) -> API; the client spoofs a
+        // left-most entry that must be ignored.
+        let h = hm(&[(
+            "x-forwarded-for",
+            "1.2.3.4, 198.51.100.20, 173.245.48.5",
+        )]);
+        assert_eq!(resolve_client_ip(&h, lb, false, &cfg), "198.51.100.20");
+        // A direct (untrusted) connection cannot spoof via headers.
+        let direct = Some("198.51.100.99".parse().unwrap());
+        assert_eq!(resolve_client_ip(&h, direct, false, &cfg), "198.51.100.99");
+        // All hops trusted: the left-most one is used.
+        let h = hm(&[("x-forwarded-for", "10.9.9.9")]);
+        assert_eq!(resolve_client_ip(&h, lb, false, &cfg), "10.9.9.9");
+        // Malformed hop: stop at the last trusted address.
+        let h = hm(&[("x-forwarded-for", "1.2.3.4, garbage, 173.245.48.5")]);
+        assert_eq!(resolve_client_ip(&h, lb, false, &cfg), "173.245.48.5");
+    }
+
+    #[test]
+    fn client_ip_header_from_trusted_edge() {
+        let cfg = ProxyConfig::from_lookup(|k| match k {
+            "CSL_TRUSTED_PROXIES" => Some("173.245.48.0/20".into()),
+            "CSL_CLIENT_IP_HEADER" => Some("CF-Connecting-IP".into()),
+            _ => None,
+        })
+        .unwrap();
+        let edge = Some("173.245.48.1".parse().unwrap());
+        let h = hm(&[
+            ("cf-connecting-ip", "2001:db8::42"),
+            ("x-forwarded-for", "9.9.9.9"),
+        ]);
+        assert_eq!(resolve_client_ip(&h, edge, false, &cfg), "2001:db8::42");
+        let direct = Some("198.51.100.1".parse().unwrap());
+        assert_eq!(resolve_client_ip(&h, direct, false, &cfg), "198.51.100.1");
+    }
+
+    #[test]
+    fn proxy_config_validation() {
+        assert!(
+            ProxyConfig::from_lookup(|k| (k == "CSL_TRUSTED_PROXIES").then(|| "10.0.0.0/33".into()))
+                .is_err()
+        );
+        assert!(
+            ProxyConfig::from_lookup(|k| (k == "CSL_TRUSTED_PROXIES").then(|| "nope".into()))
+                .is_err()
+        );
+        assert!(
+            ProxyConfig::from_lookup(|k| (k == "CSL_CLIENT_IP_HEADER").then(|| "bad header".into()))
+                .is_err()
+        );
+        let n = IpNet::parse("2001:db8::/32").unwrap();
+        assert!(n.contains("2001:db8:ffff::1".parse().unwrap()));
+        assert!(!n.contains("2001:db9::1".parse().unwrap()));
+        assert!(IpNet::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
+        assert!(IpNet::parse("10.0.0.1").unwrap().contains("::ffff:10.0.0.1".parse().unwrap()));
     }
 }

@@ -7,6 +7,7 @@
 // Lets `#[path]`-included dev/test modules refer to `csl_api::...` like an external crate.
 extern crate self as csl_api;
 
+pub mod account;
 pub mod admin;
 pub mod app;
 pub mod audit;
@@ -22,6 +23,7 @@ pub mod highlights;
 pub mod hub;
 pub mod maintenance;
 pub mod page;
+pub mod quota;
 pub mod ratelimit;
 pub mod realtime;
 pub mod state;

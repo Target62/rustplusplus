@@ -1,5 +1,11 @@
 //! Authentication: opaque bearer tokens, refresh rotation with reuse detection, RBAC extractors.
+//!
+//! SEC-005: sessions (token families) of editors/admins are short-lived: refresh tokens expire
+//! after `CSL_STAFF_REFRESH_IDLE_S` (12 h) without use and the family after
+//! `CSL_STAFF_SESSION_MAX_S` (7 d) from login, also when a player is promoted mid-session
+//! (applied at the next refresh). Role changes require a recent login ([`require_recent_login`]).
 
+pub mod browser;
 pub mod routes;
 pub mod steam;
 
@@ -19,6 +25,8 @@ pub struct AuthUser {
     pub user_id: UserId,
     pub steam_id: SteamId,
     pub family_id: Uuid,
+    /// When this session (token family) was created, i.e. the Steam login time.
+    pub session_started_at: i64,
     /// Sorted lowest to highest privilege; always contains `Player`.
     pub roles: Vec<Role>,
 }
@@ -81,7 +89,7 @@ pub fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 /// Resolve an access token to its user (checks expiry and family revocation).
 pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<AuthUser> {
     let row = sqlx::query(
-        "SELECT a.user_id, a.family_id, u.steam_id,
+        "SELECT a.user_id, a.family_id, u.steam_id, f.created_at AS family_created_at,
                 COALESCE((SELECT array_agg(r.role) FROM user_roles r WHERE r.user_id = u.id), '{}') AS roles
          FROM access_tokens a
          JOIN token_families f ON f.id = a.family_id
@@ -99,6 +107,7 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<Auth
         user_id: UserId(row.try_get("user_id")?),
         steam_id: SteamId(u64::try_from(steam).unwrap_or(0)),
         family_id: row.try_get("family_id")?,
+        session_started_at: row.try_get("family_created_at")?,
         roles: parse_roles(&roles),
     })
 }
@@ -141,7 +150,23 @@ impl FromRequestParts<AppState> for RequireAdmin {
     }
 }
 
+/// SEC-005 step-up: sensitive staff actions (role changes) need a session that started at
+/// most `CSL_STAFF_REAUTH_WINDOW_S` ago. `403 {code: "reauth_required"}` otherwise; the client
+/// signs in again (device flow) and retries.
+pub fn require_recent_login(user: &AuthUser) -> ApiResult<()> {
+    let window = browser::POLICY.staff_reauth_window_s;
+    if now_ms() - user.session_started_at <= to_ms(window) {
+        return Ok(());
+    }
+    let mut e = ApiErr::forbidden("this action requires a recent sign-in; please sign in again");
+    e.code = "reauth_required";
+    Err(e.with_extra("reauth_window_s", serde_json::json!(window)))
+}
+
 // ------------------------------------------------------------------ token lifecycle
+
+const STAFF_ROLES_SQL: &str = "EXISTS (SELECT 1 FROM user_roles r WHERE r.user_id = f.user_id \
+     AND r.role IN ('editor', 'admin'))";
 
 pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
@@ -156,7 +181,31 @@ pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sq
     .bind(now + to_ms(state.cfg.refresh_ttl_s))
     .execute(&state.db)
     .await?;
+    // Staff sessions get the short absolute lifetime right away.
+    let mut conn = state.db.acquire().await?;
+    clamp_staff_family(&mut conn, id).await?;
     Ok(id)
+}
+
+/// Apply the staff lifetime to `family_id` if its user holds editor/admin; returns the
+/// family's (possibly shortened) `expires_at` and whether it is a staff session.
+async fn clamp_staff_family(
+    conn: &mut sqlx::PgConnection,
+    family_id: Uuid,
+) -> Result<(i64, bool), sqlx::Error> {
+    let row = sqlx::query(&format!(
+        "UPDATE token_families f
+            SET expires_at = CASE WHEN {STAFF_ROLES_SQL}
+                                  THEN LEAST(f.expires_at, f.created_at + $2)
+                                  ELSE f.expires_at END
+          WHERE f.id = $1
+          RETURNING f.expires_at, {STAFF_ROLES_SQL} AS staff"
+    ))
+    .bind(family_id)
+    .bind(to_ms(browser::POLICY.staff_session_max_s))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((row.try_get("expires_at")?, row.try_get("staff")?))
 }
 
 fn to_ms(secs: u64) -> i64 {
@@ -175,7 +224,17 @@ pub async fn issue_tokens(
     let now = now_ms();
     let access = random_token();
     let refresh = random_token();
-    let access_expires = now + to_ms(state.cfg.access_ttl_s);
+    let (family_expires, staff) = clamp_staff_family(conn, family_id).await?;
+    let refresh_ttl = if staff {
+        state
+            .cfg
+            .refresh_ttl_s
+            .min(browser::POLICY.staff_refresh_idle_s)
+    } else {
+        state.cfg.refresh_ttl_s
+    };
+    let access_expires = (now + to_ms(state.cfg.access_ttl_s)).min(family_expires);
+    let refresh_expires = (now + to_ms(refresh_ttl)).min(family_expires);
     sqlx::query(
         "INSERT INTO access_tokens (token_hash, family_id, user_id, expires_at) VALUES ($1,$2,$3,$4)",
     )
@@ -193,7 +252,7 @@ pub async fn issue_tokens(
     .bind(family_id)
     .bind(hash_token(&refresh))
     .bind(now)
-    .bind(now + to_ms(state.cfg.refresh_ttl_s))
+    .bind(refresh_expires)
     .execute(&mut *conn)
     .await?;
     Ok(TokenPair {
@@ -223,6 +282,34 @@ pub async fn revoke_family(
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+/// Revoke every live session of `user_id` except `keep` (role changes, account deletion).
+/// Returns the revoked family ids.
+pub async fn revoke_user_families(
+    state: &AppState,
+    user_id: UserId,
+    keep: Option<Uuid>,
+    reason: &str,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE token_families SET revoked_at = $2, revoked_reason = $3
+         WHERE user_id = $1 AND revoked_at IS NULL AND ($4::uuid IS NULL OR id <> $4)
+         RETURNING id",
+    )
+    .bind(user_id.0)
+    .bind(now_ms())
+    .bind(reason)
+    .bind(keep)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM access_tokens WHERE family_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ids)
 }
 
 pub enum RefreshOutcome {
@@ -262,7 +349,8 @@ pub async fn rotate_refresh(
     let used_at: Option<i64> = row.try_get("used_at")?;
     let revoked_at: Option<i64> = row.try_get("revoked_at")?;
     let t_exp: i64 = row.try_get("t_exp")?;
-    let f_exp: i64 = row.try_get("f_exp")?;
+    // A player promoted to staff mid-session gets the staff lifetime from now on (SEC-005).
+    let (f_exp, _) = clamp_staff_family(&mut tx, family_id).await?;
 
     if revoked_at.is_some() || t_exp <= now || f_exp <= now {
         return Ok(RefreshOutcome::Invalid);

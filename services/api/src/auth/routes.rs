@@ -1,5 +1,9 @@
 //! Auth endpoints: device flow, Steam OpenID browser pages, refresh, logout, `/v1/me`.
 
+use super::browser::{
+    self, CSRF_COOKIE, LOGIN_COOKIE, POLICY, RequestInfo, cookie, csrf_token, csrf_valid,
+    error_page, page,
+};
 use super::steam::{self, VerifyError};
 use super::{
     AuthUser, RefreshOutcome, create_family, issue_tokens, parse_roles, revoke_family,
@@ -8,11 +12,12 @@ use super::{
 use crate::audit;
 use crate::crypto::{hash_token, normalize_user_code, random_token, random_user_code};
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
+use crate::ratelimit::bucket_key;
 use crate::state::{AppJson, AppState, ClientIp, html_escape, now_ms};
-use axum::Json;
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use csl_contracts::api::{
     DeviceAuthStart, DeviceTokenRequest, DeviceTokenResponse, Me, RefreshRequest, Role, TokenPair,
 };
@@ -30,17 +35,39 @@ use uuid::Uuid;
 pub async fn device_start(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
 ) -> ApiResult<Json<DeviceAuthStart>> {
     state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min)?;
+    // SEC-005/008: device requests are cheap to create and fill a table; a tighter per-IP
+    // budget (per /64 for IPv6) plus a global cap on pending requests.
+    state.check_rate(
+        &format!("device_start:{ip}"),
+        (state.cfg.rl_auth_ip_per_min / 6).max(1),
+    )?;
     let now = now_ms();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM device_auth_requests WHERE status = 'pending' AND expires_at > $1",
+    )
+    .bind(now)
+    .fetch_one(&state.db)
+    .await?;
+    if pending >= POLICY.max_pending_device_requests {
+        tracing::warn!(pending, "device-flow pending cap reached");
+        return Err(ApiErr::rate_limited(60));
+    }
+    let user_agent: Option<String> = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|ua| ua.chars().filter(|c| !c.is_control()).take(200).collect());
     let device_code = random_token();
     let ttl = state.cfg.device_code_ttl_s;
     for _ in 0..8 {
         let user_code = random_user_code();
         let res = sqlx::query(
             "INSERT INTO device_auth_requests
-               (id, device_code_hash, user_code, status, created_at, expires_at, poll_interval_s)
-             VALUES ($1, $2, $3, 'pending', $4, $5, $6)",
+               (id, device_code_hash, user_code, status, created_at, expires_at, poll_interval_s,
+                requester_ip, requester_user_agent)
+             VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8)",
         )
         .bind(Uuid::now_v7())
         .bind(hash_token(&device_code))
@@ -48,6 +75,8 @@ pub async fn device_start(
         .bind(now)
         .bind(now + i64::try_from(ttl).unwrap_or(600) * 1000)
         .bind(i32::try_from(state.cfg.device_poll_interval_s).unwrap_or(5))
+        .bind(&ip)
+        .bind(&user_agent)
         .execute(&state.db)
         .await;
         match res {
@@ -142,6 +171,12 @@ pub async fn device_token(
             let family = create_family(&state, user_id).await?;
             let mut conn = state.db.acquire().await?;
             let tokens = issue_tokens(&state, &mut conn, user_id, family).await?;
+            let roles: Vec<String> = sqlx::query_scalar(
+                "SELECT role FROM user_roles WHERE user_id = $1 ORDER BY role",
+            )
+            .bind(user_id.0)
+            .fetch_all(&state.db)
+            .await?;
             audit::record(
                 &state,
                 Some(user_id),
@@ -149,7 +184,7 @@ pub async fn device_token(
                 Some("token_family"),
                 Some(family.to_string()),
                 Some(&ip),
-                json!({ "method": "steam_device" }),
+                json!({ "method": "steam_device", "roles": roles }),
             )
             .await;
             Ok(Json(DeviceTokenResponse::Complete { tokens }))
@@ -159,119 +194,193 @@ pub async fn device_token(
 }
 
 // ------------------------------------------------------------------ browser pages
-
-fn page(status: StatusCode, title: &str, body: &str) -> Response {
-    let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{t}</title><style>\
-         body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;\
-         align-items:center;justify-content:center;min-height:100vh;margin:0}}\
-         main{{max-width:28rem;padding:2rem;background:#171a21;border-radius:12px;text-align:center}}\
-         .code{{font-size:2.2rem;letter-spacing:.2em;font-weight:700;margin:1rem 0}}\
-         a.btn{{display:inline-block;margin:.5rem;padding:.7rem 1.4rem;border-radius:8px;\
-         background:#2a6df4;color:#fff;text-decoration:none}}\
-         a.sec{{background:#2b2f3a}}</style></head><body><main>{b}</main></body></html>",
-        t = html_escape(title),
-        b = body
-    );
-    let mut resp = (status, axum::response::Html(html)).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-        ),
-    );
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    resp
-}
-
-fn error_page(status: StatusCode, msg: &str) -> Response {
-    page(
-        status,
-        "CSL Capture sign-in",
-        &format!("<h1>Sign-in failed</h1><p>{}</p>", html_escape(msg)),
-    )
-}
+//
+// SEC-001 / SEC-005 / SEC-012. `GET /auth/steam/start?user_code=` (the `verification_url`)
+// only renders a confirmation page (requester time, IP, client; CSRF cookie). The user's
+// explicit click `POST`s `/auth/steam/start` (CSRF-checked), which binds the request to this
+// browser with the `__Host-csl_login` cookie and redirects to Steam. The callback approves the
+// device only for the browser holding that cookie. `POST /auth/steam/deny` cancels
+// (CSRF-checked). GETs never change state.
 
 #[derive(Deserialize)]
 pub struct StartQuery {
     user_code: Option<String>,
-    confirm: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmForm {
+    user_code: Option<String>,
+    csrf: Option<String>,
 }
 
 struct PendingRequest {
     id: Uuid,
     code: String,
+    created_at: i64,
+    requester_ip: Option<String>,
+    requester_user_agent: Option<String>,
+    browser_binding_hash: Option<Vec<u8>>,
 }
 
-async fn find_pending(state: &AppState, user_code: Option<&str>) -> ApiResult<PendingRequest> {
-    let code = user_code
-        .and_then(normalize_user_code)
-        .ok_or_else(|| ApiErr::validation("invalid code"))?;
+/// Look up a pending request by user code. Unknown/expired codes count against a per-IP
+/// budget (`rl_auth_ip_per_min / 3`) so codes cannot be enumerated.
+async fn find_pending(
+    state: &AppState,
+    ip: &str,
+    user_code: Option<&str>,
+) -> ApiResult<PendingRequest> {
+    let miss = || {
+        state.check_rate(
+            &format!("code_miss:{ip}"),
+            (state.cfg.rl_auth_ip_per_min / 3).max(1),
+        )
+    };
+    let Some(code) = user_code.and_then(normalize_user_code) else {
+        miss()?;
+        return Err(ApiErr::validation("invalid code"));
+    };
     let row = sqlx::query(
-        "SELECT id FROM device_auth_requests
+        "SELECT id, created_at, requester_ip, requester_user_agent, browser_binding_hash
+         FROM device_auth_requests
          WHERE user_code = $1 AND status = 'pending' AND expires_at > $2",
     )
     .bind(&code)
     .bind(now_ms())
     .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiErr::not_found("code not found or expired"))?;
+    .await?;
+    let Some(row) = row else {
+        miss()?;
+        return Err(ApiErr::not_found("code not found or expired"));
+    };
     Ok(PendingRequest {
         id: row.try_get("id")?,
         code,
+        created_at: row.try_get("created_at")?,
+        requester_ip: row.try_get("requester_ip")?,
+        requester_user_agent: row.try_get("requester_user_agent")?,
+        browser_binding_hash: row.try_get("browser_binding_hash")?,
     })
 }
 
-/// `GET /auth/steam/start?user_code=` — confirmation page; with `confirm=1` redirects to Steam.
+fn lookup_error_page(e: &ApiErr) -> Response {
+    if e.status == StatusCode::TOO_MANY_REQUESTS {
+        return error_page(e.status, "Too many attempts. Wait a minute and try again.");
+    }
+    error_page(
+        e.status,
+        "This sign-in code is invalid or has expired. Start again from CSL Capture.",
+    )
+}
+
+/// `GET /auth/steam/start?user_code=` (also `GET /auth/steam/deny`) — confirmation page.
+/// Never changes state (link previews and prefetchers are harmless).
 pub async fn steam_start(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Query(q): Query<StartQuery>,
 ) -> Response {
     if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
         return e.into_response();
     }
-    let req = match find_pending(&state, q.user_code.as_deref()).await {
+    let req = match find_pending(&state, &ip, q.user_code.as_deref()).await {
         Ok(r) => r,
-        Err(e) => {
-            return error_page(
-                e.status,
-                "This sign-in code is invalid or has expired. Start again from CSL Capture.",
-            );
-        }
+        Err(e) => return lookup_error_page(&e),
     };
-    let code_esc = html_escape(&req.code);
-    if q.confirm.as_deref() != Some("1") {
-        return page(
-            StatusCode::OK,
-            "Confirm sign-in",
-            &format!(
-                "<h1>Sign in to CSL Capture</h1>\
-                 <p>Make sure this code matches the one shown in the CSL Capture app:</p>\
-                 <div class=\"code\">{code_esc}</div>\
-                 <a class=\"btn\" href=\"/auth/steam/start?user_code={code_esc}&amp;confirm=1\">Continue with Steam</a>\
-                 <a class=\"btn sec\" href=\"/auth/steam/deny?user_code={code_esc}\">Cancel</a>\
-                 <p style=\"opacity:.6;font-size:.85rem\">If you did not start this from CSL Capture, close this page.</p>"
-            ),
+    // Reuse the browser's CSRF cookie so several open tabs stay valid.
+    let (csrf_cookie, fresh) = match cookie(&headers, CSRF_COOKIE) {
+        Some(c) => (c, false),
+        None => (random_token(), true),
+    };
+    let csrf = csrf_token(&state.cfg.secret_key, &req.code, &csrf_cookie);
+    let different_network = req
+        .requester_ip
+        .as_deref()
+        .is_some_and(|r| bucket_key(&format!("ip:{r}")) != bucket_key(&format!("ip:{ip}")));
+    let body = browser::confirmation_body(&RequestInfo {
+        code: &req.code,
+        created_at: req.created_at,
+        now: now_ms(),
+        requester_ip: req.requester_ip.as_deref(),
+        requester_user_agent: req.requester_user_agent.as_deref(),
+        different_network,
+        csrf: &csrf,
+    });
+    let mut resp = page(StatusCode::OK, "Confirm sign-in", &body);
+    if fresh {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, browser::csrf_cookie(&csrf_cookie));
+    }
+    resp
+}
+
+/// Validate a confirm/deny form post: same origin, CSRF cookie + token.
+fn check_form(state: &AppState, headers: &HeaderMap, code: &str, form: &ConfirmForm) -> bool {
+    if !browser::same_origin(headers, &state.cfg.public_base_url) {
+        return false;
+    }
+    let (Some(c), Some(t)) = (cookie(headers, CSRF_COOKIE), form.csrf.as_deref()) else {
+        return false;
+    };
+    csrf_valid(&state.cfg.secret_key, code, &c, t)
+}
+
+/// `POST /auth/steam/start` (form `user_code`, `csrf`, `confirm=1`) — the user's explicit
+/// confirmation: bind the request to this browser and redirect (303) to Steam.
+pub async fn steam_confirm(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
+) -> Response {
+    if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
+        return e.into_response();
+    }
+    let req = match find_pending(&state, &ip, form.user_code.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return lookup_error_page(&e),
+    };
+    if !check_form(&state, &headers, &req.code, &form) {
+        return error_page(
+            StatusCode::FORBIDDEN,
+            "This confirmation did not come from the sign-in page. Open the link from CSL \
+             Capture again.",
         );
     }
+    // A request already bound to another browser cannot be taken over (SEC-012); the same
+    // browser may confirm again (back button / retry).
+    let current = cookie(&headers, LOGIN_COOKIE).map(|c| hash_token(&c));
+    if let Some(bound) = &req.browser_binding_hash
+        && current.as_deref() != Some(bound.as_slice())
+    {
+        return error_page(
+            StatusCode::CONFLICT,
+            "This sign-in is already being completed in another browser. Start again from \
+             CSL Capture.",
+        );
+    }
+    let login_nonce = random_token();
     let login_state = random_token();
     let updated = sqlx::query(
-        "UPDATE device_auth_requests SET login_state_hash = $2 WHERE id = $1 AND status = 'pending'",
+        "UPDATE device_auth_requests SET login_state_hash = $2, browser_binding_hash = $3
+         WHERE id = $1 AND status = 'pending'
+           AND (browser_binding_hash IS NULL OR browser_binding_hash = $4)",
     )
     .bind(req.id)
     .bind(hash_token(&login_state))
+    .bind(hash_token(&login_nonce))
+    .bind(req.browser_binding_hash.as_deref())
     .execute(&state.db)
     .await;
-    if updated.is_err() {
-        return ApiErr::internal().into_response();
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            return error_page(
+                StatusCode::CONFLICT,
+                "This sign-in changed in the meantime. Start again from CSL Capture.",
+            );
+        }
+        Err(e) => return ApiErr::from(e).into_response(),
     }
     let return_to = steam::return_to_url(&state.cfg.public_base_url, &req.code, &login_state);
     let target = steam::build_checkid_url(
@@ -279,13 +388,17 @@ pub async fn steam_start(
         &state.cfg.public_base_url,
         &return_to,
     );
-    redirect(&target)
+    let mut resp = redirect(&target);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, browser::login_cookie(&login_nonce));
+    resp
 }
 
+/// 303 See Other (the confirmation is a POST).
 fn redirect(target: &str) -> Response {
     match HeaderValue::from_str(target) {
         Ok(v) => {
-            let mut resp = StatusCode::FOUND.into_response();
+            let mut resp = StatusCode::SEE_OTHER.into_response();
             resp.headers_mut().insert(header::LOCATION, v);
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -295,19 +408,27 @@ fn redirect(target: &str) -> Response {
     }
 }
 
-/// `GET /auth/steam/deny?user_code=` — the user cancelled; the app sees `denied`.
+/// `POST /auth/steam/deny` (form `user_code`, `csrf`) — the user cancelled; the app sees
+/// `denied`.
 pub async fn steam_deny(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Query(q): Query<StartQuery>,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
 ) -> Response {
     if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
         return e.into_response();
     }
-    let req = match find_pending(&state, q.user_code.as_deref()).await {
+    let req = match find_pending(&state, &ip, form.user_code.as_deref()).await {
         Ok(r) => r,
-        Err(e) => return error_page(e.status, "This sign-in code is invalid or has expired."),
+        Err(e) => return lookup_error_page(&e),
     };
+    if !check_form(&state, &headers, &req.code, &form) {
+        return error_page(
+            StatusCode::FORBIDDEN,
+            "This cancellation did not come from the sign-in page.",
+        );
+    }
     let _ = sqlx::query(
         "UPDATE device_auth_requests SET status = 'denied' WHERE id = $1 AND status = 'pending'",
     )
@@ -331,16 +452,20 @@ pub async fn steam_deny(
     )
 }
 
-/// `GET /auth/steam/callback` — Steam returns here; verify, link user, approve the device request.
+/// `GET /auth/steam/callback` — Steam returns here; verify, link user, approve the device
+/// request. The login cookie is required (SEC-001) and cleared whatever the outcome.
 pub async fn steam_callback(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
         return e.into_response();
     }
-    match steam_callback_inner(&state, &ip, &params).await {
+    let login_cookie = cookie(&headers, LOGIN_COOKIE);
+    let mut resp = match steam_callback_inner(&state, &ip, &params, login_cookie.as_deref()).await
+    {
         Ok(name) => page(
             StatusCode::OK,
             "Signed in",
@@ -363,7 +488,10 @@ pub async fn steam_callback(
             .await;
             error_page(e.status, &e.message)
         }
-    }
+    };
+    resp.headers_mut()
+        .append(header::SET_COOKIE, browser::clear_login_cookie());
+    resp
 }
 
 enum CallbackError {
@@ -385,6 +513,7 @@ async fn steam_callback_inner(
     state: &AppState,
     ip: &str,
     params: &HashMap<String, String>,
+    login_cookie: Option<&str>,
 ) -> Result<String, CallbackError> {
     let user_code = params
         .get("user_code")
@@ -396,7 +525,7 @@ async fn steam_callback_inner(
         .ok_or_else(|| ApiErr::validation("missing state"))?;
 
     let row = sqlx::query(
-        "SELECT id, login_state_hash FROM device_auth_requests
+        "SELECT id, login_state_hash, browser_binding_hash FROM device_auth_requests
          WHERE user_code = $1 AND status = 'pending' AND expires_at > $2",
     )
     .bind(&user_code)
@@ -405,6 +534,19 @@ async fn steam_callback_inner(
     .await?
     .ok_or_else(|| ApiErr::not_found("sign-in request not found or expired"))?;
     let request_id: Uuid = row.try_get("id")?;
+    // SEC-001: only the browser that confirmed the request may complete it. Checked before
+    // anything is sent to Steam.
+    let binding: Option<Vec<u8>> = row.try_get("browser_binding_hash")?;
+    let bound = match (binding.as_deref(), login_cookie) {
+        (Some(b), Some(c)) => bool::from(b.ct_eq(&hash_token(c))),
+        _ => false,
+    };
+    if !bound {
+        return Err(ApiErr::validation(
+            "this sign-in must be finished in the browser where it was started; start again              from CSL Capture",
+        )
+        .into());
+    }
     let stored: Option<Vec<u8>> = row.try_get("login_state_hash")?;
     let ok = stored
         .as_deref()
@@ -491,7 +633,30 @@ async fn upsert_user(
     let display: String = row.try_get("display_name")?;
     ensure_role(state, id, Role::Player, None).await?;
     if state.cfg.bootstrap_admin_steam_ids.contains(&steam_id) {
-        ensure_role(state, id, Role::Admin, None).await?;
+        // SEC-018: the bootstrap list only creates the *first* admin. Once any admin exists it
+        // is ignored, so a role removed through the API stays removed.
+        let any_admin: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_roles WHERE role = 'admin')")
+                .fetch_one(&state.db)
+                .await?;
+        if !any_admin {
+            ensure_role(state, id, Role::Admin, None).await?;
+            audit::record(
+                state,
+                Some(id),
+                "auth.bootstrap_admin",
+                Some("user"),
+                Some(id.to_string()),
+                None,
+                json!({ "steam_id": steam_id.to_string() }),
+            )
+            .await;
+            tracing::warn!(user = %id, "bootstrap admin granted; remove CSL_BOOTSTRAP_ADMIN_STEAM_IDS");
+        } else {
+            tracing::warn!(
+                "CSL_BOOTSTRAP_ADMIN_STEAM_IDS is set but an admin already exists; ignored                  (remove the variable)"
+            );
+        }
     }
     Ok((id, display))
 }

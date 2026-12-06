@@ -1,6 +1,16 @@
 //! Multipart upload orchestration. The desktop never holds storage credentials: it asks us to
 //! plan an upload, then for short-lived presigned part URLs, PUTs parts straight to R2, and
 //! finally asks us to complete (we verify the part set and the final object size).
+//!
+//! Security round 1 (Agent 08b):
+//! * SEC-006 — every presigned part URL signs `content-length` (= the planned size of that
+//!   part, see [`part_len`]); at complete we also compare the provider's `ListParts` sizes and
+//!   ETags with the plan before asking it to assemble the object.
+//! * SEC-007 / SEC-023 — tiered quotas and daily caps ([`crate::quota`]) checked under a row
+//!   lock in the transaction that records the upload; per-user rate limits on create/complete.
+//! * F-06a — complete is idempotent (also when a previous attempt completed at the provider but
+//!   not in the database); resume reports only parts with the planned size as completed.
+//! * SEC-030 — provider error text is never echoed to clients.
 
 use crate::auth::AuthUser;
 use crate::clips::{fetch_clip, kind_tag, server_highlight};
@@ -16,7 +26,7 @@ use csl_contracts::api::{
 };
 use csl_contracts::clip::ClipMetadata;
 use csl_contracts::ids::{ClipId, UploadId};
-use csl_storage::{PartEtag, StorageError};
+use csl_storage::{PartEtag, PartInfo, StorageError};
 use sqlx::Row;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -37,6 +47,20 @@ pub fn plan_parts(size: u64, default_part_size: u64) -> (u64, u32) {
     part_size = part_size.div_ceil(MIB) * MIB;
     let count = size.div_ceil(part_size).max(1);
     (part_size, u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Planned size of part `n` (1-based) of a `size`-byte object split into `count` parts of
+/// `part_size`: all parts are equal except the last, which holds the remainder.
+pub fn part_len(size: u64, part_size: u64, count: u32, n: u32) -> u64 {
+    if n < count {
+        part_size
+    } else {
+        size.saturating_sub(part_size.saturating_mul(u64::from(count.saturating_sub(1))))
+    }
+}
+
+fn norm_etag(e: &str) -> &str {
+    e.trim().trim_matches('"')
 }
 
 struct UploadRow {
@@ -84,9 +108,30 @@ async fn owned_upload(state: &AppState, user: &AuthUser, id: Uuid) -> ApiResult<
     Ok(row)
 }
 
-fn to_completed(parts: Vec<PartEtag>) -> Vec<CompletedPart> {
+impl UploadRow {
+    fn size(&self) -> u64 {
+        u64::try_from(self.size_bytes).unwrap_or(0)
+    }
+    fn psize(&self) -> u64 {
+        u64::try_from(self.part_size).unwrap_or(0)
+    }
+    fn count(&self) -> u32 {
+        u32::try_from(self.part_count).unwrap_or(0)
+    }
+    fn expected_len(&self, n: u32) -> u64 {
+        part_len(self.size(), self.psize(), self.count(), n)
+    }
+}
+
+/// Parts the provider holds with exactly the planned size (others must be re-uploaded).
+fn to_completed(u: &UploadRow, parts: Vec<PartInfo>) -> Vec<CompletedPart> {
     let mut v: Vec<CompletedPart> = parts
         .into_iter()
+        .filter(|p| {
+            p.part_number >= 1
+                && p.part_number <= u.count()
+                && p.size_bytes == u.expected_len(p.part_number)
+        })
         .map(|p| CompletedPart {
             part_number: p.part_number,
             etag: p.etag,
@@ -96,6 +141,24 @@ fn to_completed(parts: Vec<PartEtag>) -> Vec<CompletedPart> {
     v
 }
 
+/// Mark the clip's upload as abandoned (object discarded) after a failed verification.
+async fn discard(state: &AppState, u: &UploadRow) -> ApiResult<()> {
+    let _ = state.store.abort_multipart(&u.object_key, &u.provider_upload_id).await;
+    let _ = state.store.delete(&u.object_key).await;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
+        .bind(u.id)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE clips SET upload_status = 'not_uploaded' WHERE id = $1")
+        .bind(u.clip_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// `POST /v1/clips/{id}/upload` — start or resume.
 pub async fn create(
     State(state): State<AppState>,
@@ -103,6 +166,10 @@ pub async fn create(
     Path(clip_id): Path<ClipId>,
     AppJson(req): AppJson<CreateUploadRequest>,
 ) -> ApiResult<Json<CreateUploadResponse>> {
+    state.check_rate(
+        &format!("upload_create:{}", user.user_id),
+        crate::quota::POLICY.rl_create_per_min,
+    )?;
     let clip_row = sqlx::query(
         "SELECT owner_id, size_bytes, sha256, upload_status, object_key FROM clips WHERE id = $1",
     )
@@ -157,16 +224,16 @@ pub async fn create(
     if let Some(u) = active {
         match state
             .store
-            .list_parts(&u.object_key, &u.provider_upload_id)
+            .list_parts_detailed(&u.object_key, &u.provider_upload_id)
             .await
         {
             Ok(parts) => {
                 return Ok(Json(CreateUploadResponse {
                     upload_id: UploadId(u.id),
                     clip_id,
-                    part_size: u64::try_from(u.part_size).unwrap_or(0),
-                    part_count: u32::try_from(u.part_count).unwrap_or(0),
-                    completed_parts: to_completed(parts),
+                    part_size: u.psize(),
+                    part_count: u.count(),
+                    completed_parts: to_completed(&u, parts),
                 }));
             }
             Err(StorageError::NotFound) => {
@@ -181,25 +248,17 @@ pub async fn create(
         }
     }
 
-    // Per-user quota (uploaded + in-flight clips, excluding this one).
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM clips
-         WHERE owner_id = $1 AND id <> $2 AND upload_status IN ('uploaded', 'uploading')",
-    )
-    .bind(user.user_id.0)
-    .bind(clip_id.0)
-    .fetch_one(&state.db)
-    .await?;
-    let used = u64::try_from(used).unwrap_or(0);
-    if used.saturating_add(req.size_bytes) > state.cfg.user_quota_bytes {
-        return Err(ApiErr::too_large("storage quota exceeded"));
-    }
+    // Quota + daily cap under the user's row lock, in the transaction that records the upload
+    // (SEC-007, SEC-023). The provider session is created inside it so a failed check costs
+    // no storage operation; it is released again if anything after it fails.
+    let mut tx = state.db.begin().await?;
+    crate::quota::check_upload(&mut tx, &state, &user, clip_id.0, req.size_bytes).await?;
 
     if clip_sha.is_none() {
         let r = sqlx::query("UPDATE clips SET sha256 = $2 WHERE id = $1 AND sha256 IS NULL")
             .bind(clip_id.0)
             .bind(&sha)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await;
         match r {
             Ok(_) => {}
@@ -216,29 +275,38 @@ pub async fn create(
     let provider_id = state
         .store
         .create_multipart(&key, &req.content_type)
-        .await?;
+        .await
+        .map_err(storage_err)?;
     let upload_id = Uuid::now_v7();
     let now = now_ms();
-    let inserted = sqlx::query(
-        "INSERT INTO uploads (id, clip_id, owner_id, object_key, provider_upload_id, state,
-            size_bytes, sha256, content_type, part_size, part_count, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,'created',$6,$7,$8,$9,$10,$11,$11)",
-    )
-    .bind(upload_id)
-    .bind(clip_id.0)
-    .bind(user.user_id.0)
-    .bind(&key)
-    .bind(&provider_id)
-    .bind(i64::try_from(req.size_bytes).unwrap_or(i64::MAX))
-    .bind(&sha)
-    .bind(&req.content_type)
-    .bind(i64::try_from(part_size).unwrap_or(i64::MAX))
-    .bind(i32::try_from(part_count).unwrap_or(i32::MAX))
-    .bind(now)
-    .execute(&state.db)
+    let recorded = async {
+        sqlx::query(
+            "INSERT INTO uploads (id, clip_id, owner_id, object_key, provider_upload_id, state,
+                size_bytes, sha256, content_type, part_size, part_count, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,'created',$6,$7,$8,$9,$10,$11,$11)",
+        )
+        .bind(upload_id)
+        .bind(clip_id.0)
+        .bind(user.user_id.0)
+        .bind(&key)
+        .bind(&provider_id)
+        .bind(i64::try_from(req.size_bytes).unwrap_or(i64::MAX))
+        .bind(&sha)
+        .bind(&req.content_type)
+        .bind(i64::try_from(part_size).unwrap_or(i64::MAX))
+        .bind(i32::try_from(part_count).unwrap_or(i32::MAX))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE clips SET upload_status = 'uploading' WHERE id = $1")
+            .bind(clip_id.0)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
     .await;
-    if let Err(e) = inserted {
-        // Lost a race with a concurrent create: release our provider session.
+    if let Err(e) = recorded {
+        // Lost a race with a concurrent create (or the DB failed): release our provider session.
         let _ = state.store.abort_multipart(&key, &provider_id).await;
         return Err(if is_unique_violation(&e) {
             ApiErr::conflict("an upload for this clip is already in progress; retry to resume")
@@ -246,10 +314,6 @@ pub async fn create(
             e.into()
         });
     }
-    sqlx::query("UPDATE clips SET upload_status = 'uploading' WHERE id = $1")
-        .bind(clip_id.0)
-        .execute(&state.db)
-        .await?;
     Ok(Json(CreateUploadResponse {
         upload_id: UploadId(upload_id),
         clip_id,
@@ -290,9 +354,17 @@ pub async fn presign(
     let expires_at = now_ms() + i64::try_from(state.cfg.presign_ttl_s).unwrap_or(900) * 1000;
     let mut parts = Vec::with_capacity(wanted.len());
     for n in wanted {
+        // SEC-006: the URL only accepts a body of exactly the planned part size.
         let url = state
             .store
-            .presign_upload_part(&u.object_key, &u.provider_upload_id, n, ttl)?;
+            .presign_upload_part(
+                &u.object_key,
+                &u.provider_upload_id,
+                n,
+                u.expected_len(n),
+                ttl,
+            )
+            .map_err(storage_err)?;
         parts.push(PresignedPart {
             part_number: n,
             url,
@@ -314,6 +386,10 @@ pub async fn complete(
     Path(id): Path<UploadId>,
     AppJson(req): AppJson<CompleteUploadRequest>,
 ) -> ApiResult<Json<ClipMetadata>> {
+    state.check_rate(
+        &format!("upload_complete:{}", user.user_id),
+        crate::quota::POLICY.rl_complete_per_min,
+    )?;
     let u = owned_upload(&state, &user, id.0).await?;
     match u.state.as_str() {
         "completed" => {
@@ -352,40 +428,78 @@ pub async fn complete(
         .collect();
     parts.sort_by_key(|p| p.part_number);
 
-    match state
+    // SEC-006: compare what the provider actually holds with the plan before assembling.
+    // NotFound means the provider session is gone: either a previous complete went through
+    // at the provider but not here (F-06a: finish it), or it expired.
+    let assembled = match state
         .store
-        .complete_multipart(&u.object_key, &u.provider_upload_id, &parts)
+        .list_parts_detailed(&u.object_key, &u.provider_upload_id)
         .await
     {
-        Ok(()) => {}
-        Err(StorageError::InvalidRequest(m)) => return Err(ApiErr::validation(m)),
-        Err(StorageError::NotFound) => {
+        Ok(held) => {
+            let by_number: std::collections::HashMap<u32, &PartInfo> =
+                held.iter().map(|p| (p.part_number, p)).collect();
+            for p in &parts {
+                let Some(h) = by_number.get(&p.part_number) else {
+                    return Err(ApiErr::validation(format!(
+                        "part {} has not been uploaded",
+                        p.part_number
+                    )));
+                };
+                if norm_etag(&h.etag) != norm_etag(&p.etag) {
+                    return Err(ApiErr::validation(format!(
+                        "etag of part {} does not match the uploaded part",
+                        p.part_number
+                    )));
+                }
+                let want = u.expected_len(p.part_number);
+                if h.size_bytes != want {
+                    return Err(ApiErr::validation(format!(
+                        "part {} has {} bytes, expected {}; re-upload it",
+                        p.part_number, h.size_bytes, want
+                    ))
+                    .with_extra("part_number", serde_json::json!(p.part_number)));
+                }
+            }
+            false
+        }
+        Err(StorageError::NotFound) => true,
+        Err(e) => return Err(storage_err(e)),
+    };
+
+    let assembled = assembled
+        || match state
+            .store
+            .complete_multipart(&u.object_key, &u.provider_upload_id, &parts)
+            .await
+        {
+            Ok(()) => false,
+            // Concurrent complete won the race at the provider.
+            Err(StorageError::NotFound) => true,
+            Err(StorageError::InvalidRequest(_)) => {
+                return Err(ApiErr::validation(
+                    "the storage provider rejected the part list; check part numbers and etags",
+                ));
+            }
+            Err(e) => return Err(storage_err(e)),
+        };
+
+    let head = state.store.head(&u.object_key).await.map_err(storage_err)?;
+    let declared = u.size();
+    match head.as_ref().map(|h| h.size_bytes) {
+        Some(n) if n == declared => {}
+        None if assembled => {
             return Err(ApiErr::conflict(
-                "upload session no longer exists at the provider",
+                "upload session no longer exists at the provider; start a new upload",
             ));
         }
-        Err(e) => return Err(e.into()),
-    }
-
-    let head = state.store.head(&u.object_key).await?;
-    let declared = u64::try_from(u.size_bytes).unwrap_or(0);
-    if head.as_ref().map(|h| h.size_bytes) != Some(declared) {
-        // Wrong size: do not keep the object.
-        let _ = state.store.delete(&u.object_key).await;
-        let mut tx = state.db.begin().await?;
-        sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
-            .bind(u.id)
-            .bind(now_ms())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE clips SET upload_status = 'not_uploaded' WHERE id = $1")
-            .bind(u.clip_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Err(ApiErr::validation(
-            "uploaded object size does not match the declared size; upload discarded",
-        ));
+        _ => {
+            // Wrong size: do not keep the object.
+            discard(&state, &u).await?;
+            return Err(ApiErr::validation(
+                "uploaded object size does not match the declared size; upload discarded",
+            ));
+        }
     }
 
     // ADR-0014: a server-highlight reference that did not resolve at registration (the
@@ -411,13 +525,24 @@ pub async fn complete(
     }
     let now = now_ms();
     let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "UPDATE uploads SET state = 'completed', updated_at = $2, completed_at = $2 WHERE id = $1",
+    let first = sqlx::query(
+        "UPDATE uploads SET state = 'completed', updated_at = $2, completed_at = $2
+         WHERE id = $1 AND state <> 'completed'",
     )
     .bind(u.id)
     .bind(now)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected()
+        == 1;
+    if !first {
+        // A concurrent complete already finalised the clip (F-06a).
+        tx.rollback().await?;
+        let clip = fetch_clip(&state, u.clip_id)
+            .await?
+            .ok_or_else(ApiErr::internal)?;
+        return Ok(Json(clip));
+    }
     sqlx::query("UPDATE clips SET upload_status = 'uploaded', uploaded_at = $2 WHERE id = $1")
         .bind(u.clip_id)
         .bind(now)
@@ -463,7 +588,7 @@ pub async fn abort(
         .await
     {
         Ok(()) | Err(StorageError::NotFound) => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(storage_err(e)),
     }
     let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
@@ -479,10 +604,36 @@ pub async fn abort(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// SEC-030: storage failures never echo provider text to clients.
+fn storage_err(e: StorageError) -> ApiErr {
+    match e {
+        StorageError::NotFound => ApiErr::not_found("object not found"),
+        StorageError::InvalidRequest(m) => {
+            tracing::warn!(error = %m, "storage request rejected");
+            ApiErr::validation("the storage provider rejected the request")
+        }
+        other => other.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::GIB;
+
+    #[test]
+    fn part_lengths_cover_the_object() {
+        for size in [1u64, 5 * MIB, 16 * MIB, 16 * MIB + 1, 100 * MIB + 7, 4 * GIB] {
+            let (ps, count) = plan_parts(size, 16 * MIB);
+            let total: u64 = (1..=count).map(|n| part_len(size, ps, count, n)).sum();
+            assert_eq!(total, size, "size {size}");
+            for n in 1..count {
+                assert_eq!(part_len(size, ps, count, n), ps);
+            }
+            let last = part_len(size, ps, count, count);
+            assert!(last >= 1 && last <= ps, "size {size}");
+        }
+    }
 
     #[test]
     fn part_plan_invariants() {
