@@ -383,6 +383,135 @@ fn structure_without_ffmpeg() {
     assert!(!out.windows(4).any(|w| w == b"ctts"));
 }
 
+/// Microbenchmarks (ring push, snapshot, muxer throughput). Ignored by default; run with
+/// `cargo test --release -p csl-capture --lib microbench -- --ignored --nocapture`.
+/// Workload: 1080p144-like stream at 50 Mbit/s (43 KB P-frames, 430 KB IDR every 2 s), two
+/// 48 kHz AAC tracks (512 B per 1024-sample frame), 60 s buffer, 180 s of pushes.
+#[test]
+#[ignore = "benchmark; run explicitly in release mode"]
+fn microbench() {
+    use crate::buffer::{BufferLimits, ReplayBuffer};
+    use std::time::Instant;
+
+    const FPS: i64 = 144;
+    let frame_us = 1_000_000 / FPS;
+    let sps = baseline_sps(120, 68);
+    let pps = vec![0x68, 0xce, 0x3c, 0x80];
+    let cfg = VideoCodecConfig::from_parameter_sets(VideoCodec::H264, vec![sps, pps]).unwrap();
+    let au = |key: bool, len: usize| {
+        let mut v = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        v.resize(len, 0xab);
+        bytes::Bytes::from(v)
+    };
+    let (key_au, p_au) = (au(true, 430_000), au(false, 43_000));
+    let audio_au = bytes::Bytes::from(vec![0x21u8; 512]);
+    let audio_cfg = |role| AudioTrackConfig {
+        role,
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate_kbps: 192,
+        audio_specific_config: aac::aac_lc_asc(48_000, 2),
+    };
+
+    // Interleaved like the capture thread and the audio feed push them.
+    let seconds = 180;
+    let mut packets = Vec::new();
+    let mut next_audio = [0i64; 2];
+    for i in 0..FPS * seconds {
+        let pts = BASE_US + i * frame_us;
+        let key = i % (2 * FPS) == 0;
+        packets.push(EncodedPacket {
+            track: 0,
+            pts_us: pts,
+            dts_us: pts,
+            duration_us: frame_us,
+            keyframe: key,
+            data: if key { key_au.clone() } else { p_au.clone() },
+        });
+        for (t, next) in next_audio.iter_mut().enumerate() {
+            while BASE_US + *next * 21_333 <= pts {
+                packets.push(EncodedPacket {
+                    track: t as u32 + 1,
+                    pts_us: BASE_US + *next * 21_333,
+                    dts_us: BASE_US + *next * 21_333,
+                    duration_us: 21_333,
+                    keyframe: true,
+                    data: audio_au.clone(),
+                });
+                *next += 1;
+            }
+        }
+    }
+    let mut ring = ReplayBuffer::new(BufferLimits {
+        max_duration_us: 60_000_000,
+        max_bytes: 2048 * 1024 * 1024,
+    });
+    ring.set_video_config(cfg.clone());
+    ring.set_audio_config(1, audio_cfg(AudioRole::Game));
+    ring.set_audio_config(2, audio_cfg(AudioRole::Microphone));
+    let n = packets.len();
+    let t = Instant::now();
+    for p in packets {
+        ring.push(p).unwrap();
+    }
+    let push_ns = t.elapsed().as_nanos() as f64 / n as f64;
+    println!(
+        "ring push: {n} packets over 180 s (steady-state eviction): {push_ns:.0} ns/packet; buffered {} MB",
+        ring.total_bytes() / (1024 * 1024)
+    );
+
+    let end = ring.video_end_us().unwrap();
+    let iters = 200;
+    let t = Instant::now();
+    let mut snap = None;
+    for _ in 0..iters {
+        snap = Some(ring.snapshot(end - 30_000_000, end).unwrap());
+    }
+    let snap_ns = t.elapsed().as_nanos() as f64 / f64::from(iters);
+    let snap = snap.unwrap();
+    println!(
+        "snapshot 30 s of 60 s ({} video + {} audio packets): {:.1} us",
+        snap.video.len(),
+        snap.audio.iter().map(|a| a.packets.len()).sum::<usize>(),
+        snap_ns / 1000.0
+    );
+
+    let audio: Vec<MuxAudioTrack<'_>> = snap
+        .audio
+        .iter()
+        .map(|a| MuxAudioTrack {
+            config: a.config.as_deref().unwrap(),
+            packets: &a.packets,
+        })
+        .collect();
+    let video = MuxVideoTrack {
+        config: &cfg,
+        packets: &snap.video,
+    };
+    let mut out = Vec::with_capacity(256 * 1024 * 1024);
+    let t = Instant::now();
+    let s = write_mp4_to(&mut out, video, &audio, &MuxOptions::default()).unwrap();
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "mux to memory: {} MB in {:.1} ms = {:.0} MB/s",
+        s.size_bytes / (1024 * 1024),
+        secs * 1000.0,
+        s.size_bytes as f64 / secs / 1e6
+    );
+    drop(out);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.mp4");
+    let t = Instant::now();
+    let s = write_mp4(&path, video, &audio, &MuxOptions::default()).unwrap();
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "mux to file (incl. fsync + rename): {} MB in {:.1} ms = {:.0} MB/s",
+        s.size_bytes / (1024 * 1024),
+        secs * 1000.0,
+        s.size_bytes as f64 / secs / 1e6
+    );
+}
+
 /// Build a baseline-profile SPS for `w_mbs` x `h_mbs` macroblocks.
 fn baseline_sps(w_mbs: u32, h_mbs: u32) -> Vec<u8> {
     let mut bits: Vec<bool> = Vec::new();
