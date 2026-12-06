@@ -32,3 +32,8 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 
 ### 2026-12-06 — lead re-verification T2.7a admin rebrand
 * `apps/admin`: pnpm install/typecheck/lint OK; vitest **181 passed (15 files)**; build OK; check-no-fixtures clean. Screenshots 01/02/18 reviewed.
+
+### 2026-12-06 — lead re-verification T2.1b/T2.3 desktop integration (merge of 287af57)
+* `apps/desktop`: lint OK; vitest **126 passed (11 files)**; `pnpm build` OK; check-prod-bundle: no dev fixture data.
+* `apps/desktop/src-tauri`: fmt OK, clippy `-D warnings` clean, `cargo test` **48 lib + 2 fixture tests passed** (incl. e2e against dev-synthetic csl-recorder).
+* Not verifiable here: named pipe, NSIS hooks, encoder/device enumeration on real Windows.
