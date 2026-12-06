@@ -4,7 +4,6 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  Inbox,
   Loader2,
   ShieldCheck,
   XCircle,
@@ -14,6 +13,7 @@ import {
 import type { HighlightKind, ReviewStatus } from '../api/contracts';
 import { describeError } from '../api/errors';
 import { KIND_TAG_LABEL, STATUS_LABEL, kindLabel, scoreTier } from '../lib/format';
+import { OPERATOR_ART, brandAsset } from './brand/assets';
 
 type Variant = 'default' | 'primary' | 'danger' | 'ghost' | 'success' | 'warn';
 
@@ -74,20 +74,42 @@ export function LoadingBlock({ label = 'Loading…' }: { label?: string }) {
   );
 }
 
+/** CSL operator art for empty states (brief §4), lazy-loaded over a static ember glow. */
+export function OperatorArt() {
+  return (
+    <span className="state-art" aria-hidden="true">
+      <img
+        src={brandAsset(OPERATOR_ART)}
+        alt=""
+        width={1024}
+        height={768}
+        loading="lazy"
+        decoding="async"
+      />
+    </span>
+  );
+}
+
+/**
+ * Empty state. Shows the CSL operator art unless a specific `icon` is given; `compact` for
+ * narrow panels.
+ */
 export function EmptyState({
   title,
   hint,
   action,
   icon,
+  compact,
 }: {
   title: string;
   hint?: string;
   action?: ReactNode;
   icon?: ReactNode;
+  compact?: boolean;
 }) {
   return (
-    <div className="state-block">
-      <span className="state-icon">{icon ?? <Inbox size={26} aria-hidden />}</span>
+    <div className={`state-block${compact ? ' state-block-compact' : ''}`}>
+      {icon ? <span className="state-icon">{icon}</span> : <OperatorArt />}
       <h3>{title}</h3>
       {hint ? <p>{hint}</p> : null}
       {action}

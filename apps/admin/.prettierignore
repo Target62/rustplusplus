@@ -3,3 +3,4 @@ node_modules
 pnpm-lock.yaml
 docs/screenshots
 src/api/__fixtures__/contracts
+public/brand
