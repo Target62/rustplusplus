@@ -149,6 +149,47 @@ impl Level {
     }
 }
 
+/// Level accumulated over a metering window of several blocks (e.g. one recorder status
+/// interval): maximum peak and mean energy, so short transients are not missed by a reader
+/// that samples less often than blocks are produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeterWindow {
+    pub peak: f32,
+    pub sum_sq: f64,
+    /// Interleaved samples accumulated (0 = empty window).
+    pub samples: u64,
+}
+
+impl MeterWindow {
+    /// Add one measured block of `samples` interleaved samples.
+    pub fn add(&mut self, level: &Level, samples: usize) {
+        self.peak = self.peak.max(level.peak);
+        self.sum_sq += f64::from(level.rms) * f64::from(level.rms) * samples as f64;
+        self.samples += samples as u64;
+    }
+
+    pub fn merge(&mut self, other: &MeterWindow) {
+        self.peak = self.peak.max(other.peak);
+        self.sum_sq += other.sum_sq;
+        self.samples += other.samples;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples == 0
+    }
+
+    pub fn peak_dbfs(&self) -> f32 {
+        to_dbfs(self.peak)
+    }
+
+    pub fn rms_dbfs(&self) -> f32 {
+        if self.samples == 0 {
+            return to_dbfs(0.0);
+        }
+        to_dbfs((self.sum_sq / self.samples as f64).sqrt() as f32)
+    }
+}
+
 /// Linear → dBFS, floored at −120 dB.
 pub fn to_dbfs(v: f32) -> f32 {
     if v <= 1e-6 { -120.0 } else { 20.0 * v.log10() }
@@ -245,6 +286,16 @@ mod tests {
 
     #[test]
     fn levels_and_silence() {
+        let mut w = MeterWindow::default();
+        assert_eq!(w.rms_dbfs(), -120.0);
+        w.add(&Level::measure(&[0.5; 64]), 64);
+        w.add(&Level::measure(&[0.0; 64]), 64);
+        assert!((w.peak_dbfs() - (-6.02)).abs() < 0.01);
+        // Mean energy of half 0.5, half silence = 0.125 → RMS 0.354 (−9.03 dBFS).
+        assert!((w.rms_dbfs() - (-9.03)).abs() < 0.01, "{}", w.rms_dbfs());
+        let mut m = MeterWindow::default();
+        m.merge(&w);
+        assert_eq!(m, w);
         let l = Level::measure(&[0.0; 64]);
         assert_eq!(l.peak, 0.0);
         assert_eq!(l.rms_dbfs(), -120.0);

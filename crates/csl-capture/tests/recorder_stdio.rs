@@ -2,6 +2,7 @@
 //! On non-Windows hosts the binary has no capture backend, so `StartBuffer` must be
 //! refused with `EncoderUnavailable`.
 
+use csl_capture::crash::{ExitKind, classify_exit};
 use csl_capture::ipc::{FrameReader, write_frame};
 use csl_contracts::recorder::{
     MAX_FRAME_BYTES, RecorderCommand, RecorderConfig, RecorderErrorCode, RecorderEvent,
@@ -15,14 +16,23 @@ struct Recorder {
     child: Child,
     stdin: Option<ChildStdin>,
     reader: FrameReader<ChildStdout>,
+    /// `$CSL_CRASH_DIR` of the child (never the user's real crash folder).
+    crash_dir: tempfile::TempDir,
 }
 
 impl Recorder {
     fn spawn() -> Self {
+        Self::spawn_with(&[])
+    }
+
+    fn spawn_with(extra: &[&str]) -> Self {
+        let crash_dir = tempfile::tempdir().expect("tempdir");
         let mut child = Command::new(env!("CARGO_BIN_EXE_csl-recorder"))
             .arg("--stdio")
             .arg("--log-level")
             .arg("warn")
+            .args(extra)
+            .env("CSL_CRASH_DIR", crash_dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -34,6 +44,7 @@ impl Recorder {
             child,
             stdin,
             reader: FrameReader::new(stdout),
+            crash_dir,
         };
         // Handshake exactly as the desktop supervisor does it (ADR-0011, C-12).
         let first = r.reader.read_event().expect("read hello").expect("hello");
@@ -167,7 +178,95 @@ fn protocol_session_over_stdio() {
 
     r.send(7, RecorderCommand::Shutdown);
     assert_eq!(r.next(), RecorderEvent::Ack { request_id: 7 });
-    assert!(r.wait_exit().success());
+    let status = r.wait_exit();
+    assert_eq!(classify_exit(status.code()), ExitKind::Clean);
+    assert!(
+        crash_files(&r).is_empty(),
+        "no crash report on a clean exit"
+    );
+}
+
+fn crash_files(r: &Recorder) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir(r.crash_dir.path()) else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = rd.map(|e| e.expect("dir entry").path()).collect();
+    v.sort();
+    v
+}
+
+/// F-13c: a panic in any thread writes a crash report (with the last status sent to the
+/// desktop) and exits with the panic code, distinct from a clean shutdown.
+#[cfg(feature = "dev-synthetic")]
+#[test]
+fn panic_writes_a_crash_report_and_exits_with_the_panic_code() {
+    let mut r = Recorder::spawn_with(&["--dev-crash", "panic:1500"]);
+    r.send(1, RecorderCommand::GetStatus);
+    assert!(matches!(
+        r.next(),
+        RecorderEvent::Status {
+            request_id: Some(1),
+            ..
+        }
+    ));
+    let status = r.wait_exit();
+    assert_eq!(status.code(), Some(csl_capture::crash::exit_code::PANIC));
+    assert_eq!(classify_exit(status.code()), ExitKind::Panic);
+    let files = crash_files(&r);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("crash-") && name.ends_with(".json"),
+        "{name}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(report["kind"], "panic");
+    assert!(
+        report["build"]
+            .as_str()
+            .unwrap()
+            .starts_with("csl-recorder/")
+    );
+    assert!(!report["os"].as_str().unwrap().is_empty());
+    assert_eq!(report["thread"], "csl-dev-crash");
+    assert!(
+        report["message"]
+            .as_str()
+            .unwrap()
+            .contains("--dev-crash panic")
+    );
+    assert!(
+        report["location"]
+            .as_str()
+            .unwrap()
+            .contains("csl-recorder.rs")
+    );
+    assert!(!report["backtrace"].as_str().unwrap().is_empty());
+    assert_eq!(report["pid"], r.child.id());
+    assert!(report["last_status"]["state"].is_string(), "{report}");
+}
+
+/// F-13c on Windows: an unhandled native exception writes a minidump and the process exits
+/// with the exception code.
+#[cfg(all(windows, feature = "dev-synthetic"))]
+#[test]
+fn native_crash_writes_a_minidump() {
+    let mut r = Recorder::spawn_with(&["--dev-crash", "native:500"]);
+    let status = r.wait_exit();
+    assert_eq!(
+        classify_exit(status.code()),
+        ExitKind::NativeCrash(0xC000_0005)
+    );
+    let files = crash_files(&r);
+    let dump = files
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "dmp"))
+        .unwrap_or_else(|| panic!("no minidump in {files:?}"));
+    let bytes = std::fs::read(dump).unwrap();
+    assert!(bytes.starts_with(b"MDMP"), "not a minidump");
+    // Thread info + referenced memory, not full memory: well under 64 MiB.
+    assert!(bytes.len() < 64 << 20, "{} bytes", bytes.len());
 }
 
 #[test]
@@ -178,7 +277,9 @@ fn oversized_frame_closes_the_session() {
         RecorderEvent::Error { error } => assert!(!error.recoverable),
         other => panic!("unexpected {other:?}"),
     }
-    assert!(!r.wait_exit().success());
+    let status = r.wait_exit();
+    assert_eq!(classify_exit(status.code()), ExitKind::Failure);
+    assert!(crash_files(&r).is_empty());
 }
 
 #[test]
@@ -187,7 +288,7 @@ fn closing_stdin_stops_the_recorder() {
     r.send(1, RecorderCommand::Ping);
     assert_eq!(r.next(), RecorderEvent::Pong { request_id: 1 });
     r.stdin = None;
-    assert!(r.wait_exit().success());
+    assert_eq!(classify_exit(r.wait_exit().code()), ExitKind::Clean);
 }
 
 #[test]
@@ -197,5 +298,6 @@ fn bad_arguments_exit_with_usage_error() {
         .output()
         .expect("run");
     assert_eq!(out.status.code(), Some(2));
+    assert_eq!(classify_exit(out.status.code()), ExitKind::Usage);
     assert!(out.stdout.is_empty());
 }

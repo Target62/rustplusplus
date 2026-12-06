@@ -9,9 +9,14 @@
 //! * The `AudioSpecificConfig` is generated in pure Rust ([`crate::aac`]) and cross-checked
 //!   against the MFT's `MF_MT_USER_DATA` (HEAACWAVEINFO tail + ASC); a mismatch is logged.
 //!
-//! **Priming:** [`MF_AAC_PRIMING_SAMPLES`] is the assumed encoder delay. It is **unverified**
-//! (no Windows host in CI); measure it on hardware (checklist item in the agent report) and
-//! adjust. Timestamps of every AU are derived from it (see `aac` module docs).
+//! **Priming:** the encoder reports its delay through `AacEncoderInfo::priming_samples`
+//! (carried into `AudioTrackConfig::priming_samples` and the MP4 edit list). Media Foundation
+//! has no attribute for the AAC encoder delay, so [`MF_AAC_PRIMING_SAMPLES`] (1024, the
+//! documented AAC-LC delay of the MDCT overlap and what FFmpeg's encoder uses) is reported.
+//! It is **unverified on hardware**: the encoder logs, once per instance, after how many
+//! input blocks the first AU appeared and that AU's sample time (`first AAC output`), and the
+//! hardware checklist measures the delay with a click test. Timestamps of every AU are derived
+//! from it (see `aac` module docs).
 //!
 //! The MFT is created lazily on the first `encode` call, i.e. on the engine thread that uses
 //! it, after a probe instance validated availability on the caller's thread.
@@ -119,6 +124,8 @@ impl AacEncoderFactory for MfAacEncoderFactory {
             mft: None,
             pcm16: Vec::with_capacity(AAC_FRAME_SAMPLES * channels as usize * 2),
             next_time_hns: 0,
+            blocks_in: 0,
+            aus_out: 0,
             _runtime: Arc::clone(&self.runtime),
         }))
     }
@@ -315,7 +322,10 @@ impl Mft {
         }
     }
 
-    fn drain(&self, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    /// Move every available AU to `out`; returns the sample time (100 ns) of the first AU
+    /// drained by this call, if any (diagnostics).
+    fn drain(&self, out: &mut Vec<Vec<u8>>) -> Result<Option<i64>> {
+        let mut first_time = None;
         loop {
             let provided: Option<IMFSample> = if self.provides_samples {
                 None
@@ -343,11 +353,15 @@ impl Mft {
             let sample = ManuallyDrop::into_inner(buf.pSample);
             drop(ManuallyDrop::into_inner(buf.pEvents));
             match result {
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(first_time),
                 Err(e) => return Err(AudioError::Encoder(format!("ProcessOutput: {e}"))),
                 Ok(()) => {}
             }
             let Some(sample) = sample else { continue };
+            if first_time.is_none() {
+                // SAFETY: plain attribute read on a valid sample.
+                first_time = Some(unsafe { sample.GetSampleTime() }.unwrap_or(i64::MIN));
+            }
             // SAFETY: the sample's contiguous buffer is locked only while copying out of it.
             unsafe {
                 let b = sample
@@ -372,6 +386,9 @@ pub struct MfAacEncoder {
     mft: Option<Mft>,
     pcm16: Vec<u8>,
     next_time_hns: i64,
+    /// Input blocks submitted / AUs received, for the one-time priming diagnostic.
+    blocks_in: u64,
+    aus_out: u64,
     _runtime: Arc<MfRuntime>,
 }
 
@@ -419,19 +436,35 @@ impl AacEncoder for MfAacEncoder {
         let time = self.next_time_hns;
         self.next_time_hns += duration;
         let pcm16 = std::mem::take(&mut self.pcm16);
+        let before = out.len();
         let result = (|| {
             let mft = self.mft()?;
+            let mut first = None;
             if !mft.input(&pcm16, time, duration)? {
                 // Not accepting: drain and retry once.
-                mft.drain(out)?;
+                first = mft.drain(out)?;
                 if !mft.input(&pcm16, time, duration)? {
                     return Err(AudioError::Encoder("AAC encoder refuses input".into()));
                 }
             }
-            mft.drain(out)
+            let later = mft.drain(out)?;
+            Ok(first.or(later))
         })();
         self.pcm16 = pcm16;
-        result
+        self.blocks_in += 1;
+        let first_time = result?;
+        if self.aus_out == 0 && out.len() > before {
+            // Hardware checklist (F-03c): the delay before the first AU and its timestamp
+            // hint at the encoder delay (priming) assumed in `MF_AAC_PRIMING_SAMPLES`.
+            tracing::info!(
+                input_blocks = self.blocks_in,
+                first_sample_time_hns = first_time.unwrap_or(i64::MIN),
+                assumed_priming = self.info.priming_samples,
+                "first AAC output"
+            );
+        }
+        self.aus_out += (out.len() - before) as u64;
+        Ok(())
     }
 
     fn flush(&mut self, out: &mut Vec<Vec<u8>>) -> Result<()> {
@@ -447,6 +480,54 @@ impl AacEncoder for MfAacEncoder {
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .map_err(enc_err("COMMAND_DRAIN"))?;
         }
-        mft.drain(out)
+        let before = out.len();
+        mft.drain(out)?;
+        self.aus_out += (out.len() - before) as u64;
+        if self.aus_out != self.blocks_in {
+            tracing::warn!(
+                blocks = self.blocks_in,
+                aus = self.aus_out,
+                "AAC encoder produced a different number of AUs than input blocks"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Windows-only smoke tests. They need the in-box AAC MFT (absent on Windows N / Server Core
+/// without the Media Feature Pack) and skip with a printed reason when it is missing.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_one_au_per_block_with_the_expected_asc() {
+        let factory = match MfAacEncoderFactory::new() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("SKIPPED mf_aac smoke test: no Media Foundation AAC encoder ({e})");
+                return;
+            }
+        };
+        let mut enc = factory
+            .create(AudioRole::Mix, 48_000, 2, 160)
+            .expect("create encoder");
+        assert_eq!(enc.info().audio_specific_config, [0x11, 0x90]);
+        assert_eq!(enc.info().priming_samples, MF_AAC_PRIMING_SAMPLES);
+        let mut out = Vec::new();
+        let blocks = 47; // ~1 s
+        for b in 0..blocks {
+            let pcm: Vec<f32> = (0..AAC_FRAME_SAMPLES)
+                .flat_map(|i| {
+                    let n = (b * AAC_FRAME_SAMPLES + i) as f32;
+                    let v = 0.25 * (std::f32::consts::TAU * 440.0 * n / 48_000.0).sin();
+                    [v, v]
+                })
+                .collect();
+            enc.encode(&pcm, &mut out).expect("encode");
+        }
+        enc.flush(&mut out).expect("flush");
+        assert_eq!(out.len(), blocks, "one AU per 1024-sample block");
+        assert!(out.iter().all(|au| !au.is_empty() && au.len() < 6 * 1024));
     }
 }

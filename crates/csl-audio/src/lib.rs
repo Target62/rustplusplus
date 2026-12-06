@@ -35,8 +35,58 @@ pub mod win;
 
 pub use aac::{AacEncoder, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame};
 pub use engine::{
-    AudioEngine, AudioStats, CaptureSource, CoreConfig, EngineCore, EngineOptions, SourceEvent,
-    SourceStats,
+    AudioEngine, AudioStats, CaptureSource, ClockFn, CoreConfig, EngineCore, EngineOptions,
+    SourceEvent, SourceStats, enabled_source_roles, requires_restart, role_in_mix,
 };
 pub use error::{AudioError, Result};
 pub use sync::SourcePacket;
+
+use csl_contracts::desktop::{AudioDeviceInfo, AudioDeviceKind};
+
+/// Active audio endpoints (inputs and outputs) for the desktop's device pickers, as the
+/// contract type. Windows only: elsewhere, and when enumeration fails (logged), the list is
+/// empty. Callable in-process from the desktop core (initialises COM on the calling thread
+/// for the duration of the call).
+pub fn list_devices() -> Vec<AudioDeviceInfo> {
+    match devices::list_devices() {
+        Ok(list) => list.into_iter().map(device_info).collect(),
+        Err(AudioError::Unsupported) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "audio device enumeration failed");
+            Vec::new()
+        }
+    }
+}
+
+fn device_info(d: devices::AudioDevice) -> AudioDeviceInfo {
+    AudioDeviceInfo {
+        id: d.id,
+        name: d.name,
+        kind: match d.kind {
+            devices::DeviceKind::Input => AudioDeviceKind::Input,
+            devices::DeviceKind::Output => AudioDeviceKind::Output,
+        },
+        is_default: d.is_default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_list_maps_to_contract_and_is_empty_off_windows() {
+        let d = device_info(devices::AudioDevice {
+            id: "{0.0.1.00000000}.{abc}".into(),
+            name: "Microphone (USB)".into(),
+            kind: devices::DeviceKind::Input,
+            is_default: true,
+        });
+        assert_eq!(d.kind, AudioDeviceKind::Input);
+        assert!(d.is_default);
+        assert_eq!(d.name, "Microphone (USB)");
+        if cfg!(not(windows)) {
+            assert!(list_devices().is_empty());
+        }
+    }
+}
