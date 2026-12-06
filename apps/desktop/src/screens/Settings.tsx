@@ -1,0 +1,1401 @@
+import {
+  AudioLines,
+  Clapperboard,
+  CloudUpload,
+  FolderOpen,
+  Info,
+  Keyboard,
+  MonitorPlay,
+  RotateCcw,
+  Save,
+  Timer,
+  UserRound,
+  type LucideIcon,
+} from 'lucide-react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { HotkeyInput } from '../components/HotkeyInput';
+import { PLAYER_SHORTCUTS } from '../components/VideoPlayer';
+import {
+  Badge,
+  Button,
+  Card,
+  Kbd,
+  NumberInput,
+  Segmented,
+  Select,
+  SegmentMeter,
+  Slider,
+  Spinner,
+  TextInput,
+  Toggle,
+  cx,
+} from '../components/ui';
+import { api, isCommandError } from '../lib/api';
+import type {
+  AppInfo,
+  AppSettings,
+  AudioDeviceInfo,
+  AudioSourceSettings,
+  EncoderInfo,
+  EncoderPreference,
+  FolderKind,
+  RateControl,
+  VideoCodec,
+} from '../lib/contracts';
+import { formatBytes, formatDuration, formatKbps } from '../lib/format';
+import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
+import { navigate } from '../router';
+import { meStore, pushToast, settingsStore, statusStore, toastError } from '../state/app';
+import { useStore } from '../state/store';
+import { BANDWIDTH_OPTIONS } from './Uploads';
+
+export const SECTIONS: { id: string; label: string; icon: LucideIcon }[] = [
+  { id: 'video', label: 'Video', icon: MonitorPlay },
+  { id: 'audio', label: 'Audio', icon: AudioLines },
+  { id: 'replay', label: 'Replay buffer', icon: Timer },
+  { id: 'clips', label: 'Clips', icon: Clapperboard },
+  { id: 'uploads', label: 'Uploads', icon: CloudUpload },
+  { id: 'hotkeys', label: 'Hotkeys', icon: Keyboard },
+  { id: 'account', label: 'Account', icon: UserRound },
+  { id: 'about', label: 'About', icon: Info },
+];
+
+type Patch = (fn: (draft: AppSettings) => AppSettings) => void;
+
+// ---------------------------------------------------------------- layout helpers
+
+function Row({
+  label,
+  description,
+  error,
+  children,
+  stacked,
+}: {
+  label: string;
+  description?: ReactNode;
+  error?: string | undefined;
+  children: (ids: { id: string; describedBy: string | undefined; invalid: boolean }) => ReactNode;
+  stacked?: boolean;
+}) {
+  const id = useId();
+  const descId = `${id}-d`;
+  const errId = `${id}-e`;
+  const describedBy =
+    [description ? descId : null, error ? errId : null].filter(Boolean).join(' ') || undefined;
+  return (
+    <div className={cx('srow', stacked && 'srow--stacked', error && 'srow--invalid')}>
+      <div className="srow__text">
+        <label className="srow__label" htmlFor={id}>
+          {label}
+        </label>
+        {description && (
+          <p className="srow__desc" id={descId}>
+            {description}
+          </p>
+        )}
+        {error && (
+          <p className="field__error" id={errId} role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+      <div className="srow__control">{children({ id, describedBy, invalid: Boolean(error) })}</div>
+    </div>
+  );
+}
+
+function Group({
+  title,
+  description,
+  children,
+  aside,
+}: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+  aside?: ReactNode;
+}) {
+  return (
+    <Card className="sgroup">
+      <header className="sgroup__head">
+        <div>
+          <h2 className="sgroup__title">{title}</h2>
+          {description && <p className="sgroup__desc">{description}</p>}
+        </div>
+        {aside}
+      </header>
+      <div className="sgroup__rows">{children}</div>
+    </Card>
+  );
+}
+
+function Unavailable({ children }: { children: ReactNode }) {
+  return <p className="unavailable">{children}</p>;
+}
+
+// ---------------------------------------------------------------- sections
+
+const FPS_PRESETS = ['30', '60', '120', '144', '240'] as const;
+const RESOLUTIONS = [
+  { value: 'native', label: 'Native (game window)' },
+  { value: '1920x1080', label: '1080p — 1920×1080' },
+  { value: '2560x1440', label: '1440p — 2560×1440' },
+  { value: '1280x720', label: '720p — 1280×720' },
+  { value: 'custom', label: 'Custom…' },
+];
+const ENCODER_PREFS: { value: EncoderPreference; label: string }[] = [
+  { value: 'auto', label: 'Automatic (best available)' },
+  { value: 'nvidia', label: 'NVIDIA NVENC' },
+  { value: 'amd', label: 'AMD AMF' },
+  { value: 'intel', label: 'Intel Quick Sync' },
+  { value: 'software', label: 'Software (CPU)' },
+];
+
+function vendorPref(e: EncoderInfo): EncoderPreference {
+  const v = e.vendor.toLowerCase();
+  if (!e.hardware) return 'software';
+  if (v.includes('nvidia')) return 'nvidia';
+  if (v.includes('amd') || v.includes('ati')) return 'amd';
+  if (v.includes('intel')) return 'intel';
+  return 'auto';
+}
+
+function VideoSection({ s, patch, errors }: { s: AppSettings; patch: Patch; errors: FieldErrors }) {
+  const status = useStore(statusStore);
+  const [encoders, setEncoders] = useState<EncoderInfo[] | null>(null);
+  const [encError, setEncError] = useState<string | null>(null);
+  const connected = Boolean(status?.recorder_connected);
+  useEffect(() => {
+    let alive = true;
+    api.listEncoders().then(
+      (list) => alive && setEncoders(list),
+      (err: unknown) => alive && setEncError(err instanceof Error ? err.message : String(err)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [connected]);
+
+  const v = s.video;
+  const resKey =
+    v.resolution.type === 'native' ? 'native' : `${v.resolution.width}x${v.resolution.height}`;
+  const resSelect = RESOLUTIONS.some((r) => r.value === resKey) ? resKey : 'custom';
+  const setVideo = (fn: (video: AppSettings['video']) => AppSettings['video']) =>
+    patch((d) => ({ ...d, video: fn(d.video) }));
+  const rc = v.rate_control;
+  const codecSupported = (codec: VideoCodec) =>
+    !encoders || encoders.some((e) => e.codecs.includes(codec));
+
+  return (
+    <>
+      <Group title="Capture" description="What CSL Capture records and how smooth it is.">
+        <Row
+          label="Frame rate"
+          description="Match your in-game cap for the smoothest clips. 30–240 fps."
+          error={errors['video.fps']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <div className="inline-controls">
+              <Segmented
+                label="Frame rate presets"
+                value={
+                  FPS_PRESETS.find((p) => Number(p) === v.fps) ??
+                  ('' as (typeof FPS_PRESETS)[number])
+                }
+                options={FPS_PRESETS.map((p) => ({ value: p, label: p }))}
+                onChange={(p) => setVideo((x) => ({ ...x, fps: Number(p) }))}
+              />
+              <NumberInput
+                id={id}
+                aria-describedby={describedBy}
+                aria-invalid={invalid || undefined}
+                min={LIMITS.fps[0]}
+                max={LIMITS.fps[1]}
+                value={v.fps}
+                suffix="fps"
+                className="input-affix--narrow"
+                onValue={(fps) => setVideo((x) => ({ ...x, fps }))}
+              />
+            </div>
+          )}
+        </Row>
+        <Row
+          label="Resolution"
+          description="Scaling happens on the GPU. Native keeps every pixel of the game window."
+          error={errors['video.resolution.width'] ?? errors['video.resolution.height']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <div className="inline-controls">
+              <Select
+                id={id}
+                aria-describedby={describedBy}
+                aria-invalid={invalid || undefined}
+                value={resSelect}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setVideo((x) => ({
+                    ...x,
+                    resolution:
+                      val === 'native'
+                        ? { type: 'native' }
+                        : val === 'custom'
+                          ? {
+                              type: 'fit',
+                              width: x.resolution.type === 'fit' ? x.resolution.width : 1920,
+                              height: x.resolution.type === 'fit' ? x.resolution.height : 1080,
+                            }
+                          : {
+                              type: 'fit',
+                              width: Number(val.split('x')[0]),
+                              height: Number(val.split('x')[1]),
+                            },
+                  }));
+                }}
+              >
+                {RESOLUTIONS.map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </Select>
+              {resSelect === 'custom' && v.resolution.type === 'fit' && (
+                <>
+                  <NumberInput
+                    aria-label="Width"
+                    value={v.resolution.width}
+                    suffix="px"
+                    className="input-affix--narrow"
+                    onValue={(width) =>
+                      setVideo((x) => ({
+                        ...x,
+                        resolution: {
+                          type: 'fit',
+                          width,
+                          height: x.resolution.type === 'fit' ? x.resolution.height : 1080,
+                        },
+                      }))
+                    }
+                  />
+                  <NumberInput
+                    aria-label="Height"
+                    value={v.resolution.height}
+                    suffix="px"
+                    className="input-affix--narrow"
+                    onValue={(height) =>
+                      setVideo((x) => ({
+                        ...x,
+                        resolution: {
+                          type: 'fit',
+                          height,
+                          width: x.resolution.type === 'fit' ? x.resolution.width : 1920,
+                        },
+                      }))
+                    }
+                  />
+                </>
+              )}
+            </div>
+          )}
+        </Row>
+        <Row
+          label="Capture source"
+          description="Following the Rust window means alt-tabbing never records your desktop."
+          error={errors['video.capture_target.exe_name'] ?? errors['video.capture_target.index']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <div className="inline-controls">
+              <Segmented
+                label="Capture source"
+                value={v.capture_target.type}
+                options={[
+                  { value: 'game_window', label: 'Game window' },
+                  { value: 'monitor', label: 'Monitor' },
+                ]}
+                onChange={(t) =>
+                  setVideo((x) => ({
+                    ...x,
+                    capture_target:
+                      t === 'game_window'
+                        ? { type: 'game_window', exe_name: 'RustClient.exe' }
+                        : { type: 'monitor', index: 0 },
+                  }))
+                }
+              />
+              {v.capture_target.type === 'game_window' ? (
+                <TextInput
+                  id={id}
+                  aria-describedby={describedBy}
+                  aria-invalid={invalid || undefined}
+                  className="input--md"
+                  value={v.capture_target.exe_name}
+                  onChange={(e) =>
+                    setVideo((x) => ({
+                      ...x,
+                      capture_target: { type: 'game_window', exe_name: e.target.value },
+                    }))
+                  }
+                  spellCheck={false}
+                />
+              ) : (
+                <NumberInput
+                  id={id}
+                  aria-describedby={describedBy}
+                  aria-invalid={invalid || undefined}
+                  value={v.capture_target.index}
+                  min={0}
+                  max={LIMITS.monitorIndexMax}
+                  className="input-affix--narrow"
+                  suffix="#"
+                  onValue={(index) =>
+                    setVideo((x) => ({ ...x, capture_target: { type: 'monitor', index } }))
+                  }
+                />
+              )}
+            </div>
+          )}
+        </Row>
+        <Row
+          label="Record cursor"
+          description="Usually off for Rust — the crosshair is drawn by the game."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Record cursor"
+              checked={v.capture_cursor}
+              onChange={(capture_cursor) => setVideo((x) => ({ ...x, capture_cursor }))}
+            />
+          )}
+        </Row>
+      </Group>
+
+      <Group
+        title="Encoding"
+        description="Hardware encoders keep the performance cost to a few percent."
+        aside={
+          encoders ? (
+            <Badge tone="success">{encoders.length} encoders detected</Badge>
+          ) : (
+            <Badge>Not detected</Badge>
+          )
+        }
+      >
+        <Row
+          label="Encoder"
+          description={
+            encoders
+              ? 'Detected on this PC by the recorder.'
+              : 'Detected encoders appear here once the recorder is running. Automatic picks the best one.'
+          }
+        >
+          {({ id, describedBy, invalid }) => (
+            <Select
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              value={v.encoder}
+              onChange={(e) =>
+                setVideo((x) => ({ ...x, encoder: e.target.value as EncoderPreference }))
+              }
+            >
+              {ENCODER_PREFS.map((p) => {
+                const found = encoders?.find((e) => vendorPref(e) === p.value);
+                const missing = encoders !== null && p.value !== 'auto' && !found;
+                return (
+                  <option key={p.value} value={p.value} disabled={missing}>
+                    {found ? `${found.name}${found.hardware ? '' : ' (CPU)'}` : p.label}
+                    {missing ? ' — not available' : ''}
+                  </option>
+                );
+              })}
+            </Select>
+          )}
+        </Row>
+        {encError && !encoders && <Unavailable>{encError}</Unavailable>}
+        <Row
+          label="Codec"
+          description="H.264 plays everywhere. HEVC and AV1 are smaller but need a recent GPU to encode and play."
+        >
+          {() => (
+            <Segmented
+              label="Codec"
+              value={v.codec}
+              options={(['h264', 'hevc', 'av1'] as const)
+                .filter(codecSupported)
+                .map((c) => ({ value: c, label: c === 'h264' ? 'H.264' : c.toUpperCase() }))}
+              onChange={(codec) => setVideo((x) => ({ ...x, codec }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="Rate control"
+          description="VBR balances quality and size. CBR is predictable for uploads. CQP keeps constant quality."
+          error={
+            errors['video.rate_control.kbps'] ??
+            errors['video.rate_control.target_kbps'] ??
+            errors['video.rate_control.max_kbps'] ??
+            errors['video.rate_control.qp']
+          }
+        >
+          {() => (
+            <div className="inline-controls">
+              <Segmented
+                label="Rate control mode"
+                value={rc.type}
+                options={[
+                  { value: 'vbr', label: 'VBR' },
+                  { value: 'cbr', label: 'CBR' },
+                  { value: 'cqp', label: 'CQP' },
+                ]}
+                onChange={(t) =>
+                  setVideo((x) => ({
+                    ...x,
+                    rate_control: (t === 'vbr'
+                      ? { type: 'vbr', target_kbps: 30_000, max_kbps: 45_000 }
+                      : t === 'cbr'
+                        ? { type: 'cbr', kbps: 30_000 }
+                        : { type: 'cqp', qp: 20 }) satisfies RateControl,
+                  }))
+                }
+              />
+              {rc.type === 'vbr' && (
+                <>
+                  <NumberInput
+                    aria-label="Target bitrate"
+                    value={rc.target_kbps}
+                    step={1000}
+                    suffix="kbps"
+                    className="input-affix--mid"
+                    onValue={(target_kbps) =>
+                      setVideo((x) => ({ ...x, rate_control: { ...rc, target_kbps } }))
+                    }
+                  />
+                  <NumberInput
+                    aria-label="Peak bitrate"
+                    value={rc.max_kbps}
+                    step={1000}
+                    suffix="peak"
+                    className="input-affix--mid"
+                    onValue={(max_kbps) =>
+                      setVideo((x) => ({ ...x, rate_control: { ...rc, max_kbps } }))
+                    }
+                  />
+                </>
+              )}
+              {rc.type === 'cbr' && (
+                <NumberInput
+                  aria-label="Bitrate"
+                  value={rc.kbps}
+                  step={1000}
+                  suffix="kbps"
+                  className="input-affix--mid"
+                  onValue={(kbps) =>
+                    setVideo((x) => ({ ...x, rate_control: { type: 'cbr', kbps } }))
+                  }
+                />
+              )}
+              {rc.type === 'cqp' && (
+                <NumberInput
+                  aria-label="Quantizer"
+                  value={rc.qp}
+                  min={0}
+                  max={LIMITS.qpMax}
+                  suffix="QP"
+                  className="input-affix--narrow"
+                  onValue={(qp) => setVideo((x) => ({ ...x, rate_control: { type: 'cqp', qp } }))}
+                />
+              )}
+            </div>
+          )}
+        </Row>
+        <Row
+          label="Keyframe interval"
+          description="Shorter intervals make clip start points more precise. 1 s is recommended."
+          error={errors['video.keyframe_interval_ms']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <NumberInput
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              value={v.keyframe_interval_ms}
+              step={250}
+              min={LIMITS.keyframeMs[0]}
+              max={LIMITS.keyframeMs[1]}
+              suffix="ms"
+              className="input-affix--mid"
+              onValue={(keyframe_interval_ms) => setVideo((x) => ({ ...x, keyframe_interval_ms }))}
+            />
+          )}
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+const SOURCES = [
+  {
+    key: 'game',
+    label: 'Game audio',
+    desc: 'Only RustClient.exe — never your music or browser.',
+    kind: 'output',
+  },
+  {
+    key: 'voice',
+    label: 'Voice chat',
+    desc: 'Your team comms app, recorded on its own track.',
+    kind: 'output',
+  },
+  {
+    key: 'microphone',
+    label: 'Microphone',
+    desc: 'Your voice. Saved on a separate track you can mute later.',
+    kind: 'input',
+  },
+] as const;
+
+function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; errors: FieldErrors }) {
+  const [devices, setDevices] = useState<AudioDeviceInfo[] | null>(null);
+  const [devError, setDevError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api.listAudioDevices().then(
+      (d) => alive && setDevices(d),
+      (err: unknown) => alive && setDevError(err instanceof Error ? err.message : String(err)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const setSource = (
+    key: (typeof SOURCES)[number]['key'],
+    fn: (src: AudioSourceSettings) => AudioSourceSettings,
+  ) => patch((d) => ({ ...d, audio: { ...d.audio, [key]: fn(d.audio[key]) } }));
+
+  return (
+    <>
+      <Group
+        title="Sources"
+        description="Each source is captured separately and mixed into track 1."
+      >
+        {SOURCES.map((src) => {
+          const cfg = s.audio[src.key];
+          const list = devices?.filter((d) => d.kind === src.kind) ?? [];
+          return (
+            <div key={src.key} className={cx('audio-src', !cfg.enabled && 'is-off')}>
+              <Toggle
+                label={src.label}
+                description={src.desc}
+                checked={cfg.enabled}
+                onChange={(enabled) => setSource(src.key, (x) => ({ ...x, enabled }))}
+              />
+              <div className="audio-src__controls">
+                <div className="audio-src__vol">
+                  <span className="audio-src__cap">Volume</span>
+                  <Slider
+                    label={`${src.label} volume`}
+                    value={Math.round(cfg.volume * 100)}
+                    min={0}
+                    max={200}
+                    step={5}
+                    disabled={!cfg.enabled}
+                    format={(v) => `${v}%`}
+                    onChange={(v) => setSource(src.key, (x) => ({ ...x, volume: v / 100 }))}
+                  />
+                </div>
+                <div className="audio-src__level">
+                  <span className="audio-src__cap">Level</span>
+                  <SegmentMeter
+                    value={0}
+                    segments={24}
+                    tone="muted"
+                    label={`${src.label} level`}
+                    valueText="Level unavailable"
+                  />
+                  <span className="audio-src__na">Unavailable until the recorder runs</span>
+                </div>
+                <div className="audio-src__device">
+                  <span className="audio-src__cap">
+                    {src.kind === 'input' ? 'Input device' : 'Output device'}
+                  </span>
+                  <Select
+                    aria-label={`${src.label} device`}
+                    value={cfg.device_id ?? ''}
+                    disabled={!cfg.enabled || devices === null}
+                    onChange={(e) =>
+                      setSource(src.key, (x) => ({ ...x, device_id: e.target.value || null }))
+                    }
+                  >
+                    <option value="">System default</option>
+                    {list.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                        {d.is_default ? ' (default)' : ''}
+                      </option>
+                    ))}
+                    {cfg.device_id && !list.some((d) => d.id === cfg.device_id) && (
+                      <option value={cfg.device_id}>Saved device (not detected)</option>
+                    )}
+                  </Select>
+                </div>
+              </div>
+              {errors[`audio.${src.key}.volume`] && (
+                <p className="field__error">{errors[`audio.${src.key}.volume`]}</p>
+              )}
+            </div>
+          );
+        })}
+        {devError && (
+          <Unavailable>
+            Device list unavailable: {devError} The system default devices will be used.
+          </Unavailable>
+        )}
+      </Group>
+
+      <Group title="Tracks & quality">
+        <Row
+          label="Voice apps"
+          description="Executables recorded as voice chat, comma separated."
+          error={errors['audio.voice_process_names']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <TextInput
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              className="input--md"
+              spellCheck={false}
+              value={s.audio.voice_process_names.join(', ')}
+              onChange={(e) =>
+                patch((d) => ({
+                  ...d,
+                  audio: {
+                    ...d.audio,
+                    voice_process_names: e.target.value
+                      .split(',')
+                      .map((x) => x.trim())
+                      .filter(Boolean),
+                  },
+                }))
+              }
+            />
+          )}
+        </Row>
+        <Row
+          label="Separate tracks"
+          description="Keep game, voice and mic on their own tracks as well as the mix."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Separate tracks"
+              checked={s.audio.separate_tracks}
+              onChange={(separate_tracks) =>
+                patch((d) => ({ ...d, audio: { ...d.audio, separate_tracks } }))
+              }
+            />
+          )}
+        </Row>
+        <Row label="Sample rate" error={errors['audio.sample_rate']}>
+          {({ id }) => (
+            <Select
+              id={id}
+              value={s.audio.sample_rate}
+              onChange={(e) =>
+                patch((d) => ({ ...d, audio: { ...d.audio, sample_rate: Number(e.target.value) } }))
+              }
+            >
+              <option value={48000}>48 kHz</option>
+              <option value={44100}>44.1 kHz</option>
+            </Select>
+          )}
+        </Row>
+        <Row label="Audio bitrate" error={errors['audio.bitrate_kbps']}>
+          {({ id }) => (
+            <Select
+              id={id}
+              value={s.audio.bitrate_kbps}
+              onChange={(e) =>
+                patch((d) => ({
+                  ...d,
+                  audio: { ...d.audio, bitrate_kbps: Number(e.target.value) },
+                }))
+              }
+            >
+              {[96, 128, 160, 192, 256, 320].map((b) => (
+                <option key={b} value={b}>
+                  {b} kbps
+                </option>
+              ))}
+            </Select>
+          )}
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+function estimateBufferBytes(s: AppSettings): number {
+  const rc = s.video.rate_control;
+  const kbps = rc.type === 'cbr' ? rc.kbps : rc.type === 'vbr' ? rc.target_kbps : 40_000;
+  const audioKbps = s.audio.bitrate_kbps * (s.audio.separate_tracks ? 4 : 1);
+  return ((kbps + audioKbps) * 1000 * s.replay.buffer_seconds) / 8;
+}
+
+function ReplaySection({
+  s,
+  patch,
+  errors,
+}: {
+  s: AppSettings;
+  patch: Patch;
+  errors: FieldErrors;
+}) {
+  const est = estimateBufferBytes(s);
+  const cap = s.replay.max_memory_mb * 1024 * 1024;
+  return (
+    <>
+      <Group
+        title="Replay buffer"
+        description="Encoded video is kept in RAM — nothing is written to disk until a clip is saved."
+      >
+        <Row
+          label="Start buffer automatically"
+          description="Arm the buffer whenever CSL Capture starts."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Start buffer automatically"
+              checked={s.replay.enabled}
+              onChange={(enabled) => patch((d) => ({ ...d, replay: { ...d.replay, enabled } }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="Buffer length"
+          description="How far back a clip can reach."
+          error={errors['replay.buffer_seconds']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Buffer length"
+              value={s.replay.buffer_seconds}
+              min={LIMITS.bufferSeconds[0]}
+              max={600}
+              step={10}
+              format={(v) => formatDuration(v * 1000)}
+              onChange={(buffer_seconds) =>
+                patch((d) => ({ ...d, replay: { ...d.replay, buffer_seconds } }))
+              }
+            />
+          )}
+        </Row>
+        <Row
+          label="Memory limit"
+          description={
+            <>
+              At the current bitrate the buffer needs about{' '}
+              <strong className="tabular">{formatBytes(est)}</strong>.
+              {est > cap && (
+                <span className="warn-text">
+                  {' '}
+                  The limit is lower, so older footage is dropped sooner.
+                </span>
+              )}
+            </>
+          }
+          error={errors['replay.max_memory_mb']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Memory limit"
+              value={s.replay.max_memory_mb}
+              min={LIMITS.bufferMemoryMb[0]}
+              max={8192}
+              step={256}
+              format={(v) => formatBytes(v * 1024 * 1024, 1)}
+              onChange={(max_memory_mb) =>
+                patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb } }))
+              }
+            />
+          )}
+        </Row>
+      </Group>
+      <Group title="Startup">
+        <Row
+          label="Launch when Windows starts"
+          description="So the buffer is ready before your match."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Launch when Windows starts"
+              checked={s.launch_on_startup}
+              onChange={(launch_on_startup) => patch((d) => ({ ...d, launch_on_startup }))}
+            />
+          )}
+        </Row>
+        <Row label="Start minimized to tray" description="Applies to launches at Windows sign-in.">
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Start minimized to tray"
+              checked={s.start_minimized}
+              onChange={(start_minimized) => patch((d) => ({ ...d, start_minimized }))}
+            />
+          )}
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+function ClipsSection({ s, patch, errors }: { s: AppSettings; patch: Patch; errors: FieldErrors }) {
+  const c = s.clips;
+  const set = (fn: (x: AppSettings['clips']) => AppSettings['clips']) =>
+    patch((d) => ({ ...d, clips: fn(d.clips) }));
+  return (
+    <>
+      <Group
+        title="Automatic clips"
+        description="Highlights come from the tournament server's signed match events."
+      >
+        <Row
+          label="Auto-clip highlights"
+          description="Save a clip whenever CSL reports a highlight for you."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Auto-clip highlights"
+              checked={c.auto_clip}
+              onChange={(auto_clip) => set((x) => ({ ...x, auto_clip }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="Minimum score"
+          description="Skip smaller moments. 20 keeps most kills; 60+ keeps only the big plays."
+          error={errors['clips.min_score']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Minimum score"
+              value={c.min_score}
+              min={0}
+              max={100}
+              step={5}
+              disabled={!c.auto_clip}
+              onChange={(min_score) => set((x) => ({ ...x, min_score }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="Before the moment"
+          description="Seconds kept before the highlight starts."
+          error={errors['clips.pre_roll_ms']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Pre-roll"
+              value={c.pre_roll_ms / 1000}
+              min={0}
+              max={LIMITS.preRollMsMax / 1000}
+              step={1}
+              format={(v) => `${v} s`}
+              onChange={(v) => set((x) => ({ ...x, pre_roll_ms: v * 1000 }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="After the moment"
+          description="Seconds kept after the highlight ends."
+          error={errors['clips.post_roll_ms']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Post-roll"
+              value={c.post_roll_ms / 1000}
+              min={0}
+              max={LIMITS.postRollMsMax / 1000}
+              step={1}
+              format={(v) => `${v} s`}
+              onChange={(v) => set((x) => ({ ...x, post_roll_ms: v * 1000 }))}
+            />
+          )}
+        </Row>
+      </Group>
+      <Group title="Manual clips & files">
+        <Row
+          label="Manual clip length"
+          description={`How much the save-clip hotkey keeps (${s.hotkeys.save_clip}).`}
+          error={errors['clips.manual_clip_seconds']}
+          stacked
+        >
+          {({ id, describedBy }) => (
+            <Slider
+              id={id}
+              describedBy={describedBy}
+              label="Manual clip length"
+              value={c.manual_clip_seconds}
+              min={LIMITS.manualClipSeconds[0]}
+              max={Math.min(LIMITS.manualClipSeconds[1], Math.max(10, s.replay.buffer_seconds))}
+              step={5}
+              format={(v) => `${v} s`}
+              onChange={(manual_clip_seconds) => set((x) => ({ ...x, manual_clip_seconds }))}
+            />
+          )}
+        </Row>
+        <Row
+          label="Clips folder"
+          description="Leave on default to use Videos\CSL Capture."
+          error={errors['clips.output_dir']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <div className="inline-controls">
+              <Segmented
+                label="Clips folder"
+                value={c.output_dir === null ? 'default' : 'custom'}
+                options={[
+                  { value: 'default', label: 'Default' },
+                  { value: 'custom', label: 'Custom' },
+                ]}
+                onChange={(m) =>
+                  set((x) => ({ ...x, output_dir: m === 'default' ? null : (x.output_dir ?? '') }))
+                }
+              />
+              {c.output_dir !== null && (
+                <TextInput
+                  id={id}
+                  aria-describedby={describedBy}
+                  aria-invalid={invalid || undefined}
+                  className="input--lg"
+                  placeholder="D:\Clips\CSL"
+                  spellCheck={false}
+                  value={c.output_dir}
+                  onChange={(e) => set((x) => ({ ...x, output_dir: e.target.value }))}
+                />
+              )}
+            </div>
+          )}
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+function UploadsSection({
+  s,
+  patch,
+  errors,
+}: {
+  s: AppSettings;
+  patch: Patch;
+  errors: FieldErrors;
+}) {
+  const u = s.upload;
+  const set = (fn: (x: AppSettings['upload']) => AppSettings['upload']) =>
+    patch((d) => ({ ...d, upload: fn(d.upload) }));
+  const options = (BANDWIDTH_OPTIONS as readonly number[]).includes(u.max_upload_kbps)
+    ? BANDWIDTH_OPTIONS
+    : [...BANDWIDTH_OPTIONS, u.max_upload_kbps];
+  return (
+    <Group title="Uploads" description="Clips upload to CSL Capture cloud in resumable parts.">
+      <Row
+        label="Upload clips automatically"
+        description="New highlight clips join the upload queue as soon as they are saved."
+      >
+        {({ id }) => (
+          <Toggle
+            id={id}
+            label="Upload clips automatically"
+            checked={u.auto_upload}
+            onChange={(auto_upload) => set((x) => ({ ...x, auto_upload }))}
+          />
+        )}
+      </Row>
+      <Row label="Bandwidth limit" error={errors['upload.max_upload_kbps']}>
+        {({ id }) => (
+          <Select
+            id={id}
+            value={u.max_upload_kbps}
+            onChange={(e) => set((x) => ({ ...x, max_upload_kbps: Number(e.target.value) }))}
+          >
+            {options.map((k) => (
+              <option key={k} value={k}>
+                {formatKbps(k)}
+              </option>
+            ))}
+          </Select>
+        )}
+      </Row>
+      <Row
+        label="Throttle during matches"
+        description="Keeps your ping clean while a CSL match is live."
+      >
+        {({ id }) => (
+          <Toggle
+            id={id}
+            label="Throttle during matches"
+            checked={u.throttle_during_match}
+            onChange={(throttle_during_match) => set((x) => ({ ...x, throttle_during_match }))}
+          />
+        )}
+      </Row>
+      <Row label="In-match limit" error={errors['upload.in_match_max_upload_kbps']}>
+        {({ id, describedBy, invalid }) => (
+          <NumberInput
+            id={id}
+            aria-describedby={describedBy}
+            aria-invalid={invalid || undefined}
+            disabled={!u.throttle_during_match}
+            value={u.in_match_max_upload_kbps}
+            step={250}
+            suffix="kbps"
+            className="input-affix--mid"
+            onValue={(in_match_max_upload_kbps) => set((x) => ({ ...x, in_match_max_upload_kbps }))}
+          />
+        )}
+      </Row>
+    </Group>
+  );
+}
+
+const IN_APP_SHORTCUTS: readonly [string, string][] = [
+  ['Ctrl+F', 'Search clips'],
+  ['Esc', 'Close dialog / clear selection'],
+  ...PLAYER_SHORTCUTS.map(([k, v]): [string, string] => [k, `Player: ${v.toLowerCase()}`]),
+];
+
+function HotkeysSection({
+  s,
+  patch,
+  errors,
+}: {
+  s: AppSettings;
+  patch: Patch;
+  errors: FieldErrors;
+}) {
+  return (
+    <>
+      <Group
+        title="Global hotkeys"
+        description="Work while Rust is focused. Click a shortcut, then press the new combination."
+      >
+        <Row
+          label="Save clip"
+          description={`Saves the last ${s.clips.manual_clip_seconds} seconds.`}
+          error={errors['hotkeys.save_clip']}
+        >
+          {({ id, describedBy, invalid }) => (
+            <HotkeyInput
+              id={id}
+              describedBy={describedBy}
+              invalid={invalid}
+              value={s.hotkeys.save_clip}
+              onChange={(save_clip) =>
+                patch((d) => ({ ...d, hotkeys: { ...d.hotkeys, save_clip } }))
+              }
+            />
+          )}
+        </Row>
+        <Row label="Start / stop buffer" error={errors['hotkeys.toggle_buffer']}>
+          {({ id, describedBy, invalid }) => (
+            <HotkeyInput
+              id={id}
+              describedBy={describedBy}
+              invalid={invalid}
+              value={s.hotkeys.toggle_buffer}
+              onChange={(toggle_buffer) =>
+                patch((d) => ({ ...d, hotkeys: { ...d.hotkeys, toggle_buffer } }))
+              }
+            />
+          )}
+        </Row>
+      </Group>
+      <Group
+        title="In-app shortcuts"
+        description="Fixed shortcuts while the CSL Capture window is focused."
+      >
+        <dl className="shortcut-table">
+          {IN_APP_SHORTCUTS.map(([keys, action]) => (
+            <div key={keys}>
+              <dt>{action}</dt>
+              <dd>
+                <Kbd>{keys}</Kbd>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </Group>
+    </>
+  );
+}
+
+function AccountSection() {
+  const { me } = useStore(meStore);
+  const status = useStore(statusStore);
+  return (
+    <Group title="Account">
+      <Row
+        label={me ? me.display_name : 'Not signed in'}
+        description={
+          me
+            ? `SteamID ${me.steam_id}${me.csl_account ? ` · CSL: ${me.csl_account.display_name}` : ' · no CSL account linked'}`
+            : 'Sign in with Steam to enable auto-clips from CSL matches and cloud uploads.'
+        }
+      >
+        {() => (
+          <Button variant={me ? 'secondary' : 'primary'} onClick={() => navigate('/tournament')}>
+            {me ? 'Manage account' : 'Sign in'}
+          </Button>
+        )}
+      </Row>
+      <Row
+        label="Cloud connection"
+        description="Realtime link used for live matches and highlight detection."
+      >
+        {() => (
+          <Badge tone={status?.realtime_connected ? 'success' : 'neutral'}>
+            {status?.realtime_connected ? 'Connected' : 'Offline'}
+          </Badge>
+        )}
+      </Row>
+    </Group>
+  );
+}
+
+const LICENSES = [
+  ['Tauri', 'MIT / Apache-2.0'],
+  ['React', 'MIT'],
+  ['Lucide icons', 'ISC'],
+  ['Inter typeface', 'SIL OFL 1.1'],
+  ['Barlow Condensed typeface', 'SIL OFL 1.1'],
+] as const;
+
+function AboutSection() {
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  useEffect(() => {
+    api.getAppInfo().then(setInfo, () => setInfo(null));
+  }, []);
+  const open = (kind: FolderKind) =>
+    api.openFolder(kind).catch((e: unknown) => toastError('Could not open folder', e));
+  return (
+    <>
+      <Group title="CSL Capture">
+        {info ? (
+          <dl className="about">
+            <div>
+              <dt>Version</dt>
+              <dd className="tabular">{info.version}</dd>
+            </div>
+            <div>
+              <dt>Runtime</dt>
+              <dd className="tabular">
+                Tauri {info.tauri_version} · protocol v{info.protocol_version}
+              </dd>
+            </div>
+            <div>
+              <dt>App ID</dt>
+              <dd>{info.identifier}</dd>
+            </div>
+          </dl>
+        ) : (
+          <Spinner label="Loading app info" />
+        )}
+      </Group>
+      <Group title="Folders">
+        {(
+          [
+            ['clips', 'Clips', info?.clips_dir],
+            ['logs', 'Logs', info?.logs_dir],
+            ['data', 'App data', info?.data_dir],
+          ] as const
+        ).map(([kind, label, path]) => (
+          <Row
+            key={kind}
+            label={label}
+            description={
+              <span className="path" title={path}>
+                {path ?? '—'}
+              </span>
+            }
+          >
+            {() => (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={FolderOpen}
+                onClick={() => void open(kind)}
+              >
+                Open
+              </Button>
+            )}
+          </Row>
+        ))}
+      </Group>
+      <Group title="Open-source licenses">
+        <ul className="licenses">
+          {LICENSES.map(([name, lic]) => (
+            <li key={name}>
+              <span>{name}</span>
+              <span className="subtle">{lic}</span>
+            </li>
+          ))}
+        </ul>
+      </Group>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------- screen
+
+export function Settings({ section }: { section: string | null }) {
+  const saved = useStore(settingsStore);
+  // Unsaved edits only; without edits the form always shows the stored settings, so an external
+  // save (tray, another window) is picked up automatically.
+  const [edits, setEdits] = useState<AppSettings | null>(null);
+  const draft = edits ?? saved;
+  const [serverErrors, setServerErrors] = useState<FieldErrors>({});
+  const [saving, setSaving] = useState(false);
+  const active = SECTIONS.find((x) => x.id === section)?.id ?? 'video';
+
+  const clientErrors = useMemo(() => (draft ? validateSettings(draft) : {}), [draft]);
+  const errors = useMemo(
+    () => ({ ...serverErrors, ...clientErrors }),
+    [serverErrors, clientErrors],
+  );
+  const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
+  const errorCount = Object.keys(clientErrors).length;
+
+  const patch: Patch = (fn) => {
+    setServerErrors({});
+    setEdits((d) => {
+      const base = d ?? saved;
+      return base ? fn(base) : d;
+    });
+  };
+
+  const save = async () => {
+    if (!draft) return;
+    setSaving(true);
+    try {
+      const result = await api.saveSettings(draft);
+      settingsStore.set(result);
+      setEdits(null);
+      pushToast({ level: 'success', title: 'Settings saved', body: 'Changes apply right away.' });
+    } catch (err) {
+      if (isCommandError(err, 'validation_failed')) {
+        setServerErrors(Object.fromEntries(err.fields.map((f) => [f.field, f.message])));
+      }
+      toastError('Settings not saved', err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const sectionErrors = (id: string) =>
+    Object.keys(errors).filter((k) =>
+      k.startsWith(id === 'uploads' ? 'upload.' : id === 'replay' ? 'replay.' : `${id}.`),
+    ).length;
+
+  return (
+    <div className="page page--settings">
+      <div className="page__head">
+        <h1 className="page__title display">Settings</h1>
+      </div>
+      <div className="settings">
+        <nav className="settings__nav" aria-label="Settings sections">
+          <ul>
+            {SECTIONS.map((sec) => {
+              const Icon = sec.icon;
+              const count = sectionErrors(sec.id);
+              return (
+                <li key={sec.id}>
+                  <a
+                    href={`#/settings/${sec.id}`}
+                    className={cx('settings__link', active === sec.id && 'is-active')}
+                    aria-current={active === sec.id ? 'page' : undefined}
+                  >
+                    <Icon size={16} aria-hidden />
+                    {sec.label}
+                    {count > 0 && (
+                      <span className="settings__err" aria-label={`${count} invalid`}>
+                        {count}
+                      </span>
+                    )}
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+
+        <div className="settings__body" aria-label={SECTIONS.find((x) => x.id === active)?.label}>
+          {!draft ? (
+            <div className="center-fill">
+              <Spinner label="Loading settings" />
+            </div>
+          ) : (
+            <>
+              {active === 'video' && <VideoSection s={draft} patch={patch} errors={errors} />}
+              {active === 'audio' && <AudioSection s={draft} patch={patch} errors={errors} />}
+              {active === 'replay' && <ReplaySection s={draft} patch={patch} errors={errors} />}
+              {active === 'clips' && <ClipsSection s={draft} patch={patch} errors={errors} />}
+              {active === 'uploads' && <UploadsSection s={draft} patch={patch} errors={errors} />}
+              {active === 'hotkeys' && <HotkeysSection s={draft} patch={patch} errors={errors} />}
+              {active === 'account' && <AccountSection />}
+              {active === 'about' && <AboutSection />}
+            </>
+          )}
+        </div>
+      </div>
+
+      {dirty && (
+        <div className="savebar" role="region" aria-label="Unsaved changes">
+          <span className="savebar__dot" aria-hidden />
+          <span className="savebar__text">
+            {errorCount > 0
+              ? `Fix ${errorCount} invalid value${errorCount === 1 ? '' : 's'} to save`
+              : 'You have unsaved changes'}
+          </span>
+          <Button
+            variant="ghost"
+            icon={RotateCcw}
+            onClick={() => {
+              setEdits(null);
+              setServerErrors({});
+            }}
+          >
+            Discard
+          </Button>
+          <Button
+            variant="primary"
+            icon={Save}
+            busy={saving}
+            disabled={errorCount > 0}
+            onClick={save}
+          >
+            Save changes
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,152 @@
+/*
+ * CSL Capture design tokens. Documented in apps/desktop/DESIGN.md.
+ * Contrast ratios for text tokens are asserted by src/styles/tokens.test.ts.
+ */
+
+@font-face {
+  font-family: 'Inter Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('../assets/fonts/inter-latin-wght-normal.woff2') format('woff2-variations');
+}
+
+@font-face {
+  font-family: 'Barlow Condensed';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url('../assets/fonts/barlow-condensed-latin-600-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Barlow Condensed';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 700;
+  src: url('../assets/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');
+}
+
+:root {
+  color-scheme: dark;
+
+  /* ---- Surfaces: near-black, faintly cool, layered by elevation ---- */
+  --bg-0: #07080a; /* title bar, deepest */
+  --bg-1: #0b0d10; /* app canvas */
+  --surface-1: #111318; /* cards */
+  --surface-2: #171a20; /* raised: inputs, nested panels */
+  --surface-3: #1e222a; /* hover */
+  --surface-4: #262b34; /* pressed, popovers, tooltips */
+  --overlay: rgb(4 5 7 / 72%);
+
+  --line-1: rgb(255 255 255 / 6%);
+  --line-2: rgb(255 255 255 / 10%);
+  --line-3: rgb(255 255 255 / 16%);
+
+  /* ---- Text ---- */
+  --text-1: #f3f5f8; /* primary */
+  --text-2: #aab1bc; /* secondary */
+  --text-3: #858d99; /* tertiary / captions (≥4.5:1 on surface-2) */
+  --text-disabled: #5b626d;
+
+  /* ---- Brand accent: CSL Volt ---- */
+  --volt: #cbf23d;
+  --volt-hover: #d9ff5e;
+  --volt-press: #b4d92b;
+  --volt-ink: #0a0b0d; /* text/icons placed on volt */
+  --volt-text: #d6f76a; /* volt used as text on dark */
+  --volt-soft: rgb(203 242 61 / 12%);
+  --volt-line: rgb(203 242 61 / 38%);
+  --volt-glow: 0 0 0 1px rgb(203 242 61 / 35%), 0 10px 36px -8px rgb(203 242 61 / 28%);
+
+  /* ---- Semantic ---- */
+  --rec: #ff4757; /* recording indicator, destructive */
+  --rec-text: #ff7a85;
+  --rec-soft: rgb(255 71 87 / 14%);
+  --success: #3ddc97;
+  --success-text: #5fe7ac;
+  --success-soft: rgb(61 220 151 / 13%);
+  --warn: #ffb547;
+  --warn-text: #ffc46e;
+  --warn-soft: rgb(255 181 71 / 13%);
+  --info: #5cc8ff;
+  --info-text: #7fd4ff;
+  --info-soft: rgb(92 200 255 / 13%);
+
+  /* ---- Type ---- */
+  --font-ui: 'Inter Variable', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Barlow Condensed', 'Bahnschrift', 'Arial Narrow', sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 26px;
+  --fs-3xl: 34px;
+  --fs-4xl: 48px;
+
+  --lh-tight: 1.1;
+  --lh-snug: 1.3;
+  --lh-normal: 1.5;
+
+  --tracking-caps: 0.08em;
+  --tracking-display: 0.01em;
+
+  /* ---- Spacing (4 px grid) ---- */
+  --s-0: 2px;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-7: 28px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
+  --s-16: 64px;
+
+  /* ---- Radii ---- */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-pill: 999px;
+  /* The CSL notch: 45° cut on the top-right corner of brand surfaces. */
+  --notch: 14px;
+  --notch-sm: 8px;
+
+  /* ---- Elevation ---- */
+  --shadow-1: inset 0 1px 0 rgb(255 255 255 / 4%), 0 1px 2px rgb(0 0 0 / 40%);
+  --shadow-2: inset 0 1px 0 rgb(255 255 255 / 5%), 0 10px 30px -10px rgb(0 0 0 / 60%);
+  --shadow-3: 0 0 0 1px var(--line-2), 0 28px 80px -12px rgb(0 0 0 / 75%);
+
+  /* ---- Motion: fast and purposeful ---- */
+  --dur-1: 90ms; /* hover, press */
+  --dur-2: 160ms; /* small reveals */
+  --dur-3: 240ms; /* panels, toasts */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+
+  /* ---- Focus ---- */
+  --focus: var(--volt);
+  --focus-ring: 0 0 0 2px var(--bg-1), 0 0 0 4px var(--volt);
+
+  /* ---- Layout ---- */
+  --titlebar-h: 40px;
+  --sidebar-w: 236px;
+  --content-max: 1480px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0.01ms;
+    --dur-2: 0.01ms;
+    --dur-3: 0.01ms;
+  }
+}

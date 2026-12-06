@@ -1,0 +1,27 @@
+/** Test harness: fresh fixture transport + reset global stores for each test. */
+import { createFixtureTransport, type Scenario } from '../dev/fixtureTransport';
+import { setTransport } from '../lib/api';
+import {
+  connectApp,
+  feedStore,
+  libraryVersion,
+  meStore,
+  settingsStore,
+  statusStore,
+  toastStore,
+  uploadProgressStore,
+} from '../state/app';
+import { clearClipCache } from '../state/useClips';
+
+export async function setupApp(scenario: Scenario = 'live'): Promise<() => void> {
+  statusStore.set(null);
+  settingsStore.set(null);
+  meStore.set({ loaded: false, me: null });
+  libraryVersion.set(0);
+  uploadProgressStore.set({});
+  feedStore.set([]);
+  toastStore.set([]);
+  clearClipCache();
+  setTransport(createFixtureTransport(new URLSearchParams({ scenario })));
+  return connectApp();
+}

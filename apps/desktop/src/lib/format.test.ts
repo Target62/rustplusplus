@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest';
+import { acceleratorFromEvent } from '../components/HotkeyInput';
+import {
+  describeKinds,
+  formatBytes,
+  formatClock,
+  formatDuration,
+  formatEta,
+  formatKbps,
+  formatRelative,
+  kindLabel,
+  scoreTier,
+  splitEncoder,
+} from './format';
+
+describe('formatting', () => {
+  it('durations and clocks', () => {
+    expect(formatDuration(26_000)).toBe('0:26');
+    expect(formatDuration(3_726_000)).toBe('1:02:06');
+    expect(formatClock(12.34)).toBe('0:12.3');
+    expect(formatClock(Number.NaN)).toBe('0:00.0');
+  });
+
+  it('sizes, rates and ETA', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(1536)).toBe('1.5 KB');
+    expect(formatBytes(97_517_568)).toBe('93.0 MB');
+    expect(formatKbps(0)).toBe('Unlimited');
+    expect(formatKbps(2000)).toBe('2 Mbps');
+    expect(formatKbps(750)).toBe('750 kbps');
+    expect(formatEta(10_000_000, 1_000_000)).toBe('10s left');
+    expect(formatEta(130_000_000, 1_000_000)).toBe('2m 10s left');
+    expect(formatEta(1, 0)).toBe('—');
+  });
+
+  it('relative times', () => {
+    const now = 1_796_582_400_000;
+    expect(formatRelative(now - 10_000, now)).toBe('just now');
+    expect(formatRelative(now - 5 * 60_000, now)).toBe('5 minutes ago');
+    expect(formatRelative(now - 3 * 3_600_000, now)).toBe('3 hours ago');
+  });
+
+  it('highlight kinds and score tiers', () => {
+    expect(kindLabel({ type: 'team_wipe', team_size: 5 })).toBe('Team wipe 5');
+    expect(kindLabel({ type: 'clutch', opponents: 3 })).toBe('1v3 clutch');
+    expect(kindLabel({ type: 'long_shot', distance_m: 212.4 })).toBe('212 m shot');
+    expect(describeKinds([{ type: 'multi_kill', count: 4 }, { type: 'headshot' }])).toBe(
+      'Quad kill · Headshot',
+    );
+    expect([scoreTier(95), scoreTier(70), scoreTier(45), scoreTier(10)]).toEqual([
+      'elite',
+      'high',
+      'mid',
+      'low',
+    ]);
+  });
+
+  it('splits encoder labels into name and vendor', () => {
+    expect(splitEncoder('NVIDIA NVENC H.264 (Media Foundation)')).toEqual({
+      name: 'NVENC H.264',
+      vendor: 'NVIDIA',
+    });
+    expect(splitEncoder('x264 (software)')).toEqual({ name: 'x264', vendor: null });
+  });
+});
+
+describe('acceleratorFromEvent', () => {
+  const ev = (
+    code: string,
+    key: string,
+    mods: Partial<Record<'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey', boolean>> = {},
+  ) => ({
+    code,
+    key,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+    ...mods,
+  });
+
+  it('maps physical keys to plugin accelerators', () => {
+    expect(acceleratorFromEvent(ev('F10', 'F10', { altKey: true }))).toBe('Alt+F10');
+    expect(acceleratorFromEvent(ev('KeyS', 's', { ctrlKey: true, shiftKey: true }))).toBe(
+      'Ctrl+Shift+S',
+    );
+    expect(acceleratorFromEvent(ev('F9', 'F9'))).toBe('F9');
+    expect(acceleratorFromEvent(ev('ArrowUp', 'ArrowUp', { metaKey: true }))).toBe('Super+Up');
+  });
+
+  it('ignores lone modifiers and bare letters (they would fire while typing in chat)', () => {
+    expect(acceleratorFromEvent(ev('AltLeft', 'Alt', { altKey: true }))).toBeNull();
+    expect(acceleratorFromEvent(ev('KeyT', 't'))).toBeNull();
+    expect(acceleratorFromEvent(ev('Digit1', '1'))).toBeNull();
+  });
+});
