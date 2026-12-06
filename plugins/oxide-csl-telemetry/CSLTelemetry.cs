@@ -18,14 +18,14 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("CSL Telemetry", "CSL", "1.0.0")]
+    [Info("CSL Telemetry", "CSL", "1.1.0")]
     [Description("Signed tournament telemetry (kills, downs, revives, rounds, matches) for CSL Capture")]
     public class CSLTelemetry : RustPlugin
     {
         #region Constants
 
         private const int ProtocolVersion = 1;
-        private const string PluginVersion = "csl-telemetry/1.0.0";
+        private const string PluginVersion = "csl-telemetry/1.1.0";
         private const string PermAdmin = "csltelemetry.admin";
         private const string StateFile = "CSLTelemetry/state";
         private const string SpillPrefix = "CSLTelemetry/spill_";
@@ -564,6 +564,45 @@ namespace Oxide.Plugins
             sb.Append('"');
         }
 
+        /// F-19: the server's level name (`server.level`, e.g. "Procedural Map", "HapisIsland"),
+        /// or null when it is unknown. With a custom map (`server.levelurl` set) `server.level`
+        /// does not name the loaded map, so null is sent rather than a guess.
+        private static string CurrentMapName()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(ConVar.Server.levelurl)) return null;
+                return SanitizeMapName(ConVar.Server.level);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// Contract rule (csl_contracts::telemetry::is_valid_map_name): 1..=64 characters, not
+        /// blank, no control, zero-width or bidi-override characters. Anything else -> null (the
+        /// backend would reject the whole batch otherwise). Never truncated: a shortened name
+        /// would be a different name.
+        internal static string SanitizeMapName(string s)
+        {
+            if (s == null) return null;
+            s = s.Trim();
+            if (s.Length == 0) return null;
+            int scalars = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+                else if (char.IsSurrogate(c)) return null;
+                else if (char.IsControl(c)) return null;
+                else if ((c >= '​' && c <= '‏') || (c >= '‪' && c <= '‮')
+                         || (c >= '⁠' && c <= '⁩') || c == '﻿') return null;
+                scalars++;
+            }
+            return scalars <= 64 ? s : null;
+        }
+
         private static void AppendOptString(StringBuilder sb, string s, int maxBytes)
         {
             if (string.IsNullOrEmpty(s)) sb.Append("null"); else AppendString(sb, s, maxBytes);
@@ -1023,6 +1062,13 @@ namespace Oxide.Plugins
             AppendOptString(sb, _match.ExternalRef, MaxTextBytes);
             sb.Append(",\"tournament_name\":");
             AppendOptString(sb, _match.Tournament, MaxTextBytes);
+            // F-19: map / level name as the server reports it; omitted when unknown (never guessed).
+            string map = CurrentMapName();
+            if (map != null)
+            {
+                sb.Append(",\"map\":");
+                AppendString(sb, map, MaxTextBytes);
+            }
             sb.Append('}');
             Emit(sb.ToString(), true);
             FlushSoon();

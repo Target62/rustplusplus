@@ -70,6 +70,7 @@
       "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip.mp4",
       "match_context": {
         "format": "5v5",
+        "map": "Procedural Map",
         "match_id": "01920000-0000-7000-8000-000000000a7c",
         "region": "eu",
         "round": 3,

@@ -135,15 +135,25 @@ fn ingest_error(server: Option<Uuid>, e: &IngestError) -> ApiErr {
 }
 
 /// Rules the backend needs on top of `csl_telemetry::batch::validate_batch`: a match cannot be
-/// created without its key or without a roster.
+/// created without its key or without a roster, and a reported map name (F-19) must be a
+/// short printable string (`csl_contracts::telemetry::is_valid_map_name`).
 fn backend_checks(batch: &TelemetryBatch) -> Result<(), String> {
     for ev in &batch.events {
-        if let TelemetryEventKind::MatchStarted { teams, .. } = &ev.kind {
+        if let TelemetryEventKind::MatchStarted { teams, map, .. } = &ev.kind {
             if ev.match_key.is_none() {
                 return Err("match_started requires match_key".into());
             }
             if teams.is_empty() {
                 return Err("match_started needs at least one team".into());
+            }
+            if map
+                .as_deref()
+                .is_some_and(|m| !csl_contracts::telemetry::is_valid_map_name(m))
+            {
+                return Err(format!(
+                    "match_started map must be 1..={} printable characters",
+                    csl_contracts::telemetry::MAX_MAP_NAME_CHARS
+                ));
             }
         }
     }
@@ -325,6 +335,7 @@ async fn apply_state(
             teams,
             external_ref,
             tournament_name,
+            map,
         } => {
             let Some(key) = &ev.match_key else {
                 return Ok(None);
@@ -346,13 +357,14 @@ async fn apply_state(
             };
             let id: Uuid = sqlx::query_scalar(
                 "INSERT INTO matches (id, server_id, match_key, external_ref, tournament_id,
-                    tournament_name, format, region, status, started_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'live',$9)
+                    tournament_name, format, region, status, started_at, map)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'live',$9,$10)
                  ON CONFLICT (server_id, match_key) DO UPDATE SET
                     external_ref = COALESCE(EXCLUDED.external_ref, matches.external_ref),
                     tournament_id = COALESCE(EXCLUDED.tournament_id, matches.tournament_id),
                     tournament_name = COALESCE(EXCLUDED.tournament_name, matches.tournament_name),
-                    format = EXCLUDED.format, region = EXCLUDED.region
+                    format = EXCLUDED.format, region = EXCLUDED.region,
+                    map = COALESCE(EXCLUDED.map, matches.map)
                  RETURNING id",
             )
             .bind(match_id.unwrap_or_else(Uuid::now_v7))
@@ -364,6 +376,7 @@ async fn apply_state(
             .bind(enum_name(format))
             .bind(enum_name(region))
             .bind(ev.occurred_at)
+            .bind(map.as_deref())
             .fetch_one(&mut **tx)
             .await?;
             resolved = Some(id);

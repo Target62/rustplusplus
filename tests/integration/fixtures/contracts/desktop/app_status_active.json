@@ -1,6 +1,7 @@
 {
   "live_match": {
     "format": "2v2",
+    "map": "Procedural Map",
     "match_id": "01920000-0000-7000-8000-000000000a7c",
     "own_team_key": "t-alpha",
     "region": "na",

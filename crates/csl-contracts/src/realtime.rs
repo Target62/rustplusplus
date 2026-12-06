@@ -43,6 +43,9 @@ pub struct LiveMatch {
     /// Team key of the connected user's team, if they are on a roster.
     #[serde(default)]
     pub own_team_key: Option<String>,
+    /// Map / level name reported by the game server (F-19); `None` (omitted) when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -6,6 +6,7 @@
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use csl_contracts::api::ApiErrorCode;
 use csl_storage::StorageError;
 use serde_json::{Value, json};
 
@@ -38,6 +39,16 @@ impl ApiErr {
     }
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+    /// `403 reauth_required` ([`ApiErrorCode::ReauthRequired`], F-25): a sensitive staff action
+    /// needs a session younger than `window_s`; the body carries `reauth_window_s`.
+    pub fn reauth_required(window_s: u64) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::ReauthRequired.as_str(),
+            "this action requires a recent sign-in; please sign in again",
+        )
+        .with_extra("reauth_window_s", json!(window_s))
     }
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)

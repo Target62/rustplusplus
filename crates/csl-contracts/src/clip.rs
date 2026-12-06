@@ -72,6 +72,11 @@ pub struct MatchContext {
     /// Team display names, own team first when known.
     #[serde(default)]
     pub teams: Vec<String>,
+    /// Map / level name reported by the game server's telemetry plugin (F-19). `None` (field
+    /// omitted) when unknown; never inferred from anything else. See
+    /// [`crate::telemetry::is_valid_map_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

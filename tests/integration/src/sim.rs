@@ -418,6 +418,7 @@ impl MatchBuilder {
                 teams: roster,
                 external_ref: Some(format!("sim-{}", cfg.seed)),
                 tournament_name: Some("CSL QA Cup".into()),
+                map: None,
             },
             0,
         );

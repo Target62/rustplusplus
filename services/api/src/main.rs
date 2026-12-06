@@ -86,6 +86,9 @@ async fn migrate_job() -> anyhow::Result<()> {
 
 async fn serve_api() -> anyhow::Result<()> {
     let cfg = Config::from_env().context("invalid configuration")?;
+    // F-25: fail fast on invalid CSL_TRUSTED_PROXIES / CSL_CLIENT_IP_HEADER, quota and
+    // retention variables instead of silently using defaults.
+    csl_api::validate_policy_env().context("invalid configuration")?;
     let store = build_store(&cfg)?;
     let pool = csl_api::db::connect(&cfg)
         .await

@@ -427,8 +427,9 @@ fn every_clip_api_and_settings_variant_has_a_fixture() {
         ApiErrorCode::StorageError => 9,
         ApiErrorCode::Internal => 10,
         ApiErrorCode::Unknown => 11,
+        ApiErrorCode::ReauthRequired => 12,
     };
-    assert_eq!(covered::<ApiErrorCode, _>("api/error_code_", ec).len(), 12);
+    assert_eq!(covered::<ApiErrorCode, _>("api/error_code_", ec).len(), 13);
     let dk = |k: &AudioDeviceKind| match k {
         AudioDeviceKind::Input => 0,
         AudioDeviceKind::Output => 1,

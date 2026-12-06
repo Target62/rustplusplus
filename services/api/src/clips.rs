@@ -168,6 +168,8 @@ struct MatchLink {
     tournament_id: Option<Uuid>,
     tournament_name: Option<String>,
     teams: Vec<String>,
+    /// F-19: as reported by the game server; `None` when unknown (never inferred).
+    map: Option<String>,
 }
 
 /// Resolve a client-claimed match; only accepted if the owner is on its roster.
@@ -177,7 +179,7 @@ async fn link_match(
     match_id: Uuid,
 ) -> Result<Option<(MatchLink, String, String)>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT m.id, m.tournament_id, m.tournament_name, m.format, m.region,
+        "SELECT m.id, m.tournament_id, m.tournament_name, m.format, m.region, m.map,
                 COALESCE((SELECT array_agg(t.name ORDER BY t.team_key) FROM match_teams t
                           WHERE t.match_id = m.id), '{}') AS teams
          FROM matches m JOIN match_players mp ON mp.match_id = m.id AND mp.steam_id = $2
@@ -194,6 +196,7 @@ async fn link_match(
             tournament_id: row.try_get("tournament_id")?,
             tournament_name: row.try_get("tournament_name")?,
             teams: row.try_get("teams")?,
+            map: row.try_get("map")?,
         },
         row.try_get("format")?,
         row.try_get("region")?,
@@ -269,6 +272,8 @@ pub async fn register(
                 .unwrap_or(csl_contracts::telemetry::Region::Other),
             round: ctx.as_ref().and_then(|c| c.round),
             teams: l.teams.clone(),
+            // Server truth only: a client-supplied `map` is discarded with the rest of `ctx`.
+            map: l.map.clone(),
         });
         link = Some(l);
     } else {

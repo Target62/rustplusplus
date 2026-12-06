@@ -402,6 +402,12 @@ async fn sec_005_role_changes_need_a_recent_login_and_end_target_sessions() {
         (403, Some("reauth_required"))
     );
     assert_eq!(body["reauth_window_s"], 600);
+    // F-25: a typed contract code (older clients decode it as `Unknown`, i.e. by status 403).
+    let typed: csl_contracts::api::ApiError = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(
+        typed.kind(),
+        csl_contracts::api::ApiErrorCode::ReauthRequired
+    );
     // So can't server secret operations.
     let (status, body) = json_of(
         app.post_json(

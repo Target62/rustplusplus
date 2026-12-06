@@ -85,6 +85,19 @@ pub struct Config {
     pub highlight_snapshot_every: Duration,
     /// Trust the last `X-Forwarded-For` entry as the client IP (only behind a proxy you control).
     pub trust_proxy: bool,
+    /// TLS is terminated by a proxy/edge in front of the API (`CSL_TLS_TERMINATED_UPSTREAM`,
+    /// default false). Only then does the API send
+    /// `Strict-Transport-Security: max-age=31536000; includeSubDomains` (F-25 / SEC-030).
+    pub tls_terminated_upstream: bool,
+    /// Periodic jobs (`CSL_MAINT_*`), see [`crate::maintenance`].
+    pub maintenance: crate::maintenance::MaintenanceConfig,
+    /// F-25: global cap on the declared bytes of all active multipart uploads
+    /// (`CSL_UPLOAD_INFLIGHT_MAX_BYTES`, default 256 GiB; `0` disables). Over the cap, new
+    /// uploads get `429 rate_limited` (`reason: upload_capacity`) with `Retry-After`.
+    pub upload_inflight_max_bytes: u64,
+    /// Active uploads created longer ago than this no longer count towards the cap (abandoned;
+    /// the bucket lifecycle aborts them) (`CSL_UPLOAD_INFLIGHT_STALE_S`, default 12 h).
+    pub upload_inflight_stale: Duration,
 
     pub access_ttl_s: u64,
     pub refresh_ttl_s: u64,
@@ -151,6 +164,10 @@ impl Config {
             highlight_tick: Duration::from_millis(500),
             highlight_snapshot_every: Duration::from_secs(5),
             trust_proxy: false,
+            tls_terminated_upstream: false,
+            maintenance: crate::maintenance::MaintenanceConfig::default(),
+            upload_inflight_max_bytes: 256 * GIB,
+            upload_inflight_stale: Duration::from_secs(12 * 3600),
             access_ttl_s: 15 * 60,
             refresh_ttl_s: 60 * 24 * 3600,
             device_code_ttl_s: 600,
@@ -257,6 +274,20 @@ impl Config {
             5,
         )?);
         c.trust_proxy = matches!(opt("CSL_TRUST_PROXY").as_deref(), Some("1" | "true"));
+        if let Some(v) = opt("CSL_TLS_TERMINATED_UPSTREAM") {
+            c.tls_terminated_upstream = parse_bool("CSL_TLS_TERMINATED_UPSTREAM", &v)?;
+        }
+        c.maintenance = crate::maintenance::MaintenanceConfig::from_lookup(&opt)?;
+        c.upload_inflight_max_bytes = num(
+            "CSL_UPLOAD_INFLIGHT_MAX_BYTES",
+            opt("CSL_UPLOAD_INFLIGHT_MAX_BYTES"),
+            c.upload_inflight_max_bytes,
+        )?;
+        c.upload_inflight_stale = Duration::from_secs(num(
+            "CSL_UPLOAD_INFLIGHT_STALE_S",
+            opt("CSL_UPLOAD_INFLIGHT_STALE_S"),
+            c.upload_inflight_stale.as_secs(),
+        )?);
         c.access_ttl_s = num("CSL_ACCESS_TTL_S", opt("CSL_ACCESS_TTL_S"), c.access_ttl_s)?;
         c.refresh_ttl_s = num(
             "CSL_REFRESH_TTL_S",
@@ -321,6 +352,20 @@ impl Config {
         }
         if self.user_quota_bytes < self.max_clip_bytes {
             bail!("CSL_USER_QUOTA_BYTES must be >= CSL_MAX_CLIP_BYTES");
+        }
+        if self.upload_inflight_max_bytes != 0
+            && self.upload_inflight_max_bytes < self.max_clip_bytes
+        {
+            bail!("CSL_UPLOAD_INFLIGHT_MAX_BYTES must be 0 (off) or >= CSL_MAX_CLIP_BYTES");
+        }
+        if self.upload_inflight_stale < Duration::from_secs(900) {
+            bail!("CSL_UPLOAD_INFLIGHT_STALE_S must be at least 900 (presigned URL lifetime)");
+        }
+        if self.tls_terminated_upstream && !self.public_base_url.starts_with("https://") {
+            tracing::warn!(
+                "CSL_TLS_TERMINATED_UPSTREAM is set but CSL_PUBLIC_BASE_URL is not https; \
+                 browsers ignore HSTS on plain http"
+            );
         }
         if self.access_ttl_s == 0 || self.refresh_ttl_s <= self.access_ttl_s {
             bail!("token TTLs invalid: refresh must outlive access");
@@ -453,6 +498,38 @@ mod tests {
         assert_eq!(c.public_base_url, "https://api.example.com");
         assert!(c.r2.is_none());
         assert_eq!(c.max_clip_bytes, 4 * GIB);
+        assert!(!c.tls_terminated_upstream);
+        assert_eq!(c.upload_inflight_max_bytes, 256 * GIB);
+        assert_eq!(
+            c.maintenance,
+            crate::maintenance::MaintenanceConfig::default()
+        );
+    }
+
+    #[test]
+    fn t28_settings_parse() {
+        let c = Config::from_lookup(env(&[
+            ("CSL_DATABASE_URL", "postgres://x"),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+            ("CSL_TLS_TERMINATED_UPSTREAM", "true"),
+            ("CSL_UPLOAD_INFLIGHT_MAX_BYTES", "0"),
+            ("CSL_UPLOAD_INFLIGHT_STALE_S", "3600"),
+            ("CSL_MAINT_DELETIONS_INTERVAL_S", "0"),
+            ("CSL_MAINT_RETENTION_INTERVAL_S", "7200"),
+            ("CSL_MAINT_RETENTION_BATCH", "50"),
+        ]))
+        .unwrap();
+        assert!(c.tls_terminated_upstream);
+        assert_eq!(c.upload_inflight_max_bytes, 0);
+        assert_eq!(c.upload_inflight_stale, Duration::from_secs(3600));
+        assert_eq!(c.maintenance.deletions_every, None, "0 disables a job");
+        assert_eq!(
+            c.maintenance.retention_every,
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(c.maintenance.retention_batch, 50);
+        assert_eq!(c.maintenance.prune_every, Some(Duration::from_secs(600)));
     }
 
     #[test]
@@ -482,6 +559,11 @@ mod tests {
         );
         assert!(with(("CSL_HIGHLIGHT_TICK_MS", "5")).is_err());
         assert!(with(("CSL_BOOTSTRAP_ADMIN_STEAM_IDS", "abc")).is_err());
+        assert!(with(("CSL_TLS_TERMINATED_UPSTREAM", "perhaps")).is_err());
+        assert!(with(("CSL_UPLOAD_INFLIGHT_MAX_BYTES", "1024")).is_err());
+        assert!(with(("CSL_UPLOAD_INFLIGHT_STALE_S", "60")).is_err());
+        assert!(with(("CSL_MAINT_RETENTION_INTERVAL_S", "soon")).is_err());
+        assert!(with(("CSL_MAINT_DELETIONS_BATCH", "0")).is_err());
         assert!(Config::from_lookup(env(&[("CSL_DATABASE_URL", "x")])).is_err());
     }
 

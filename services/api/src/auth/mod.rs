@@ -158,9 +158,7 @@ pub fn require_recent_login(user: &AuthUser) -> ApiResult<()> {
     if now_ms() - user.session_started_at <= to_ms(window) {
         return Ok(());
     }
-    let mut e = ApiErr::forbidden("this action requires a recent sign-in; please sign in again");
-    e.code = "reauth_required";
-    Err(e.with_extra("reauth_window_s", serde_json::json!(window)))
+    Err(ApiErr::reauth_required(window))
 }
 
 // ------------------------------------------------------------------ token lifecycle

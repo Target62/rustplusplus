@@ -4,6 +4,10 @@
 //! service) and `#[path]`-included by the integration tests. It records only part *lengths*
 //! (no payload bytes) so tests can "upload" multi-GiB clips cheaply. It is a test double, not
 //! a storage implementation: production uses `csl_storage::R2Store`.
+//!
+//! For the F-25 content sniff it keeps only the *first bytes* of part 1 (and so of the
+//! assembled object). [`MemStore::put_part`] simulates an MP4 payload by recording
+//! [`SYNTHETIC_MP4_HEAD`]; [`MemStore::put_part_bytes`] records any other head.
 
 use csl_storage::{ObjectHead, ObjectStore, PartEtag, PartInfo, StorageError};
 use std::collections::{BTreeMap, HashMap};
@@ -11,17 +15,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
+/// TEST ONLY: the start of an MP4 as `csl-capture`'s muxer writes it (`ftyp` isom/iso2/avc1/
+/// mp41), followed by an 8-byte `free` box. Simulated head of every [`MemStore::put_part`] part 1.
+pub const SYNTHETIC_MP4_HEAD: &[u8] =
+    b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41\x00\x00\x00\x08free";
+
 struct Upload {
     key: String,
     content_type: String,
     /// part number -> (length, etag)
     parts: BTreeMap<u32, (u64, String)>,
+    /// First bytes of part 1, if it was put.
+    head: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
 struct Inner {
     uploads: HashMap<String, Upload>,
     objects: HashMap<String, ObjectHead>,
+    /// First bytes of objects (only what tests recorded).
+    heads: HashMap<String, Vec<u8>>,
     counter: u64,
     calls: Vec<String>,
 }
@@ -44,14 +57,46 @@ impl MemStore {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Simulate the client PUTting a part to its presigned URL; returns the ETag.
+    /// Simulate the client PUTting a part of an MP4 to its presigned URL; returns the ETag.
+    /// Part 1 starts with [`SYNTHETIC_MP4_HEAD`].
     pub fn put_part(&self, upload_id: &str, part_number: u32, len: u64) -> String {
+        self.put_part_bytes(upload_id, part_number, len, SYNTHETIC_MP4_HEAD)
+    }
+
+    /// As [`Self::put_part`], with the part starting with `head` (only part 1's head is kept).
+    pub fn put_part_bytes(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+        len: u64,
+        head: &[u8],
+    ) -> String {
         let mut g = self.lock();
         let etag = format!("\"etag-{upload_id}-{part_number}-{len}\"");
         if let Some(u) = g.uploads.get_mut(upload_id) {
             u.parts.insert(part_number, (len, etag.clone()));
+            if part_number == 1 {
+                let n = usize::try_from(len).unwrap_or(usize::MAX).min(head.len());
+                u.head = Some(head[..n].to_vec());
+            }
         }
         etag
+    }
+
+    /// Replace the recorded first bytes of an existing object.
+    pub fn set_object_head(&self, key: &str, head: &[u8]) {
+        self.lock().heads.insert(key.to_owned(), head.to_vec());
+    }
+
+    fn read_head(&self, key: &str, len: u32) -> Option<Vec<u8>> {
+        let mut g = self.lock();
+        g.calls.push(format!("read_prefix:{key}:{len}"));
+        let size = g.objects.get(key)?.size_bytes;
+        let n = usize::try_from(size.min(u64::from(len))).unwrap_or(usize::MAX);
+        // Bytes nobody recorded read as zeros.
+        let mut out = g.heads.get(key).cloned().unwrap_or_default();
+        out.resize(n, 0);
+        Some(out)
     }
 
     pub fn object_size(&self, key: &str) -> Option<u64> {
@@ -62,13 +107,17 @@ impl MemStore {
         self.lock().uploads.contains_key(upload_id)
     }
 
+    /// Simulate an MP4 object (head [`SYNTHETIC_MP4_HEAD`]).
     pub fn put_object(&self, key: &str, size: u64) {
         self.put_object_typed(key, size, "video/mp4");
+        self.set_object_head(key, SYNTHETIC_MP4_HEAD);
     }
 
     /// Simulate a single-object PUT (e.g. a thumbnail) with the given content type.
     pub fn put_object_typed(&self, key: &str, size: u64, content_type: &str) {
-        self.lock().objects.insert(
+        let mut g = self.lock();
+        g.heads.remove(key);
+        g.objects.insert(
             key.to_owned(),
             ObjectHead {
                 size_bytes: size,
@@ -112,6 +161,7 @@ impl ObjectStore for MemStore {
                 key: key.to_owned(),
                 content_type: content_type.to_owned(),
                 parts: BTreeMap::new(),
+                head: None,
             },
         );
         Ok(id)
@@ -201,7 +251,12 @@ impl ObjectStore for MemStore {
         let size = u64::try_from(i64::try_from(total).unwrap_or(i64::MAX) + skew).unwrap_or(0);
         let ct = u.content_type.clone();
         let k = u.key.clone();
+        let head = u.head.clone();
         g.uploads.remove(upload_id);
+        match head {
+            Some(h) => g.heads.insert(k.clone(), h),
+            None => g.heads.remove(&k),
+        };
         g.objects.insert(
             k,
             ObjectHead {
@@ -257,8 +312,20 @@ impl ObjectStore for MemStore {
         let mut g = self.lock();
         g.calls.push(format!("delete:{key}"));
         g.objects.remove(key);
+        g.heads.remove(key);
         Ok(())
     }
 }
 
-csl_api::impl_dyn_store!(MemStore);
+csl_api::impl_dyn_store!(MemStore, {
+    fn read_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        len: u32,
+    ) -> csl_api::__private::futures_util::future::BoxFuture<
+        'a,
+        csl_api::store::StoreResult<Option<Vec<u8>>>,
+    > {
+        Box::pin(std::future::ready(Ok(self.read_head(key, len))))
+    }
+});
