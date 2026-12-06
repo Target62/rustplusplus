@@ -1,0 +1,7 @@
+{
+  "X-CSL-Server": "0198a2b4-7c3d-7e11-8a52-3f1d9c0b7a10",
+  "X-CSL-Timestamp": "1764000120",
+  "X-CSL-Signature": "v1=f142988d91dc41fefb59735120703491039f91e581894dab078a16d86e4f7e3a",
+  "secret": "sample-secret-do-not-use-in-production",
+  "note": "Signature covers the file contents with the single trailing newline removed."
+}
