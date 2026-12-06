@@ -576,7 +576,17 @@ dependencies = [
 name = "csl-capture"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bytes",
  "csl-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
