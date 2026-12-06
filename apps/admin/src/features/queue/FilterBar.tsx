@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { LayoutGrid, Rows3, Search, X } from 'lucide-react';
-import { HIGHLIGHT_KIND_TAGS, REVIEW_STATUSES, type HighlightKindTag } from '../../api/contracts';
+import { HIGHLIGHT_FILTER_TAGS, REVIEW_STATUSES, type HighlightKindTag } from '../../api/contracts';
 import { useMatches, useTournaments } from '../../api/queries';
 import { Button } from '../../components/ui';
 import { KIND_TAG_LABEL, STATUS_LABEL } from '../../lib/format';
@@ -239,7 +239,7 @@ export function FilterBar({
           }}
         >
           <option value="">Any kind</option>
-          {HIGHLIGHT_KIND_TAGS.map((k) => (
+          {HIGHLIGHT_FILTER_TAGS.map((k) => (
             <option key={k} value={k}>
               {KIND_TAG_LABEL[k]}
             </option>

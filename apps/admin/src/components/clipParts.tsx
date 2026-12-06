@@ -10,7 +10,7 @@ import {
   Trophy,
   Video,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { AdminClipItem, ClipMetadata, HighlightKind } from '../api/contracts';
 import { formatDuration } from '../lib/format';
 import { KindChip, ScoreBadge } from './ui';
@@ -26,6 +26,7 @@ const ICONS: Record<HighlightKind['type'], typeof Crosshair> = {
   headshot: Focus,
   long_shot: Ruler,
   manual: MousePointerClick,
+  unknown: Video,
 };
 
 export function KindIcon({ kind, size = 28 }: { kind?: HighlightKind; size?: number }) {
@@ -47,16 +48,34 @@ export function KindChips({ kinds, max = 3 }: { kinds: HighlightKind[]; max?: nu
 }
 
 /**
- * Placeholder thumbnail. The backend exposes no thumbnail/poster URL yet (see report, "Dependencies
- * on other agents"), so this is an honest generated tile: primary kind glyph + score + duration.
+ * Clip thumbnail: the backend's short-lived `thumbnail_url` poster when present; otherwise (older
+ * backend, no poster yet, or the presigned URL expired) an honest generated tile with the primary
+ * kind glyph. Score and duration overlay both variants.
  */
 export function ClipThumb({ item, children }: { item: AdminClipItem; children?: ReactNode }) {
   const kind = item.clip.highlight?.kinds[0];
+  const url = item.thumbnail_url ?? null;
+  const [failed, setFailed] = useState<string | null>(null);
+  const showImg = url !== null && failed !== url;
   return (
     <div className="thumb" data-kind={kind?.type ?? 'none'}>
-      <div className="thumb-art">
-        <KindIcon kind={kind} />
-      </div>
+      {showImg ? (
+        <img
+          className="thumb-img"
+          src={url}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => {
+            setFailed(url);
+          }}
+        />
+      ) : (
+        <div className="thumb-art">
+          <KindIcon kind={kind} />
+        </div>
+      )}
       <span className="thumb-score">
         <ScoreBadge score={clipScore(item.clip)} />
       </span>
@@ -82,4 +101,28 @@ export function clipScore(clip: ClipMetadata): number | null {
   const h = clip.highlight;
   if (!h || h.source.type === 'manual') return null;
   return h.score;
+}
+
+/**
+ * Hover/focus preview for a table row: the thumbnail only (never video, so no audited download
+ * presign per row). Renders nothing when the backend sent no thumbnail.
+ */
+export function HoverPreview({ item }: { item: AdminClipItem }) {
+  const url = item.thumbnail_url ?? null;
+  const [failed, setFailed] = useState<string | null>(null);
+  if (url === null || failed === url) return null;
+  return (
+    <span className="hover-preview" aria-hidden="true">
+      <img
+        src={url}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={() => {
+          setFailed(url);
+        }}
+      />
+    </span>
+  );
 }

@@ -4,7 +4,14 @@ import { Check, Keyboard, Pencil, ShieldCheck, X } from 'lucide-react';
 import type { AdminClipItem, ReviewStatus } from '../../api/contracts';
 import { describeError } from '../../api/errors';
 import { useQueue, useReview } from '../../api/queries';
-import { clipScore, ClipThumb, KindChips, clipTitle, matchLabel } from '../../components/clipParts';
+import {
+  clipScore,
+  ClipThumb,
+  HoverPreview,
+  KindChips,
+  clipTitle,
+  matchLabel,
+} from '../../components/clipParts';
 import { Modal } from '../../components/Modal';
 import { useToast } from '../../components/Toasts';
 import {
@@ -27,7 +34,6 @@ import {
   parseFilters,
   serializeFilters,
   toApiQuery,
-  withinDateRange,
   type QueueFilters,
 } from './filters';
 
@@ -45,12 +51,7 @@ export function QueuePage() {
   const searchRef = useRef<HTMLInputElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  const allItems = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
-  const items = useMemo(
-    () => allItems.filter((i) => withinDateRange(i, filters)),
-    [allItems, filters],
-  );
-  const hiddenByDate = allItems.length - items.length;
+  const items = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
 
   const setFilters = useCallback(
     (patch: Partial<QueueFilters>) => {
@@ -197,7 +198,6 @@ export function QueuePage() {
           <div className="result-meta" aria-live="polite">
             {items.length} clip{items.length === 1 ? '' : 's'} loaded
             {hasNextPage ? ' · more available' : ''}
-            {hiddenByDate > 0 ? ` · ${hiddenByDate} outside the date range hidden` : ''}
           </div>
           {filters.view === 'table' ? (
             <ClipTable
@@ -299,7 +299,7 @@ function ClipTable({
   active: number;
   onActivate: (i: number) => void;
   onReview: (i: AdminClipItem, s: ReviewStatus) => void;
-  nameOf: (id: string | null | undefined) => string | null;
+  nameOf: (id: string | null | undefined, serverName?: string | null) => string | null;
   busy: boolean;
 }) {
   return (
@@ -325,7 +325,7 @@ function ClipTable({
         <tbody>
           {items.map((item, i) => {
             const m = matchLabel(item);
-            const assignee = nameOf(item.assigned_editor);
+            const assignee = nameOf(item.assigned_editor, item.assigned_editor_name);
             return (
               <tr
                 key={item.clip.id}
@@ -343,6 +343,7 @@ function ClipTable({
                   <Link to={`/clips/${item.clip.id}`} className="clip-link">
                     {clipTitle(item)}
                   </Link>
+                  <HoverPreview item={item} />
                   <span className="sub" title={`SteamID64 ${item.owner_steam_id}`}>
                     {item.owner_display_name}
                     {item.verified ? (

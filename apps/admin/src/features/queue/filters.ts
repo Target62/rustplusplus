@@ -1,7 +1,6 @@
 import {
-  HIGHLIGHT_KIND_TAGS,
+  HIGHLIGHT_FILTER_TAGS,
   REVIEW_STATUSES,
-  type AdminClipItem,
   type HighlightKindTag,
   type ReviewStatus,
 } from '../../api/contracts';
@@ -20,7 +19,7 @@ export interface QueueFilters {
   minScore: number | null;
   status: ReviewStatus | 'all';
   verified: VerifiedFilter;
-  /** Inclusive UTC dates `YYYY-MM-DD` (client-side: backend has no date filter yet). */
+  /** Inclusive UTC dates `YYYY-MM-DD` (sent as `created_from`/`created_to` Unix ms; `to` is exclusive of the next day). */
   from: string;
   to: string;
   sort: SortKey;
@@ -54,7 +53,7 @@ export function parseFilters(p: URLSearchParams): QueueFilters {
   f.team = (p.get('team') ?? '').trim();
   f.player = (p.get('player') ?? '').trim();
   const kind = p.get('kind');
-  if (kind && (HIGHLIGHT_KIND_TAGS as readonly string[]).includes(kind)) {
+  if (kind && (HIGHLIGHT_FILTER_TAGS as readonly string[]).includes(kind)) {
     f.kind = kind as HighlightKindTag;
   }
   const ms = p.get('min_score');
@@ -94,6 +93,20 @@ export function serializeFilters(f: QueueFilters): URLSearchParams {
   return p;
 }
 
+const DAY_MS = 86_400_000;
+
+/** `YYYY-MM-DD` (UTC) -> Unix ms of that day's 00:00:00.000Z, or undefined when empty/invalid. */
+export function dayStartMs(day: string): number | undefined {
+  if (!DATE_RE.test(day)) return undefined;
+  const t = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(t) ? t : undefined;
+}
+
+export function dayEndExclusiveMs(day: string): number | undefined {
+  const t = dayStartMs(day);
+  return t === undefined ? undefined : t + DAY_MS;
+}
+
 /** Filters -> `GET /v1/admin/highlights` query (server-side filters only). */
 export function toApiQuery(f: QueueFilters): Record<string, QueryValue> {
   return {
@@ -105,6 +118,10 @@ export function toApiQuery(f: QueueFilters): Record<string, QueryValue> {
     min_score: f.minScore,
     status: f.status === 'all' ? undefined : f.status,
     verified: f.verified === 'any' ? undefined : f.verified === 'yes',
+    /** Inclusive lower bound on `clips.created_at` (Unix ms). */
+    created_from: dayStartMs(f.from),
+    /** Exclusive upper bound: start of the day after `to`, so the whole `to` day is included. */
+    created_to: dayEndExclusiveMs(f.to),
     sort: f.sort,
     limit: 50,
   };
@@ -123,15 +140,4 @@ export function activeFilterCount(f: QueueFilters): number {
     f.from,
     f.to,
   ].filter(Boolean).length;
-}
-
-/** Client-side date window on `clip.created_at` (UTC days, inclusive). */
-export function withinDateRange(
-  item: AdminClipItem,
-  f: Pick<QueueFilters, 'from' | 'to'>,
-): boolean {
-  const t = item.clip.created_at;
-  if (f.from && t < Date.parse(`${f.from}T00:00:00Z`)) return false;
-  if (f.to && t >= Date.parse(`${f.to}T00:00:00Z`) + 86_400_000) return false;
-  return true;
 }

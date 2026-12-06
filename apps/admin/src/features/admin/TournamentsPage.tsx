@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ShieldAlert } from 'lucide-react';
 import { useMatches, useTournaments } from '../../api/queries';
 import { EmptyState, ErrorState, PageHeader, SkeletonRows } from '../../components/ui';
 import { formatWhen } from '../../lib/format';
@@ -13,6 +14,10 @@ export function TournamentsPage() {
   return (
     <div className="page">
       <PageHeader title="Tournaments" subtitle="Tournaments and matches known to the backend" />
+      <p className="notice" role="note">
+        <ShieldAlert size={14} aria-hidden /> Staff only: live scores and match status shown here
+        are not shown to players during a round (ADR-0012).
+      </p>
       <div className="two-col">
         <section className="panel" aria-labelledby="t-h">
           <h2 id="t-h">Tournaments</h2>

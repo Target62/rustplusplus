@@ -1,13 +1,14 @@
 /*
- * CSL Capture staff console — design tokens.
+ * CSL Capture staff console: design tokens.
  *
- * NOTE (Agent 09): these tokens are defined independently of apps/desktop (Agent 07's design
- * system was not yet merged). They should be unified with the desktop tokens later: the accent
- * (--accent), the surface ramp (--bg-*) and the status colours are the shared identity pieces.
- * All text/background pairs below are >= 4.5:1 (checked against --bg-1 and --bg-3).
+ * One CSL Capture brand (F-09b). The palette, accent (CSL Volt), type families, radii and
+ * elevation are the same as apps/desktop (see apps/desktop/DESIGN.md, src/styles/tokens.css; the
+ * values are copied, nothing is imported across apps). The console keeps its own denser type
+ * scale and layout. Every text/background pair is checked by `pnpm a11y` (axe, 0 violations).
  */
 
-/* Bundled OFL fonts (npm: @fontsource-variable/inter, @fontsource-variable/jetbrains-mono). */
+/* Bundled OFL fonts: Inter (npm @fontsource-variable/inter) and Barlow Condensed (copied from the
+   desktop app, license in src/assets/fonts). No CDN. The mono stack is the desktop's system stack. */
 @font-face {
   font-family: 'Inter Variable';
   font-style: normal;
@@ -32,66 +33,112 @@
     U+A720-A7FF;
 }
 @font-face {
-  font-family: 'JetBrains Mono Variable';
+  font-family: 'Barlow Condensed';
   font-style: normal;
   font-display: swap;
-  font-weight: 100 800;
-  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2')
-    format('woff2-variations');
+  font-weight: 600;
+  src: url('../assets/fonts/barlow-condensed-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow Condensed';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 700;
+  src: url('../assets/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');
 }
 
 :root {
   color-scheme: dark;
 
-  /* surfaces: deep near-black ramp */
-  --bg-0: #07080b; /* app background */
-  --bg-1: #0d1017; /* panels */
-  --bg-2: #131720; /* raised / inputs */
-  --bg-3: #1b2030; /* hover */
-  --bg-4: #252b3d; /* pressed / selected */
-  --line: #222838;
-  --line-strong: #323a50;
+  /* ---- Surfaces: near-black, faintly cool, layered by elevation ---- */
+  --bg-0: #07080a; /* sidebar, deepest */
+  --bg-1: #0b0d10; /* app canvas */
+  --surface-1: #111318; /* panels, cards */
+  --surface-2: #171a20; /* raised: inputs, nested panels */
+  --surface-3: #1e222a; /* hover */
+  --surface-4: #262b34; /* pressed, popovers */
+  --overlay: rgb(4 5 7 / 72%);
 
-  /* text */
-  --fg-0: #eef1f7;
-  --fg-1: #b4bbcc;
-  --fg-2: #8a92a6;
+  --line-1: rgb(255 255 255 / 6%);
+  --line-2: rgb(255 255 255 / 10%);
+  --line-3: rgb(255 255 255 / 16%);
 
-  /* the one accent: ember */
-  --accent: #ff6a3d;
-  --accent-hover: #ff8259;
-  --accent-ink: #1a0a04; /* text on accent */
-  --accent-soft: rgb(255 106 61 / 0.14);
-  --focus: #ffb199;
+  /* ---- Text ---- */
+  --text-1: #f3f5f8;
+  --text-2: #aab1bc;
+  --text-3: #858d99; /* >= 4.5:1 on surface-3 and darker */
+  --text-disabled: #5b626d;
 
-  /* semantic status */
-  --st-pending: #f2b84b;
-  --st-approved: #3fd08a;
-  --st-rejected: #ff6b7a;
-  --st-edit: #b79cff;
-  --st-live: #5ab4ff;
-  --st-info: #5ab4ff;
+  /* ---- Brand accent: CSL Volt (one primary action / active state per view) ---- */
+  --volt: #cbf23d;
+  --volt-hover: #d9ff5e;
+  --volt-press: #b4d92b;
+  --volt-ink: #0a0b0d; /* text/icons placed on volt */
+  --volt-text: #d6f76a; /* volt used as text on dark */
+  --volt-soft: rgb(203 242 61 / 12%);
+  --volt-faint: rgb(203 242 61 / 7%); /* selected table rows: keeps text-3 >= 4.5:1 */
+  --volt-line: rgb(203 242 61 / 38%);
 
-  --st-pending-bg: rgb(242 184 75 / 0.13);
-  --st-approved-bg: rgb(63 208 138 / 0.13);
-  --st-rejected-bg: rgb(255 107 122 / 0.13);
-  --st-edit-bg: rgb(183 156 255 / 0.14);
-  --st-live-bg: rgb(90 180 255 / 0.14);
+  /* ---- Semantic ---- */
+  --rec: #ff4757; /* destructive */
+  --rec-text: #ff7a85;
+  --rec-soft: rgb(255 71 87 / 14%);
+  --success: #3ddc97;
+  --success-text: #5fe7ac;
+  --success-soft: rgb(61 220 151 / 13%);
+  --warn: #ffb547;
+  --warn-text: #ffc46e;
+  --warn-soft: rgb(255 181 71 / 13%);
+  --info: #5cc8ff;
+  --info-text: #7fd4ff;
+  --info-soft: rgb(92 200 255 / 13%);
+  /* console-only: "needs edit" has no desktop equivalent */
+  --edit: #b79cff;
+  --edit-soft: rgb(183 156 255 / 14%);
 
-  --font-sans: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  /* Review/status colours used by the console components (aliases of the brand semantics). */
+  --st-pending: var(--warn);
+  --st-approved: var(--success);
+  --st-rejected: var(--rec-text);
+  --st-edit: var(--edit);
+  --st-live: var(--info);
+  --st-info: var(--info);
+  --st-pending-bg: var(--warn-soft);
+  --st-approved-bg: var(--success-soft);
+  --st-rejected-bg: var(--rec-soft);
+  --st-edit-bg: var(--edit-soft);
+  --st-live-bg: var(--info-soft);
 
+  --focus: var(--volt);
+
+  /* ---- Type ---- */
+  --font-ui: 'Inter Variable', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Barlow Condensed', 'Bahnschrift', 'Arial Narrow', sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+
+  /* denser than the desktop scale (11/12/13/14/16/20/26) on purpose: this is a data console */
+  --fs-2xs: 11px;
   --fs-xs: 11.5px;
   --fs-sm: 12.5px;
   --fs-md: 13.5px;
   --fs-lg: 15px;
   --fs-xl: 20px;
   --fs-2xl: 26px;
+  --tracking-caps: 0.08em;
+  --tracking-display: 0.01em;
 
-  --r-sm: 5px;
-  --r-md: 8px;
-  --r-lg: 12px;
+  /* ---- Radii (desktop): 4 chips, 6 controls, 10 thumbnails, 14 cards, 18 dialogs ---- */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-pill: 999px;
+  /* The CSL notch: 45deg cut on the top-right corner of brand surfaces (use at most once per card). */
+  --notch: 14px;
+  --notch-sm: 8px;
 
+  /* ---- Spacing: 4 px grid (legacy --sp-* names kept) ---- */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -99,6 +146,10 @@
   --sp-5: 24px;
   --sp-6: 32px;
 
-  --shadow-pop: 0 18px 50px rgb(0 0 0 / 0.55), 0 0 0 1px var(--line-strong);
+  /* ---- Elevation ---- */
+  --shadow-1: inset 0 1px 0 rgb(255 255 255 / 4%), 0 1px 2px rgb(0 0 0 / 40%);
+  --shadow-2: inset 0 1px 0 rgb(255 255 255 / 5%), 0 10px 30px -10px rgb(0 0 0 / 60%);
+  --shadow-3: 0 0 0 1px var(--line-2), 0 28px 80px -12px rgb(0 0 0 / 75%);
+
   --sidebar-w: 232px;
 }

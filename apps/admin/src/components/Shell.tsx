@@ -10,18 +10,13 @@ import {
   Users,
 } from 'lucide-react';
 import { hasRole, useAuth, useMe } from '../auth/AuthProvider';
+import { Wordmark } from './Logo';
 
 export function BrandMark({ large }: { large?: boolean }) {
   return (
     <div className={`brand${large ? ' brand-lg' : ''}`}>
-      <svg viewBox="0 0 32 32" width={large ? 40 : 26} height={large ? 40 : 26} aria-hidden>
-        <circle cx="16" cy="16" r="10" fill="none" stroke="var(--accent)" strokeWidth="3" />
-        <circle cx="16" cy="16" r="3.4" fill="var(--accent)" />
-        <path d="M16 2v6M16 24v6M2 16h6M24 16h6" stroke="var(--accent)" strokeWidth="2" />
-      </svg>
-      <span>
-        <b>CSL</b> Capture
-      </span>
+      <Wordmark large={large} />
+      {large ? null : <span className="brand-sub">Staff console</span>}
     </div>
   );
 }

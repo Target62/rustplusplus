@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { API_ERROR_CODES, apiErrorCode } from '../contracts';
 import { DecodeError, page, type Decoder } from '../decode';
+import { kindLabel } from '../../lib/format';
 import {
   decodeAdminClipItem,
   decodeAdminUser,
@@ -14,6 +16,7 @@ import {
   decodeHighlight,
   decodeHighlightKind,
   decodeHighlightSource,
+  decodeLiveTeam,
   decodeMatchContext,
   decodeMatchPage,
   decodeMe,
@@ -70,10 +73,21 @@ describe('contract fixtures are accepted by the hand-mirrored decoders', () => {
     expectAll('api', 'device_token_response_', decodeDeviceToken);
     expectAll('api', 'me_', decodeMe);
     expectAll('api', 'api_error', decodeApiError);
+    expectAll('api', 'clip_conflict', decodeApiError);
+  });
+
+  it('every ApiErrorCode fixture maps onto the known union (unknown fallback)', () => {
+    const codes = byDir('api')
+      .filter(([n]) => n.startsWith('error_code_'))
+      .map(([, v]) => v as string);
+    expect(codes).toContain('duplicate_clip');
+    for (const c of codes) expect(API_ERROR_CODES).toContain(apiErrorCode(c));
+    expect(apiErrorCode('brand_new_code')).toBe('unknown');
   });
 
   it('pages', () => {
-    expectAll('api', 'page_', page(decodeClip));
+    expectAll('api', 'page_clips', page(decodeClip));
+    expectAll('api', 'page_empty', page(decodeClip));
   });
 
   it('admin DTOs from the AGENT-08 report', () => {
@@ -90,6 +104,52 @@ describe('contract fixtures are accepted by the hand-mirrored decoders', () => {
     expectAll('admin', 'page_matches', decodeMatchPage);
     expectAll('admin', 'page_tournaments', decodeTournamentPage);
     expectAll('admin', 'api_error_slow_down', decodeApiError);
+  });
+});
+
+describe('forward compatibility (ADR-0011)', () => {
+  it('slow_down is a 200 body with interval_s', () => {
+    expect(decodeDeviceToken({ status: 'slow_down', interval_s: 10 })).toEqual({
+      status: 'slow_down',
+      interval_s: 10,
+    });
+    expect(() => decodeDeviceToken({ status: 'slow_down' })).toThrow(DecodeError);
+  });
+  it('unknown region / team format map to other', () => {
+    const json = structuredClone(files['../__fixtures__/contracts/clip/match_context.json']) as {
+      format: string;
+      region: string;
+    };
+    json.format = '16v16';
+    json.region = 'apac';
+    const mc = decodeMatchContext(json);
+    expect(mc.format).toBe('other');
+    expect(mc.region).toBe('other');
+  });
+  it('unknown highlight kinds degrade to {type:"unknown"}', () => {
+    expect(decodeHighlightKind({ type: 'teleport', n: 3 })).toEqual({ type: 'unknown' });
+    expect(kindLabel({ type: 'unknown' })).toBe('Highlight');
+  });
+  it('LiveTeam.alive is optional (ADR-0012: omitted for players)', () => {
+    const t = { team_key: 'a', name: 'Alpha', score: 3, size: 5 };
+    expect(decodeLiveTeam(t).alive).toBeUndefined();
+    expect(decodeLiveTeam({ ...t, alive: 2 }).alive).toBe(2);
+  });
+  it('known kinds with bad payloads still fail', () => {
+    expect(() => decodeHighlightKind({ type: 'multi_kill' })).toThrow(DecodeError);
+  });
+  it('LiveTeam-style optional fields and new AdminClipItem fields are optional', () => {
+    const base = structuredClone(files['../__fixtures__/admin/admin_clip_item.json']) as Record<
+      string,
+      unknown
+    >;
+    const plain = decodeAdminClipItem(base);
+    expect(plain.thumbnail_url).toBeUndefined();
+    base.thumbnail_url = 'https://cdn.example/t.jpg';
+    base.assigned_editor_name = 'Jonas Keil';
+    const full = decodeAdminClipItem(base);
+    expect(full.thumbnail_url).toBe('https://cdn.example/t.jpg');
+    expect(full.assigned_editor_name).toBe('Jonas Keil');
   });
 });
 
@@ -119,8 +179,8 @@ describe('decoded values keep the wire shape', () => {
 });
 
 describe('decoders reject contract violations with a useful path', () => {
-  it('unknown union tag', () => {
-    expect(() => decodeHighlightKind({ type: 'teleport' })).toThrow(DecodeError);
+  it('unknown union tag on a non-forward-compatible union', () => {
+    expect(() => decodeHighlightSource({ type: 'teleport' })).toThrow(DecodeError);
   });
   it('wrong primitive type with the field path', () => {
     const json = structuredClone(files['../__fixtures__/admin/admin_clip_item.json']) as {

@@ -40,6 +40,18 @@ const SCREENS = [
   ['queue-grid', 'admin', '/?view=grid', 'ul.grid li'],
   ['queue-empty', 'admin', '/?min_score=99&kind=team_wipe', 'text=No clips match these filters'],
   ['collections', 'admin', '/collections', 'table.data-table tbody tr'],
+  [
+    'collection-detail',
+    'admin',
+    '/collections/0192c011-0000-7000-8000-000000000001',
+    'button:has-text("Rename")',
+  ],
+  [
+    'clip-deep-link',
+    'admin',
+    '/clips/01920c11-0000-7000-8000-000000000001',
+    'h2:has-text("Review")',
+  ],
   ['storage', 'admin', '/storage', 'h2:has-text("Uploaded per day")'],
   ['users', 'admin', '/users', 'table.data-table tbody tr'],
   ['servers', 'admin', '/servers', 'table.data-table tbody tr'],
