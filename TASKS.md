@@ -26,7 +26,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
-- ▶ T3.1 Security audit round 1 (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
 
 ## Follow-ups from P1 reports
 - ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
@@ -54,3 +54,15 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ☐ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
 - ☐ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
+
+## Release blockers from security round 1 (must close before pilot)
+- ☐ SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
+- ☐ SEC-002 (H) Forged verified highlights → ADR-0014 server-authored highlights — Agent 08 (+contracts)
+- ☐ SEC-003 (H) Live enemy info to players → ADR-0012 — Agent 08 realtime + Agent 07 tournament view
+- ☐ SEC-004 (H) Voice/mic default on → ADR-0013 — contracts defaults + Agent 02 mix routing + Agent 06/07 upload stripping
+- ☐ SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
+- ☐ SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
+- ☐ SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
+- ☐ SEC-015/016 (L) timestamp overflow in skew check; directory client allows http:// — Agent 05 (tests in tests/integration/tests/security_round1.rs)
+- ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
+- ☐ Security round 2: apps/desktop + apps/admin (now merged)
