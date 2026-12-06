@@ -131,6 +131,14 @@ SteamIDs as strings, `"8v8"` format names). Samples with valid signatures are in
 and are deserialized and signature-checked by the Rust test suite
 (`cargo test -p csl-telemetry contract_tests`).
 
+`match_started` carries `map` (F-19, plugin 1.1.0) = the server's `server.level` convar (e.g.
+`Procedural Map`, `HapisIsland`), sent only when it is 1–64 printable characters. It is
+omitted when unknown: with a custom map (`server.levelurl` set) `server.level` does not name
+the loaded map, so nothing is sent rather than a guess. The backend rejects a batch whose `map`
+violates the contract rule. (The plugin is not compiled in CI; `ConVar.Server.level` /
+`levelurl` must be confirmed in staging, checklist item 6. `samples/` predate the field and
+still parse.)
+
 Headers: `X-CSL-Server`, `X-CSL-Timestamp` (Unix seconds), `X-CSL-Signature: v1=<hex>`,
 `Content-Type: application/json`. Signature = HMAC-SHA256(secret, `"{timestamp}." + body`) over
 the exact UTF-8 body string.
@@ -171,4 +179,6 @@ spill, and unload. These are design properties, **not measured** on a loaded ser
    `team_eliminated`.
 4. Confirm `OnPlayerRecovered`/`OnPlayerRevive` actually fire on the server build in use.
 5. Block the backend, play, restore: events arrive in order, no duplicates are stored.
+6. F-19: on a procedural/stock map `match_started.map` equals `server.level`; on a custom map
+   (`server.levelurl`) it is absent; the admin clip view shows the same name.
 6. Restart the server mid-match: seq continues above the previous maximum.
