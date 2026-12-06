@@ -6,8 +6,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Synthetic match generator + evaluation harness. Test/benchmark tooling only: it produces
+# labelled *synthetic* telemetry and must never be enabled in production builds.
+sim = []
+
 [dependencies]
 csl-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+csl-highlights = { path = ".", features = ["sim"] }
 
 [lints]
 workspace = true
