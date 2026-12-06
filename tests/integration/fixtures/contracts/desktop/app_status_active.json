@@ -1,0 +1,44 @@
+{
+  "live_match": {
+    "format": "2v2",
+    "match_id": "01920000-0000-7000-8000-000000000a7c",
+    "own_team_key": "t-alpha",
+    "region": "na",
+    "round": 4,
+    "started_at": 1796515200000,
+    "teams": [
+      {
+        "alive": 1,
+        "name": "Alpha Wolves",
+        "score": 2,
+        "size": 2,
+        "team_key": "t-alpha"
+      },
+      {
+        "alive": 2,
+        "name": "Bravo Squad",
+        "score": 1,
+        "size": 2,
+        "team_key": "t-bravo"
+      }
+    ],
+    "tournament_name": "CSL Winter Cup"
+  },
+  "realtime_connected": true,
+  "recorder": {
+    "buffered_bytes": 402653184,
+    "buffered_ms": 120000,
+    "capture_height": 1440,
+    "capture_width": 2560,
+    "encode_latency_us": 2400,
+    "encoder": "AMD AMF H.264",
+    "fps_actual": 239.8,
+    "frames_dropped": 3,
+    "state": "buffering",
+    "target_process": "RustClient.exe"
+  },
+  "recorder_connected": true,
+  "signed_in": true,
+  "uploads_active": 1,
+  "uploads_queued": 2
+}

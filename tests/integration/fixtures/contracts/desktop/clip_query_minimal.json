@@ -1,0 +1,9 @@
+{
+  "favorites_only": false,
+  "limit": 20,
+  "match_only": false,
+  "min_score": null,
+  "offset": 0,
+  "search": null,
+  "sort": "newest"
+}

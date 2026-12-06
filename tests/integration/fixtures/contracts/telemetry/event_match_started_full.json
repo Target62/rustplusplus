@@ -1,0 +1,32 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e01",
+  "kind": {
+    "external_ref": "csl-1234",
+    "format": "5v5",
+    "region": "other",
+    "teams": [
+      {
+        "name": "Alpha Wolves",
+        "players": [
+          "76561198012345678",
+          "76561198087654321"
+        ],
+        "team_key": "t-alpha"
+      },
+      {
+        "name": "Bravo \"Zulu\" Squad",
+        "players": [
+          "76561199000000001",
+          "76561198000000042"
+        ],
+        "team_key": "t-bravo"
+      }
+    ],
+    "tournament_name": "CSL \"Spring\" Open",
+    "type": "match_started"
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515201000,
+  "round": 2,
+  "seq": 1
+}

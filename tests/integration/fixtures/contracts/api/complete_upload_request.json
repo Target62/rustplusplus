@@ -1,0 +1,12 @@
+{
+  "parts": [
+    {
+      "etag": "\"aaa\"",
+      "part_number": 1
+    },
+    {
+      "etag": "\"bbb\"",
+      "part_number": 2
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "audio": {
+    "bitrate_kbps": 192,
+    "game": {
+      "device_id": "{0.0.0.00000000}.{abc}",
+      "enabled": true,
+      "volume": 0.8
+    },
+    "microphone": {
+      "device_id": null,
+      "enabled": true,
+      "volume": 1.0
+    },
+    "sample_rate": 44100,
+    "separate_tracks": false,
+    "voice": {
+      "device_id": null,
+      "enabled": false,
+      "volume": 1.5
+    },
+    "voice_process_names": [
+      "Discord.exe",
+      "TeamSpeak.exe"
+    ]
+  },
+  "clips": {
+    "auto_clip": false,
+    "manual_clip_seconds": 45,
+    "min_score": 55.5,
+    "output_dir": "D:\\Clips",
+    "post_roll_ms": 2500,
+    "pre_roll_ms": 10000
+  },
+  "hotkeys": {
+    "save_clip": "Ctrl+Shift+F10",
+    "toggle_buffer": "Ctrl+Shift+F9"
+  },
+  "launch_on_startup": true,
+  "replay": {
+    "buffer_seconds": 30,
+    "enabled": false,
+    "max_memory_mb": 256
+  },
+  "start_minimized": true,
+  "upload": {
+    "auto_upload": true,
+    "in_match_max_upload_kbps": 500,
+    "max_upload_kbps": 8000,
+    "throttle_during_match": false
+  },
+  "video": {
+    "capture_cursor": true,
+    "capture_target": {
+      "index": 1,
+      "type": "monitor"
+    },
+    "codec": "av1",
+    "encoder": "nvidia",
+    "fps": 240,
+    "keyframe_interval_ms": 500,
+    "rate_control": {
+      "kbps": 50000,
+      "type": "cbr"
+    },
+    "resolution": {
+      "height": 1080,
+      "type": "fit",
+      "width": 1920
+    }
+  }
+}

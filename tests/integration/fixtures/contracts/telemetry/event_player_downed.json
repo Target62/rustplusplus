@@ -1,0 +1,15 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e05",
+  "kind": {
+    "attacker": "76561198012345678",
+    "distance_m": 12.25,
+    "headshot": false,
+    "type": "player_downed",
+    "victim": "76561198087654321",
+    "weapon": "smg.mp5"
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515205000,
+  "round": 2,
+  "seq": 5
+}

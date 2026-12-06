@@ -1,0 +1,12 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e02",
+  "kind": {
+    "reason": null,
+    "type": "match_ended",
+    "winner_team_key": null
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515202000,
+  "round": 2,
+  "seq": 2
+}

@@ -1,0 +1,6 @@
+{
+  "auto_upload": false,
+  "in_match_max_upload_kbps": 2000,
+  "max_upload_kbps": 0,
+  "throttle_during_match": true
+}

@@ -1,0 +1,8 @@
+{
+  "bitrate_kbps": 96,
+  "channels": 1,
+  "codec": "aac",
+  "index": 1,
+  "role": "microphone",
+  "sample_rate": 48000
+}

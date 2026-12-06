@@ -1,0 +1,22 @@
+{
+  "event_ids": [],
+  "id": "01920000-0000-7000-8000-00000000041c",
+  "kinds": [
+    {
+      "type": "manual"
+    }
+  ],
+  "match_id": null,
+  "peak_ms": 1796515230000,
+  "player": "76561198087654321",
+  "round": null,
+  "score": 0.0,
+  "source": {
+    "type": "manual"
+  },
+  "title": "Manual clip",
+  "window": {
+    "end_ms": 1796515230000,
+    "start_ms": 1796515200000
+  }
+}

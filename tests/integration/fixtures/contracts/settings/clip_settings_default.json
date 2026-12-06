@@ -1,0 +1,8 @@
+{
+  "auto_clip": true,
+  "manual_clip_seconds": 30,
+  "min_score": 20.0,
+  "output_dir": null,
+  "post_roll_ms": 4000,
+  "pre_roll_ms": 8000
+}

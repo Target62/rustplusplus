@@ -1,0 +1,19 @@
+{
+  "capture_cursor": false,
+  "capture_target": {
+    "exe_name": "RustClient.exe",
+    "type": "game_window"
+  },
+  "codec": "h264",
+  "encoder": "auto",
+  "fps": 60,
+  "keyframe_interval_ms": 1000,
+  "rate_control": {
+    "max_kbps": 45000,
+    "target_kbps": 30000,
+    "type": "vbr"
+  },
+  "resolution": {
+    "type": "native"
+  }
+}

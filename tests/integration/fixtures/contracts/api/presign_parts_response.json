@@ -1,0 +1,14 @@
+{
+  "parts": [
+    {
+      "expires_at": 1796516100000,
+      "part_number": 3,
+      "url": "https://r2.example.test/p3"
+    },
+    {
+      "expires_at": 1796516100000,
+      "part_number": 4,
+      "url": "https://r2.example.test/p4"
+    }
+  ]
+}
