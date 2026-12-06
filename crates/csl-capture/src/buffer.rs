@@ -22,6 +22,8 @@
 //! per-packet atomics on the hot path or epoch reclamation, for no measurable gain at
 //! ≤ 240 + 4×47 pushes per second.
 
+use crate::audio::AudioTrackConfig;
+use crate::mux::VideoCodecConfig;
 use bytes::Bytes;
 use csl_contracts::settings::ReplaySettings;
 use csl_contracts::time::CaptureMicros;
@@ -122,13 +124,23 @@ pub enum SnapshotError {
 pub struct Snapshot {
     /// Video packets in decode order, starting with a keyframe.
     pub video: Vec<EncodedPacket>,
-    /// `(track id, packets)` for every audio track that has data in the range, ordered by
-    /// track id.
-    pub audio: Vec<(u32, Vec<EncodedPacket>)>,
+    /// Codec configuration the video packets were encoded with.
+    pub video_config: Option<Arc<VideoCodecConfig>>,
+    /// Every audio track that has data in the range, ordered by track id.
+    pub audio: Vec<AudioSnapshot>,
     /// Actual start (presentation time of the first video frame).
     pub start_us: CaptureMicros,
     /// Actual end (end of the last video frame).
     pub end_us: CaptureMicros,
+}
+
+/// Audio packets of one track in a [`Snapshot`].
+#[derive(Debug, Clone)]
+pub struct AudioSnapshot {
+    pub track: u32,
+    /// Configuration registered with [`ReplayBuffer::set_audio_config`], if any.
+    pub config: Option<Arc<AudioTrackConfig>>,
+    pub packets: Vec<EncodedPacket>,
 }
 
 /// Counters for diagnostics.
@@ -181,6 +193,8 @@ pub struct ReplayBuffer {
     keyframes: VecDeque<u64>,
     awaiting_keyframe: bool,
     stats: BufferStats,
+    video_config: Option<Arc<VideoCodecConfig>>,
+    audio_configs: [Option<Arc<AudioTrackConfig>>; MAX_AUDIO_TRACKS],
 }
 
 impl ReplayBuffer {
@@ -192,7 +206,52 @@ impl ReplayBuffer {
             keyframes: VecDeque::new(),
             awaiting_keyframe: true,
             stats: BufferStats::default(),
+            video_config: None,
+            audio_configs: Default::default(),
         }
+    }
+
+    /// Register the codec configuration of the video packets that follow. If it differs from
+    /// the current one, the buffered video can no longer be muxed with it and is discarded.
+    /// Returns whether buffered video was discarded.
+    pub fn set_video_config(&mut self, config: VideoCodecConfig) -> bool {
+        if self.video_config.as_deref() == Some(&config) {
+            return false;
+        }
+        let had_video = !self.video().is_empty();
+        self.clear_video();
+        self.video_config = Some(Arc::new(config));
+        had_video
+    }
+
+    pub fn video_config(&self) -> Option<Arc<VideoCodecConfig>> {
+        self.video_config.clone()
+    }
+
+    /// Register the configuration of an audio track (track id `1..=4`); a changed
+    /// configuration discards that track's buffered packets.
+    pub fn set_audio_config(&mut self, track: u32, config: AudioTrackConfig) {
+        let Some(slot) = (track as usize)
+            .checked_sub(1)
+            .and_then(|i| self.audio_configs.get_mut(i))
+        else {
+            return;
+        };
+        if slot.as_deref() != Some(&config) {
+            *slot = Some(Arc::new(config));
+            let ring = &mut self.tracks[track as usize];
+            ring.packets.clear();
+            ring.bytes = 0;
+        }
+    }
+
+    fn clear_video(&mut self) {
+        let v = &mut self.tracks[VIDEO_TRACK as usize];
+        self.video_base_seq += v.packets.len() as u64;
+        v.packets.clear();
+        v.bytes = 0;
+        self.keyframes.clear();
+        self.awaiting_keyframe = true;
     }
 
     pub fn limits(&self) -> BufferLimits {
@@ -430,11 +489,16 @@ impl ReplayBuffer {
             let lo = p.partition_point(|a| a.end_us() <= actual_start);
             let hi = p.partition_point(|a| a.pts_us < actual_end);
             if hi > lo {
-                audio.push((t as u32, p.range(lo..hi).cloned().collect()));
+                audio.push(AudioSnapshot {
+                    track: t as u32,
+                    config: self.audio_configs[t - 1].clone(),
+                    packets: p.range(lo..hi).cloned().collect(),
+                });
             }
         }
         Ok(Snapshot {
             video: out_video,
+            video_config: self.video_config.clone(),
             audio,
             start_us: actual_start,
             end_us: actual_end,
@@ -657,9 +721,9 @@ mod tests {
         assert!(last.pts_us < 4_000_000 && last.pts_us + FRAME >= 4_000_000);
         assert_eq!(s.end_us, last.end_us());
         assert_eq!(s.audio.len(), 2);
-        assert_eq!(s.audio[0].0, 1);
-        assert_eq!(s.audio[1].0, 4);
-        for (_, a) in &s.audio {
+        assert_eq!(s.audio[0].track, 1);
+        assert_eq!(s.audio[1].track, 4);
+        for a in s.audio.iter().map(|a| &a.packets) {
             assert!(a.first().unwrap().pts_us <= s.start_us);
             assert!(a.first().unwrap().end_us() > s.start_us);
             assert!(a.last().unwrap().pts_us < s.end_us);
@@ -720,6 +784,43 @@ mod tests {
         let pts: Vec<i64> = s.video.iter().map(|p| p.pts_us / FRAME - 1).collect();
         // Includes P6 (needed by B4) even though it is presented after the end.
         assert_eq!(pts, vec![0, 3, 1, 2, 6, 4]);
+    }
+
+    #[test]
+    fn config_change_discards_incompatible_video() {
+        let cfg = |w| VideoCodecConfig {
+            codec: csl_contracts::clip::VideoCodec::H264,
+            width: w,
+            height: 16,
+            parameter_sets: vec![vec![0x67, w as u8]],
+        };
+        let mut b = ReplayBuffer::new(limits(60, u64::MAX));
+        assert!(!b.set_video_config(cfg(16)));
+        fill(&mut b, 120, 10);
+        assert!(!b.set_video_config(cfg(16)), "same config keeps video");
+        assert_eq!(b.stats().video_packets, 120);
+        assert!(b.set_video_config(cfg(32)), "new config drops video");
+        assert_eq!(b.stats().video_packets, 0);
+        assert_eq!(
+            b.push(vpkt(200, false, 1)).unwrap(),
+            PushOutcome::DroppedAwaitingKeyframe
+        );
+        b.push(vpkt(201, true, 1)).unwrap();
+        let s = b.snapshot(0, i64::MAX / 2).unwrap();
+        assert_eq!(s.video_config.unwrap().width, 32);
+        // Audio configs travel with the snapshot.
+        let acfg = AudioTrackConfig {
+            role: csl_contracts::clip::AudioRole::Mix,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 160,
+            audio_specific_config: vec![0x11, 0x90],
+        };
+        b.set_audio_config(1, acfg.clone());
+        b.set_audio_config(9, acfg.clone()); // ignored
+        b.push(apkt(1, 157)).unwrap();
+        let s = b.snapshot(0, i64::MAX / 2).unwrap();
+        assert_eq!(s.audio[0].config.as_deref(), Some(&acfg));
     }
 
     #[test]

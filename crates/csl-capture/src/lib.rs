@@ -17,9 +17,13 @@
 pub mod audio;
 pub mod buffer;
 pub mod clock;
+pub mod engine;
 pub mod ipc;
 pub mod mux;
 pub mod pacer;
+#[cfg(any(test, feature = "dev-synthetic"))]
+pub mod synthetic;
+pub mod thread_role;
 
 #[cfg(test)]
 mod testutil;
