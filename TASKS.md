@@ -22,7 +22,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)
 - ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
 - ▶ T2.4 Admin dashboard (Agent 09) — launched after T1.08 merged
-- ▶ T2.5 CI/CD: Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
+- 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
@@ -45,3 +45,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
 - ☐ F-04a Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
 - ☐ F-04b Plugin: flush ≤ 5 s, seq monotonic; recalibrate scoring weights on real telemetry (needs live data)
+- ☐ F-13a Backend: serve `CSL_ADMIN_DIR` under `/admin`, `migrate` subcommand, wire R2Store (T2.2)
+- ☐ F-13b Apply docs/release/tauri-bundle-config.md to tauri.conf.json (externalBin csl-recorder, updater pubkey/endpoints, NSIS hooks) after T1.07 merge
+- ☐ F-13c Recorder: crash handler/minidumps, version resource; Windows tests skip without GPU/audio device
+- ⛔ F-13d Repo secrets (Tauri updater key, code signing) + hosting decision (recommended: Hetzner VM + compose) — human
