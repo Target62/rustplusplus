@@ -104,6 +104,8 @@ export interface MatchContext {
   region: Region;
   round?: number | null;
   teams: string[];
+  /** Server-reported map name (F-19); null/absent when unknown — never inferred. */
+  map?: string | null;
 }
 
 export type UploadStatus =
@@ -143,6 +145,7 @@ export interface ApiErrorBody {
 export const API_ERROR_CODES = [
   'unauthorized',
   'forbidden',
+  'reauth_required',
   'not_found',
   'conflict',
   'duplicate_clip',

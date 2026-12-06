@@ -53,6 +53,8 @@ export function describeError(e: unknown): string {
         return 'Cannot reach the CSL Capture API. Check your connection and retry.';
       case 'forbidden':
         return 'You do not have permission to do that.';
+      case 'reauth_required':
+        return 'This action needs a recent sign-in. Sign in again, then retry.';
       case 'unauthorized':
         return 'Your session has expired. Please sign in again.';
       case 'rate_limited':

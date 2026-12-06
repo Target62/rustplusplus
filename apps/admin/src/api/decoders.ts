@@ -138,6 +138,7 @@ export const decodeMatchContext: Decoder<MatchContext> = obj<MatchContext>({
   region,
   round: opt(num),
   teams: arr(str, true),
+  map: opt(str),
 });
 
 export const decodeUploadStatus: Decoder<UploadStatus> = tagged<UploadStatus>('type', {

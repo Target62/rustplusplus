@@ -67,7 +67,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-25 (T2.8 merged; sha256 verify → F-27) Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
 - ☐ F-26 ADR: sqlx 0.9 (MSRV 1.94) to drop rusqlite 0.32 from root lockfile (SEC-022 residual) (Agent 01)
 - ☐ F-27 Backend: async sha256 verifier job for completed uploads (design in services/api/src/integrity.rs); ranged-read sniff to verify on live R2 (Agent 08)
-- ☐ F-28 Admin contracts.ts: `reauth_required` error code, `MatchContext.map`; messages for `upload_capacity` / `not_mp4` (Agent 09)
+- ✅ F-28 (lead) Admin contracts.ts: `reauth_required` error code, `MatchContext.map`; messages for `upload_capacity` / `not_mp4` (Agent 09)
 - ☐ F-29 Telemetry: `is_valid_map_name` in `csl_telemetry::batch::validate_batch`; plugin `server.level`/`levelurl` staging check (Agent 05)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
