@@ -1,3 +1,23 @@
-//! Recording engine: Windows Graphics Capture, hardware encoding, replay buffer, MP4 muxing, recorder process.
+//! # csl-capture — the CSL Capture recording engine
 //!
-//! Owner: Agent 02 (Recording Engine). Status: scaffold — see TASKS.md.
+//! Owner: Agent 02 (Recording Engine). See ARCHITECTURE.md §4.
+//!
+//! Platform-independent, fully tested on Linux:
+//! * [`clock`] — the shared capture clock (QPC µs).
+//! * [`buffer`] — encoded replay ring buffer (GOP-aligned eviction, zero-copy snapshots).
+//! * [`mux`] — pure-Rust MP4 muxer (H.264/HEVC + up to four AAC tracks, faststart).
+//! * [`pacer`] — constant-frame-rate pacing of irregular capture timestamps.
+//! * [`ipc`] — length-prefixed JSON framing of the recorder protocol.
+//! * [`engine`] — the recorder state machine, generic over capture/encoder/audio backends.
+//! * [`audio`] — consumer side of the audio interface shared with `csl-audio`.
+//!
+//! Windows only (`#[cfg(windows)]`): [`win`] — Windows.Graphics.Capture, D3D11 video
+//! processor conversion, Media Foundation hardware encoders, named-pipe transport.
+
+pub mod audio;
+pub mod buffer;
+pub mod clock;
+pub mod mux;
+
+#[cfg(test)]
+mod testutil;

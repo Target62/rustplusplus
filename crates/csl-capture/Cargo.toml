@@ -6,8 +6,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# DEV ONLY. Enables `csl_capture::synthetic` (replays a pre-encoded H.264/AAC elementary stream
+# as if it were captured) and the `--dev-synthetic-*` flags of `csl-recorder`. Never enabled in
+# release/installer builds; see docs/agents/AGENT-02-recording.md.
+dev-synthetic = []
+
 [dependencies]
 csl-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
