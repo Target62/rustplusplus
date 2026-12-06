@@ -172,3 +172,16 @@ references `highlight_id`; on registration the backend copies kinds, score, wind
 context from its own row and sets `verified` only if the highlight belongs to the caller's
 SteamID. Client-supplied highlight fields are ignored for verified clips (kept only as
 `source: manual`).
+
+## ADR-0015 — CSL Capture is separate from Medal.tv · Accepted · 2026-12-06
+Context: 8v8.gg's public "League Highlights" programme names Medal.tv as the League's clip
+partner (players paste Medal links on match pages). CSL Capture records and reviews clips in its
+own pipeline (recorder → R2 → staff dashboard).
+Decision (project owner, 2026-12-06): keep CSL Capture **separate** from Medal for now.
+* No Medal integration, import/export, links or API use; no Medal branding or terminology
+  ("moments") in either app.
+* CSL Capture must not claim to feed, replace or be part of 8v8.gg League Highlights, the
+  Clipper badge or its XP; UI copy speaks only about CSL Capture's own staff review.
+* No code depends on Medal, so revisiting this later (coexist/replace) is a product change,
+  not a migration.
+Consequences: brand brief §9 updated; any future link-out to 8v8.gg pages needs owner approval.

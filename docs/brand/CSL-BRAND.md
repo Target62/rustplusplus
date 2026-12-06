@@ -117,8 +117,8 @@ Settings, errors, privacy and anti-cheat text stay plain and precise.
 * Hero images are lazy-loaded WebP, at most 400 KB each.
 * No animation runs while the window is hidden or minimised (the recorder runs next to the game).
 
-## 9. Product note
+## 9. Relationship to Medal.tv (ADR-0015)
 
-On 8v8.gg, League Highlights currently say they are "Powered by Medal.tv" ("the League's clip
-partner"). Whether CSL Capture replaces Medal, sits alongside it or is separate is a
-**product/partnership decision for CSL**. It has been raised with the project owner.
+8v8.gg's League Highlights name Medal.tv as the League's clip partner. **Decision (owner,
+2026-12-06): CSL Capture stays separate from Medal.** No Medal integration or branding, and no
+claim that CSL Capture feeds League Highlights, the Clipper badge or XP.

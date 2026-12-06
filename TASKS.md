@@ -60,7 +60,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
 - ▶ F-19 (T2.8, Agent 08) Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
-- ⛔ F-21 Product decision: CSL Capture vs Medal.tv (currently 8v8.gg's "clip partner") — replace, coexist, or separate (CSL / owner)
+- ✅ F-21 Medal.tv: keep CSL Capture separate (owner decision 2026-12-06, ADR-0015)
 - ☐ F-22 Recorder: clip spanning an audio-device restart has audio only from restart; WER LocalDumps for fastfail/abort (Agent 02)
 - ☐ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13)
 - ☐ F-24 Desktop supervisor uses `csl_capture::crash::classify_exit` for restart policy (exit 0/1/2/3/0xC…) (Agent 07)
