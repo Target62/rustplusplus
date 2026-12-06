@@ -49,3 +49,7 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 
 ### 2026-12-06 — lead verification T2.10 (F-29/F-30)
 * fmt OK; clippy (csl-telemetry, csl-highlights) clean; `cargo test -p csl-telemetry -p csl-highlights -p csl-integration-tests`: **163 passed, 0 failed**. Agent's full-workspace run: 492 passed, 0 failed.
+
+### 2026-12-06 — lead verification T2.7b desktop rebrand
+* `apps/desktop`: typecheck/lint OK; vitest **142 passed (14 files)**; build OK + prod-bundle check clean; `pnpm a11y` no serious/critical axe violations; csl-tokens.css byte-identical to admin.
+* `src-tauri`: clippy `-D warnings` clean; `cargo test` **50 passed**. Screenshots 01/08/09/27 reviewed.

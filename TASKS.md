@@ -27,7 +27,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ✅ T2.7a (merged; 181 tests, axe 0, build clean) Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
-- ▶ T2.7b Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
+- ✅ T2.7b (merged; 142 UI + 50 core tests, axe clean) Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
 - ✅ T2.6 (merged; precision/recall 1.0 vs independent oracle) End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
@@ -74,6 +74,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
 - ☐ F-33 CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
 - ☐ F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)
+- ☐ F-35 Uploader: carry API `reason` (e.g. `not_mp4`) as typed error; honour `Retry-After` on 429 `upload_capacity`, don't count capacity waits against max_attempts, add a "waiting for capacity" status (Agent 06)
+- ☐ F-36 Benchmarks: idle CPU/GPU of desktop UI with motion paused (hidden/minimised) on Windows (Agent 10)
+- ⛔ F-37 Brand assets: smaller crops of format banners for the clip-viewer side card (CSL art owner)
+- ☐ F-38 Flaky: desktop Tournament "closes the device-code dialog…" test under heavy load (1/9) (Agent 07)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)
