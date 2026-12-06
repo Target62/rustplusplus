@@ -279,7 +279,10 @@ pub async fn revoke_family(
         .bind(family_id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await
+    tx.commit().await?;
+    // F-31: close the family's open sockets now (Goodbye { session_revoked }).
+    state.hub.revoke_families(&[family_id]);
+    Ok(())
 }
 
 /// Revoke every live session of `user_id` except `keep` (role changes, account deletion).
@@ -307,6 +310,8 @@ pub async fn revoke_user_families(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // F-31: close their open sockets now (Goodbye { session_revoked }).
+    state.hub.revoke_families(&ids);
     Ok(ids)
 }
 
@@ -367,6 +372,8 @@ pub async fn rotate_refresh(
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        // F-31: close the family's open sockets now.
+        state.hub.revoke_families(&[family_id]);
         return Ok(RefreshOutcome::Reuse { user_id, family_id });
     }
     sqlx::query("UPDATE refresh_tokens SET used_at = $2 WHERE id = $1")
