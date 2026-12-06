@@ -1,0 +1,404 @@
+//! TEST-ONLY in-process fake of the CSL Capture backend's upload endpoints (API.md §1).
+//!
+//! Delegates to an object store: `InMemoryStore` (default) or `R2Store` pointed at moto when
+//! `CSL_S3_TEST_ENDPOINT` is set. Never used outside tests.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, post};
+use axum::{Json, Router};
+use csl_contracts::api::{
+    ApiError, CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
+    PresignPartsRequest, PresignPartsResponse, PresignedPart,
+};
+use csl_contracts::clip::{ClipMetadata, UploadStatus};
+use csl_contracts::ids::{ClipId, UploadId, UserId};
+use csl_storage::{InMemoryStore, ObjectStore, PartEtag, R2Store, clip_object_key};
+
+pub const TOKEN: &str = "test-token";
+
+/// Concrete store wrapper so handler futures are provably `Send`.
+#[derive(Clone)]
+pub enum AnyStore {
+    Mem(Arc<InMemoryStore>),
+    R2(Arc<R2Store>),
+}
+
+impl AnyStore {
+    async fn create(&self, key: &str, ct: &str) -> Result<String, csl_storage::StorageError> {
+        match self {
+            Self::Mem(s) => s.create_multipart(key, ct).await,
+            Self::R2(s) => s.create_multipart(key, ct).await,
+        }
+    }
+    fn presign(&self, key: &str, id: &str, n: u32) -> Result<String, csl_storage::StorageError> {
+        let ttl = Duration::from_secs(600);
+        match self {
+            Self::Mem(s) => s.presign_upload_part(key, id, n, ttl),
+            Self::R2(s) => s.presign_upload_part(key, id, n, ttl),
+        }
+    }
+    async fn list(&self, key: &str, id: &str) -> Result<Vec<PartEtag>, csl_storage::StorageError> {
+        match self {
+            Self::Mem(s) => s.list_parts(key, id).await,
+            Self::R2(s) => s.list_parts(key, id).await,
+        }
+    }
+    async fn complete(
+        &self,
+        key: &str,
+        id: &str,
+        parts: &[PartEtag],
+    ) -> Result<(), csl_storage::StorageError> {
+        match self {
+            Self::Mem(s) => s.complete_multipart(key, id, parts).await,
+            Self::R2(s) => s.complete_multipart(key, id, parts).await,
+        }
+    }
+    async fn abort(&self, key: &str, id: &str) -> Result<(), csl_storage::StorageError> {
+        match self {
+            Self::Mem(s) => s.abort_multipart(key, id).await,
+            Self::R2(s) => s.abort_multipart(key, id).await,
+        }
+    }
+}
+
+struct Session {
+    clip_id: ClipId,
+    key: String,
+    store_upload_id: String,
+    part_size: u64,
+    part_count: u32,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub register: AtomicU32,
+    pub create: AtomicU32,
+    pub presign: AtomicU32,
+    pub presigned_parts: AtomicU32,
+    pub complete: AtomicU32,
+    pub abort: AtomicU32,
+    /// Parts reported as already completed by the most recent `create`.
+    pub last_create_completed: AtomicU32,
+}
+
+pub struct Fake {
+    store: AnyStore,
+    user: UserId,
+    part_size: u64,
+    clips: Mutex<HashMap<ClipId, ClipMetadata>>,
+    by_sha: Mutex<HashMap<String, ClipId>>,
+    sessions: Mutex<HashMap<UploadId, Session>>,
+    clip_session: Mutex<HashMap<ClipId, UploadId>>,
+    /// endpoint name -> (remaining failures, status)
+    faults: Mutex<HashMap<&'static str, (u32, u16)>>,
+    pub counters: Counters,
+}
+
+impl Fake {
+    pub fn new(store: AnyStore, part_size: u64) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            user: UserId::new(),
+            part_size,
+            clips: Mutex::default(),
+            by_sha: Mutex::default(),
+            sessions: Mutex::default(),
+            clip_session: Mutex::default(),
+            faults: Mutex::default(),
+            counters: Counters::default(),
+        })
+    }
+
+    /// Make the next `times` calls of `endpoint` ("register", "create", "presign", "complete")
+    /// answer with `status`.
+    pub fn inject(&self, endpoint: &'static str, status: u16, times: u32) {
+        self.faults
+            .lock()
+            .unwrap()
+            .insert(endpoint, (times, status));
+    }
+
+    fn fault(&self, endpoint: &'static str) -> Option<Response> {
+        let mut f = self.faults.lock().unwrap();
+        let (left, status) = f.get_mut(endpoint)?;
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        Some(err(*status, "injected", "injected failure"))
+    }
+
+    pub fn clip_session_exists(&self, clip: ClipId) -> bool {
+        self.clip_session.lock().unwrap().contains_key(&clip)
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/v1/clips", post(register))
+            .route("/v1/clips/{id}/upload", post(create_upload))
+            .route("/v1/uploads/{id}/parts", post(presign))
+            .route("/v1/uploads/{id}/complete", post(complete))
+            .route("/v1/uploads/{id}", delete(abort))
+            .with_state(Arc::clone(self))
+    }
+
+    /// Serve on an ephemeral port; returns the origin URL.
+    pub async fn serve(self: &Arc<Self>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = self.router();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+}
+
+fn err(status: u16, code: &str, message: &str) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap(),
+        Json(ApiError {
+            code: code.into(),
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn authed(headers: &HeaderMap) -> Option<Response> {
+    let ok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == format!("Bearer {TOKEN}"));
+    (!ok).then(|| err(401, "unauthorized", "bad token"))
+}
+
+fn storage_err(e: csl_storage::StorageError) -> Response {
+    match e {
+        csl_storage::StorageError::NotFound => err(404, "not_found", "no such upload"),
+        csl_storage::StorageError::InvalidRequest(m) => err(400, "validation_failed", &m),
+        other => err(502, "storage", &other.to_string()),
+    }
+}
+
+async fn register(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(mut clip): Json<ClipMetadata>,
+) -> Response {
+    if let Some(r) = authed(&headers) {
+        return r;
+    }
+    f.counters.register.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = f.fault("register") {
+        return r;
+    }
+    assert!(clip.local_path.is_none(), "local path must never be sent");
+    if let Some(sha) = &clip.sha256 {
+        let existing = f.by_sha.lock().unwrap().get(sha).copied();
+        if let Some(existing) = existing
+            && existing != clip.id
+        {
+            return err(
+                409,
+                "duplicate_clip",
+                &format!("duplicate of clip {existing}"),
+            );
+        }
+        f.by_sha.lock().unwrap().insert(sha.clone(), clip.id);
+    }
+    clip.owner = Some(f.user);
+    f.clips.lock().unwrap().insert(clip.id, clip.clone());
+    Json(clip).into_response()
+}
+
+async fn create_upload(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Path(id): Path<ClipId>,
+    Json(req): Json<CreateUploadRequest>,
+) -> Response {
+    if let Some(r) = authed(&headers) {
+        return r;
+    }
+    f.counters.create.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = f.fault("create") {
+        return r;
+    }
+    if !f.clips.lock().unwrap().contains_key(&id) {
+        return err(404, "not_found", "clip not registered");
+    }
+    let key = clip_object_key(&f.user, &id);
+    let part_count = req.size_bytes.div_ceil(f.part_size) as u32;
+
+    let existing = f.clip_session.lock().unwrap().get(&id).copied();
+    let (upload_id, store_id) = match existing {
+        Some(u) => {
+            let sid = f
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&u)
+                .unwrap()
+                .store_upload_id
+                .clone();
+            (u, sid)
+        }
+        None => {
+            let sid = match f.store.create(&key, &req.content_type).await {
+                Ok(s) => s,
+                Err(e) => return storage_err(e),
+            };
+            let u = UploadId::new();
+            f.sessions.lock().unwrap().insert(
+                u,
+                Session {
+                    clip_id: id,
+                    key: key.clone(),
+                    store_upload_id: sid.clone(),
+                    part_size: f.part_size,
+                    part_count,
+                },
+            );
+            f.clip_session.lock().unwrap().insert(id, u);
+            (u, sid)
+        }
+    };
+    let completed = match f.store.list(&key, &store_id).await {
+        Ok(p) => p
+            .into_iter()
+            .map(|p| CompletedPart {
+                part_number: p.part_number,
+                etag: p.etag,
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => return storage_err(e),
+    };
+    f.counters
+        .last_create_completed
+        .store(completed.len() as u32, Ordering::Relaxed);
+    Json(CreateUploadResponse {
+        upload_id,
+        clip_id: id,
+        part_size: f.part_size,
+        part_count,
+        completed_parts: completed,
+    })
+    .into_response()
+}
+
+fn lookup(f: &Fake, id: UploadId) -> Option<(String, String, u32, ClipId)> {
+    f.sessions.lock().unwrap().get(&id).map(|s| {
+        (
+            s.key.clone(),
+            s.store_upload_id.clone(),
+            s.part_count,
+            s.clip_id,
+        )
+    })
+}
+
+async fn presign(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Path(id): Path<UploadId>,
+    Json(req): Json<PresignPartsRequest>,
+) -> Response {
+    if let Some(r) = authed(&headers) {
+        return r;
+    }
+    f.counters.presign.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = f.fault("presign") {
+        return r;
+    }
+    let Some((key, sid, count, _)) = lookup(&f, id) else {
+        return err(404, "not_found", "unknown upload");
+    };
+    let mut parts = Vec::new();
+    for n in req.part_numbers {
+        if n == 0 || n > count {
+            return err(400, "validation_failed", "part number out of range");
+        }
+        match f.store.presign(&key, &sid, n) {
+            Ok(url) => parts.push(PresignedPart {
+                part_number: n,
+                url,
+                expires_at: csl_uploader_now_ms() + 600_000,
+            }),
+            Err(e) => return storage_err(e),
+        }
+    }
+    f.counters
+        .presigned_parts
+        .fetch_add(parts.len() as u32, Ordering::Relaxed);
+    Json(PresignPartsResponse { parts }).into_response()
+}
+
+fn csl_uploader_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn complete(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Path(id): Path<UploadId>,
+    Json(req): Json<CompleteUploadRequest>,
+) -> Response {
+    if let Some(r) = authed(&headers) {
+        return r;
+    }
+    f.counters.complete.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = f.fault("complete") {
+        return r;
+    }
+    let Some((key, sid, _, clip_id)) = lookup(&f, id) else {
+        return err(404, "not_found", "unknown upload");
+    };
+    let parts: Vec<PartEtag> = req
+        .parts
+        .into_iter()
+        .map(|p| PartEtag {
+            part_number: p.part_number,
+            etag: p.etag,
+        })
+        .collect();
+    if let Err(e) = f.store.complete(&key, &sid, &parts).await {
+        return storage_err(e);
+    }
+    f.sessions.lock().unwrap().remove(&id);
+    f.clip_session.lock().unwrap().remove(&clip_id);
+    let mut clip = f.clips.lock().unwrap().get(&clip_id).cloned().unwrap();
+    clip.upload = UploadStatus::Uploaded { uploaded_at: 1 };
+    Json(clip).into_response()
+}
+
+async fn abort(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Path(id): Path<UploadId>,
+) -> Response {
+    if let Some(r) = authed(&headers) {
+        return r;
+    }
+    f.counters.abort.fetch_add(1, Ordering::Relaxed);
+    let Some((key, sid, _, clip_id)) = lookup(&f, id) else {
+        return err(404, "not_found", "unknown upload");
+    };
+    if let Err(e) = f.store.abort(&key, &sid).await {
+        return storage_err(e);
+    }
+    f.sessions.lock().unwrap().remove(&id);
+    f.clip_session.lock().unwrap().remove(&clip_id);
+    StatusCode::NO_CONTENT.into_response()
+}
