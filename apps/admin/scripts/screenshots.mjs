@@ -119,6 +119,17 @@ try {
     await page.locator('table.data-table tbody tr').first().waitFor();
     await shot(page, '10-collection-detail');
 
+    await page.goto(`${BASE}/clips/01920c11-0000-7000-8000-000000000001`);
+    await page.getByRole('heading', { name: 'Review' }).waitFor();
+    await page.waitForTimeout(400);
+    await shot(page, '16-clip-deep-link');
+
+    await page.goto(`${BASE}/?sort=score`);
+    await page.locator('table.data-table tbody tr').first().waitFor();
+    await page.locator('table.data-table tbody tr').nth(1).hover();
+    await page.waitForTimeout(300);
+    await shot(page, '17-queue-hover-preview');
+
     await page.goto(`${BASE}/storage`);
     await page.getByRole('heading', { name: 'Uploaded per day' }).waitFor();
     await shot(page, '11-storage');

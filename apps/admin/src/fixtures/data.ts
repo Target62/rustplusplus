@@ -3,6 +3,7 @@
  * the build-time constant `__FIXTURES__` (true only for `vite --mode fixtures`). It is dead-code
  * eliminated from production builds (verified by `scripts/check-no-fixtures.mjs`).
  */
+import { kindsFor, titleFor } from './rules';
 import type {
   AdminClipItem,
   AdminMatch,
@@ -10,7 +11,6 @@ import type {
   AdminUser,
   Collection,
   GameServerInfo,
-  HighlightKind,
   ReviewStatus,
   StorageAnalytics,
   TeamFormat,
@@ -56,16 +56,21 @@ const TEAMS: [string, string][] = [
   ['Hollow Point', 'Red Mesa'],
   ['Cold Front', 'Deadbolt'],
 ];
-const TITLES: Record<string, string[]> = {
-  multi_kill: ['Triple kill', 'Quad kill', 'Double kill', 'Penta spray'],
-  clutch: ['Clutch', '1v3 clutch', '1v2 clutch'],
-  team_wipe: ['Team wipe', 'Full squad wipe'],
-  long_shot: ['Long shot', 'Cross-map snipe'],
-  kill_streak: ['Kill streak', 'Unstoppable run'],
-  headshot: ['Headshot', 'One-tap'],
-  round_win: ['Round winner'],
-  manual: ['Manual clip'],
-};
+/** Generated poster (SVG data URL): no network, deterministic. Dev fixtures only. */
+function thumbnailFor(kinds: { type: string }[], n: number): string {
+  const hue = (n * 47) % 360;
+  const label = (kinds[0]?.type ?? 'clip').replace('_', ' ').toUpperCase();
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">` +
+    `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">` +
+    `<stop offset="0" stop-color="hsl(${hue} 35% 22%)"/><stop offset="1" stop-color="#0b0d10"/>` +
+    `</linearGradient></defs><rect width="320" height="180" fill="url(#g)"/>` +
+    `<path d="M0 140 L90 90 L150 120 L230 60 L320 110 V180 H0Z" fill="hsl(${hue} 30% 12%)" opacity=".8"/>` +
+    `<circle cx="${60 + ((n * 37) % 200)}" cy="${50 + ((n * 23) % 60)}" r="6" fill="#cbf23d" opacity=".9"/>` +
+    `<text x="14" y="168" fill="#aab1bc" font-family="sans-serif" font-size="13" letter-spacing="2">${label}</text>` +
+    `</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
 
 export interface FixtureWorld {
   now: number;
@@ -119,20 +124,6 @@ export function buildWorld(now = Date.now()): FixtureWorld {
     }),
   );
 
-  const kindPool: HighlightKind[][] = [
-    [
-      { type: 'multi_kill', count: 3 },
-      { type: 'clutch', opponents: 3 },
-    ],
-    [{ type: 'multi_kill', count: 2 }],
-    [{ type: 'team_wipe', team_size: 5 }],
-    [{ type: 'long_shot', distance_m: 212.5 }, { type: 'headshot' }],
-    [{ type: 'kill_streak', count: 6 }],
-    [{ type: 'clutch', opponents: 2 }, { type: 'round_win' }],
-    [{ type: 'multi_kill', count: 4 }, { type: 'headshot' }, { type: 'long_shot', distance_m: 96 }],
-    [{ type: 'manual' }],
-    [{ type: 'headshot' }],
-  ];
   const statuses: ReviewStatus[] = [
     'pending',
     'pending',
@@ -146,19 +137,20 @@ export function buildWorld(now = Date.now()): FixtureWorld {
   const items: AdminClipItem[] = Array.from({ length: 64 }, (_, n): AdminClipItem => {
     const match = matches[Math.floor(r() * matches.length)] ?? matches[0];
     if (!match) throw new Error('fixtures: no matches');
-    const kinds = kindPool[n % kindPool.length] ?? [];
+    // Kinds and title respect the match format (no clutch / team wipe in 1v1, ...): see rules.ts.
+    const kinds = kindsFor(n, match.format);
     const manual = kinds[0]?.type === 'manual';
     const score = manual ? null : Math.round((18 + r() * 80) * 10) / 10;
     const player = PLAYERS[Math.floor(r() * PLAYERS.length)] ?? 'Vex';
     const steam = String(76561198000000000n + BigInt(PLAYERS.indexOf(player) * 7919 + 1234));
     const created = now - Math.floor(r() * 9 * 24 * HOUR) - n * 60_000;
-    const titles = TITLES[kinds[0]?.type ?? 'manual'] ?? ['Highlight'];
-    const title = titles[n % titles.length] ?? 'Highlight';
+    const title = titleFor(kinds);
     const status = statuses[n % statuses.length] ?? 'pending';
     const verified = !manual && r() > 0.15;
     const w = n % 7 === 0 ? { w: 2560, h: 1440 } : { w: 1920, h: 1080 };
     const id = uuid('0c11', n + 1);
-    const round = 1 + Math.floor(r() * 9);
+    const played = match.teams.reduce((a, t) => a + t.score, 0);
+    const round = 1 + Math.floor(r() * Math.max(1, Math.min(9, played)));
     match.clip_count += 1;
     return {
       clip: {
@@ -214,7 +206,7 @@ export function buildWorld(now = Date.now()): FixtureWorld {
           match_id: match.id,
           round,
           source: manual ? { type: 'manual' } : { type: 'telemetry', verified },
-          title: `${title}${kinds[1]?.type === 'clutch' ? ' · clutch' : ''}`,
+          title,
         },
         match_context: {
           match_id: match.id,
@@ -235,8 +227,11 @@ export function buildWorld(now = Date.now()): FixtureWorld {
       review_status: status,
       review_note:
         status === 'needs_edit' ? 'Trim the first 2 seconds, audio clips at the start.' : null,
-      assigned_editor: n % 4 === 0 ? uuid('00e1', 1 + (n % 2)) : null,
+      // editors are users #1 (Jonas Keil) and #2 (Priya Anand); the name matches the id
+      assigned_editor: n % 4 === 0 ? uuid('00e1', 1 + ((n / 4) % 2)) : null,
+      assigned_editor_name: n % 4 === 0 ? ((n / 4) % 2 === 0 ? 'Jonas Keil' : 'Priya Anand') : null,
       tournament_name: match.tournament_name ?? null,
+      thumbnail_url: n % 9 === 8 ? null : thumbnailFor(kinds, n),
     };
   });
   // Manual clips keep `highlight.score` 0 in the contract; the UI shows the score only for telemetry.

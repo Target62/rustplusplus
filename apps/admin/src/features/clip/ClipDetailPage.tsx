@@ -157,14 +157,14 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
       />
       {!item ? (
         <p className="notice" role="note">
-          <Info size={14} aria-hidden /> Review status, owner and assignee are not available when a
-          clip is opened directly by URL (the API has no single-clip admin endpoint yet). Open it
-          from the queue, or review below to load the current state.
+          <Info size={14} aria-hidden /> Review status, owner and assignee are not available: this
+          backend predates <code>GET /v1/admin/clips/{'{id}'}</code>. Open the clip from the queue
+          to see them, or update the CSL Capture API.
         </p>
       ) : null}
       <div className="detail-grid">
         <div className="detail-main">
-          <VideoPlayer clipId={clip.id} />
+          <VideoPlayer clipId={clip.id} poster={item?.thumbnail_url ?? undefined} />
           <section className="panel" aria-labelledby="review-h">
             <h2 id="review-h">Review</h2>
             <label htmlFor="review-note" className="label">
@@ -334,7 +334,7 @@ function Row({ k, children }: { k: string; children: ReactNode }) {
   );
 }
 
-function VideoPlayer({ clipId }: { clipId: string }) {
+function VideoPlayer({ clipId, poster }: { clipId: string; poster?: string }) {
   const dl = useDownloadUrl(clipId);
   const ref = useRef<HTMLVideoElement>(null);
   const [src, setSrc] = useState<string | null>(null);
@@ -391,6 +391,7 @@ function VideoPlayer({ clipId }: { clipId: string }) {
       <video
         ref={ref}
         src={src ?? undefined}
+        poster={poster}
         controls
         preload="metadata"
         playsInline
@@ -425,7 +426,7 @@ function AssignPanel({ clipId, item }: { clipId: string; item: AdminClipItem | n
         <h2 id="as-h">Assignment</h2>
         <p>
           {item?.assigned_editor ? (
-            (names.nameOf(item.assigned_editor) ?? 'Assigned')
+            (names.nameOf(item.assigned_editor, item.assigned_editor_name) ?? 'Assigned')
           ) : (
             <span className="muted">Unassigned</span>
           )}
@@ -438,7 +439,10 @@ function AssignPanel({ clipId, item }: { clipId: string; item: AdminClipItem | n
     <section className="panel" aria-labelledby="as-h">
       <h2 id="as-h">Assignment</h2>
       <p className="muted small">
-        Currently: {current ? (names.nameOf(current) ?? shortId(current)) : 'unassigned'}
+        Currently:{' '}
+        {current
+          ? (names.nameOf(current, item?.assigned_editor_name) ?? shortId(current))
+          : 'unassigned'}
       </p>
       <div className="inline-form">
         <label htmlFor="assign-sel" className="sr-only">
