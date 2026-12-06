@@ -16,17 +16,17 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
 
 ## P2 Integration (queued)
-- ☐ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
+- ▶ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
-- ☐ T2.1 Desktop core ↔ recorder supervisor + IPC client
-- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage
+- ☐ T2.1 Recorder ← csl-audio AudioFeed + AAC priming (Agent 02, after T2.0); desktop core ↔ recorder supervisor + IPC client (Agent 07, after T1.07)
+- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)
 - ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
 - ▶ T2.4 Admin dashboard (Agent 09) — launched after T1.08 merged
-- ☐ T2.5 CI/CD: Linux + Windows workflows, installer, updater (Agent 13)
+- ▶ T2.5 CI/CD: Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
-- ☐ T3.1 Security audit (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
+- ▶ T3.1 Security audit round 1 (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
 
 ## Follow-ups from P1 reports
 - ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
