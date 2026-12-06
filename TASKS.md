@@ -18,9 +18,12 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 ## P2 Integration (queued)
 - ✅ T2.0 Contracts hardening v2 (Agent 01) — 403 workspace tests green, ADR-0011: resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
-- ☐ T2.1 Recorder ← csl-audio AudioFeed + AAC priming (Agent 02, after T2.0); desktop core ↔ recorder supervisor + IPC client (Agent 07, after T1.07)
-- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)
-- ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
+- ▶ T2.1a Recorder ← csl-audio AudioFeed, AAC priming, ADR-0013 mix, remux_without_roles, crash handler (Agent 02)
+- ▶ T2.1b/T2.3 Desktop integration: recorder supervisor, localdb, uploader, auth, realtime + time sync, ADR-0012/13 UX, packaging (Agent 07)
+- ▶ T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
+- ▶ T2.2b Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
+- ▶ T2.4b Admin round 2: TS contract updates, brand unification, fixtures, new endpoints (Agent 09)
+- ▶ T2.7 SEC-016, plugin flush/UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
