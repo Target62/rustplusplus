@@ -167,3 +167,226 @@ pub struct Page<T> {
     #[serde(default)]
     pub next_cursor: Option<String>,
 }
+
+// ---------------------------------------------------------------- admin (editor / admin roles)
+//
+// Added by Agent 08 (additive, non-breaking). Endpoints: API.md §Admin.
+
+use crate::ids::{MatchId, ServerId, TournamentId};
+use crate::telemetry::{Region, TeamFormat};
+
+/// Editorial review state of a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+    NeedsEdit,
+}
+
+/// One row of the editor queue (`GET /v1/admin/highlights`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminClipItem {
+    /// Full clip metadata (`local_path` is never present).
+    pub clip: ClipMetadata,
+    pub owner_steam_id: SteamId,
+    pub owner_display_name: String,
+    /// Whether the highlight's events were confirmed against server telemetry.
+    pub verified: bool,
+    pub review_status: ReviewStatus,
+    #[serde(default)]
+    pub review_note: Option<String>,
+    #[serde(default)]
+    pub assigned_editor: Option<UserId>,
+    #[serde(default)]
+    pub tournament_name: Option<String>,
+}
+
+/// `POST /v1/admin/clips/{id}/review`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    pub status: ReviewStatus,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /v1/admin/clips/{id}/assign`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignRequest {
+    pub editor_user_id: UserId,
+}
+
+/// `GET /v1/admin/clips/{id}/download`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadUrl {
+    pub url: String,
+    pub expires_at: UnixMillis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    pub id: uuid::Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub created_by: Option<UserId>,
+    pub created_at: UnixMillis,
+    pub item_count: u32,
+}
+
+/// `POST /v1/admin/collections`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCollectionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// `POST /v1/admin/collections/{id}/items`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddCollectionItemRequest {
+    pub clip_id: ClipId,
+    /// Position in the collection (0-based); appended when omitted.
+    #[serde(default)]
+    pub position: Option<u32>,
+}
+
+/// `GET /v1/admin/collections/{id}` — collection with its clips in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionDetail {
+    pub collection: Collection,
+    pub items: Vec<AdminClipItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageByUser {
+    pub user_id: UserId,
+    pub display_name: String,
+    pub clips: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageByDay {
+    /// `YYYY-MM-DD` (UTC) of upload completion.
+    pub day: String,
+    pub clips: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageByStatus {
+    pub review_status: ReviewStatus,
+    pub clips: u64,
+    pub bytes: u64,
+}
+
+/// `GET /v1/admin/storage`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageAnalytics {
+    pub total_clips: u64,
+    pub uploaded_clips: u64,
+    pub total_bytes: u64,
+    pub verified_clips: u64,
+    pub uploads_in_progress: u64,
+    pub uploads_aborted: u64,
+    pub by_review_status: Vec<StorageByStatus>,
+    pub top_users: Vec<StorageByUser>,
+    /// Last 30 days, oldest first, only days with uploads.
+    pub by_day: Vec<StorageByDay>,
+}
+
+/// `POST /v1/admin/servers`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterServerRequest {
+    pub name: String,
+    pub region: Region,
+}
+
+/// Response of `POST /v1/admin/servers` and `POST /v1/admin/servers/{id}/rotate`.
+/// `secret` is shown exactly once; the HMAC key is the UTF-8 bytes of this string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSecret {
+    pub server_id: ServerId,
+    pub secret: String,
+}
+
+/// `GET /v1/admin/servers` (never contains the secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameServerInfo {
+    pub server_id: ServerId,
+    pub name: String,
+    pub region: Region,
+    pub active: bool,
+    pub created_at: UnixMillis,
+    #[serde(default)]
+    pub rotated_at: Option<UnixMillis>,
+    #[serde(default)]
+    pub last_seen_at: Option<UnixMillis>,
+}
+
+/// `{accepted, duplicates}` response of `POST /v1/telemetry/batch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryAck {
+    pub accepted: u32,
+    pub duplicates: u32,
+}
+
+/// `GET /v1/admin/users`, `GET /v1/admin/users/{id}/roles`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUser {
+    pub user_id: UserId,
+    pub steam_id: SteamId,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    pub roles: Vec<Role>,
+    pub created_at: UnixMillis,
+    pub last_login_at: UnixMillis,
+}
+
+/// `POST /v1/admin/users/{id}/roles` — replaces the user's role set (`player` is implicit and
+/// always present).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRolesRequest {
+    pub roles: Vec<Role>,
+}
+
+/// `GET /v1/admin/tournaments`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminTournament {
+    pub id: TournamentId,
+    pub name: String,
+    pub match_count: u32,
+    pub created_at: UnixMillis,
+}
+
+/// `GET /v1/admin/matches`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminMatch {
+    pub id: MatchId,
+    pub server_id: ServerId,
+    pub format: TeamFormat,
+    pub region: Region,
+    #[serde(default)]
+    pub tournament_id: Option<TournamentId>,
+    #[serde(default)]
+    pub tournament_name: Option<String>,
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    /// `live` or `ended`.
+    pub status: String,
+    pub started_at: UnixMillis,
+    #[serde(default)]
+    pub ended_at: Option<UnixMillis>,
+    pub teams: Vec<AdminMatchTeam>,
+    pub clip_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminMatchTeam {
+    pub team_key: String,
+    pub name: String,
+    pub score: u32,
+}

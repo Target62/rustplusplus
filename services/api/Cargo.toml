@@ -6,8 +6,50 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "csl_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "csl-api"
+path = "src/main.rs"
+
+[features]
+# DEV/TEST ONLY in-memory object store (never enable in release builds).
+dev-memory-store = []
+
 [dependencies]
 csl-contracts.workspace = true
+csl-storage.workspace = true
+csl-telemetry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "json", "derive"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "timeout", "set-header"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+subtle = "2"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+http-body-util = "0.1"
 
 [lints]
 workspace = true

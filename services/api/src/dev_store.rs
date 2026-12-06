@@ -1,0 +1,215 @@
+//! DEV / TEST ONLY in-memory `ObjectStore`.
+//!
+//! Compiled only with the `dev-memory-store` cargo feature (never in release builds of the
+//! service) and `#[path]`-included by the integration tests. It records only part *lengths*
+//! (no payload bytes) so tests can "upload" multi-GiB clips cheaply. It is a test double, not
+//! a storage implementation: production uses `csl_storage::R2Store`.
+
+use csl_storage::{ObjectHead, ObjectStore, PartEtag, StorageError};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+struct Upload {
+    key: String,
+    content_type: String,
+    /// part number -> (length, etag)
+    parts: BTreeMap<u32, (u64, String)>,
+}
+
+#[derive(Default)]
+struct Inner {
+    uploads: HashMap<String, Upload>,
+    objects: HashMap<String, ObjectHead>,
+    counter: u64,
+    calls: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct MemStore {
+    inner: Mutex<Inner>,
+    /// Added to the size of the object produced by the next completions (fault injection).
+    pub size_skew: AtomicI64,
+    /// Make `complete_multipart` fail with a backend error.
+    pub fail_complete: AtomicBool,
+}
+
+impl MemStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Simulate the client PUTting a part to its presigned URL; returns the ETag.
+    pub fn put_part(&self, upload_id: &str, part_number: u32, len: u64) -> String {
+        let mut g = self.lock();
+        let etag = format!("\"etag-{upload_id}-{part_number}-{len}\"");
+        if let Some(u) = g.uploads.get_mut(upload_id) {
+            u.parts.insert(part_number, (len, etag.clone()));
+        }
+        etag
+    }
+
+    pub fn object_size(&self, key: &str) -> Option<u64> {
+        self.lock().objects.get(key).map(|h| h.size_bytes)
+    }
+
+    pub fn has_upload(&self, upload_id: &str) -> bool {
+        self.lock().uploads.contains_key(upload_id)
+    }
+
+    pub fn put_object(&self, key: &str, size: u64) {
+        self.lock().objects.insert(
+            key.to_owned(),
+            ObjectHead {
+                size_bytes: size,
+                etag: None,
+                content_type: Some("video/mp4".into()),
+            },
+        );
+    }
+
+    /// Recorded operations, e.g. `"create:key"`, `"presign_part:key:3"`.
+    pub fn calls(&self) -> Vec<String> {
+        self.lock().calls.clone()
+    }
+
+    /// Forget a provider-side upload (simulates expiry).
+    pub fn expire_upload(&self, upload_id: &str) {
+        self.lock().uploads.remove(upload_id);
+    }
+}
+
+impl ObjectStore for MemStore {
+    async fn create_multipart(
+        &self,
+        key: &str,
+        content_type: &str,
+    ) -> Result<String, StorageError> {
+        let mut g = self.lock();
+        g.counter += 1;
+        let id = format!("mp-{}", g.counter);
+        g.calls.push(format!("create:{key}"));
+        g.uploads.insert(
+            id.clone(),
+            Upload {
+                key: key.to_owned(),
+                content_type: content_type.to_owned(),
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn presign_upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        ttl: Duration,
+    ) -> Result<String, StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!(
+            "presign_part:{key}:{part_number}:{}",
+            ttl.as_secs()
+        ));
+        if !g.uploads.contains_key(upload_id) {
+            return Err(StorageError::NotFound);
+        }
+        Ok(format!(
+            "https://mem-store.invalid/{key}?uploadId={upload_id}&partNumber={part_number}&ttl={}",
+            ttl.as_secs()
+        ))
+    }
+
+    async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<PartEtag>, StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!("list_parts:{key}"));
+        let u = g.uploads.get(upload_id).ok_or(StorageError::NotFound)?;
+        Ok(u.parts
+            .iter()
+            .map(|(n, (_, e))| PartEtag {
+                part_number: *n,
+                etag: e.clone(),
+            })
+            .collect())
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[PartEtag],
+    ) -> Result<(), StorageError> {
+        if self.fail_complete.load(Ordering::Relaxed) {
+            return Err(StorageError::Backend {
+                status: Some(500),
+                message: "injected failure".into(),
+            });
+        }
+        let mut g = self.lock();
+        g.calls.push(format!("complete:{key}"));
+        let u = g.uploads.get(upload_id).ok_or(StorageError::NotFound)?;
+        let mut total: u64 = 0;
+        for p in parts {
+            match u.parts.get(&p.part_number) {
+                Some((len, etag)) if *etag == p.etag => total += len,
+                _ => {
+                    return Err(StorageError::InvalidRequest(format!(
+                        "part {} missing or etag mismatch",
+                        p.part_number
+                    )));
+                }
+            }
+        }
+        let skew = self.size_skew.load(Ordering::Relaxed);
+        let size = u64::try_from(i64::try_from(total).unwrap_or(i64::MAX) + skew).unwrap_or(0);
+        let ct = u.content_type.clone();
+        let k = u.key.clone();
+        g.uploads.remove(upload_id);
+        g.objects.insert(
+            k,
+            ObjectHead {
+                size_bytes: size,
+                etag: Some("\"final\"".into()),
+                content_type: Some(ct),
+            },
+        );
+        Ok(())
+    }
+
+    async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<(), StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!("abort:{key}"));
+        g.uploads
+            .remove(upload_id)
+            .map(|_| ())
+            .ok_or(StorageError::NotFound)
+    }
+
+    fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!("presign_get:{key}:{}", ttl.as_secs()));
+        Ok(format!(
+            "https://mem-store.invalid/{key}?get&ttl={}",
+            ttl.as_secs()
+        ))
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectHead>, StorageError> {
+        Ok(self.lock().objects.get(key).cloned())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!("delete:{key}"));
+        g.objects.remove(key);
+        Ok(())
+    }
+}
+
+csl_api::impl_dyn_store!(MemStore);

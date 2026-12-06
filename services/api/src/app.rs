@@ -1,0 +1,144 @@
+//! Router assembly and middleware stack.
+
+use crate::error::ApiErr;
+use crate::state::{AppState, now_ms};
+use crate::{admin, auth, clips, realtime, telemetry, uploads};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use csl_contracts::api::ServerTime;
+use serde_json::json;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::TraceLayer;
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn ready(axum::extract::State(state): axum::extract::State<AppState>) -> Response {
+    match sqlx::query("SELECT 1").execute(&state.db).await {
+        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "code": "unavailable", "message": "database unavailable" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn time() -> Json<ServerTime> {
+    Json(ServerTime {
+        server_time_ms: now_ms(),
+    })
+}
+
+async fn not_found() -> ApiErr {
+    ApiErr::not_found("no such route")
+}
+
+async fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({ "code": "method_not_allowed", "message": "method not allowed" })),
+    )
+        .into_response()
+}
+
+pub fn router(state: AppState) -> Router {
+    let cfg = &state.cfg;
+    let mut app = Router::new()
+        .route("/health", get(health))
+        .route("/health/ready", get(ready))
+        .route("/v1/time", get(time))
+        // auth
+        .route("/v1/auth/device", post(auth::routes::device_start))
+        .route("/v1/auth/device/token", post(auth::routes::device_token))
+        .route("/v1/auth/refresh", post(auth::routes::refresh))
+        .route("/v1/auth/logout", post(auth::routes::logout))
+        .route("/v1/me", get(auth::routes::me))
+        .route("/auth/steam/start", get(auth::routes::steam_start))
+        .route("/auth/steam/deny", get(auth::routes::steam_deny))
+        .route("/auth/steam/callback", get(auth::routes::steam_callback))
+        // clips & uploads
+        .route("/v1/clips", post(clips::register).get(clips::list))
+        .route("/v1/clips/{id}", get(clips::get).delete(clips::delete))
+        .route("/v1/clips/{id}/upload", post(uploads::create))
+        .route("/v1/uploads/{id}/parts", post(uploads::presign))
+        .route("/v1/uploads/{id}/complete", post(uploads::complete))
+        .route("/v1/uploads/{id}", delete(uploads::abort))
+        // realtime & telemetry
+        .route("/v1/realtime", get(realtime::ws_handler))
+        .route("/v1/matches/live", get(realtime::matches_live))
+        .route("/v1/telemetry/batch", post(telemetry::ingest))
+        // admin
+        .route("/v1/admin/highlights", get(admin::queue))
+        .route("/v1/admin/clips/{id}/download", get(admin::download))
+        .route("/v1/admin/clips/{id}/review", post(admin::review))
+        .route("/v1/admin/clips/{id}/assign", post(admin::assign))
+        .route(
+            "/v1/admin/collections",
+            get(admin::collections_list).post(admin::collection_create),
+        )
+        .route("/v1/admin/collections/{id}", get(admin::collection_get))
+        .route(
+            "/v1/admin/collections/{id}/items",
+            post(admin::collection_add_item),
+        )
+        .route("/v1/admin/storage", get(admin::storage))
+        .route(
+            "/v1/admin/servers",
+            get(admin::servers_list).post(admin::servers_register),
+        )
+        .route("/v1/admin/servers/{id}/rotate", post(admin::servers_rotate))
+        .route("/v1/admin/servers/{id}", delete(admin::servers_deactivate))
+        .route("/v1/admin/users", get(admin::users_list))
+        .route(
+            "/v1/admin/users/{id}/roles",
+            get(admin::user_roles_get).post(admin::user_roles_set),
+        )
+        .route("/v1/admin/tournaments", get(admin::tournaments))
+        .route("/v1/admin/matches", get(admin::matches))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(cfg.json_body_limit));
+
+    let origins: Vec<HeaderValue> = cfg
+        .admin_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    if !origins.is_empty() {
+        app = app.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .max_age(std::time::Duration::from_secs(600)),
+        );
+    }
+
+    app.layer(SetResponseHeaderLayer::if_not_present(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    ))
+    .layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        cfg.request_timeout,
+    ))
+    .layer(
+        // Log method + path only: query strings can carry `access_token` (WebSocket) and
+        // OpenID assertions, headers carry bearer tokens.
+        TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+            tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
+        }),
+    )
+    .with_state(state)
+}
