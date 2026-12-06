@@ -1,5 +1,6 @@
 import { MonitorX } from 'lucide-react';
 import { useEffect, useRef } from 'react';
+import { FirstRun } from './components/FirstRun';
 import { Mark } from './components/Logo';
 import { Sidebar } from './components/Sidebar';
 import { TitleBar } from './components/TitleBar';
@@ -76,6 +77,7 @@ export function App() {
         </main>
       </div>
       <Toaster />
+      <FirstRun />
     </div>
   );
 }

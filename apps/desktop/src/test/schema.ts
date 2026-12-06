@@ -111,5 +111,22 @@ export function tagged<const V extends Record<string, Shape>>(
   });
 }
 
+/** Internally tagged enum with a custom tag key (`#[serde(tag = "state")]`). */
+export function taggedOn<const K extends string, const V extends Record<string, Shape>>(
+  key: K,
+  variants: V,
+): Schema<{ [T in keyof V]: Flatten<{ [P in K]: T } & InferShape<V[T]>> }[keyof V]> {
+  return schema((v, p) => {
+    if (typeof v !== 'object' || v === null)
+      return [`${p}: expected tagged object, got ${describe(v)}`];
+    const tag = (v as Record<string, unknown>)[key];
+    if (typeof tag !== 'string' || !(tag in variants))
+      return [`${p}.${key}: unknown variant ${JSON.stringify(tag)}`];
+    const shape = variants[tag];
+    if (!shape) return [`${p}.${key}: unknown variant ${tag}`];
+    return obj({ [key]: lit(tag), ...shape }).validate(v, p);
+  });
+}
+
 /** Mutual assignability: the schema type and the contract type describe the same values. */
 export type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;

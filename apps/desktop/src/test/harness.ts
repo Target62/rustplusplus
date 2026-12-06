@@ -2,10 +2,12 @@
 import { createFixtureTransport, type Scenario } from '../dev/fixtureTransport';
 import { setTransport } from '../lib/api';
 import {
+  authEventStore,
   connectApp,
   feedStore,
   libraryVersion,
   meStore,
+  recorderHealthStore,
   settingsStore,
   statusStore,
   toastStore,
@@ -13,7 +15,10 @@ import {
 } from '../state/app';
 import { clearClipCache } from '../state/useClips';
 
-export async function setupApp(scenario: Scenario = 'live'): Promise<() => void> {
+export async function setupApp(
+  scenario: Scenario = 'live',
+  extra: Record<string, string> = {},
+): Promise<() => void> {
   statusStore.set(null);
   settingsStore.set(null);
   meStore.set({ loaded: false, me: null });
@@ -21,7 +26,9 @@ export async function setupApp(scenario: Scenario = 'live'): Promise<() => void>
   uploadProgressStore.set({});
   feedStore.set([]);
   toastStore.set([]);
+  recorderHealthStore.set(null);
+  authEventStore.set(null);
   clearClipCache();
-  setTransport(createFixtureTransport(new URLSearchParams({ scenario })));
+  setTransport(createFixtureTransport(new URLSearchParams({ scenario, ...extra })));
   return connectApp();
 }

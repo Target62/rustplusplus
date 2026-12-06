@@ -2,6 +2,7 @@ import {
   AudioLines,
   Clapperboard,
   CloudUpload,
+  Download,
   FolderOpen,
   Info,
   Keyboard,
@@ -9,10 +10,12 @@ import {
   RotateCcw,
   Save,
   Timer,
+  Trash2,
   UserRound,
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { Dialog } from '../components/Dialog';
 import { HotkeyInput } from '../components/HotkeyInput';
 import { PLAYER_SHORTCUTS } from '../components/VideoPlayer';
 import {
@@ -45,7 +48,15 @@ import type {
 import { formatBytes, formatDuration, formatKbps } from '../lib/format';
 import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
 import { navigate } from '../router';
-import { meStore, pushToast, settingsStore, statusStore, toastError } from '../state/app';
+import {
+  meStore,
+  pushToast,
+  recorderHealthStore,
+  refreshMe,
+  settingsStore,
+  statusStore,
+  toastError,
+} from '../state/app';
 import { useStore } from '../state/store';
 import { BANDWIDTH_OPTIONS } from './Uploads';
 
@@ -152,12 +163,16 @@ const ENCODER_PREFS: { value: EncoderPreference; label: string }[] = [
 ];
 
 function vendorPref(e: EncoderInfo): EncoderPreference {
-  const v = e.vendor.toLowerCase();
   if (!e.hardware) return 'software';
-  if (v.includes('nvidia')) return 'nvidia';
-  if (v.includes('amd') || v.includes('ati')) return 'amd';
-  if (v.includes('intel')) return 'intel';
-  return 'auto';
+  switch (e.vendor) {
+    case 'nvidia':
+    case 'amd':
+    case 'intel':
+      return e.vendor;
+    case 'microsoft':
+    case 'other':
+      return 'auto';
+  }
 }
 
 function VideoSection({ s, patch, errors }: { s: AppSettings; patch: Patch; errors: FieldErrors }) {
@@ -543,20 +558,27 @@ const SOURCES = [
   {
     key: 'voice',
     label: 'Voice chat',
-    desc: 'Your team comms app, recorded on its own track.',
+    desc: 'Your team comms app, on its own track. Off by default; it stays on this PC unless you allow voice uploads.',
     kind: 'output',
   },
   {
     key: 'microphone',
     label: 'Microphone',
-    desc: 'Your voice. Saved on a separate track you can mute later.',
+    desc: 'Your voice, on its own track. Off by default; it stays on this PC unless you allow voice uploads.',
     kind: 'input',
   },
 ] as const;
 
+/** Meter range: -60 dBFS (empty) to 0 dBFS (full). */
+function meterValue(levelDb: number): number {
+  return (levelDb + 60) / 60;
+}
+
 function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; errors: FieldErrors }) {
   const [devices, setDevices] = useState<AudioDeviceInfo[] | null>(null);
   const [devError, setDevError] = useState<string | null>(null);
+  const status = useStore(statusStore);
+  const meters = status?.recorder_connected ? status.recorder.audio : [];
   useEffect(() => {
     let alive = true;
     api.listAudioDevices().then(
@@ -576,11 +598,12 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
     <>
       <Group
         title="Sources"
-        description="Each source is captured separately and mixed into track 1."
+        description="Each source is captured separately. Track 1 is the mix: game audio, plus voice only if you turn on “Voice in the mix” below."
       >
         {SOURCES.map((src) => {
           const cfg = s.audio[src.key];
           const list = devices?.filter((d) => d.kind === src.kind) ?? [];
+          const meter = meters.find((m) => m.role === src.key && m.connected);
           return (
             <div key={src.key} className={cx('audio-src', !cfg.enabled && 'is-off')}>
               <Toggle
@@ -605,14 +628,27 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
                 </div>
                 <div className="audio-src__level">
                   <span className="audio-src__cap">Level</span>
-                  <SegmentMeter
-                    value={0}
-                    segments={24}
-                    tone="muted"
-                    label={`${src.label} level`}
-                    valueText="Level unavailable"
-                  />
-                  <span className="audio-src__na">Unavailable until the recorder runs</span>
+                  {meter && cfg.enabled ? (
+                    <SegmentMeter
+                      value={meterValue(meter.level_db)}
+                      segments={24}
+                      label={`${src.label} level`}
+                      valueText={`${Math.round(meter.level_db)} dB`}
+                    />
+                  ) : (
+                    <>
+                      <SegmentMeter
+                        value={0}
+                        segments={24}
+                        tone="muted"
+                        label={`${src.label} level`}
+                        valueText="Level unavailable"
+                      />
+                      <span className="audio-src__na">
+                        {cfg.enabled ? 'Unavailable until the recorder runs' : 'Off'}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <div className="audio-src__device">
                   <span className="audio-src__cap">
@@ -692,6 +728,21 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
               checked={s.audio.separate_tracks}
               onChange={(separate_tracks) =>
                 patch((d) => ({ ...d, audio: { ...d.audio, separate_tracks } }))
+              }
+            />
+          )}
+        </Row>
+        <Row
+          label="Voice in the mix"
+          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms."
+        >
+          {({ id }) => (
+            <Toggle
+              id={id}
+              label="Voice in the mix"
+              checked={s.audio.include_voice_in_mix}
+              onChange={(include_voice_in_mix) =>
+                patch((d) => ({ ...d, audio: { ...d.audio, include_voice_in_mix } }))
               }
             />
           )}
@@ -1073,6 +1124,19 @@ function UploadsSection({
           />
         )}
       </Row>
+      <Row
+        label="Upload voice tracks"
+        description="Off: voice chat and microphone tracks are removed from the copy that is uploaded; your local clip keeps them. On: anyone who can watch the clip online can hear your comms."
+      >
+        {({ id }) => (
+          <Toggle
+            id={id}
+            label="Upload voice tracks"
+            checked={u.upload_voice_tracks}
+            onChange={(upload_voice_tracks) => set((x) => ({ ...x, upload_voice_tracks }))}
+          />
+        )}
+      </Row>
     </Group>
   );
 }
@@ -1177,9 +1241,100 @@ function AccountSection() {
           </Badge>
         )}
       </Row>
+      {me && <AccountDataRows />}
     </Group>
   );
 }
+
+/** Export (GDPR Art. 15/20) and deletion of the cloud account. */
+function AccountDataRows() {
+  const [exporting, setExporting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const exportData = async () => {
+    setExporting(true);
+    try {
+      const res = await api.exportAccountData();
+      pushToast({
+        level: 'success',
+        title: 'Data exported',
+        body: `Saved ${formatBytes(res.bytes)} to ${res.path}`,
+      });
+    } catch (err) {
+      toastError('Export failed', err);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const deleteAccount = async () => {
+    setDeleting(true);
+    try {
+      await api.deleteAccount();
+      setConfirmDelete(false);
+      await refreshMe();
+      pushToast({
+        level: 'success',
+        title: 'Account deleted',
+        body: 'Your cloud account and uploaded clips were deleted. Local clips are untouched.',
+      });
+    } catch (err) {
+      toastError('Could not delete the account', err);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <>
+      <Row
+        label="Export my data"
+        description="Download everything CSL Capture cloud stores about you as a JSON file (saved to Downloads)."
+      >
+        {() => (
+          <Button variant="secondary" icon={Download} busy={exporting} onClick={exportData}>
+            Export
+          </Button>
+        )}
+      </Row>
+      <Row
+        label="Delete account"
+        description="Permanently delete your cloud account and uploaded clips. Clips on this PC are kept."
+      >
+        {() => (
+          <Button variant="danger" icon={Trash2} onClick={() => setConfirmDelete(true)}>
+            Delete account
+          </Button>
+        )}
+      </Row>
+      <Dialog
+        open={confirmDelete}
+        tone="danger"
+        title="Delete your CSL Capture account?"
+        description="This permanently deletes your cloud account, uploaded clips and highlights. It cannot be undone. Clips saved on this PC are not deleted."
+        onClose={() => setConfirmDelete(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConfirmDelete(false)}>
+              Cancel
+            </Button>
+            <Button variant="danger" icon={Trash2} busy={deleting} onClick={deleteAccount}>
+              Delete account
+            </Button>
+          </>
+        }
+      />
+    </>
+  );
+}
+
+const PROCESS_STATE_LABEL = {
+  starting: 'Starting',
+  running: 'Running',
+  restarting: 'Restarting',
+  stopped: 'Stopped',
+} as const;
 
 const LICENSES = [
   ['Tauri', 'MIT / Apache-2.0'],
@@ -1191,6 +1346,7 @@ const LICENSES = [
 
 function AboutSection() {
   const [info, setInfo] = useState<AppInfo | null>(null);
+  const health = useStore(recorderHealthStore);
   useEffect(() => {
     api.getAppInfo().then(setInfo, () => setInfo(null));
   }, []);
@@ -1215,10 +1371,40 @@ function AboutSection() {
               <dt>App ID</dt>
               <dd>{info.identifier}</dd>
             </div>
+            <div>
+              <dt>Cloud</dt>
+              <dd>{info.api_base_url ?? 'Not configured in this build'}</dd>
+            </div>
           </dl>
         ) : (
           <Spinner label="Loading app info" />
         )}
+      </Group>
+      <Group title="Recorder">
+        <dl className="about">
+          <div>
+            <dt>Process</dt>
+            <dd>
+              {health ? PROCESS_STATE_LABEL[health.state] : 'Unknown'}
+              {health?.restart_in_ms != null &&
+                ` · next try in ${Math.ceil(health.restart_in_ms / 1000)} s`}
+            </dd>
+          </div>
+          <div>
+            <dt>Build</dt>
+            <dd className="tabular">{health?.build ?? '—'}</dd>
+          </div>
+          <div>
+            <dt>Crashes</dt>
+            <dd className="tabular">{health?.crash_count ?? 0} since the app started</dd>
+          </div>
+          {health?.last_error && (
+            <div>
+              <dt>Last error</dt>
+              <dd>{health.last_error}</dd>
+            </div>
+          )}
+        </dl>
       </Group>
       <Group title="Folders">
         {(

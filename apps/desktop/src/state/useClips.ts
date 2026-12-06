@@ -8,11 +8,35 @@ import { useStore } from './store';
 const cache = new Map<string, Promise<ClipList>>();
 const CACHE_LIMIT = 24;
 
+/** The core caps `list_clips` pages at this many items (`CLIP_QUERY_MAX_LIMIT`). */
+export const MAX_QUERY_LIMIT = 200;
+
+/** `query.limit` may exceed the core's page cap: larger windows are fetched page by page. */
+async function listWindow(query: ClipQuery): Promise<ClipList> {
+  if (query.limit <= MAX_QUERY_LIMIT) return api.listClips(query);
+  const items: ClipList['items'] = [];
+  let total = 0;
+  let offset = query.offset;
+  const end = query.offset + query.limit;
+  while (offset < end) {
+    const page = await api.listClips({
+      ...query,
+      offset,
+      limit: Math.min(MAX_QUERY_LIMIT, end - offset),
+    });
+    items.push(...page.items);
+    total = page.total;
+    if (page.items.length === 0 || offset + page.items.length >= total) break;
+    offset += page.items.length;
+  }
+  return { items, total };
+}
+
 export function fetchClips(query: ClipQuery, version: number): Promise<ClipList> {
   const key = `${version}:${JSON.stringify(query)}`;
   let p = cache.get(key);
   if (!p) {
-    p = api.listClips(query);
+    p = listWindow(query);
     p.catch(() => cache.delete(key));
     cache.set(key, p);
     if (cache.size > CACHE_LIMIT) {

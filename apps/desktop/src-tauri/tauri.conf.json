@@ -57,9 +57,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": [
-            "$VIDEO/CSL Capture/**"
-          ],
+          "allow": ["$VIDEO/CSL Capture/**"],
           "requireLiteralLeadingDot": false
         }
       }
@@ -67,9 +65,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
+    "targets": ["nsis"],
     "category": "Video",
     "shortDescription": "Replay buffer and auto-clipping for CSL tournament players",
     "copyright": "CSL Capture",
@@ -87,16 +83,12 @@
       "nsis": {
         "installMode": "both",
         "installerHooks": "windows/installer-hooks.nsh",
-        "languages": [
-          "English"
-        ],
+        "languages": ["English"],
         "displayLanguageSelector": false
       }
     },
     "createUpdaterArtifacts": true,
-    "externalBin": [
-      "binaries/csl-recorder"
-    ]
+    "externalBin": ["binaries/csl-recorder"]
   },
   "plugins": {
     "updater": {

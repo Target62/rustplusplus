@@ -6,10 +6,12 @@ import { api, isCommandError, listen, type Unlisten } from '../lib/api';
 import type {
   AppSettings,
   AppStatus,
+  AuthEvent,
   ClipId,
   ClipMetadata,
   Me,
   NoticeLevel,
+  RecorderHealth,
   UploadProgress,
 } from '../lib/contracts';
 import { describeKinds } from '../lib/format';
@@ -24,6 +26,12 @@ export interface MeState {
 }
 export const meStore = createStore<MeState>({ loaded: false, me: null });
 
+/** Supervisor view of the `csl-recorder` process (state, crash count, last error). */
+export const recorderHealthStore = createStore<RecorderHealth | null>(null);
+
+/** Latest device-code sign-in event (`null` until a sign-in starts). */
+export const authEventStore = createStore<AuthEvent | null>(null);
+
 /** Bumped whenever the clip library may have changed; list views refetch on change. */
 export const libraryVersion = createStore(0);
 export function bumpLibrary(): void {
@@ -36,6 +44,10 @@ export interface TrackedUpload extends UploadProgress {
 }
 export const uploadProgressStore = createStore<Readonly<Record<ClipId, TrackedUpload>>>({});
 
+/**
+ * Tournament feed. ADR-0012: round/match results and the player's own highlights, which the
+ * core releases only after their round has ended. There is no kill feed.
+ */
 export interface FeedEntry {
   id: string;
   kind: 'highlight' | 'event';
@@ -48,7 +60,7 @@ export const FEED_LIMIT = 40;
 export const feedStore = createStore<readonly FeedEntry[]>([]);
 
 export function pushFeed(entry: FeedEntry): void {
-  // Newest first by event time: a highlight can be detected after later kill events arrive.
+  // Newest first by event time: a highlight is released after its round's result arrives.
   feedStore.set((prev) =>
     [entry, ...prev.filter((e) => e.id !== entry.id)]
       .sort((a, b) => b.at - a.at)
@@ -114,6 +126,16 @@ export async function connectApp(): Promise<Unlisten> {
       bumpLibrary();
       pushToast({ level: 'success', title: 'Clip saved', body: clip.title, clip });
     }),
+    listen('app://clip-updated', () => {
+      bumpLibrary();
+    }),
+    listen('app://recorder', (h) => {
+      recorderHealthStore.set(h);
+    }),
+    listen('app://auth', (ev) => {
+      authEventStore.set(ev);
+      if (ev.state === 'complete') void refreshMe();
+    }),
     listen('app://upload-progress', (p) => {
       uploadProgressStore.set((prev) => ({
         ...prev,
@@ -139,9 +161,14 @@ export async function connectApp(): Promise<Unlisten> {
     }),
   ]);
 
-  const [status, settings] = await Promise.allSettled([api.getStatus(), api.getSettings()]);
+  const [status, settings, health] = await Promise.allSettled([
+    api.getStatus(),
+    api.getSettings(),
+    api.getRecorderHealth(),
+  ]);
   if (status.status === 'fulfilled') statusStore.set(status.value);
   if (settings.status === 'fulfilled') settingsStore.set(settings.value);
+  if (health.status === 'fulfilled') recorderHealthStore.set(health.value);
   void refreshMe();
 
   return () => {

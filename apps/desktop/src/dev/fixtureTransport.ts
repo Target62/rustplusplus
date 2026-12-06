@@ -9,7 +9,8 @@
  * Scenarios (`?scenario=`): `live` (default: recorder buffering, signed in, live match),
  * `signed_out` (recorder buffering, not signed in: exercises the device-code sign-in flow),
  * `disconnected` (what the real app shows today: recorder offline, sign-in not integrated),
- * `empty` (disconnected + empty library).
+ * `empty` (disconnected + empty library), `crashed` (live, but the recorder is restarting after
+ * a crash). `?first_run=1` shows the first-run privacy step.
  */
 import {
   CommandError,
@@ -29,9 +30,12 @@ import type {
   ClipMetadata,
   DeviceAuthStart,
   EncoderInfo,
+  ExportResult,
   FeedItem,
+  FirstRunState,
   Highlight,
   Me,
+  RecorderHealth,
 } from '../lib/contracts';
 import { validateSettings } from '../lib/settingsValidation';
 import { applyClipQuery } from './clipQuery';
@@ -40,9 +44,11 @@ import audioDevicesJson from '../lib/__fixtures__/audio_devices.json';
 import clipListJson from '../lib/__fixtures__/clip_list.json';
 import deviceAuthJson from '../lib/__fixtures__/device_auth_start.json';
 import encodersJson from '../lib/__fixtures__/encoders.json';
+import exportResultJson from '../lib/__fixtures__/export_result.json';
 import feedJson from '../lib/__fixtures__/feed_items.json';
 import highlightJson from '../lib/__fixtures__/highlight.json';
 import meJson from '../lib/__fixtures__/me.json';
+import recorderHealthJson from '../lib/__fixtures__/recorder_health.json';
 import settingsJson from '../lib/__fixtures__/app_settings.default.json';
 import statusDisconnectedJson from '../lib/__fixtures__/app_status.disconnected.json';
 import statusLiveJson from '../lib/__fixtures__/app_status.live.json';
@@ -54,7 +60,7 @@ function fixture<T>(json: unknown): T {
   return structuredClone(json) as T;
 }
 
-export type Scenario = 'live' | 'signed_out' | 'disconnected' | 'empty';
+export type Scenario = 'live' | 'signed_out' | 'disconnected' | 'empty' | 'crashed';
 
 /** Shift fixture timestamps so "3 minutes ago" stays true whenever the dev server runs. */
 function rebaseClips(clips: ClipMetadata[], now: number): ClipMetadata[] {
@@ -83,11 +89,22 @@ function rebaseClips(clips: ClipMetadata[], now: number): ClipMetadata[] {
 export function createFixtureTransport(params: URLSearchParams): Transport {
   const raw = params.get('scenario');
   const scenario: Scenario =
-    raw === 'disconnected' || raw === 'empty' || raw === 'signed_out' ? raw : 'live';
+    raw === 'disconnected' || raw === 'empty' || raw === 'signed_out' || raw === 'crashed'
+      ? raw
+      : 'live';
   const now = Date.now();
   const connected = scenario === 'live' || scenario === 'signed_out';
+  const healthFixtures = fixture<RecorderHealth[]>(recorderHealthJson);
+  const recorderHealth: RecorderHealth | undefined =
+    scenario === 'crashed' ? healthFixtures[1] : connected ? healthFixtures[0] : healthFixtures[2];
+  let firstRun: FirstRunState = { privacy_acknowledged: params.get('first_run') !== '1' };
 
-  let status: AppStatus = fixture(connected ? statusLiveJson : statusDisconnectedJson);
+  let status: AppStatus = fixture(
+    connected || scenario === 'crashed' ? statusLiveJson : statusDisconnectedJson,
+  );
+  if (scenario === 'crashed') {
+    status = { ...fixture<AppStatus>(statusDisconnectedJson), signed_in: true };
+  }
   if (scenario === 'signed_out') {
     status = {
       ...status,
@@ -282,7 +299,16 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
     sign_in: () => {
       if (!connected)
         fail('not_integrated', 'CSL Capture sign-in is not connected in this build yet.');
-      return fixture<DeviceAuthStart>(deviceAuthJson);
+      const start = fixture<DeviceAuthStart>(deviceAuthJson);
+      // The core emits `pending`, then the outcome once the browser sign-in finishes.
+      setTimeout(() => {
+        emit('app://auth', { state: 'pending', user_code: start.user_code });
+      }, 0);
+      setTimeout(() => {
+        setStatus({ signed_in: true });
+        emit('app://auth', { state: 'complete' });
+      }, 4000);
+      return start;
     },
     sign_out: () => {
       setStatus({ signed_in: false, realtime_connected: false, live_match: null });
@@ -299,6 +325,26 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
       return fixture<EncoderInfo[]>(encodersJson);
     },
     get_app_info: () => fixture<AppInfo>(appInfoJson),
+    get_recorder_health: () =>
+      recorderHealth ?? fail('internal', 'Dev fixtures: no recorder health sample.'),
+    set_clip_thumbnail: ({ thumbnail }) => {
+      findClip(thumbnail.id);
+      return null;
+    },
+    export_account_data: () => {
+      if (!status.signed_in) fail('not_signed_in', 'Sign in to export your data.');
+      return fixture<ExportResult>(exportResultJson);
+    },
+    delete_account: () => {
+      if (!status.signed_in) fail('not_signed_in', 'Sign in to delete your account.');
+      setStatus({ signed_in: false, realtime_connected: false, live_match: null });
+      return null;
+    },
+    get_first_run: () => firstRun,
+    complete_first_run: () => {
+      firstRun = { privacy_acknowledged: true };
+      return firstRun;
+    },
     open_folder: ({ kind }) => {
       emit('app://notification', {
         level: 'info',

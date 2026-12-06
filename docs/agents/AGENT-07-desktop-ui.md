@@ -250,3 +250,131 @@ The seams are `Recorder` and `Cloud` traits in `src-tauri/src/integration.rs`, c
 4. Add an `app://audio-levels` event, throttled to about 15 Hz, only while the Audio settings page is
    open.
 5. Add Playwright visual regression against the committed screenshots in CI.
+
+---
+
+## 2026-12-06 — T2.1b / T2.3: desktop core integration
+
+Branch `worktree-agent-a0f2690b695dfa922`. I merged `claude/csl-capture-multi-agent-9c4sq9`
+(817e64b, T2.1a + T2.2b). The merge was clean: nothing under `apps/desktop` conflicted.
+
+### Tasks completed
+
+- **Contracts.** I applied the AGENT-01 TS mirror items 1–14 to `src/lib/contracts.ts`:
+  - New types: `UploadId`, `AudioSourceStatus` (on `RecorderStatus.audio`), optional
+    `LiveTeam.alive`, `HighlightKind` `unknown`, `ServerMessage`/`ClientMessage`/`GoodbyeReason`,
+    `ApiError`, `RegisterClipRequest`, `ClipConflict`, `TokenPair`, `DeviceTokenResponse`,
+    `PageQuery`, `Health`, `ClipQueryInput`, `UpdateClipRequest`, `DeleteClipRequest`,
+    `EncoderVendor`.
+  - New fields: `include_voice_in_mix`, `upload_voice_tracks`, `AppInfo.api_base_url`.
+  - New error codes: `recorder_error` and `network`.
+  - The shared types now come from `csl-contracts`.
+  - `rust-version` is set to 1.89.
+  - Fixture round-trip tests are added in both Rust and TS. I added a `taggedOn()` schema
+    helper for `AuthEvent`.
+- **Desktop-local types** (`contracts_ext.rs`) that stay local: `ErrorCode`, `CommandError`,
+  `AppInfo`, `FolderKind`, `FeedItem`, `RecorderHealth`, `RecorderProcessState`, `AuthEvent`,
+  `FirstRunState`, `ExportResult`, `ClipThumbnail`. `ThumbnailUploadUrl` is removed; the code now
+  uses the contracts types `DownloadUrl`, `ThumbnailUploadRequest` and `MAX_THUMBNAIL_BYTES`.
+- **Recorder supervisor**
+  - Runs `csl-recorder` as a sidecar. It uses a named pipe on Windows and stdio elsewhere.
+  - Startup sequence: Hello check, then `Configure`, then `StartBuffer`. It polls `GetStatus`
+    every 2 s.
+  - `ClipSaved` adds the clip to the library and shows a toast.
+  - Restarts use backoff and raise a notification; the app keeps a crash count. The restart
+    policy uses `csl_capture::crash::classify_exit`: no restart after exit 0 or 2, restart with
+    backoff after 1, 3, 0xC… or a kill.
+  - Shutdown is graceful.
+- **localdb.** It replaces the JSON store and migrates the old one. Settings are stored in the
+  KV after validation.
+- **Uploads**
+  - csl-uploader with a localdb `UploadStateStore`, the auth token provider, progress events and
+    the in-match throttle.
+  - ADR-0013: before upload, `csl_capture::mux::remux_without_roles` removes the Voice and Mic
+    tracks. It fails closed: if a private track is still in the output, nothing is uploaded.
+  - Thumbnails: the UI makes a 640×360 JPEG, then the core sends POST {content_type, size_bytes},
+    then a PUT of at most 512 KiB, then `complete`.
+- **Auth**
+  - Device flow that respects `slow_down`.
+  - Tokens are kept in the keyring (a dev file is used as fallback on Linux).
+  - Refresh is single-flight. `get_me`, `sign_out`, export and delete are implemented.
+  - `reauth_required` and 429 responses get clear messages.
+  - The UI receives `app://auth` events.
+- **Realtime**
+  - WebSocket with backoff, the Hello check, ping, idle timeout, and `Goodbye`/`Error` handling.
+  - NTP time sync and the recorder's `GetClock` give a `ClockMapping`.
+  - Auto-clip on `HighlightDetected` (ADR-0014).
+- **ADR-0012**
+  - The core removes `alive` from incoming data, drops `FeedEvent`, and turns `RoundEnded` and
+    `MatchEnded` into feed text.
+  - Highlight reveals and clips are held back until the round has ended.
+  - UI: the alive pips are removed. The feed is now titled "Round results & your highlights"
+    and carries a fair-play note.
+- **Devices and tray.** Encoders come from `csl_capture::list_encoders()` and audio devices from
+  `csl_audio::list_devices()`; both lists are empty when not on Windows. The hotkey sends
+  `SaveClip`, and the tray follows the recorder status.
+- **ADR-0013 UX**
+  - New first-run privacy dialog (`components/FirstRun.tsx`): voice, mic and voice upload all
+    start off.
+  - New "Voice in the mix" and "Upload voice tracks" toggles with explanatory text.
+  - Live audio meters read `status.recorder.audio`.
+- **Settings**
+  - Account section: Export my data, and Delete account behind a confirmation dialog.
+  - About section: recorder health and the API endpoint.
+  - Home explains a recorder crash or restart.
+  - The TS `LIMITS` now match the Rust values (buffer 10–600 s, VBR max 150 000).
+- **Packaging (F-13b).** The bundle config is applied: NSIS, `externalBin`, installer hooks and
+  the updater config. `build.rs` writes an empty sidecar placeholder, so `cargo check` works
+  without the binary.
+- **Brand tokens.** Confirmed at `apps/desktop/src/styles/tokens.css`. I made no restyling
+  changes.
+
+### Dev setup
+
+- `cargo build -p csl-capture --features dev-synthetic --bin csl-recorder` builds the recorder.
+  The app finds it at `target/debug`.
+- Optional debug overrides: `CSL_RECORDER_PATH` and `CSL_RECORDER_ARGS`.
+- `CSL_API_URL` is a debug runtime override and accepts http. `CSL_API_BASE_URL` is the
+  build-time setting and must be https. With neither set, cloud features return
+  `not_integrated`.
+- `scripts/check-windows.sh` runs the MSVC target check.
+
+### Tests
+
+- `cargo test`: 48 lib tests passed, including the real-recorder end-to-end test, plus 2 fixture
+  tests passed.
+- `cargo fmt --check`: clean.
+- `cargo clippy --all-targets -D warnings`: clean.
+- `check-windows.sh`: OK.
+- `pnpm typecheck` and `pnpm lint`: clean.
+- `pnpm test`: 126 tests in 11 files passed.
+- `pnpm build`: "OK: no dev fixture data in the production bundle".
+- `pnpm screenshots`: 26 shots captured, including new shots 23–26 (first run, recorder
+  crashed, account, delete dialog). I reviewed them.
+
+### INTEGRATION(lead) stubs
+
+None remain from T2.1. The only `not_integrated` path left is cloud features in a build that has
+no API URL configured.
+
+### Outstanding issues
+
+- The updater `pubkey` is empty and the updater plugin crate is not added, so the updater config
+  does nothing yet. The key has to come from CI (`release.yml`, not my area).
+- A failed thumbnail upload is only retried on the next `set_clip_thumbnail`.
+- Untested on real Windows: the named pipe, the NSIS `$MultiUser` hook and the WASAPI and MF
+  lists.
+
+### Dependencies on other agents
+
+- **API.md (lead/Agent 08)**
+  - New commands: `get_recorder_health`, `set_clip_thumbnail`, `export_account_data`,
+    `delete_account`, `get_first_run`, `complete_first_run`.
+  - New events: `app://clip-updated`, `app://recorder`, `app://auth`.
+- **Release (lead).** The updater key and endpoint need to be wired.
+
+### Recommended next steps
+
+1. Run a Windows smoke test of the installer and the recorder pipe.
+2. Do the CSL brand pass (docs/brand/CSL-BRAND.md).
+3. Add a retry queue for thumbnail uploads.

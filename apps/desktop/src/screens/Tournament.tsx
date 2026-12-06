@@ -12,7 +12,7 @@ import {
   Swords,
   Unplug,
 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Dialog } from '../components/Dialog';
 import { LiveScore } from '../components/LiveScore';
 import { FeedList } from '../components/FeedList';
@@ -21,8 +21,10 @@ import { api, isCommandError } from '../lib/api';
 import type { DeviceAuthStart } from '../lib/contracts';
 import { formatDate } from '../lib/format';
 import {
+  authEventStore,
   feedStore,
   meStore,
+  pushToast,
   refreshMe,
   settingsStore,
   statusStore,
@@ -37,10 +39,46 @@ function AccountCard() {
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const open = auth !== null;
+
+  // The core reports the outcome of the browser sign-in (`app://auth`).
+  useEffect(() => {
+    if (!open) return undefined;
+    return authEventStore.subscribe(() => {
+      const ev = authEventStore.get();
+      if (!ev || ev.state === 'pending') return;
+      authEventStore.set(null);
+      setAuth(null);
+      switch (ev.state) {
+        case 'complete':
+          pushToast({ level: 'success', title: 'Signed in', body: 'This PC is linked to Steam.' });
+          void refreshMe();
+          break;
+        case 'denied':
+          pushToast({
+            level: 'warning',
+            title: 'Sign-in cancelled',
+            body: 'The request was denied.',
+          });
+          break;
+        case 'expired':
+          pushToast({
+            level: 'warning',
+            title: 'Sign-in expired',
+            body: 'The code expired before it was approved. Try again.',
+          });
+          break;
+        case 'failed':
+          pushToast({ level: 'error', title: 'Sign-in failed', body: ev.message });
+          break;
+      }
+    });
+  }, [open]);
 
   const signIn = async () => {
     setBusy(true);
     setUnavailable(null);
+    authEventStore.set(null);
     try {
       setAuth(await api.signIn());
     } catch (err) {
@@ -330,14 +368,17 @@ function Feed() {
   const feed = useStore(feedStore);
   return (
     <Card className="feed" aria-labelledby="feed-title">
-      <CardHeader id="feed-title" eyebrow="Match feed" title="Kills & highlights" />
+      <CardHeader id="feed-title" eyebrow="Match feed" title="Round results & your highlights" />
       {feed.length === 0 ? (
         <EmptyState icon={Sparkles} title="Quiet for now" compact>
-          Kills, rounds and your highlights stream in here during a live match.
+          Round results and your own highlights appear here after each round ends.
         </EmptyState>
       ) : (
         <FeedList entries={feed} live />
       )}
+      <p className="subtle feed__note">
+        Fair play: kills and enemy information are never shown during a live round.
+      </p>
     </Card>
   );
 }

@@ -2,18 +2,12 @@ import type { LiveMatch, LiveTeam } from '../lib/contracts';
 import { formatLabel, formatTime, regionLabel } from '../lib/format';
 import { cx } from './ui';
 
-function AlivePips({ team }: { team: LiveTeam }) {
-  const size = Math.min(team.size, 16);
-  return (
-    <span className="pips" role="img" aria-label={`${team.alive} of ${team.size} alive`}>
-      {Array.from({ length: size }, (_, i) => (
-        <span key={i} className={cx('pip', i < team.alive && 'is-alive')} />
-      ))}
-    </span>
-  );
-}
-
-/** Two-team scoreboard used on Home (compact) and Tournament (large). */
+/**
+ * Two-team scoreboard used on Home (compact) and Tournament (large).
+ *
+ * ADR-0012: shows public match state only (teams, score, round). Players-alive counts and
+ * other enemy information are never shown, even if a payload carries them.
+ */
 export function LiveScore({ match, size = 'md' }: { match: LiveMatch; size?: 'md' | 'lg' }) {
   const [a, b] = match.teams;
   const extra = match.teams.slice(2);
@@ -80,10 +74,11 @@ function TeamSide({
       <span className="team__name" title={team.name}>
         <span className="team__label">{team.name}</span>
       </span>
-      <span className="team__sub">
-        <AlivePips team={team} />
-        {own && <span className="team__you">You</span>}
-      </span>
+      {own && (
+        <span className="team__sub">
+          <span className="team__you">You</span>
+        </span>
+      )}
     </div>
   );
 }
