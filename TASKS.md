@@ -9,13 +9,15 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ▶ T1.02 Recording engine core: ring buffer, pacer, MP4 muxer, IPC framing, Windows WGC+D3D11+MF encoder, `csl-recorder` binary (Agent 02)
 - ▶ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
 - ▶ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
-- ▶ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
+- ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
 - ▶ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
 - ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
 - ▶ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
-- ▶ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
+- ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
 
 ## P2 Integration (queued)
+- ☐ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
+- ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
 - ☐ T2.1 Desktop core ↔ recorder supervisor + IPC client
 - ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage
 - ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
