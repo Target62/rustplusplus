@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pause-upload"
+description = "Enables the pause_upload command without any pre-configured scope."
+commands.allow = ["pause_upload"]
+
+[[permission]]
+identifier = "deny-pause-upload"
+description = "Denies the pause_upload command without any pre-configured scope."
+commands.deny = ["pause_upload"]

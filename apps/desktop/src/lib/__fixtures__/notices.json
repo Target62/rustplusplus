@@ -1,0 +1,22 @@
+[
+  {
+    "body": "Recording the last 2 minutes.",
+    "level": "info",
+    "title": "Replay buffer started"
+  },
+  {
+    "body": "Team wipe on the oil rig",
+    "level": "success",
+    "title": "Clip saved"
+  },
+  {
+    "body": "Alt+F10 is already used by another application.",
+    "level": "warning",
+    "title": "Shortcut unavailable"
+  },
+  {
+    "body": "Connection reset while uploading part 3",
+    "level": "error",
+    "title": "Upload failed"
+  }
+]

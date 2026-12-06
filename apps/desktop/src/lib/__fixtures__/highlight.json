@@ -1,0 +1,31 @@
+{
+  "event_ids": [
+    "0193a5f0-0000-7004-8000-00000000000a",
+    "0193a5f0-0000-7004-8000-00000000000b"
+  ],
+  "id": "0193a5f0-0000-7003-8000-000000000001",
+  "kinds": [
+    {
+      "team_size": 5,
+      "type": "team_wipe"
+    },
+    {
+      "count": 4,
+      "type": "multi_kill"
+    }
+  ],
+  "match_id": "0193a5f0-0000-7001-8000-000000000001",
+  "peak_ms": 1796582211333,
+  "player": "76561198000000042",
+  "round": 7,
+  "score": 94.5,
+  "source": {
+    "type": "telemetry",
+    "verified": true
+  },
+  "title": "Team wipe on the oil rig",
+  "window": {
+    "end_ms": 1796582220000,
+    "start_ms": 1796582194000
+  }
+}
