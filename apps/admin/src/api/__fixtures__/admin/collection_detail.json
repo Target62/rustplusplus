@@ -1,0 +1,76 @@
+{
+  "collection": {
+    "id": "01920000-0000-7000-8000-000000000c01",
+    "name": "Week 3 recap",
+    "description": "best of",
+    "created_by": "01920000-0000-7000-8000-000000000001",
+    "created_at": 1796587744000,
+    "item_count": 1
+  },
+  "items": [
+    {
+      "clip": {
+        "id": "01920000-0000-7000-8000-000000000c11",
+        "owner": "01920000-0000-7000-8000-000000000002",
+        "created_at": 1800000003000,
+        "title": "clip 3",
+        "duration_ms": 20000,
+        "video": {
+          "codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "fps": 60.0,
+          "bitrate_kbps": 20000
+        },
+        "audio_tracks": [],
+        "size_bytes": 13631488,
+        "sha256": "0303030303030303030303030303030303030303030303030303030303030303",
+        "highlight": {
+          "id": "01920000-0000-7000-8000-00000000041c",
+          "player": "76561198000000002",
+          "kinds": [
+            {
+              "type": "clutch",
+              "opponents": 2
+            }
+          ],
+          "score": 95.0,
+          "window": {
+            "start_ms": 1,
+            "end_ms": 2
+          },
+          "peak_ms": 1,
+          "event_ids": ["01920000-0000-7000-8000-000000000e01"],
+          "match_id": "01920000-0000-7000-8000-000000000a7c",
+          "round": 1,
+          "source": {
+            "type": "telemetry",
+            "verified": true
+          },
+          "title": "Double kill"
+        },
+        "match_context": {
+          "match_id": "01920000-0000-7000-8000-000000000a7c",
+          "tournament_name": "CSL Spring Cup",
+          "format": "2v2",
+          "region": "eu",
+          "round": 1,
+          "teams": ["Alpha", "Bravo"]
+        },
+        "upload": {
+          "type": "uploaded",
+          "uploaded_at": 1796587744000
+        },
+        "favorite": false,
+        "tags": []
+      },
+      "owner_steam_id": "76561198000000002",
+      "owner_display_name": "Player 76561198000000002",
+      "verified": true,
+      "review_status": "pending",
+      "review_note": null,
+      "assigned_editor": null,
+      "tournament_name": "CSL Spring Cup"
+    }
+  ]
+}

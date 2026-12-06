@@ -1,0 +1,107 @@
+{
+  "clip": {
+    "audio_tracks": [
+      {
+        "bitrate_kbps": 160,
+        "channels": 2,
+        "codec": "aac",
+        "index": 0,
+        "role": "mix",
+        "sample_rate": 48000
+      },
+      {
+        "bitrate_kbps": 160,
+        "channels": 2,
+        "codec": "aac",
+        "index": 1,
+        "role": "game",
+        "sample_rate": 48000
+      },
+      {
+        "bitrate_kbps": 160,
+        "channels": 2,
+        "codec": "aac",
+        "index": 2,
+        "role": "voice",
+        "sample_rate": 48000
+      },
+      {
+        "bitrate_kbps": 160,
+        "channels": 1,
+        "codec": "aac",
+        "index": 3,
+        "role": "microphone",
+        "sample_rate": 48000
+      }
+    ],
+    "created_at": 1796582220000,
+    "duration_ms": 26000,
+    "favorite": true,
+    "highlight": {
+      "event_ids": [
+        "0193a5f0-0000-7004-8000-00000000000a",
+        "0193a5f0-0000-7004-8000-00000000000b"
+      ],
+      "id": "0193a5f0-0000-7003-8000-000000000001",
+      "kinds": [
+        {
+          "team_size": 5,
+          "type": "team_wipe"
+        },
+        {
+          "count": 4,
+          "type": "multi_kill"
+        }
+      ],
+      "match_id": "0193a5f0-0000-7001-8000-000000000001",
+      "peak_ms": 1796582211333,
+      "player": "76561198000000042",
+      "round": 7,
+      "score": 94.5,
+      "source": {
+        "type": "telemetry",
+        "verified": true
+      },
+      "title": "Team wipe on the oil rig",
+      "window": {
+        "end_ms": 1796582220000,
+        "start_ms": 1796582194000
+      }
+    },
+    "id": "0193a5f0-0000-7005-8000-000000000001",
+    "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-001.mp4",
+    "match_context": {
+      "format": "5v5",
+      "match_id": "0193a5f0-0000-7001-8000-000000000001",
+      "region": "eu",
+      "round": 7,
+      "teams": [
+        "Northline",
+        "Ember Wolves"
+      ],
+      "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+      "tournament_name": "CSL Winter Cup 2026"
+    },
+    "owner": null,
+    "sha256": "0000000000000000000000000000000000000000000000009e3779b97f4a7c15",
+    "size_bytes": 97507919,
+    "tags": [
+      "wipe",
+      "rig"
+    ],
+    "title": "Team wipe on the oil rig",
+    "upload": {
+      "bytes_sent": 41000000,
+      "bytes_total": 96000000,
+      "type": "uploading"
+    },
+    "video": {
+      "bitrate_kbps": 30000,
+      "codec": "h264",
+      "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+      "fps": 144.0,
+      "height": 1440,
+      "width": 2560
+    }
+  }
+}

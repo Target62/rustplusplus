@@ -1,0 +1,44 @@
+{
+  "live_match": {
+    "format": "5v5",
+    "match_id": "0193a5f0-0000-7001-8000-000000000001",
+    "own_team_key": "t1",
+    "region": "eu",
+    "round": 9,
+    "started_at": 1796579280000,
+    "teams": [
+      {
+        "alive": 4,
+        "name": "Northline",
+        "score": 5,
+        "size": 5,
+        "team_key": "t1"
+      },
+      {
+        "alive": 2,
+        "name": "Ember Wolves",
+        "score": 3,
+        "size": 5,
+        "team_key": "t2"
+      }
+    ],
+    "tournament_name": "CSL Winter Cup 2026"
+  },
+  "realtime_connected": true,
+  "recorder": {
+    "buffered_bytes": 361000000,
+    "buffered_ms": 96400,
+    "capture_height": 1440,
+    "capture_width": 2560,
+    "encode_latency_us": 1850,
+    "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+    "fps_actual": 143.8000030517578,
+    "frames_dropped": 2,
+    "state": "buffering",
+    "target_process": "RustClient.exe"
+  },
+  "recorder_connected": true,
+  "signed_in": true,
+  "uploads_active": 1,
+  "uploads_queued": 2
+}

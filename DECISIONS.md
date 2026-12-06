@@ -57,3 +57,34 @@ available. Consequences: live R2 validation is an explicit pending milestone.
 ## ADR-0010 — Auth via Steam OpenID 2.0 + device flow · Accepted · 2026-12-06
 Decision: Steam OpenID (no Steam Web API key needed for identity; optional key for profile
 names/avatars), desktop device-code pairing, opaque tokens hashed (SHA-256) at rest.
+
+## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
+Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round
+gives information the game client does not show and could make CSL Capture a cheat aid.
+Decision: during a live round the realtime channel sends a player **only** (a) their own
+highlights/clip triggers, (b) match/round metadata that is already public in-game (round
+number, round results *after* the round ends, final score). No enemy alive counts, positions,
+or kill feed until the round has ended. `LiveTeam.alive` is omitted for players (staff
+dashboards may see it after the round). The desktop tournament view shows round results and
+own highlights only. Highlight push to the owning player is allowed because it concerns the
+player's own past actions, but desktop must not surface highlight *content* (e.g. "1v3
+clutch" implies enemy count) as a notification until the round ends — it saves silently and
+notifies after `RoundEnded`.
+Consequences: less "live" UI; required to credibly claim no competitive advantage.
+
+## ADR-0013 — Voice and microphone capture are opt-in and never in uploads by default · Accepted · 2026-12-06
+Context: SEC-004 (GDPR, third-party voices in Discord audio).
+Decision: `AudioSettings` defaults: game on; voice (Discord) **off**; microphone **off**. When
+enabled, voice/mic are written only to their separate tracks and are **excluded from the Mix
+track** unless the user enables "include voice in mix". Uploads strip Voice/Mic tracks unless
+the user explicitly opts in per clip or globally ("upload voice tracks", default off).
+Consequences: contract default change (non-wire) + recorder/uploader behaviour; first-run UI
+explains the options.
+
+## ADR-0014 — Verified highlights are server-authored · Accepted · 2026-12-06
+Context: SEC-002 — clients could cite real events while supplying forged kinds/score.
+Decision: highlights are created and stored only by the backend highlight engine. A clip
+references `highlight_id`; on registration the backend copies kinds, score, window, match
+context from its own row and sets `verified` only if the highlight belongs to the caller's
+SteamID. Client-supplied highlight fields are ignored for verified clips (kept only as
+`source: manual`).

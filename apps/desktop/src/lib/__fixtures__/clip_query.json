@@ -1,0 +1,9 @@
+{
+  "favorites_only": false,
+  "limit": 60,
+  "match_only": true,
+  "min_score": 40.0,
+  "offset": 0,
+  "search": "clutch",
+  "sort": "score"
+}

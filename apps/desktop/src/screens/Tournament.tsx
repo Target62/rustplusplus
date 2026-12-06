@@ -1,0 +1,362 @@
+import {
+  CheckCircle2,
+  Circle,
+  Copy,
+  ExternalLink,
+  Link2,
+  Link2Off,
+  LogIn,
+  LogOut,
+  Radio,
+  Sparkles,
+  Swords,
+  Unplug,
+} from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { Dialog } from '../components/Dialog';
+import { LiveScore } from '../components/LiveScore';
+import { FeedList } from '../components/FeedList';
+import { Badge, Button, Card, CardHeader, EmptyState, cx } from '../components/ui';
+import { api, isCommandError } from '../lib/api';
+import type { DeviceAuthStart } from '../lib/contracts';
+import { formatDate } from '../lib/format';
+import {
+  feedStore,
+  meStore,
+  refreshMe,
+  settingsStore,
+  statusStore,
+  toastError,
+} from '../state/app';
+import { useStore } from '../state/store';
+
+function AccountCard() {
+  const { me, loaded } = useStore(meStore);
+  const status = useStore(statusStore);
+  const [auth, setAuth] = useState<DeviceAuthStart | null>(null);
+  const [unavailable, setUnavailable] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const signIn = async () => {
+    setBusy(true);
+    setUnavailable(null);
+    try {
+      setAuth(await api.signIn());
+    } catch (err) {
+      if (isCommandError(err, 'not_integrated')) setUnavailable(err.message);
+      else toastError('Sign-in failed', err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signOut = async () => {
+    setBusy(true);
+    try {
+      await api.signOut();
+      await refreshMe();
+    } catch (err) {
+      toastError('Sign-out failed', err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="account" aria-labelledby="account-title" notch>
+      <CardHeader
+        id="account-title"
+        eyebrow="Account"
+        title={me ? 'Signed in with Steam' : 'Sign in with Steam'}
+      />
+      {me ? (
+        <div className="account__body">
+          <div className="account__id">
+            <span className="avatar avatar--lg" aria-hidden>
+              {me.display_name.slice(0, 2).toUpperCase()}
+            </span>
+            <div>
+              <p className="account__name">{me.display_name}</p>
+              <p className="subtle tabular">SteamID {me.steam_id}</p>
+              <div className="chips-row">
+                {me.roles.map((r) => (
+                  <Badge key={r} tone={r === 'player' ? 'neutral' : 'info'}>
+                    {r}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className={cx('csl-link', me.csl_account ? 'is-linked' : 'is-unlinked')}>
+            {me.csl_account ? <Link2 size={16} aria-hidden /> : <Link2Off size={16} aria-hidden />}
+            <div>
+              <p className="csl-link__title">
+                {me.csl_account ? 'CSL account linked' : 'No CSL account linked'}
+              </p>
+              <p className="csl-link__sub">
+                {me.csl_account
+                  ? `${me.csl_account.display_name}${me.csl_account.team_name ? ` · ${me.csl_account.team_name}` : ''} · since ${formatDate(me.csl_account.linked_at)}`
+                  : 'Your Steam account is not on a CSL roster yet, so matches cannot be matched to you.'}
+              </p>
+            </div>
+          </div>
+          <Button variant="ghost" icon={LogOut} busy={busy} onClick={signOut}>
+            Sign out
+          </Button>
+        </div>
+      ) : (
+        <div className="account__body">
+          <p className="muted">
+            Link this PC to your Steam account so CSL tournament servers can send your highlights
+            here. You sign in on Steam's own website — CSL Capture never sees your password.
+          </p>
+          {unavailable && (
+            <div className="inline-note inline-note--warn" role="status">
+              <Unplug size={16} aria-hidden />
+              <div>
+                <p className="inline-note__title">Sign-in service not connected</p>
+                <p>{unavailable} Auto-clipping and uploads unlock once it is available.</p>
+              </div>
+            </div>
+          )}
+          <Button
+            variant="primary"
+            size="lg"
+            icon={LogIn}
+            busy={busy || !loaded}
+            onClick={signIn}
+            disabled={Boolean(status?.signed_in)}
+          >
+            Sign in with Steam
+          </Button>
+        </div>
+      )}
+
+      <Dialog
+        open={auth !== null}
+        title="Finish signing in"
+        onClose={() => setAuth(null)}
+        description="We opened Steam sign-in in your browser. Check that it shows this code, then approve."
+        footer={
+          <Button variant="ghost" onClick={() => setAuth(null)}>
+            Cancel
+          </Button>
+        }
+      >
+        {auth && (
+          <div className="device-code">
+            <p
+              className="device-code__code display tabular"
+              aria-label={`Code ${auth.user_code.split('').join(' ')}`}
+            >
+              {auth.user_code}
+            </p>
+            <p className="subtle">
+              Expires in {Math.round(auth.expires_in_s / 60)} minutes. This window updates when you
+              approve.
+            </p>
+            <div className="device-code__url">
+              <ExternalLink size={14} aria-hidden />
+              <span className="path" title={auth.verification_url}>
+                {auth.verification_url}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={Copy}
+                onClick={() =>
+                  void navigator.clipboard.writeText(auth.verification_url).then(
+                    () => setCopied(true),
+                    () => setCopied(false),
+                  )
+                }
+              >
+                {copied ? 'Copied' : 'Copy link'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+    </Card>
+  );
+}
+
+function CheckItem({
+  ok,
+  title,
+  detail,
+  action,
+}: {
+  ok: boolean;
+  title: string;
+  detail: string;
+  action?: ReactNode;
+}) {
+  return (
+    <li className={cx('check', ok ? 'is-ok' : 'is-pending')}>
+      {ok ? (
+        <CheckCircle2 size={18} aria-hidden className="check__icon" />
+      ) : (
+        <Circle size={18} aria-hidden className="check__icon" />
+      )}
+      <div className="check__text">
+        <p className="check__title">
+          {title}
+          <span className="visually-hidden">{ok ? ' — ready' : ' — not ready'}</span>
+        </p>
+        <p className="check__detail">{detail}</p>
+      </div>
+      {!ok && action}
+    </li>
+  );
+}
+
+function Readiness() {
+  const status = useStore(statusStore);
+  const settings = useStore(settingsStore);
+  const rec = status?.recorder;
+  const buffering = Boolean(status?.recorder_connected && rec?.state === 'buffering');
+  const game = Boolean(status?.recorder_connected && rec?.target_process);
+  const items = [
+    {
+      ok: Boolean(status?.signed_in),
+      title: 'Signed in',
+      detail: status?.signed_in ? 'Steam account linked to this PC.' : 'Sign in with Steam above.',
+    },
+    {
+      ok: Boolean(status?.realtime_connected),
+      title: 'Connected to CSL Capture cloud',
+      detail: status?.realtime_connected
+        ? 'Receiving live match events.'
+        : 'Connects automatically after sign-in.',
+    },
+    {
+      ok: buffering,
+      title: 'Replay buffer recording',
+      detail: !status?.recorder_connected
+        ? 'Recorder not running.'
+        : buffering
+          ? `Keeping the last ${settings?.replay.buffer_seconds ?? 120} s.`
+          : 'Start the buffer on Home.',
+      action:
+        !buffering && status?.recorder_connected ? (
+          <a className="card-link" href="#/">
+            Home
+          </a>
+        ) : undefined,
+    },
+    {
+      ok: game,
+      title: 'Rust detected',
+      detail: game
+        ? `Capturing ${rec?.target_process ?? 'the game'}.`
+        : 'Launch Rust — capture follows the game window.',
+    },
+    {
+      ok: Boolean(settings?.clips.auto_clip),
+      title: 'Auto-clip enabled',
+      detail: settings?.clips.auto_clip
+        ? `Saving highlights scored ${settings.clips.min_score}+.`
+        : 'Turned off in Settings → Clips.',
+      action:
+        settings && !settings.clips.auto_clip ? (
+          <a className="card-link" href="#/settings/clips">
+            Settings
+          </a>
+        ) : undefined,
+    },
+  ];
+  const ready = items.filter((i) => i.ok).length;
+  return (
+    <Card className="readiness" aria-labelledby="ready-title">
+      <CardHeader
+        id="ready-title"
+        eyebrow="Auto-clip readiness"
+        title={
+          ready === items.length ? 'Ready for your match' : `${ready} of ${items.length} ready`
+        }
+        actions={
+          <Badge tone={ready === items.length ? 'success' : 'warn'}>
+            {ready === items.length ? 'Ready' : 'Action needed'}
+          </Badge>
+        }
+      />
+      <div className="readiness__bar" aria-hidden>
+        {items.map((i, idx) => (
+          <span key={i.title} className={cx(idx < ready && 'is-ok')} />
+        ))}
+      </div>
+      <ul className="checks">
+        {items.map((i) => (
+          <CheckItem key={i.title} {...i} />
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function Scoreboard() {
+  const status = useStore(statusStore);
+  const live = status?.live_match ?? null;
+  return (
+    <Card className="scoreboard" aria-labelledby="score-title">
+      <CardHeader
+        id="score-title"
+        eyebrow="Live match"
+        title={live?.tournament_name ?? (live ? 'CSL match' : 'No match in progress')}
+        actions={
+          live ? (
+            <Badge tone="danger" icon={Radio}>
+              Live
+            </Badge>
+          ) : undefined
+        }
+      />
+      {live ? (
+        <LiveScore match={live} size="lg" />
+      ) : (
+        <EmptyState icon={Swords} title="Nothing live right now" compact>
+          {status?.realtime_connected
+            ? 'When a CSL server starts a match with you on a roster, the scoreboard appears here.'
+            : 'Live scores need a signed-in connection to CSL Capture cloud.'}
+        </EmptyState>
+      )}
+    </Card>
+  );
+}
+
+function Feed() {
+  const feed = useStore(feedStore);
+  return (
+    <Card className="feed" aria-labelledby="feed-title">
+      <CardHeader id="feed-title" eyebrow="Match feed" title="Kills & highlights" />
+      {feed.length === 0 ? (
+        <EmptyState icon={Sparkles} title="Quiet for now" compact>
+          Kills, rounds and your highlights stream in here during a live match.
+        </EmptyState>
+      ) : (
+        <FeedList entries={feed} live />
+      )}
+    </Card>
+  );
+}
+
+export function Tournament() {
+  return (
+    <div className="page page--tournament">
+      <div className="page__head">
+        <div>
+          <h1 className="page__title display">Tournament</h1>
+          <p className="page__sub">Your CSL account, live match and auto-clip status.</p>
+        </div>
+      </div>
+      <div className="tournament-grid">
+        <Scoreboard />
+        <AccountCard />
+        <Feed />
+        <Readiness />
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,11 @@
+[
+  {
+    "server_id": "01920000-0000-7000-8000-0000000005e1",
+    "name": "EU-1",
+    "region": "eu",
+    "active": true,
+    "created_at": 1796587744000,
+    "rotated_at": null,
+    "last_seen_at": 1796587744000
+  }
+]

@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "id": "01920000-0000-7000-8000-000000000a7c",
+      "server_id": "01920000-0000-7000-8000-0000000005e1",
+      "format": "2v2",
+      "region": "eu",
+      "tournament_id": "01920000-0000-7000-8000-000000000070",
+      "tournament_name": "CSL Spring Cup",
+      "external_ref": "8v8gg-1234",
+      "status": "live",
+      "started_at": 1796587744000,
+      "ended_at": null,
+      "teams": [
+        {
+          "team_key": "a",
+          "name": "Alpha",
+          "score": 1
+        }
+      ],
+      "clip_count": 2
+    }
+  ],
+  "next_cursor": null
+}

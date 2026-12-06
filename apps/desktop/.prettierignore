@@ -1,0 +1,8 @@
+dist
+node_modules
+src-tauri/target
+src-tauri/gen
+src/lib/__fixtures__
+docs/screenshots
+pnpm-lock.yaml
+*.md

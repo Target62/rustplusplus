@@ -1,0 +1,69 @@
+{
+  "audio": {
+    "bitrate_kbps": 160,
+    "game": {
+      "device_id": null,
+      "enabled": true,
+      "volume": 1.0
+    },
+    "microphone": {
+      "device_id": null,
+      "enabled": true,
+      "volume": 1.0
+    },
+    "sample_rate": 48000,
+    "separate_tracks": true,
+    "voice": {
+      "device_id": null,
+      "enabled": true,
+      "volume": 1.0
+    },
+    "voice_process_names": [
+      "Discord.exe"
+    ]
+  },
+  "clips": {
+    "auto_clip": true,
+    "manual_clip_seconds": 30,
+    "min_score": 20.0,
+    "output_dir": null,
+    "post_roll_ms": 4000,
+    "pre_roll_ms": 8000
+  },
+  "hotkeys": {
+    "save_clip": "Alt+F10",
+    "toggle_buffer": "Alt+F9"
+  },
+  "launch_on_startup": false,
+  "replay": {
+    "buffer_seconds": 120,
+    "enabled": true,
+    "max_memory_mb": 1024
+  },
+  "start_minimized": false,
+  "upload": {
+    "auto_upload": false,
+    "in_match_max_upload_kbps": 2000,
+    "max_upload_kbps": 0,
+    "throttle_during_match": true
+  },
+  "video": {
+    "capture_cursor": false,
+    "capture_target": {
+      "exe_name": "RustClient.exe",
+      "type": "game_window"
+    },
+    "codec": "h264",
+    "encoder": "auto",
+    "fps": 60,
+    "keyframe_interval_ms": 1000,
+    "rate_control": {
+      "max_kbps": 45000,
+      "target_kbps": 30000,
+      "type": "vbr"
+    },
+    "resolution": {
+      "type": "native"
+    }
+  }
+}

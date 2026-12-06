@@ -1,0 +1,377 @@
+/* ---------------------------------------------------------------- app shell */
+
+.app {
+  display: grid;
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr);
+  height: 100vh;
+  background: var(--bg-1);
+}
+
+.app__body {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  min-height: 0;
+}
+
+.main {
+  position: relative;
+  overflow: auto;
+  padding: var(--s-7) var(--s-8) var(--s-10);
+  background:
+    radial-gradient(900px 360px at 78% -140px, rgb(203 242 61 / 5%), transparent 70%), var(--bg-1);
+  scrollbar-gutter: stable;
+}
+
+.main:focus-visible {
+  outline: none;
+}
+
+.page {
+  max-width: var(--content-max);
+  margin: 0 auto;
+}
+
+.page__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s-6);
+  margin-bottom: var(--s-5);
+  min-height: 44px;
+}
+
+.page__title {
+  font-size: var(--fs-3xl);
+  color: var(--text-1);
+}
+
+.page__sub {
+  margin-top: var(--s-1);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+.center-fill {
+  display: grid;
+  place-items: center;
+  min-height: 320px;
+  height: 100%;
+}
+
+/* ---------------------------------------------------------------- title bar */
+
+.titlebar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  background: var(--bg-0);
+  border-bottom: 1px solid var(--line-1);
+}
+
+/* Tauri drags on elements carrying data-tauri-drag-region only; let decorative children pass
+   clicks through to their draggable parent. */
+.titlebar .wordmark,
+.titlebar .rec-pill,
+.titlebar .dev-badge {
+  pointer-events: none;
+}
+
+.titlebar__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding-left: var(--s-4);
+  min-width: 0;
+}
+
+.titlebar__center {
+  display: flex;
+  justify-content: center;
+}
+
+.titlebar__controls {
+  display: flex;
+  justify-content: flex-end;
+  height: 100%;
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  text-transform: uppercase;
+  line-height: 1;
+}
+
+.wordmark__csl {
+  font-weight: 700;
+  font-size: 17px;
+  letter-spacing: 0.04em;
+  color: var(--text-1);
+}
+
+.wordmark__capture {
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: 0.16em;
+  color: var(--text-2);
+  margin-left: -2px;
+}
+
+.dev-badge {
+  padding: 3px 8px;
+  border-radius: var(--r-xs);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #1a1206;
+  background: repeating-linear-gradient(135deg, var(--warn) 0 8px, #ffcf85 8px 16px);
+}
+
+.rec-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  border: 1px solid var(--line-1);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.rec-pill--buffering {
+  background: var(--rec-soft);
+  border-color: rgb(255 71 87 / 28%);
+  color: var(--rec-text);
+}
+
+.rec-pill--buffering .rec-pill__label {
+  font-family: var(--font-display);
+  font-size: 14px;
+  letter-spacing: 0.12em;
+}
+
+.rec-pill__meta {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.winctl {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  transition:
+    background var(--dur-1) linear,
+    color var(--dur-1) linear;
+}
+
+.winctl:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+
+.winctl--close:hover {
+  background: #e5303f;
+  color: #fff;
+}
+
+.winctl:focus-visible {
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
+/* ---------------------------------------------------------------- sidebar */
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  padding: var(--s-4) var(--s-3);
+  background: linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 40%);
+  border-right: 1px solid var(--line-1);
+  min-height: 0;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav__item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  height: 42px;
+  padding: 0 var(--s-3);
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  font-weight: 550;
+  font-size: var(--fs-md);
+  transition:
+    background var(--dur-1) linear,
+    color var(--dur-1) linear;
+}
+
+.nav__item:hover {
+  background: var(--surface-1);
+  color: var(--text-1);
+}
+
+.nav__item.is-active {
+  background: var(--surface-2);
+  color: var(--text-1);
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+
+.nav__item.is-active::before {
+  content: '';
+  position: absolute;
+  left: -12px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--volt);
+  box-shadow: 0 0 12px rgb(203 242 61 / 60%);
+}
+
+.nav__item.is-active .nav__icon {
+  color: var(--volt);
+}
+
+.nav__label {
+  flex: 1;
+}
+
+.nav__count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--volt-ink);
+  background: var(--volt);
+}
+
+.nav__live {
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--rec);
+  color: #fff;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.sidebar__foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.save-clip-btn {
+  width: 100%;
+}
+
+.account-chip {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-2) var(--s-2);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-1);
+  background: var(--surface-1);
+  color: inherit;
+  transition: background var(--dur-1) linear;
+}
+
+.account-chip:hover {
+  background: var(--surface-2);
+}
+
+.account-chip__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.account-chip__name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-chip__sub {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-sm);
+  background: linear-gradient(135deg, #2c3442, #191d25);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  color: var(--text-1);
+}
+
+.avatar--empty {
+  background: transparent;
+  box-shadow: none;
+  border: 1px dashed var(--line-3);
+}
+
+.avatar--lg {
+  width: 56px;
+  height: 56px;
+  font-size: 22px;
+  border-radius: var(--r-md);
+}
+
+/* ---------------------------------------------------------------- standalone (outside Tauri) */
+
+.standalone {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-4);
+  text-align: center;
+}
+
+.standalone h1 {
+  font-size: var(--fs-2xl);
+}

@@ -1,0 +1,29 @@
+# BuildKit reads this file (next to the Dockerfile) in preference to a root .dockerignore.
+# Context = repository root. Keep services/api/Dockerfile and apps/admin/dist INCLUDED.
+.git
+.github
+.claude
+**/target
+**/node_modules
+**/.vite
+**/.cache
+tools/.venv
+tools/.cache
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+
+# Only the built admin SPA is needed from apps/.
+apps/*
+!apps/admin
+apps/admin/*
+!apps/admin/dist
+
+# Not needed to build the backend.
+plugins
+infra
+docs
+*.md

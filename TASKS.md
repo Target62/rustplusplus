@@ -11,22 +11,22 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
 - ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
 - ✅ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
-- ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
+- ✅ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
 - ✅ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
 - ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
 
 ## P2 Integration (queued)
-- ☐ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
+- ▶ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
-- ☐ T2.1 Desktop core ↔ recorder supervisor + IPC client
-- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage
+- ☐ T2.1 Recorder ← csl-audio AudioFeed + AAC priming (Agent 02, after T2.0); desktop core ↔ recorder supervisor + IPC client (Agent 07, after T1.07)
+- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)
 - ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
-- ▶ T2.4 Admin dashboard (Agent 09) — launched after T1.08 merged
-- ☐ T2.5 CI/CD: Linux + Windows workflows, installer, updater (Agent 13)
+- ✅ T2.4 Admin dashboard (Agent 09)
+- 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
-- ☐ T3.1 Security audit (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
 
 ## Follow-ups from P1 reports
 - ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
@@ -45,3 +45,24 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
 - ☐ F-04a Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
 - ☐ F-04b Plugin: flush ≤ 5 s, seq monotonic; recalibrate scoring weights on real telemetry (needs live data)
+- ☐ F-13a Backend: serve `CSL_ADMIN_DIR` under `/admin`, `migrate` subcommand, wire R2Store (T2.2)
+- ☐ F-13b Apply docs/release/tauri-bundle-config.md to tauri.conf.json (externalBin csl-recorder, updater pubkey/endpoints, NSIS hooks) after T1.07 merge
+- ☐ F-13c Recorder: crash handler/minidumps, version resource; Windows tests skip without GPU/audio device
+- ⛔ F-13d Repo secrets (Tauri updater key, code signing) + hosting decision (recommended: Hetzner VM + compose) — human
+- ☐ F-07a Desktop integration (T2.1b/T2.3): recorder supervisor + IPC client, csl-localdb ClipRepository, csl-uploader, backend device auth + realtime WS + time sync, audio device/encoder lists; promote contracts_ext.rs types to csl-contracts
+- ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
+- ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
+- ☐ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
+- ☐ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
+
+## Release blockers from security round 1 (must close before pilot)
+- ☐ SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
+- ☐ SEC-002 (H) Forged verified highlights → ADR-0014 server-authored highlights — Agent 08 (+contracts)
+- ☐ SEC-003 (H) Live enemy info to players → ADR-0012 — Agent 08 realtime + Agent 07 tournament view
+- ☐ SEC-004 (H) Voice/mic default on → ADR-0013 — contracts defaults + Agent 02 mix routing + Agent 06/07 upload stripping
+- ☐ SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
+- ☐ SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
+- ☐ SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
+- ☐ SEC-015/016 (L) timestamp overflow in skew check; directory client allows http:// — Agent 05 (tests in tests/integration/tests/security_round1.rs)
+- ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
+- ☐ Security round 2: apps/desktop + apps/admin (now merged)

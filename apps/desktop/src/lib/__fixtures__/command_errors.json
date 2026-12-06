@@ -1,0 +1,36 @@
+[
+  {
+    "code": "recorder_unavailable",
+    "message": "RecorderUnavailable"
+  },
+  {
+    "code": "not_integrated",
+    "message": "NotIntegrated"
+  },
+  {
+    "code": "not_signed_in",
+    "message": "NotSignedIn"
+  },
+  {
+    "code": "not_found",
+    "message": "NotFound"
+  },
+  {
+    "code": "validation_failed",
+    "fields": [
+      {
+        "field": "video.fps",
+        "message": "Must be between 30 and 240 fps."
+      }
+    ],
+    "message": "ValidationFailed"
+  },
+  {
+    "code": "io",
+    "message": "Io"
+  },
+  {
+    "code": "internal",
+    "message": "Internal"
+  }
+]

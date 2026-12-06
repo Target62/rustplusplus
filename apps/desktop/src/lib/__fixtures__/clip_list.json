@@ -1,0 +1,1731 @@
+{
+  "items": [
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796582220000,
+      "duration_ms": 26000,
+      "favorite": true,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000000a",
+          "0193a5f0-0000-7004-8000-00000000000b"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000001",
+        "kinds": [
+          {
+            "team_size": 5,
+            "type": "team_wipe"
+          },
+          {
+            "count": 4,
+            "type": "multi_kill"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796582211333,
+        "player": "76561198000000042",
+        "round": 7,
+        "score": 94.5,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Team wipe on the oil rig",
+        "window": {
+          "end_ms": 1796582220000,
+          "start_ms": 1796582194000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000001",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-001.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 7,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000009e3779b97f4a7c15",
+      "size_bytes": 97507919,
+      "tags": [
+        "wipe",
+        "rig"
+      ],
+      "title": "Team wipe on the oil rig",
+      "upload": {
+        "bytes_sent": 41000000,
+        "bytes_total": 96000000,
+        "type": "uploading"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796581860000,
+      "duration_ms": 22000,
+      "favorite": true,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000014",
+          "0193a5f0-0000-7004-8000-000000000015"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000002",
+        "kinds": [
+          {
+            "opponents": 3,
+            "type": "clutch"
+          },
+          {
+            "type": "round_win"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796581852666,
+        "player": "76561198000000042",
+        "round": 6,
+        "score": 88.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "1v3 clutch to close round 6",
+        "window": {
+          "end_ms": 1796581860000,
+          "start_ms": 1796581838000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000002",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-002.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 6,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000003c6ef372fe94f82a",
+      "size_bytes": 82515838,
+      "tags": [
+        "clutch"
+      ],
+      "title": "1v3 clutch to close round 6",
+      "upload": {
+        "type": "queued"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796581560000,
+      "duration_ms": 18000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000001e",
+          "0193a5f0-0000-7004-8000-00000000001f"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000003",
+        "kinds": [
+          {
+            "count": 3,
+            "type": "multi_kill"
+          },
+          {
+            "type": "headshot"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796581554000,
+        "player": "76561198000000042",
+        "round": 5,
+        "score": 76.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Triple kill through the compound gate",
+        "window": {
+          "end_ms": 1796581560000,
+          "start_ms": 1796581542000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000003",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-003.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 5,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000daa66d2c7ddf743f",
+      "size_bytes": 67523757,
+      "tags": [],
+      "title": "Triple kill through the compound gate",
+      "upload": {
+        "type": "queued"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796581140000,
+      "duration_ms": 30000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [],
+        "id": "0193a5f0-0000-7003-8000-000000000004",
+        "kinds": [
+          {
+            "type": "manual"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796581130000,
+        "player": "76561198000000042",
+        "round": 4,
+        "score": 0.0,
+        "source": {
+          "type": "manual"
+        },
+        "title": "Manual clip",
+        "window": {
+          "end_ms": 1796581140000,
+          "start_ms": 1796581110000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000004",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-004.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 4,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "00000000000000000000000000000000000000000000000078dde6e5fd29f054",
+      "size_bytes": 112531676,
+      "tags": [],
+      "title": "Manual clip",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796580840000,
+      "duration_ms": 14000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000032",
+          "0193a5f0-0000-7004-8000-000000000033"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000005",
+        "kinds": [
+          {
+            "distance_m": 212.39999389648438,
+            "type": "long_shot"
+          },
+          {
+            "type": "headshot"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796580835333,
+        "player": "76561198000000042",
+        "round": 3,
+        "score": 71.5,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Headshot from 212 m",
+        "window": {
+          "end_ms": 1796580840000,
+          "start_ms": 1796580826000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000005",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-005.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 3,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000001715609f7c746c69",
+      "size_bytes": 52539595,
+      "tags": [
+        "snipe"
+      ],
+      "title": "Headshot from 212 m",
+      "upload": {
+        "error": "Connection reset while uploading part 3",
+        "retryable": true,
+        "type": "failed"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796580120000,
+      "duration_ms": 34000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000003c",
+          "0193a5f0-0000-7004-8000-00000000003d"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000006",
+        "kinds": [
+          {
+            "count": 5,
+            "type": "kill_streak"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796580108666,
+        "player": "76561198000000042",
+        "round": 2,
+        "score": 81.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Five-kill streak holding the roof",
+        "window": {
+          "end_ms": 1796580120000,
+          "start_ms": 1796580086000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000006",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-006.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 2,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000b54cda58fbbee87e",
+      "size_bytes": 127547514,
+      "tags": [],
+      "title": "Five-kill streak holding the roof",
+      "upload": {
+        "type": "paused"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796579760000,
+      "duration_ms": 16000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000046",
+          "0193a5f0-0000-7004-8000-000000000047"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000007",
+        "kinds": [
+          {
+            "type": "kill"
+          },
+          {
+            "type": "round_win"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "peak_ms": 1796579754666,
+        "player": "76561198000000042",
+        "round": 1,
+        "score": 34.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Round 1 opener",
+        "window": {
+          "end_ms": 1796579760000,
+          "start_ms": 1796579744000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000007",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-007.mp4",
+      "match_context": {
+        "format": "5v5",
+        "match_id": "0193a5f0-0000-7001-8000-000000000001",
+        "region": "eu",
+        "round": 1,
+        "teams": [
+          "Northline",
+          "Ember Wolves"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000001",
+        "tournament_name": "CSL Winter Cup 2026"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000538454127b096493",
+      "size_bytes": 60055433,
+      "tags": [],
+      "title": "Round 1 opener",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796580000000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 144.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796571600000,
+      "duration_ms": 28000,
+      "favorite": true,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000050",
+          "0193a5f0-0000-7004-8000-000000000051"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000008",
+        "kinds": [
+          {
+            "count": 5,
+            "type": "multi_kill"
+          },
+          {
+            "type": "match_win"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "peak_ms": 1796571590666,
+        "player": "76561198000000042",
+        "round": 11,
+        "score": 97.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Match point ace",
+        "window": {
+          "end_ms": 1796571600000,
+          "start_ms": 1796571572000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000008",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-008.mp4",
+      "match_context": {
+        "format": "8v8",
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "region": "eu",
+        "round": 11,
+        "teams": [
+          "Northline",
+          "Ironclad Collective"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000002",
+        "tournament_name": "CSL 8v8 Invitational"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000f1bbcdcbfa53e0a8",
+      "size_bytes": 105063352,
+      "tags": [
+        "ace",
+        "finals"
+      ],
+      "title": "Match point ace",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796572200000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 120.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796570640000,
+      "duration_ms": 15000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000005a",
+          "0193a5f0-0000-7004-8000-00000000005b"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000009",
+        "kinds": [
+          {
+            "count": 2,
+            "type": "multi_kill"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "peak_ms": 1796570635000,
+        "player": "76561198000000042",
+        "round": 9,
+        "score": 52.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Double through smoke",
+        "window": {
+          "end_ms": 1796570640000,
+          "start_ms": 1796570625000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000009",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-009.mp4",
+      "match_context": {
+        "format": "8v8",
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "region": "eu",
+        "round": 9,
+        "teams": [
+          "Northline",
+          "Ironclad Collective"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000002",
+        "tournament_name": "CSL 8v8 Invitational"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000008ff34785799e5cbd",
+      "size_bytes": 56321271,
+      "tags": [],
+      "title": "Double through smoke",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796571000000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 120.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796570100000,
+      "duration_ms": 24000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000064",
+          "0193a5f0-0000-7004-8000-000000000065"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000a",
+        "kinds": [
+          {
+            "opponents": 2,
+            "type": "clutch"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "peak_ms": 1796570092000,
+        "player": "76561198000000042",
+        "round": 8,
+        "score": 73.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "1v2 clutch at launch site",
+        "window": {
+          "end_ms": 1796570100000,
+          "start_ms": 1796570076000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000a",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-010.mp4",
+      "match_context": {
+        "format": "8v8",
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "region": "eu",
+        "round": 8,
+        "teams": [
+          "Northline",
+          "Ironclad Collective"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000002",
+        "tournament_name": "CSL 8v8 Invitational"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000002e2ac13ef8e8d8d2",
+      "size_bytes": 90079190,
+      "tags": [
+        "clutch"
+      ],
+      "title": "1v2 clutch at launch site",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796570400000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 120.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796569080000,
+      "duration_ms": 38000,
+      "favorite": true,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000006e",
+          "0193a5f0-0000-7004-8000-00000000006f"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000b",
+        "kinds": [
+          {
+            "team_size": 8,
+            "type": "team_wipe"
+          },
+          {
+            "count": 3,
+            "type": "multi_kill"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "peak_ms": 1796569067333,
+        "player": "76561198000000042",
+        "round": 6,
+        "score": 91.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Eight-man wipe at airfield",
+        "window": {
+          "end_ms": 1796569080000,
+          "start_ms": 1796569042000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000b",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-011.mp4",
+      "match_context": {
+        "format": "8v8",
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "region": "eu",
+        "round": 6,
+        "teams": [
+          "Northline",
+          "Ironclad Collective"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000002",
+        "tournament_name": "CSL 8v8 Invitational"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000cc623af8783354e7",
+      "size_bytes": 142587109,
+      "tags": [
+        "wipe"
+      ],
+      "title": "Eight-man wipe at airfield",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796569500000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 120.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796568000000,
+      "duration_ms": 12000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000078",
+          "0193a5f0-0000-7004-8000-000000000079"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000c",
+        "kinds": [
+          {
+            "distance_m": 168.0,
+            "type": "long_shot"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "peak_ms": 1796567996000,
+        "player": "76561198000000042",
+        "round": 4,
+        "score": 44.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Long shot across the river",
+        "window": {
+          "end_ms": 1796568000000,
+          "start_ms": 1796567988000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000c",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-012.mp4",
+      "match_context": {
+        "format": "8v8",
+        "match_id": "0193a5f0-0000-7001-8000-000000000002",
+        "region": "eu",
+        "round": 4,
+        "teams": [
+          "Northline",
+          "Ironclad Collective"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000002",
+        "tournament_name": "CSL 8v8 Invitational"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000006a99b4b1f77dd0fc",
+      "size_bytes": 45095028,
+      "tags": [],
+      "title": "Long shot across the river",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 120.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796494800000,
+      "duration_ms": 27000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000082",
+          "0193a5f0-0000-7004-8000-000000000083"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000d",
+        "kinds": [
+          {
+            "count": 4,
+            "type": "multi_kill"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "peak_ms": 1796494791000,
+        "player": "76561198000000042",
+        "round": 5,
+        "score": 84.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Quad kill defending the vault",
+        "window": {
+          "end_ms": 1796494800000,
+          "start_ms": 1796494773000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000d",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-013.mp4",
+      "match_context": {
+        "format": "2v2",
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "region": "na",
+        "round": 5,
+        "teams": [
+          "Low Orbit",
+          "Quarry Kings"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000003",
+        "tournament_name": "CSL Duos Ladder · Week 6"
+      },
+      "owner": null,
+      "sha256": "00000000000000000000000000000000000000000000000008d12e6b76c84d11",
+      "size_bytes": 101352947,
+      "tags": [
+        "duos"
+      ],
+      "title": "Quad kill defending the vault",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796498400000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 240.0,
+        "height": 1080,
+        "width": 1920
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796493000000,
+      "duration_ms": 19000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-00000000008c",
+          "0193a5f0-0000-7004-8000-00000000008d"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000e",
+        "kinds": [
+          {
+            "type": "round_win"
+          },
+          {
+            "type": "kill"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "peak_ms": 1796492993666,
+        "player": "76561198000000042",
+        "round": 3,
+        "score": 39.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Round win under pressure",
+        "window": {
+          "end_ms": 1796493000000,
+          "start_ms": 1796492981000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000e",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-014.mp4",
+      "match_context": {
+        "format": "2v2",
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "region": "na",
+        "round": 3,
+        "teams": [
+          "Low Orbit",
+          "Quarry Kings"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000003",
+        "tournament_name": "CSL Duos Ladder · Week 6"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000a708a824f612c926",
+      "size_bytes": 71360866,
+      "tags": [],
+      "title": "Round win under pressure",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 240.0,
+        "height": 1080,
+        "width": 1920
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796491200000,
+      "duration_ms": 13000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-000000000096",
+          "0193a5f0-0000-7004-8000-000000000097"
+        ],
+        "id": "0193a5f0-0000-7003-8000-00000000000f",
+        "kinds": [
+          {
+            "count": 2,
+            "type": "multi_kill"
+          },
+          {
+            "type": "headshot"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "peak_ms": 1796491195666,
+        "player": "76561198000000042",
+        "round": 2,
+        "score": 58.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Headshot spray transfer",
+        "window": {
+          "end_ms": 1796491200000,
+          "start_ms": 1796491187000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-00000000000f",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-015.mp4",
+      "match_context": {
+        "format": "2v2",
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "region": "na",
+        "round": 2,
+        "teams": [
+          "Low Orbit",
+          "Quarry Kings"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000003",
+        "tournament_name": "CSL Duos Ladder · Week 6"
+      },
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000454021de755d453b",
+      "size_bytes": 48868785,
+      "tags": [],
+      "title": "Headshot spray transfer",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 240.0,
+        "height": 1080,
+        "width": 1920
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796408400000,
+      "duration_ms": 30000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [],
+        "id": "0193a5f0-0000-7003-8000-000000000010",
+        "kinds": [
+          {
+            "type": "manual"
+          }
+        ],
+        "match_id": null,
+        "peak_ms": 1796408390000,
+        "player": "76561198000000042",
+        "round": null,
+        "score": 0.0,
+        "source": {
+          "type": "manual"
+        },
+        "title": "Scrim warm-up",
+        "window": {
+          "end_ms": 1796408400000,
+          "start_ms": 1796408370000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000010",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-016.mp4",
+      "match_context": null,
+      "owner": null,
+      "sha256": "000000000000000000000000000000000000000000000000e3779b97f4a7c150",
+      "size_bytes": 112626704,
+      "tags": [
+        "scrim"
+      ],
+      "title": "Scrim warm-up",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 60.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796404800000,
+      "duration_ms": 30000,
+      "favorite": false,
+      "highlight": null,
+      "id": "0193a5f0-0000-7005-8000-000000000011",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-017.mp4",
+      "match_context": null,
+      "owner": null,
+      "sha256": "00000000000000000000000000000000000000000000000081af155173f23d65",
+      "size_bytes": 112634623,
+      "tags": [],
+      "title": "Practice spray",
+      "upload": {
+        "type": "not_uploaded"
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 60.0,
+        "height": 1440,
+        "width": 2560
+      }
+    },
+    {
+      "audio_tracks": [
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 0,
+          "role": "mix",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 1,
+          "role": "game",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 2,
+          "codec": "aac",
+          "index": 2,
+          "role": "voice",
+          "sample_rate": 48000
+        },
+        {
+          "bitrate_kbps": 160,
+          "channels": 1,
+          "codec": "aac",
+          "index": 3,
+          "role": "microphone",
+          "sample_rate": 48000
+        }
+      ],
+      "created_at": 1796318400000,
+      "duration_ms": 21000,
+      "favorite": false,
+      "highlight": {
+        "event_ids": [
+          "0193a5f0-0000-7004-8000-0000000000b4",
+          "0193a5f0-0000-7004-8000-0000000000b5"
+        ],
+        "id": "0193a5f0-0000-7003-8000-000000000012",
+        "kinds": [
+          {
+            "count": 3,
+            "type": "kill_streak"
+          }
+        ],
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "peak_ms": 1796318393000,
+        "player": "76561198000000042",
+        "round": 1,
+        "score": 47.0,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Streak of three at outpost",
+        "window": {
+          "end_ms": 1796318400000,
+          "start_ms": 1796318379000
+        }
+      },
+      "id": "0193a5f0-0000-7005-8000-000000000012",
+      "local_path": "C:\\Users\\player\\Videos\\CSL Capture\\clip-018.mp4",
+      "match_context": {
+        "format": "2v2",
+        "match_id": "0193a5f0-0000-7001-8000-000000000003",
+        "region": "na",
+        "round": 1,
+        "teams": [
+          "Low Orbit",
+          "Quarry Kings"
+        ],
+        "tournament_id": "0193a5f0-0000-7002-8000-000000000003",
+        "tournament_name": "CSL Duos Ladder · Week 6"
+      },
+      "owner": null,
+      "sha256": "0000000000000000000000000000000000000000000000001fe68f0af33cb97a",
+      "size_bytes": 78892542,
+      "tags": [],
+      "title": "Streak of three at outpost",
+      "upload": {
+        "type": "uploaded",
+        "uploaded_at": 1796324400000
+      },
+      "video": {
+        "bitrate_kbps": 30000,
+        "codec": "h264",
+        "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+        "fps": 240.0,
+        "height": 1080,
+        "width": 1920
+      }
+    }
+  ],
+  "total": 18
+}

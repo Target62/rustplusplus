@@ -1,0 +1,11 @@
+{
+  "clips_dir": "C:\\Users\\player\\Videos\\CSL Capture",
+  "config_dir": "C:\\Users\\player\\AppData\\Roaming\\gg.cslcapture.desktop",
+  "data_dir": "C:\\Users\\player\\AppData\\Roaming\\gg.cslcapture.desktop",
+  "identifier": "gg.cslcapture.desktop",
+  "logs_dir": "C:\\Users\\player\\AppData\\Local\\gg.cslcapture.desktop\\logs",
+  "name": "CSL Capture",
+  "protocol_version": 1,
+  "tauri_version": "2.13.0",
+  "version": "0.1.0"
+}

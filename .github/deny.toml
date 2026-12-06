@@ -1,0 +1,22 @@
+# cargo-deny policy (used by the `security` CI job when no root deny.toml exists).
+# Written for cargo-deny >= 0.18; NOT validated locally (cargo-deny is not installed in the
+# authoring container). If the first CI run reports a config error, fix it here.
+# Licenses are deliberately not checked yet: add a [licenses] allow-list when the project's
+# distribution licence is decided (the workspace itself is LicenseRef-CSL-Proprietary).
+
+[graph]
+all-features = false
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

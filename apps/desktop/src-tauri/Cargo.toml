@@ -1,0 +1,56 @@
+[package]
+name = "csl-capture-desktop"
+description = "CSL Capture desktop shell (Tauri v2 core). Owned by Agent 07 (Desktop UI/UX)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "LicenseRef-CSL-Proprietary"
+publish = false
+default-run = "csl-capture-desktop"
+
+# Intentionally its own workspace: the GUI stack (WebKitGTK on Linux, WebView2 on Windows) must
+# not join the root workspace's default build. See ARCHITECTURE.md §9.
+[workspace]
+
+[lib]
+name = "csl_capture_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+
+[dependencies]
+csl-contracts = { path = "../../../crates/csl-contracts" }
+tauri = { version = "2.13", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+panic = "unwind"
+strip = "debuginfo"

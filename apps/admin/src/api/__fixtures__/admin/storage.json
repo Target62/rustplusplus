@@ -1,0 +1,30 @@
+{
+  "total_clips": 5,
+  "uploaded_clips": 4,
+  "total_bytes": 52428800,
+  "verified_clips": 2,
+  "uploads_in_progress": 1,
+  "uploads_aborted": 0,
+  "by_review_status": [
+    {
+      "review_status": "pending",
+      "clips": 3,
+      "bytes": 41943040
+    }
+  ],
+  "top_users": [
+    {
+      "user_id": "01920000-0000-7000-8000-000000000002",
+      "display_name": "Player 2",
+      "clips": 2,
+      "bytes": 28311552
+    }
+  ],
+  "by_day": [
+    {
+      "day": "2026-12-06",
+      "clips": 4,
+      "bytes": 52428800
+    }
+  ]
+}
