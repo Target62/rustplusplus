@@ -23,6 +23,13 @@
 //!   `max(occurred_at) − reorder_window` while events stream, and is advanced from the
 //!   wall clock in `tick` (with an estimated server-clock offset and a grace period) when
 //!   the server is idle. Events at or behind the frontier are rejected as late.
+//! * **Stale events**: an event whose `occurred_at` is more than
+//!   `IngestConfig::max_event_age_ms` (default 10 min) older than its batch's `received_at`
+//!   is dropped (`IgnoreReason::ClockOutOfRange`, counted in `EngineStats::ignored_stale`).
+//!   When that event is a `MatchStarted` (plugin backlog replay after an outage) the match
+//!   gets no highlights at all, although the backend stored the telemetry. Plugin authors:
+//!   see `plugins/oxide-csl-telemetry/README.md`. Event-id dedupe and the frontier guard replay
+//!   independently of this window.
 //! * **Kill credit**: a death credits the enemy who *downed* the victim (if the victim was
 //!   downed by an enemy and not revived since — covers bleed-outs, finishes by the downer's
 //!   teammates and even teamkills of a downed player); otherwise the enemy who killed them.

@@ -87,3 +87,46 @@ accounts, agree OAuth/OIDC shape for linking.
   100). Clock requirements documented in README and spec. Samples + signatures regenerated
   (`gen_samples.py`), contract tests green. C# still not compiled (no .NET available).
 * Tests: `cargo test -p csl-telemetry -p csl-integration-tests` pass; clippy `-D warnings` and fmt clean.
+
+## 2026-12-06 — T2.10: F-29 (map name validation) and F-30 (stale-drop, QA-E2E-03)
+
+### Completed
+* F-29: `csl_telemetry::batch::validate_batch` rejects a `MatchStarted` whose `map` is present but
+  fails `is_valid_map_name` (new `BatchError::InvalidMapName { index }`). Test
+  `match_started_map_name_is_validated`. `services/api/src/telemetry.rs::backend_checks` keeps its
+  own check unchanged: it is now redundant for batches that reach it after `validate_batch`
+  (same predicate), but I left it as defence in depth; removing it is a safe follow-up for
+  Agent 03 once the API test proves equivalence. Plugin README: staging item 6 extended for
+  `server.level`/`levelurl` (the C# was not changed). Note: the README's checklist already had two
+  items numbered 6; the restart item is now 7.
+* F-30: documented the 10-minute limit in the plugin README (new "Backlog replay limit" section),
+  in `crates/csl-highlights/src/lib.rs` docs and on `IngestConfig::max_event_age_ms`. Added
+  `EngineStats::ignored_stale` (subset of `ignored_clock`: too-old events only; `ignored_clock`
+  semantics unchanged, so no existing consumer or the `IgnoreReason` enum changes).
+* Configurability: `IngestConfig::max_event_age_ms` already existed as a config field with the
+  10 min default. I added validation (must exceed reorder window + clock grace; skew >= 0). It does
+  not weaken replay protection: event-id dedupe and the processing frontier are independent.
+  Test `stale_events_are_counted_and_window_is_configurable` (default window drops and counts;
+  a 30 min window accepts; future-skew drop is not counted stale; 1 s window rejected).
+
+### Files
+crates/csl-telemetry/src/batch.rs; crates/csl-highlights/src/{config,engine,output,lib}.rs;
+crates/csl-highlights/tests/scenarios.rs; plugins/oxide-csl-telemetry/README.md.
+(The csl-highlights edits are Agent 04's area, made at the lead's request.)
+QA's `burst_replay_of_an_old_match_start_drops_it` is unchanged and still passes (default config).
+
+### Verification
+* `cargo fmt --all --check`: clean
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean
+* `cargo test --workspace`: 492 passed, 0 failed, 8 ignored (PG 16 running)
+
+### Dependencies on other agents
+* Agent 03 (services/api): expose `engine.stats().ignored_stale` (and `ignored_clock`) in whatever
+  metrics/health endpoint `EngineSink` feeds; there is no metrics surface wired today
+  (`EngineSink` only holds the engine; `Ignored` outputs are discarded in `finalized()`). Suggest a
+  warn log when the counter rises. Optional: env var for `max_event_age_ms` (e.g.
+  `CSL_HIGHLIGHT_MAX_EVENT_AGE_S`) in the API's engine config. `backend_checks` map check may be dropped.
+* Agent 04: review the small csl-highlights changes.
+
+### Next steps
+Confirm `server.level`/`levelurl` in staging; decide whether ops want a larger replay window.
