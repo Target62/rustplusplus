@@ -7,6 +7,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 import { useApi } from './ApiContext';
+import { isUnsupported, noteUnsupported, type Feature } from './capabilities';
 import type { QueryValue } from './client';
 import type {
   AdminClipItem,
@@ -14,8 +15,10 @@ import type {
   Collection,
   CollectionDetail,
   Page,
+  ReorderCollectionRequest,
   ReviewStatus,
   Role,
+  UpdateCollectionRequest,
 } from './contracts';
 import {
   decodeAdminClipItem,
@@ -36,7 +39,10 @@ import {
 
 type QueueData = InfiniteData<Page<AdminClipItem>, string | undefined>;
 
-/** A clip with whatever admin context is known (the backend has no `GET /admin/clips/{id}` yet). */
+/**
+ * A clip with whatever admin context is known. `item` is null only when the backend predates
+ * `GET /v1/admin/clips/{id}` (the plain clip is then shown without review context).
+ */
 export interface ClipView {
   clip: ClipMetadata;
   item: AdminClipItem | null;
@@ -100,6 +106,20 @@ export function useClip(id: string) {
     queryFn: async ({ signal }) => {
       const cached = findCachedItem(qc, id);
       if (cached) return { clip: cached.clip, item: cached };
+      if (!isUnsupported('clip_by_id')) {
+        try {
+          const item = await api.get(
+            `/v1/admin/clips/${id}`,
+            decodeAdminClipItem,
+            undefined,
+            signal,
+          );
+          return { clip: item.clip, item };
+        } catch (e) {
+          // Older backend without the endpoint: fall back to the plain clip (no review context).
+          if (!noteUnsupported('clip_by_id', e)) throw e;
+        }
+      }
       const clip = await api.get(`/v1/clips/${id}`, decodeClip, undefined, signal);
       return { clip, item: null };
     },
@@ -280,4 +300,95 @@ export function useDeactivateServer() {
     mutationFn: (id: string) => api.del(`/v1/admin/servers/${id}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['servers'] }),
   });
+}
+
+// ---- collection editing (F-09a) ------------------------------------------------------------
+
+function useCollectionWrite<V>(
+  feature: Feature,
+  run: (v: V) => Promise<unknown>,
+  invalidate: (v: V) => string[][],
+  optimistic?: (qc: QueryClient, v: V) => (() => void) | undefined,
+) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (v: V) => {
+      try {
+        return await run(v);
+      } catch (e) {
+        noteUnsupported(feature, e);
+        throw e;
+      }
+    },
+    onMutate: (v) => ({ rollback: optimistic?.(qc, v) }),
+    onError: (_e, _v, ctx) => {
+      ctx?.rollback?.();
+    },
+    onSettled: (_d, _e, v) => {
+      for (const key of invalidate(v)) void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+export function useUpdateCollection() {
+  const api = useApi();
+  return useCollectionWrite<{ id: string; name?: string; description?: string | null }>(
+    'collection_edit',
+    (v) =>
+      api.request('PATCH', `/v1/admin/collections/${v.id}`, {
+        body: { name: v.name, description: v.description } satisfies UpdateCollectionRequest,
+      }),
+    (v) => [['collections'], ['collection', v.id]],
+  );
+}
+
+export function useDeleteCollection() {
+  const api = useApi();
+  return useCollectionWrite<{ id: string }>(
+    'collection_edit',
+    (v) => api.del(`/v1/admin/collections/${v.id}`),
+    () => [['collections']],
+  );
+}
+
+export function useRemoveFromCollection() {
+  const api = useApi();
+  return useCollectionWrite<{ id: string; clipId: string }>(
+    'collection_remove',
+    (v) => api.del(`/v1/admin/collections/${v.id}/items/${v.clipId}`),
+    (v) => [['collections'], ['collection', v.id]],
+    (qc, v) => setCollectionItems(qc, v.id, (xs) => xs.filter((i) => i.clip.id !== v.clipId)),
+  );
+}
+
+/** Replaces the order of a collection; the UI updates optimistically and rolls back on error. */
+export function useReorderCollection() {
+  const api = useApi();
+  return useCollectionWrite<{ id: string; clipIds: string[] }>(
+    'collection_reorder',
+    (v) =>
+      api.request('PUT', `/v1/admin/collections/${v.id}/items`, {
+        body: { clip_ids: v.clipIds } satisfies ReorderCollectionRequest,
+      }),
+    (v) => [['collection', v.id]],
+    (qc, v) =>
+      setCollectionItems(qc, v.id, (xs) => {
+        const by = new Map(xs.map((i) => [i.clip.id, i]));
+        const ordered = v.clipIds.flatMap((id) => by.get(id) ?? []);
+        return ordered.length === xs.length ? ordered : xs;
+      }),
+  );
+}
+
+function setCollectionItems(
+  qc: QueryClient,
+  id: string,
+  f: (xs: AdminClipItem[]) => AdminClipItem[],
+): () => void {
+  const prev = qc.getQueryData<CollectionDetail>(['collection', id]);
+  if (prev)
+    qc.setQueryData<CollectionDetail>(['collection', id], { ...prev, items: f(prev.items) });
+  return () => {
+    if (prev) qc.setQueryData(['collection', id], prev);
+  };
 }

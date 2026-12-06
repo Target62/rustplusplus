@@ -5,7 +5,7 @@
 //! (no payload bytes) so tests can "upload" multi-GiB clips cheaply. It is a test double, not
 //! a storage implementation: production uses `csl_storage::R2Store`.
 
-use csl_storage::{ObjectHead, ObjectStore, PartEtag, StorageError};
+use csl_storage::{ObjectHead, ObjectStore, PartEtag, PartInfo, StorageError};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -63,14 +63,26 @@ impl MemStore {
     }
 
     pub fn put_object(&self, key: &str, size: u64) {
+        self.put_object_typed(key, size, "video/mp4");
+    }
+
+    /// Simulate a single-object PUT (e.g. a thumbnail) with the given content type.
+    pub fn put_object_typed(&self, key: &str, size: u64, content_type: &str) {
         self.lock().objects.insert(
             key.to_owned(),
             ObjectHead {
                 size_bytes: size,
                 etag: None,
-                content_type: Some("video/mp4".into()),
+                content_type: Some(content_type.into()),
             },
         );
+    }
+
+    /// Keys of all stored objects (account-deletion assertions).
+    pub fn object_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.lock().objects.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Recorded operations, e.g. `"create:key"`, `"presign_part:key:3"`.
@@ -110,31 +122,50 @@ impl ObjectStore for MemStore {
         key: &str,
         upload_id: &str,
         part_number: u32,
+        content_length: u64,
         ttl: Duration,
     ) -> Result<String, StorageError> {
         let mut g = self.lock();
+        // Recorded as `presign_part:{key}:{part}:len={signed length}:{ttl_s}` (SEC-006).
         g.calls.push(format!(
-            "presign_part:{key}:{part_number}:{}",
+            "presign_part:{key}:{part_number}:len={content_length}:{}",
             ttl.as_secs()
         ));
         if !g.uploads.contains_key(upload_id) {
             return Err(StorageError::NotFound);
         }
         Ok(format!(
-            "https://mem-store.invalid/{key}?uploadId={upload_id}&partNumber={part_number}&ttl={}",
+            "https://mem-store.invalid/{key}?uploadId={upload_id}&partNumber={part_number}&length={content_length}&ttl={}",
             ttl.as_secs()
         ))
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<PartEtag>, StorageError> {
+        Ok(self
+            .list_parts_detailed(key, upload_id)
+            .await?
+            .into_iter()
+            .map(|p| PartEtag {
+                part_number: p.part_number,
+                etag: p.etag,
+            })
+            .collect())
+    }
+
+    async fn list_parts_detailed(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Vec<PartInfo>, StorageError> {
         let mut g = self.lock();
         g.calls.push(format!("list_parts:{key}"));
         let u = g.uploads.get(upload_id).ok_or(StorageError::NotFound)?;
         Ok(u.parts
             .iter()
-            .map(|(n, (_, e))| PartEtag {
+            .map(|(n, (len, e))| PartInfo {
                 part_number: *n,
                 etag: e.clone(),
+                size_bytes: *len,
             })
             .collect())
     }
@@ -196,6 +227,24 @@ impl ObjectStore for MemStore {
         g.calls.push(format!("presign_get:{key}:{}", ttl.as_secs()));
         Ok(format!(
             "https://mem-store.invalid/{key}?get&ttl={}",
+            ttl.as_secs()
+        ))
+    }
+
+    fn presign_put(
+        &self,
+        key: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl: Duration,
+    ) -> Result<String, StorageError> {
+        let mut g = self.lock();
+        g.calls.push(format!(
+            "presign_put:{key}:{content_type}:{content_length}:{}",
+            ttl.as_secs()
+        ));
+        Ok(format!(
+            "https://mem-store.invalid/{key}?put&length={content_length}&ttl={}",
             ttl.as_secs()
         ))
     }

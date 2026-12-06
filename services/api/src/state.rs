@@ -86,22 +86,16 @@ impl FromRequestParts<AppState> for ClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if state.cfg.trust_proxy
-            && let Some(v) = parts
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-            && let Some(last) = v.rsplit(',').next()
-            && !last.trim().is_empty()
-        {
-            return Ok(Self(last.trim().to_owned()));
-        }
-        let ip = parts
+        // SEC-008: trusted-proxy aware resolution lives in `ratelimit` (Agent 08b).
+        let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
-        Ok(Self(ip))
+            .map(|c| c.0.ip());
+        Ok(Self(crate::ratelimit::client_ip(
+            &parts.headers,
+            peer,
+            state.cfg.trust_proxy,
+        )))
     }
 }
 

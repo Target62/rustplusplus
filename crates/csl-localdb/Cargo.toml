@@ -11,7 +11,14 @@ csl-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+# RUSTSEC-2026-0459 (bundled SQLite < 3.54) is fixed in rusqlite >= 0.41. The code builds and
+# passes its tests on 0.32 and 0.43 (verified). The *root* workspace lockfile cannot move past
+# 0.32: sqlx 0.8 (services/api) has an optional `libsqlite3-sys 0.30` dependency, Cargo.lock
+# resolution is feature-independent and `links = "sqlite3"` allows one version per lockfile.
+# csl-localdb ships only in the desktop app, which is its own workspace (apps/desktop/src-tauri)
+# and therefore resolves 0.43. Narrow this to ">=0.41" once services/api is on sqlx >= 0.9
+# (MSRV 1.94, needs an ADR). See docs/agents/AGENT-08b-backend-security.md.
+rusqlite = { version = ">=0.32, <0.44", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

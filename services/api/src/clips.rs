@@ -1,4 +1,4 @@
-//! Clip metadata endpoints: register, list, get, delete.
+//! Clip metadata endpoints: register, list, get, delete, thumbnail upload.
 //!
 //! Trust model (ADR-0011 C-5, ADR-0014): the request has no owner/local_path/upload; the owner
 //! comes from the token. Clients never author verified highlights: a clip references a
@@ -11,14 +11,17 @@ use crate::audit;
 use crate::auth::AuthUser;
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::page;
-use crate::state::{AppState, ClientIp, now_ms};
+use crate::state::{AppJson, AppState, ClientIp, now_ms};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use csl_contracts::api::{Page, RegisterClipRequest};
+use csl_contracts::api::{
+    DownloadUrl, MAX_THUMBNAIL_BYTES, Page, RegisterClipRequest, THUMBNAIL_CONTENT_TYPE,
+    ThumbnailUploadRequest,
+};
 use csl_contracts::clip::{ClipMetadata, MatchContext, UploadStatus};
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource};
-use csl_contracts::ids::{ClipId, MatchId, TournamentId};
+use csl_contracts::ids::{ClipId, MatchId, TournamentId, UserId};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
@@ -476,6 +479,11 @@ pub async fn delete(
         Ok(()) | Err(csl_storage::StorageError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
+    let thumb = csl_storage::thumbnail_object_key(&UserId(owner), &id);
+    match state.store.delete(&thumb).await {
+        Ok(()) | Err(csl_storage::StorageError::NotFound) => {}
+        Err(e) => return Err(e.into()),
+    }
     sqlx::query("DELETE FROM clips WHERE id = $1")
         .bind(id.0)
         .execute(&state.db)
@@ -492,5 +500,99 @@ pub async fn delete(
         )
         .await;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------ thumbnails
+
+/// The owner of `id` (404 for everybody else, including staff: thumbnails come from the
+/// recording desktop).
+async fn owned_clip_owner(state: &AppState, user: &AuthUser, id: ClipId) -> ApiResult<Uuid> {
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM clips WHERE id = $1")
+        .bind(id.0)
+        .fetch_optional(&state.db)
+        .await?;
+    owner
+        .filter(|o| *o == user.user_id.0)
+        .ok_or_else(|| ApiErr::not_found("clip not found"))
+}
+
+/// `POST /v1/clips/{id}/thumbnail` — owner only. Returns a presigned PUT for
+/// `thumbs/{user_id}/{clip_id}.jpg` that only accepts exactly `size_bytes` bytes with
+/// `Content-Type: image/jpeg` (both signed). Finish with `…/thumbnail/complete`.
+pub async fn thumbnail_upload(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<ClipId>,
+    AppJson(req): AppJson<ThumbnailUploadRequest>,
+) -> ApiResult<Json<DownloadUrl>> {
+    state.check_rate(
+        &format!("presign:{}", user.user_id),
+        state.cfg.rl_presign_user_per_min,
+    )?;
+    if req.content_type != THUMBNAIL_CONTENT_TYPE {
+        return Err(ApiErr::validation("content_type must be image/jpeg"));
+    }
+    if req.size_bytes == 0 {
+        return Err(ApiErr::validation("size_bytes must be positive"));
+    }
+    if req.size_bytes > MAX_THUMBNAIL_BYTES {
+        return Err(ApiErr::too_large(format!(
+            "thumbnails are limited to {MAX_THUMBNAIL_BYTES} bytes"
+        )));
+    }
+    let owner = owned_clip_owner(&state, &user, id).await?;
+    let key = csl_storage::thumbnail_object_key(&UserId(owner), &id);
+    let ttl_s = state.cfg.presign_ttl_s.min(900);
+    let url = state
+        .store
+        .presign_put(
+            &key,
+            THUMBNAIL_CONTENT_TYPE,
+            req.size_bytes,
+            std::time::Duration::from_secs(ttl_s),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "thumbnail presign failed");
+            ApiErr::bad_gateway("object storage error")
+        })?;
+    Ok(Json(DownloadUrl {
+        url,
+        expires_at: now_ms() + i64::try_from(ttl_s).unwrap_or(900) * 1000,
+    }))
+}
+
+/// `POST /v1/clips/{id}/thumbnail/complete` — owner only. Checks the stored object (HEAD:
+/// present, `image/jpeg`, at most [`MAX_THUMBNAIL_BYTES`]) and sets `has_thumbnail`. An object
+/// that fails the check is deleted. `204`.
+pub async fn thumbnail_complete(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<ClipId>,
+) -> ApiResult<StatusCode> {
+    let owner = owned_clip_owner(&state, &user, id).await?;
+    let key = csl_storage::thumbnail_object_key(&UserId(owner), &id);
+    let head = state.store.head(&key).await.map_err(|e| {
+        tracing::error!(error = %e, "thumbnail head failed");
+        ApiErr::bad_gateway("object storage error")
+    })?;
+    let Some(head) = head else {
+        return Err(ApiErr::conflict("the thumbnail has not been uploaded"));
+    };
+    let type_ok = head
+        .content_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case(THUMBNAIL_CONTENT_TYPE));
+    if !type_ok || head.size_bytes == 0 || head.size_bytes > MAX_THUMBNAIL_BYTES {
+        let _ = state.store.delete(&key).await;
+        return Err(ApiErr::validation(
+            "the uploaded thumbnail is not an image/jpeg of at most 524288 bytes; discarded",
+        ));
+    }
+    sqlx::query("UPDATE clips SET has_thumbnail = true, thumbnail_updated_at = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(now_ms())
+        .execute(&state.db)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

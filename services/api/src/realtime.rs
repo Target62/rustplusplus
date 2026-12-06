@@ -21,7 +21,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use csl_contracts::PROTOCOL_VERSION;
-use csl_contracts::api::ApiErrorCode;
+use csl_contracts::api::{ApiErrorCode, Role};
 use csl_contracts::ids::{EventId, HighlightId, MatchId, UserId};
 use csl_contracts::realtime::{ClientMessage, GoodbyeReason, LiveMatch, LiveTeam, ServerMessage};
 use csl_contracts::telemetry::TelemetryEventKind;
@@ -91,7 +91,9 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 }
 
 async fn session(mut socket: WebSocket, state: AppState, user: AuthUser) {
-    let mut sub = state.hub.subscribe(user.user_id);
+    let mut sub = state
+        .hub
+        .subscribe_as(user.user_id, user.has_role(Role::Editor));
     let (id, user_id) = (sub.id, user.user_id);
     run_session(&mut socket, &state, &user, &mut sub.rx).await;
     state.hub.unsubscribe(user_id, id);
@@ -232,6 +234,7 @@ pub async fn live_match(
     state: &AppState,
     match_id: Uuid,
     own_team_key: Option<String>,
+    include_alive: bool,
 ) -> Result<Option<LiveMatch>, sqlx::Error> {
     let Some(m) = sqlx::query(
         "SELECT format, region, tournament_name, current_round, started_at
@@ -245,7 +248,8 @@ pub async fn live_match(
     };
     let teams = sqlx::query(
         "SELECT t.team_key, t.name, t.score,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size
+                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size,
+                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key AND p.alive) AS alive
          FROM match_teams t WHERE t.match_id = $1 ORDER BY t.team_key",
     )
     .bind(match_id)
@@ -255,12 +259,14 @@ pub async fn live_match(
     for t in teams {
         let score: i32 = t.try_get("score")?;
         let size: i64 = t.try_get("size")?;
+        let alive: i64 = t.try_get("alive")?;
         live_teams.push(LiveTeam {
             team_key: t.try_get("team_key")?,
             name: t.try_get("name")?,
             score: u32::try_from(score).unwrap_or(0),
-            // ADR-0012 (SEC-003): players never get the live alive count.
-            alive: None,
+            // ADR-0012 (SEC-003): players never get the live alive count; only the staff
+            // observer view (`include_alive`) carries it.
+            alive: include_alive.then(|| u32::try_from(alive).unwrap_or(0)),
             size: u32::try_from(size).unwrap_or(0),
         });
     }
@@ -292,7 +298,8 @@ pub async fn current_live_match(state: &AppState, user: &AuthUser) -> ApiResult<
     .fetch_optional(&state.db)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    Ok(live_match(state, row.try_get("id")?, row.try_get("team_key")?).await?)
+    // Players (incl. rostered staff) always get the ADR-0012 view without alive counts.
+    Ok(live_match(state, row.try_get("id")?, row.try_get("team_key")?, false).await?)
 }
 
 /// `GET /v1/matches/live`
@@ -304,19 +311,31 @@ pub async fn matches_live(
 }
 
 // ------------------------------------------------------------------ fan-out
+//
+// ADR-0012 (SEC-003) enforcement. What a *player* (roster member) receives while a round is live:
+// `MatchUpdate` only on match/round boundaries (never per kill: the timing of an update would
+// reveal that someone died), always with `alive: None`; **no** `FeedEvent`s. When a round ends,
+// the round's kill feed is sent first (replayed from the stored telemetry, ascending), followed
+// by `RoundEnded` and the score `MatchUpdate`. A kill that arrives after its round already ended
+// (late/out-of-order delivery) is sent immediately. Own highlights (`HighlightDetected`) are
+// pushed as soon as they finalize; the desktop holds the notification until `RoundEnded`.
+//
+// Staff observers (editor/admin connections that are **not** on the match roster) keep the live
+// view: alive counts, live feed, every update. A staff user who is on a roster always gets the
+// player view, so a competing staff member never sees live enemy information.
 
 struct Member {
     user: UserId,
-    steam: i64,
     team_key: String,
 }
 
+/// Roster members of `match_id` that are connected right now.
 async fn connected_members(state: &AppState, match_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
     if state.hub.connected_users().is_empty() {
         return Ok(vec![]);
     }
     let rows = sqlx::query(
-        "SELECT u.id AS user_id, mp.steam_id, mp.team_key FROM match_players mp
+        "SELECT u.id AS user_id, mp.team_key FROM match_players mp
          JOIN users u ON u.steam_id = mp.steam_id WHERE mp.match_id = $1",
     )
     .bind(match_id)
@@ -328,7 +347,6 @@ async fn connected_members(state: &AppState, match_id: Uuid) -> Result<Vec<Membe
         if state.hub.is_connected(user) {
             out.push(Member {
                 user,
-                steam: r.try_get("steam_id")?,
                 team_key: r.try_get("team_key")?,
             });
         }
@@ -336,90 +354,238 @@ async fn connected_members(state: &AppState, match_id: Uuid) -> Result<Vec<Membe
     Ok(out)
 }
 
-/// Push `MatchUpdate`, `MatchEnded` and kill-feed `FeedEvent`s for a persisted batch.
-/// Best effort: failures are logged, never propagated (events are already durable).
+/// Push `MatchUpdate`, `RoundEnded`, `MatchEnded` and kill-feed `FeedEvent`s for a persisted
+/// batch, applying ADR-0012. Best effort: failures are logged, never propagated (the events
+/// are already durable).
 pub async fn publish_ingest(state: &AppState, outcome: &IngestOutcome) {
     if let Err(e) = publish_inner(state, outcome).await {
         tracing::warn!(error = %e, "realtime publication failed");
     }
 }
 
-async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), sqlx::Error> {
-    if state.hub.connected_users().is_empty() {
-        return Ok(());
-    }
-    let mut members: HashMap<Uuid, Vec<Member>> = HashMap::new();
-    for id in outcome
-        .touched
-        .iter()
-        .copied()
-        .chain(outcome.ended.iter().map(|(id, _)| *id))
-    {
-        if let std::collections::hash_map::Entry::Vacant(slot) = members.entry(id) {
-            slot.insert(connected_members(state, id).await?);
-        }
-    }
-
-    // Feed events for kills.
-    let mut steam_ids: Vec<i64> = Vec::new();
-    for ev in &outcome.accepted {
-        if let TelemetryEventKind::PlayerKilled {
-            attacker, victim, ..
-        } = &ev.kind
-        {
-            steam_ids.extend(attacker.iter().map(|a| a.0 as i64));
-            steam_ids.push(victim.0 as i64);
-        }
-    }
-    let names: HashMap<i64, String> = if steam_ids.is_empty() {
-        HashMap::new()
-    } else {
-        sqlx::query("SELECT steam_id, display_name FROM users WHERE steam_id = ANY($1)")
-            .bind(&steam_ids)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .filter_map(|r| Some((r.try_get("steam_id").ok()?, r.try_get("display_name").ok()?)))
-            .collect()
-    };
+fn kill_text(
+    names: &HashMap<i64, String>,
+    attacker: Option<u64>,
+    victim: u64,
+    weapon: Option<&str>,
+    headshot: bool,
+) -> String {
     let name = |id: u64| {
         names
             .get(&(id as i64))
             .cloned()
             .unwrap_or_else(|| format!("Player {id}"))
     };
-    for (ev, match_id) in outcome.accepted.iter().zip(&outcome.event_matches) {
-        let Some(mid) = match_id else { continue };
-        let Some(ms) = members.get(mid) else { continue };
-        if let TelemetryEventKind::PlayerKilled {
-            attacker,
-            victim,
-            weapon,
-            headshot,
-            ..
-        } = &ev.kind
-        {
-            let text = match attacker {
-                Some(a) => format!(
-                    "{} killed {}{}{}",
-                    name(a.0),
-                    name(victim.0),
-                    weapon
-                        .as_deref()
-                        .map(|w| format!(" with {w}"))
-                        .unwrap_or_default(),
-                    if *headshot { " (headshot)" } else { "" }
-                ),
-                None => format!("{} died", name(victim.0)),
-            };
-            let msg = ServerMessage::FeedEvent {
-                event_id: EventId(ev.event_id.0),
-                text,
-                occurred_at: ev.occurred_at,
-            };
+    match attacker {
+        Some(a) => format!(
+            "{} killed {}{}{}",
+            name(a),
+            name(victim),
+            weapon.map(|w| format!(" with {w}")).unwrap_or_default(),
+            if headshot { " (headshot)" } else { "" }
+        ),
+        None => format!("{} died", name(victim)),
+    }
+}
+
+fn feed_event(
+    names: &HashMap<i64, String>,
+    ev: &csl_contracts::telemetry::TelemetryEvent,
+) -> Option<ServerMessage> {
+    let TelemetryEventKind::PlayerKilled {
+        attacker,
+        victim,
+        weapon,
+        headshot,
+        ..
+    } = &ev.kind
+    else {
+        return None;
+    };
+    Some(ServerMessage::FeedEvent {
+        event_id: EventId(ev.event_id.0),
+        text: kill_text(
+            names,
+            attacker.map(|a| a.0),
+            victim.0,
+            weapon.as_deref(),
+            *headshot,
+        ),
+        occurred_at: ev.occurred_at,
+    })
+}
+
+fn kill_steam_ids(ev: &csl_contracts::telemetry::TelemetryEvent, into: &mut Vec<i64>) {
+    if let TelemetryEventKind::PlayerKilled {
+        attacker, victim, ..
+    } = &ev.kind
+    {
+        into.extend(attacker.iter().filter_map(|a| i64::try_from(a.0).ok()));
+        into.extend(i64::try_from(victim.0).ok());
+    }
+}
+
+async fn display_names(
+    state: &AppState,
+    steam_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if steam_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(
+        sqlx::query("SELECT steam_id, display_name FROM users WHERE steam_id = ANY($1)")
+            .bind(steam_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .filter_map(|r| Some((r.try_get("steam_id").ok()?, r.try_get("display_name").ok()?)))
+            .collect(),
+    )
+}
+
+async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), sqlx::Error> {
+    if state.hub.connected_users().is_empty() {
+        return Ok(());
+    }
+    let staff: Vec<UserId> = state.hub.connected_staff();
+
+    // (match, round) pairs whose round ended in this batch.
+    let mut round_ends: Vec<(Uuid, u32, Option<String>)> = Vec::new();
+    // Matches whose *player-visible* state changed (boundaries only; ADR-0012).
+    let mut boundary: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+    for (ev, mid) in outcome.accepted.iter().zip(&outcome.event_matches) {
+        let Some(mid) = mid else { continue };
+        match &ev.kind {
+            TelemetryEventKind::RoundEnded {
+                round,
+                winner_team_key,
+            } => {
+                round_ends.push((*mid, *round, winner_team_key.clone()));
+                boundary.insert(*mid);
+            }
+            TelemetryEventKind::MatchStarted { .. } | TelemetryEventKind::RoundStarted { .. } => {
+                boundary.insert(*mid);
+            }
+            _ => {}
+        }
+    }
+
+    let mut members: HashMap<Uuid, Vec<Member>> = HashMap::new();
+    for id in outcome
+        .touched
+        .iter()
+        .copied()
+        .chain(outcome.ended.iter().map(|(id, _)| *id))
+        .chain(round_ends.iter().map(|(id, ..)| *id))
+    {
+        if let std::collections::hash_map::Entry::Vacant(slot) = members.entry(id) {
+            slot.insert(connected_members(state, id).await?);
+        }
+    }
+    // Staff observers of a match = connected staff that are not on its roster.
+    let observers = |mid: &Uuid| -> Vec<UserId> {
+        let roster: Vec<UserId> = members
+            .get(mid)
+            .map(|m| m.iter().map(|m| m.user).collect())
+            .unwrap_or_default();
+        staff
+            .iter()
+            .copied()
+            .filter(|u| !roster.contains(u))
+            .collect()
+    };
+
+    // Kill feed. Staff observers see kills live; players only after their round has ended.
+    let mut steam_ids: Vec<i64> = Vec::new();
+    for ev in &outcome.accepted {
+        kill_steam_ids(ev, &mut steam_ids);
+    }
+    // Rounds that already ended before this batch (late kills) and the round-end dumps.
+    let mut round_dumps: Vec<(Uuid, u32, Vec<csl_contracts::telemetry::TelemetryEvent>)> =
+        Vec::new();
+    for (mid, round, _) in &round_ends {
+        let r = i32::try_from(*round).unwrap_or(i32::MAX);
+        let rows = sqlx::query(
+            "SELECT payload FROM telemetry_events
+             WHERE match_id = $1 AND round = $2 AND kind = 'player_killed'
+             ORDER BY occurred_at, seq",
+        )
+        .bind(mid)
+        .bind(r)
+        .fetch_all(&state.db)
+        .await?;
+        let evs: Vec<_> = rows
+            .into_iter()
+            .filter_map(|r| {
+                serde_json::from_value::<csl_contracts::telemetry::TelemetryEvent>(
+                    r.try_get("payload").ok()?,
+                )
+                .ok()
+            })
+            .collect();
+        for ev in &evs {
+            kill_steam_ids(ev, &mut steam_ids);
+        }
+        round_dumps.push((*mid, *round, evs));
+    }
+    let names = display_names(state, &steam_ids).await?;
+
+    for (ev, mid) in outcome.accepted.iter().zip(&outcome.event_matches) {
+        let Some(mid) = mid else { continue };
+        let Some(msg) = feed_event(&names, ev) else {
+            continue;
+        };
+        for u in observers(mid) {
+            state.hub.send_staff(u, &msg);
+        }
+        let round = ev.round;
+        let in_this_dump = round_ends
+            .iter()
+            .any(|(m, r, _)| m == mid && Some(*r) == round);
+        if in_this_dump {
+            continue; // delivered with the round-end dump below
+        }
+        let Some(ms) = members.get(mid).filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let Some(r) = round.and_then(|r| i32::try_from(r).ok()) else {
+            continue; // unknown round: withhold (never leak)
+        };
+        let ended: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rounds WHERE match_id = $1 AND round = $2 AND ended_at IS NOT NULL)",
+        )
+        .bind(mid)
+        .bind(r)
+        .fetch_one(&state.db)
+        .await?;
+        if ended {
             for m in ms {
                 state.hub.send(m.user, &msg);
             }
+        }
+    }
+
+    // Round end: the withheld feed first, then `RoundEnded`.
+    for (mid, round, evs) in &round_dumps {
+        let Some(ms) = members.get(mid) else { continue };
+        let winner = round_ends
+            .iter()
+            .find(|(m, r, _)| m == mid && r == round)
+            .and_then(|(_, _, w)| w.clone());
+        let feed: Vec<ServerMessage> = evs.iter().filter_map(|e| feed_event(&names, e)).collect();
+        let end = ServerMessage::RoundEnded {
+            match_id: MatchId(*mid),
+            round: *round,
+            winner_team_key: winner,
+        };
+        for m in ms {
+            for f in &feed {
+                state.hub.send(m.user, f);
+            }
+            state.hub.send(m.user, &end);
+        }
+        for u in observers(mid) {
+            state.hub.send_staff(u, &end);
         }
     }
 
@@ -429,27 +595,44 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         if ended.contains(id) {
             continue;
         }
-        let Some(ms) = members.get(id).filter(|m| !m.is_empty()) else {
+        let obs = observers(id);
+        let players = members
+            .get(id)
+            .filter(|m| !m.is_empty() && boundary.contains(id));
+        if players.is_none() && obs.is_empty() {
             continue;
-        };
-        if let Some(base) = live_match(state, *id, None).await? {
+        }
+        if let Some(ms) = players
+            && let Some(base) = live_match(state, *id, None, false).await?
+        {
             for m in ms {
                 let mut live = base.clone();
                 live.own_team_key = Some(m.team_key.clone());
-                let _ = m.steam;
                 state.hub.send(m.user, &ServerMessage::MatchUpdate { live });
+            }
+        }
+        if !obs.is_empty()
+            && let Some(live) = live_match(state, *id, None, true).await?
+        {
+            for u in obs {
+                state
+                    .hub
+                    .send_staff(u, &ServerMessage::MatchUpdate { live: live.clone() });
             }
         }
     }
     for (id, winner) in &outcome.ended {
+        let msg = ServerMessage::MatchEnded {
+            match_id: MatchId(*id),
+            winner_team_key: winner.clone(),
+        };
         if let Some(ms) = members.get(id) {
-            let msg = ServerMessage::MatchEnded {
-                match_id: MatchId(*id),
-                winner_team_key: winner.clone(),
-            };
             for m in ms {
                 state.hub.send(m.user, &msg);
             }
+        }
+        for u in observers(id) {
+            state.hub.send_staff(u, &msg);
         }
     }
     Ok(())

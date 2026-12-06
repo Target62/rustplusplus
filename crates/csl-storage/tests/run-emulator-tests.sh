@@ -26,6 +26,9 @@ for _ in $(seq 1 50); do
 done
 
 export CSL_S3_TEST_ENDPOINT="http://127.0.0.1:$MOTO_PORT"
+# moto does not verify presigned signatures; botocore (installed with moto) is used as an
+# independent SigV4 oracle for the SEC-006 signed-length tests (tests/sigv4_oracle.py).
+export CSL_SIGV4_PYTHON="$MOTO_VENV/bin/python"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 cd "$ROOT"
 # shellcheck disable=SC2086

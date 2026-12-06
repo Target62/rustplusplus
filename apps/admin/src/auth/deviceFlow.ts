@@ -34,7 +34,8 @@ export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /**
  * Polls `POST /v1/auth/device/token` until approval, denial, expiry or abort.
- *  - 429 `slow_down`: the server returns the NEW interval in `Retry-After`; we adopt it permanently.
+ *  - 200 `{status:"slow_down", interval_s}`: adopt `interval_s` permanently (ADR-0011).
+ *  - legacy 429 `slow_down`: the NEW interval is in `Retry-After`; adopt it permanently.
  *  - 429 `rate_limited` (or any other 429): honour `Retry-After`, otherwise double (cap 60 s).
  *  - network errors: exponential backoff x1.5 (cap 30 s), give up after 8 consecutive failures.
  */
@@ -62,6 +63,13 @@ export async function pollDeviceFlow(
       if (r.status === 'complete') return { status: 'complete', tokens: r.tokens };
       if (r.status === 'denied') return { status: 'denied' };
       if (r.status === 'expired') return { status: 'expired' };
+      if (r.status === 'slow_down') {
+        // HTTP 200 `{status:"slow_down", interval_s}`: adopt the server's interval permanently.
+        intervalMs = Math.min(MAX_INTERVAL_MS, Math.max(intervalMs, r.interval_s * 1000));
+        nextDelay = intervalMs;
+        reason = 'slow_down';
+        continue;
+      }
       nextDelay = intervalMs;
       reason = 'interval';
     } catch (e) {

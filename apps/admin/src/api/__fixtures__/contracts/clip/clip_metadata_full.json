@@ -71,14 +71,20 @@
     "match_id": "01920000-0000-7000-8000-000000000a7c",
     "region": "eu",
     "round": 3,
-    "teams": ["Alpha Wolves", "Bravo Squad"],
+    "teams": [
+      "Alpha Wolves",
+      "Bravo Squad"
+    ],
     "tournament_id": "01920000-0000-7000-8000-000000000070",
     "tournament_name": "CSL Winter Cup"
   },
   "owner": "01920000-0000-7000-8000-00000000005e",
   "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "size_bytes": 71303168,
-  "tags": ["clutch", "finals"],
+  "tags": [
+    "clutch",
+    "finals"
+  ],
   "title": "Triple kill · 1v3 clutch",
   "upload": {
     "type": "uploaded",

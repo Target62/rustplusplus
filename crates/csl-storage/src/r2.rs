@@ -12,7 +12,8 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap};
 use reqwest::{Client, Method, StatusCode};
 use rusty_s3::actions::{
     AbortMultipartUpload, CompleteMultipartUpload, CompleteMultipartUploadResponse,
-    CreateMultipartUpload, DeleteObject, GetObject, HeadObject, ListParts, S3Action, UploadPart,
+    CreateMultipartUpload, DeleteObject, GetObject, HeadObject, ListParts, PutObject, S3Action,
+    UploadPart,
 };
 use rusty_s3::signing::sign;
 use rusty_s3::{Bucket, Credentials, Method as S3Method, UrlStyle};
@@ -20,8 +21,8 @@ use tracing::debug;
 
 use crate::config::R2Config;
 use crate::keys::validate_object_key;
-use crate::plan::{MAX_PARTS, clamp_get_ttl, clamp_part_ttl};
-use crate::{ObjectHead, ObjectStore, PartEtag, StorageError};
+use crate::plan::{MAX_PART_SIZE, MAX_PARTS, clamp_get_ttl, clamp_part_ttl};
+use crate::{ObjectHead, ObjectStore, PartEtag, PartInfo, StorageError};
 
 /// Lifetime of the self-signed URLs used for server-to-R2 control requests.
 const CONTROL_URL_TTL: Duration = Duration::from_secs(60);
@@ -206,6 +207,34 @@ fn map_error(status: u16, body: &str) -> StorageError {
     }
 }
 
+pub(crate) fn validate_content_type(content_type: &str) -> Result<(), StorageError> {
+    if content_type.is_empty()
+        || content_type.len() > 255
+        || content_type
+            .chars()
+            .any(|c| c.is_control() || !c.is_ascii())
+    {
+        return Err(StorageError::InvalidRequest("invalid content type".into()));
+    }
+    Ok(())
+}
+
+/// SEC-014: `response-*` overrides for presigned GETs, derived from the key's extension.
+/// Clips download as attachments with a fixed media type; thumbnails render inline as JPEG;
+/// anything else is an attachment.
+pub(crate) fn response_overrides(key: &str) -> Vec<(&'static str, &'static str)> {
+    if key.ends_with(".mp4") {
+        vec![
+            ("response-content-disposition", "attachment"),
+            ("response-content-type", "video/mp4"),
+        ]
+    } else if key.ends_with(".jpg") {
+        vec![("response-content-type", "image/jpeg")]
+    } else {
+        vec![("response-content-disposition", "attachment")]
+    }
+}
+
 /// Percent-encode an object key for `x-amz-copy-source` (keep `/`, unreserved characters).
 fn encode_copy_source(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
@@ -245,9 +274,7 @@ impl ObjectStore for R2Store {
         content_type: &str,
     ) -> Result<String, StorageError> {
         validate_object_key(key)?;
-        if content_type.is_empty() || content_type.chars().any(|c| c.is_control()) {
-            return Err(StorageError::InvalidRequest("invalid content type".into()));
-        }
+        validate_content_type(content_type)?;
         // Signed by hand instead of `CreateMultipartUpload::sign`: rusty-s3 emits `?uploads=1`,
         // whereas AWS SDKs send the canonical `?uploads` (empty value). Some S3-compatible
         // servers (moto) only route the latter, so use the form every official SDK uses.
@@ -289,6 +316,7 @@ impl ObjectStore for R2Store {
         key: &str,
         upload_id: &str,
         part_number: u32,
+        content_length: u64,
         ttl: Duration,
     ) -> Result<String, StorageError> {
         validate_object_key(key)?;
@@ -300,7 +328,12 @@ impl ObjectStore for R2Store {
                 "part number must be 1..={MAX_PARTS}"
             )));
         }
-        let action = UploadPart::new(
+        if content_length == 0 || content_length > MAX_PART_SIZE {
+            return Err(StorageError::InvalidRequest(format!(
+                "part length must be 1..={MAX_PART_SIZE}"
+            )));
+        }
+        let mut action = UploadPart::new(
             &self.bucket,
             Some(&self.credentials),
             key,
@@ -308,10 +341,31 @@ impl ObjectStore for R2Store {
             u16::try_from(part_number).unwrap_or(u16::MAX),
             upload_id,
         );
+        // SEC-006: `content-length` becomes a SigV4 signed header
+        // (`X-Amz-SignedHeaders=content-length;host`), binding the part size to the URL.
+        action
+            .headers_mut()
+            .insert("content-length", content_length.to_string());
         Ok(action.sign(clamp_part_ttl(ttl)).to_string())
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<PartEtag>, StorageError> {
+        Ok(self
+            .list_parts_detailed(key, upload_id)
+            .await?
+            .into_iter()
+            .map(|p| PartEtag {
+                part_number: p.part_number,
+                etag: p.etag,
+            })
+            .collect())
+    }
+
+    async fn list_parts_detailed(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Vec<PartInfo>, StorageError> {
         validate_object_key(key)?;
         let mut out = Vec::new();
         let mut marker: Option<u16> = None;
@@ -331,9 +385,10 @@ impl ObjectStore for R2Store {
                     status: Some(resp.status.as_u16()),
                     message: format!("unparseable ListParts response: {e}"),
                 })?;
-            out.extend(page.parts.iter().map(|p| PartEtag {
+            out.extend(page.parts.iter().map(|p| PartInfo {
                 part_number: u32::from(p.number),
                 etag: p.etag.clone(),
+                size_bytes: p.size,
             }));
             match page.next_part_number_marker {
                 Some(next) => marker = Some(next),
@@ -409,8 +464,33 @@ impl ObjectStore for R2Store {
 
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, StorageError> {
         validate_object_key(key)?;
-        let action = GetObject::new(&self.bucket, Some(&self.credentials), key);
+        let mut action = GetObject::new(&self.bucket, Some(&self.credentials), key);
+        // SEC-014: never let the bucket origin serve user bytes as something a browser renders.
+        for (k, v) in response_overrides(key) {
+            action.query_mut().insert(k, v);
+        }
         Ok(action.sign(clamp_get_ttl(ttl)).to_string())
+    }
+
+    fn presign_put(
+        &self,
+        key: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl: Duration,
+    ) -> Result<String, StorageError> {
+        validate_object_key(key)?;
+        validate_content_type(content_type)?;
+        if content_length == 0 || content_length > MAX_PART_SIZE {
+            return Err(StorageError::InvalidRequest(format!(
+                "object length must be 1..={MAX_PART_SIZE}"
+            )));
+        }
+        let mut action = PutObject::new(&self.bucket, Some(&self.credentials), key);
+        let headers = action.headers_mut();
+        headers.insert("content-length", content_length.to_string());
+        headers.insert("content-type", content_type.to_owned());
+        Ok(action.sign(clamp_part_ttl(ttl)).to_string())
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectHead>, StorageError> {
@@ -484,13 +564,92 @@ mod tests {
     fn presigned_part_url_shape_and_ttl_clamp() {
         let store = R2Store::new(&cfg(true)).unwrap();
         let url = store
-            .presign_upload_part("clips/u/c.mp4", "UPLOAD1", 3, Duration::from_secs(86_400))
+            .presign_upload_part(
+                "clips/u/c.mp4",
+                "UPLOAD1",
+                3,
+                8 * 1024 * 1024,
+                Duration::from_secs(86_400),
+            )
             .unwrap();
         assert!(url.starts_with("https://acct.r2.cloudflarestorage.com/csl-clips/clips/u/c.mp4?"));
         assert!(url.contains("partNumber=3"));
         assert!(url.contains("uploadId=UPLOAD1"));
         assert!(url.contains("X-Amz-Expires=900"), "{url}");
         assert!(!url.contains("topsecret"));
+    }
+
+    fn query(url: &str) -> std::collections::HashMap<String, String> {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    #[test]
+    fn part_url_signs_content_length() {
+        // SEC-006: the part size is a signed header, so the same part with another length has
+        // another signature (a PUT with a different Content-Length fails verification).
+        let store = R2Store::new(&cfg(true)).unwrap();
+        let ttl = Duration::from_secs(60);
+        let a = store
+            .presign_upload_part("clips/u/c.mp4", "U", 1, 5 * 1024 * 1024, ttl)
+            .unwrap();
+        let b = store
+            .presign_upload_part("clips/u/c.mp4", "U", 1, 5 * 1024 * 1024 + 1, ttl)
+            .unwrap();
+        let (qa, qb) = (query(&a), query(&b));
+        assert_eq!(qa["X-Amz-SignedHeaders"], "content-length;host");
+        assert_ne!(qa["X-Amz-Signature"], qb["X-Amz-Signature"]);
+        assert!(
+            store
+                .presign_upload_part("clips/u/c.mp4", "U", 1, 0, ttl)
+                .is_err()
+        );
+        assert!(
+            store
+                .presign_upload_part("clips/u/c.mp4", "U", 1, MAX_PART_SIZE + 1, ttl)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn put_url_signs_type_and_length() {
+        let store = R2Store::new(&cfg(true)).unwrap();
+        let url = store
+            .presign_put(
+                "thumbs/u/c.jpg",
+                "image/jpeg",
+                1234,
+                Duration::from_secs(86_400),
+            )
+            .unwrap();
+        let q = query(&url);
+        assert_eq!(q["X-Amz-SignedHeaders"], "content-length;content-type;host");
+        assert_eq!(q["X-Amz-Expires"], "900");
+        assert!(
+            store
+                .presign_put(
+                    "thumbs/u/c.jpg",
+                    "image/jpeg\r\nx: y",
+                    1,
+                    Duration::from_secs(1)
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn get_url_pins_response_headers() {
+        let store = R2Store::new(&cfg(true)).unwrap();
+        let ttl = Duration::from_secs(60);
+        let q = query(&store.presign_get("clips/u/c.mp4", ttl).unwrap());
+        assert_eq!(q["response-content-disposition"], "attachment");
+        assert_eq!(q["response-content-type"], "video/mp4");
+        let q = query(&store.presign_get("thumbs/u/c.jpg", ttl).unwrap());
+        assert_eq!(q["response-content-type"], "image/jpeg");
+        assert!(!q.contains_key("response-content-disposition"));
     }
 
     #[test]
@@ -507,10 +666,14 @@ mod tests {
     fn validation_errors() {
         let store = R2Store::new(&cfg(true)).unwrap();
         let ttl = Duration::from_secs(60);
-        assert!(store.presign_upload_part("../x", "u", 1, ttl).is_err());
-        assert!(store.presign_upload_part("a/b", "u", 0, ttl).is_err());
-        assert!(store.presign_upload_part("a/b", "u", 10_001, ttl).is_err());
-        assert!(store.presign_upload_part("a/b", "", 1, ttl).is_err());
+        assert!(store.presign_upload_part("../x", "u", 1, 1, ttl).is_err());
+        assert!(store.presign_upload_part("a/b", "u", 0, 1, ttl).is_err());
+        assert!(
+            store
+                .presign_upload_part("a/b", "u", 10_001, 1, ttl)
+                .is_err()
+        );
+        assert!(store.presign_upload_part("a/b", "", 1, 1, ttl).is_err());
         assert!(store.presign_get("", ttl).is_err());
     }
 

@@ -5,8 +5,8 @@ import type { AdminUser } from '../api/contracts';
 import { shortId } from '../lib/format';
 
 /**
- * Resolves editor ids to names. `GET /v1/admin/users` is admin-only, so editors only see short
- * ids (gap reported: the queue DTO should carry `assigned_editor_name`).
+ * Resolves editor ids to names. The queue DTO carries `assigned_editor_name` (readable by editors);
+ * `GET /v1/admin/users` (admin-only) is the fallback for older backends and the editor picker.
  */
 export function useAssigneeNames() {
   const me = useMe();
@@ -27,7 +27,10 @@ export function useAssigneeNames() {
   return {
     editors,
     canResolve: admin,
-    nameOf: (id: string | null | undefined): string | null =>
-      id ? (map.get(id) ?? (admin && users.data ? shortId(id) : `Editor ${shortId(id)}`)) : null,
+    /** Server-provided `assigned_editor_name` wins; then the admin user list; then a short id. */
+    nameOf: (id: string | null | undefined, serverName?: string | null): string | null =>
+      id
+        ? serverName || map.get(id) || (admin && users.data ? shortId(id) : `Editor ${shortId(id)}`)
+        : null,
   };
 }

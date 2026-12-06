@@ -1,10 +1,16 @@
 //! Signed telemetry ingest: `POST /v1/telemetry/batch`.
 //!
-//! Pipeline: look up the server (`X-CSL-Server`) -> decrypt its secret -> verify
-//! `X-CSL-Signature` over the **raw body bytes** and `X-CSL-Timestamp` (±300 s) -> parse and
-//! validate the batch -> persist events deduplicated by `(server, epoch, seq)` / `event_id`
-//! (late and out-of-order events are accepted) while updating match/round/roster state in
-//! the same transaction -> [`HighlightSink`] -> realtime fan-out.
+//! Pipeline: read the raw body -> look up the server named by `X-CSL-Server` (current secret
+//! plus the previous one while its rotation grace lasts) -> [`csl_telemetry::ingest::verify_request_with`]
+//! (signature over the **raw body bytes**, `X-CSL-Timestamp` skew, JSON decode, structural
+//! validation incl. `X-CSL-Server == body.server_id`) -> persist in one transaction, with replay
+//! protection by the Postgres [`crate::seqguard`] (ADR-0011 window), `event_id` dedupe and
+//! match/round/roster state updates -> [`HighlightSink`] -> realtime fan-out.
+//!
+//! Status mapping: unknown server / missing or malformed headers / bad signature / skew -> 401
+//! (indistinguishable, so server ids cannot be enumerated), malformed or invalid batch -> 400,
+//! oversized body -> 413. Ack (`TelemetryAck`): `accepted` stored, `duplicates` replays,
+//! `ignored` unknown event kinds (C-4) and `seq` values older than the replay window.
 
 use crate::error::{ApiErr, ApiResult};
 use crate::highlights::SinkBatch;
@@ -14,20 +20,15 @@ use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
-use csl_contracts::PROTOCOL_VERSION;
 use csl_contracts::api::TelemetryAck;
-use csl_contracts::highlight::Highlight;
 use csl_contracts::ids::{MatchId, ServerId};
-use csl_contracts::telemetry::{
-    HEADER_SERVER, HEADER_SIGNATURE, HEADER_TIMESTAMP, MAX_BATCH_EVENTS, TelemetryBatch,
-    TelemetryEvent, TelemetryEventKind,
-};
-use csl_telemetry::signing;
+use csl_contracts::telemetry::{HEADER_SERVER, TelemetryBatch, TelemetryEvent, TelemetryEventKind};
+use csl_telemetry::batch::BatchLimits;
+use csl_telemetry::ingest::{Headers, IngestError, verify_request_with};
+use csl_telemetry::replay::{SeqGuardError, SeqOutcome};
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
-
-const MAX_FUTURE_EVENT_MS: i64 = 3_600_000;
 
 /// What a persisted batch changed; drives realtime publication.
 #[derive(Default)]
@@ -45,70 +46,6 @@ pub struct IngestOutcome {
     pub ended: Vec<(Uuid, Option<String>)>,
     /// Backend match id per accepted event (parallel to `accepted`).
     pub event_matches: Vec<Option<Uuid>>,
-}
-
-/// P2 SEAM: replace this body with `csl_telemetry::ingest::validate_batch` once Agent 05's
-/// batch validation lands. Until then: structural bounds only.
-pub fn validate_batch(batch: &TelemetryBatch, now_ms: i64) -> Result<(), String> {
-    if batch.protocol != PROTOCOL_VERSION {
-        return Err(format!("unsupported protocol {}", batch.protocol));
-    }
-    if batch.events.len() > MAX_BATCH_EVENTS {
-        return Err(format!("too many events (max {MAX_BATCH_EVENTS})"));
-    }
-    if batch.plugin_version.chars().count() > 128 {
-        return Err("plugin_version too long".into());
-    }
-    for ev in &batch.events {
-        if ev.occurred_at <= 0 || ev.occurred_at > now_ms + MAX_FUTURE_EVENT_MS {
-            return Err(format!(
-                "event {} has an implausible occurred_at",
-                ev.event_id
-            ));
-        }
-        if ev
-            .match_key
-            .as_deref()
-            .is_some_and(|k| k.is_empty() || k.chars().count() > 128)
-        {
-            return Err("match_key must be 1..=128 characters".into());
-        }
-        if ev.round.is_some_and(|r| r > 10_000) {
-            return Err("round out of range".into());
-        }
-        if let TelemetryEventKind::MatchStarted {
-            teams,
-            external_ref,
-            tournament_name,
-            ..
-        } = &ev.kind
-        {
-            if ev.match_key.is_none() {
-                return Err("match_started requires match_key".into());
-            }
-            if teams.is_empty() || teams.len() > 16 {
-                return Err("match_started needs 1..=16 teams".into());
-            }
-            if teams.iter().any(|t| {
-                t.team_key.is_empty()
-                    || t.team_key.chars().count() > 64
-                    || t.name.chars().count() > 100
-                    || t.players.len() > 64
-            }) {
-                return Err("invalid team roster".into());
-            }
-            if external_ref
-                .as_deref()
-                .is_some_and(|s| s.chars().count() > 200)
-                || tournament_name
-                    .as_deref()
-                    .is_some_and(|s| s.chars().count() > 200)
-            {
-                return Err("external_ref/tournament_name too long".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 fn tag(kind: &TelemetryEventKind) -> String {
@@ -141,6 +78,78 @@ fn involved(kind: &TelemetryEventKind) -> Vec<i64> {
         .collect()
 }
 
+struct HeaderView<'a>(&'a HeaderMap);
+
+impl Headers for HeaderView<'_> {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+/// Secrets currently acceptable for a server: `(current + unexpired previous, epoch)`.
+async fn server_secrets(
+    state: &AppState,
+    server_id: Uuid,
+) -> ApiResult<Option<(Vec<Vec<u8>>, i32)>> {
+    let row = sqlx::query(
+        "SELECT secret_enc, secret_epoch, prev_secret_enc, prev_secret_expires_at
+         FROM game_servers WHERE id = $1 AND active",
+    )
+    .bind(server_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let open = |enc: &[u8]| {
+        state.secrets.open(server_id.as_bytes(), enc).map_err(|_| {
+            tracing::error!(server = %server_id, "cannot decrypt server secret (wrong CSL_SECRET_KEY?)");
+            ApiErr::internal()
+        })
+    };
+    let enc: Vec<u8> = row.try_get("secret_enc")?;
+    let epoch: i32 = row.try_get("secret_epoch")?;
+    let mut secrets = vec![open(&enc)?];
+    let prev: Option<Vec<u8>> = row.try_get("prev_secret_enc")?;
+    let prev_until: Option<i64> = row.try_get("prev_secret_expires_at")?;
+    if let (Some(prev), Some(until)) = (prev, prev_until)
+        && until > now_ms()
+    {
+        secrets.push(open(&prev)?);
+    }
+    Ok(Some((secrets, epoch)))
+}
+
+fn ingest_error(server: Option<Uuid>, e: &IngestError) -> ApiErr {
+    match e {
+        IngestError::BodyTooLarge => ApiErr::too_large("telemetry batch too large"),
+        IngestError::Json(_) | IngestError::Batch(_) => {
+            ApiErr::validation(format!("invalid telemetry batch: {e}"))
+        }
+        IngestError::MissingHeader(_)
+        | IngestError::BadServerHeader
+        | IngestError::UnknownServer
+        | IngestError::Signature(_) => {
+            tracing::warn!(?server, error = %e, "telemetry request rejected");
+            ApiErr::unauthorized("invalid telemetry credentials")
+        }
+    }
+}
+
+/// Rules the backend needs on top of `csl_telemetry::batch::validate_batch`: a match cannot be
+/// created without its key or without a roster.
+fn backend_checks(batch: &TelemetryBatch) -> Result<(), String> {
+    for ev in &batch.events {
+        if let TelemetryEventKind::MatchStarted { teams, .. } = &ev.kind {
+            if ev.match_key.is_none() {
+                return Err("match_started requires match_key".into());
+            }
+            if teams.is_empty() {
+                return Err("match_started needs at least one team".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `POST /v1/telemetry/batch`
 pub async fn ingest(
     State(state): State<AppState>,
@@ -149,48 +158,30 @@ pub async fn ingest(
     req: Request,
 ) -> ApiResult<Json<TelemetryAck>> {
     state.check_rate(&format!("telemetry:{ip}"), 1200)?;
-    let unauthorized = || ApiErr::unauthorized("invalid telemetry credentials");
-    let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-
-    let server_id = hdr(HEADER_SERVER)
-        .and_then(|s| Uuid::parse_str(s.trim()).ok())
-        .ok_or_else(unauthorized)?;
-    let timestamp = hdr(HEADER_TIMESTAMP).ok_or_else(unauthorized)?;
-    let signature = hdr(HEADER_SIGNATURE).ok_or_else(unauthorized)?;
-
     let body = to_bytes(req.into_body(), state.cfg.telemetry_body_limit)
         .await
         .map_err(|_| ApiErr::too_large("telemetry batch too large"))?;
 
-    let row =
-        sqlx::query("SELECT secret_enc, secret_epoch FROM game_servers WHERE id = $1 AND active")
-            .bind(server_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some(row) = row else {
-        tracing::warn!(server = %server_id, "telemetry from unknown or inactive server");
-        return Err(unauthorized());
+    let view = HeaderView(&headers);
+    let header_server: Option<Uuid> = Headers::get(&view, HEADER_SERVER)
+        .and_then(|s| s.trim().parse::<ServerId>().ok())
+        .map(|s| s.0);
+    let secrets = match header_server {
+        Some(id) => server_secrets(&state, id).await?,
+        None => None,
     };
-    let enc: Vec<u8> = row.try_get("secret_enc")?;
-    let epoch: i32 = row.try_get("secret_epoch")?;
-    let secret = state
-        .secrets
-        .open(server_id.as_bytes(), &enc)
-        .map_err(|_| {
-            tracing::error!(server = %server_id, "cannot decrypt server secret (wrong CSL_SECRET_KEY?)");
-            ApiErr::internal()
-        })?;
-    if let Err(e) = signing::verify(&secret, timestamp, &body, signature, now_ms() / 1000) {
-        tracing::warn!(server = %server_id, error = %e, "telemetry signature rejected");
-        return Err(unauthorized());
-    }
-
-    let batch: TelemetryBatch = serde_json::from_slice(&body)
-        .map_err(|e| ApiErr::validation(format!("invalid telemetry batch: {e}")))?;
-    if batch.server_id.0 != server_id {
-        return Err(ApiErr::validation("server_id does not match X-CSL-Server"));
-    }
-    validate_batch(&batch, now_ms()).map_err(ApiErr::validation)?;
+    let epoch = secrets.as_ref().map_or(0, |(_, e)| *e);
+    let lookup = |sid: ServerId| {
+        secrets
+            .as_ref()
+            .filter(|_| Some(sid.0) == header_server)
+            .map(|(s, _)| s.clone())
+    };
+    let verified = verify_request_with(&view, &body, lookup, now_ms(), &BatchLimits::default())
+        .map_err(|e| ingest_error(header_server, &e))?;
+    let server_id = verified.server_id.0;
+    let batch = verified.batch;
+    backend_checks(&batch).map_err(ApiErr::validation)?;
 
     let outcome = persist_batch(&state, server_id, epoch, &batch).await?;
     sqlx::query("UPDATE game_servers SET last_seen_at = $2 WHERE id = $1")
@@ -227,73 +218,7 @@ async fn run_highlights(state: &AppState, server_id: ServerId, outcome: &IngestO
             now_ms: now_ms(),
         })
         .await;
-    for h in highlights {
-        if let Err(e) = store_and_push_highlight(state, &h, &match_ids).await {
-            tracing::error!(error = %e, highlight = %h.id, "failed to persist highlight");
-        }
-    }
-}
-
-async fn store_and_push_highlight(
-    state: &AppState,
-    h: &Highlight,
-    match_ids: &HashMap<String, MatchId>,
-) -> Result<(), sqlx::Error> {
-    let steam = i64::try_from(h.player.0).unwrap_or(0);
-    let user: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE steam_id = $1")
-        .bind(steam)
-        .fetch_optional(&state.db)
-        .await?;
-    let match_id = h
-        .match_id
-        .filter(|m| match_ids.values().any(|v| v == m))
-        .map(|m| m.0);
-    let kinds: Vec<String> = h.kinds.iter().map(crate::clips::kind_tag).collect();
-    let events: Vec<Uuid> = h.event_ids.iter().map(|e| e.0).collect();
-    let now = now_ms();
-    let inserted = sqlx::query(
-        "INSERT INTO highlights (id, user_id, player_steam_id, match_id, round, score, kinds, title,
-            window_start, window_end, peak_ms, event_ids, body, status, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'detected',$14)
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(h.id.0)
-    .bind(user)
-    .bind(steam)
-    .bind(match_id)
-    .bind(h.round.and_then(|r| i32::try_from(r).ok()))
-    .bind(h.score)
-    .bind(&kinds)
-    .bind(&h.title)
-    .bind(h.window.start_ms)
-    .bind(h.window.end_ms)
-    .bind(h.peak_ms)
-    .bind(&events)
-    .bind(serde_json::to_value(h).unwrap_or_default())
-    .bind(now)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if inserted == 0 {
-        return Ok(());
-    }
-    if let Some(user) = user {
-        let delivered = state.hub.send(
-            csl_contracts::ids::UserId(user),
-            &csl_contracts::realtime::ServerMessage::HighlightDetected {
-                highlight: h.clone(),
-            },
-        );
-        if delivered > 0 {
-            sqlx::query(
-                "UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'",
-            )
-            .bind(h.id.0)
-            .execute(&state.db)
-            .await?;
-        }
-    }
-    Ok(())
+    crate::highlights::publish_all(state, server_id, &highlights).await;
 }
 
 /// Persist a validated batch in one transaction.
@@ -313,6 +238,19 @@ pub async fn persist_batch(
         if !ev.kind.is_known() {
             out.ignored += 1;
             continue;
+        }
+        match crate::seqguard::check_and_record(&mut tx, ServerId(server_id), epoch, ev.seq).await {
+            Ok(SeqOutcome::Fresh) => {}
+            Ok(SeqOutcome::Duplicate) => {
+                out.duplicates += 1;
+                continue;
+            }
+            // Older than the replay window: cannot be told apart from a replay -> not stored.
+            Err(SeqGuardError::TooOld { .. }) => {
+                out.ignored += 1;
+                continue;
+            }
+            Err(SeqGuardError::Storage(e)) => return Err(sqlx::Error::Protocol(e)),
         }
         let mut match_id: Option<Uuid> = None;
         if let Some(key) = &ev.match_key {

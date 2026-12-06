@@ -3,7 +3,9 @@
 //! Lets dependants unit-test upload flows without an S3 emulator. It mimics R2's multipart rules
 //! (part-size equality, 5 MiB minimum unless relaxed) and issues pseudo "presigned" URLs of the
 //! form `{base_url}/{key}?uploadId=..&partNumber=..&expires=<unix secs>` that a test HTTP server
-//! can accept and forward to [`InMemoryStore::put_part_url`]. It must never be used in
+//! can accept and forward to [`InMemoryStore::put_part_url`]. Part URLs also carry the signed
+//! length (`&length=N`, SEC-006) which `put_part_url` enforces like R2 enforces the signed
+//! `content-length`. It must never be used in
 //! production code paths.
 
 use std::collections::{BTreeMap, HashMap};
@@ -13,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::keys::validate_object_key;
-use crate::plan::{MAX_PARTS, MIN_PART_SIZE, clamp_get_ttl, clamp_part_ttl};
-use crate::{ObjectHead, ObjectStore, PartEtag, StorageError};
+use crate::plan::{MAX_PART_SIZE, MAX_PARTS, MIN_PART_SIZE, clamp_get_ttl, clamp_part_ttl};
+use crate::r2::{response_overrides, validate_content_type};
+use crate::{ObjectHead, ObjectStore, PartEtag, PartInfo, StorageError};
 
 #[derive(Debug)]
 struct Upload {
@@ -51,6 +54,21 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn signature_mismatch() -> StorageError {
+    StorageError::Backend {
+        status: Some(403),
+        message: "SignatureDoesNotMatch".into(),
+    }
+}
+
+/// Mirrors R2 rejecting a body whose length differs from the signed `content-length`.
+fn check_signed_length(signed: Option<u64>, actual: usize) -> Result<(), StorageError> {
+    match signed {
+        Some(n) if u64::try_from(actual).ok() == Some(n) => Ok(()),
+        _ => Err(signature_mismatch()),
+    }
+}
+
 fn etag_of(data: &[u8]) -> String {
     let mut h = DefaultHasher::new();
     data.hash(&mut h);
@@ -64,6 +82,10 @@ pub struct ParsedUrl {
     pub upload_id: Option<String>,
     pub part_number: Option<u32>,
     pub expires: u64,
+    /// Signed body length (part and single-object PUT URLs).
+    pub length: Option<u64>,
+    /// Signed content type (single-object PUT URLs).
+    pub content_type: Option<String>,
 }
 
 impl InMemoryStore {
@@ -101,12 +123,16 @@ impl InMemoryStore {
             upload_id: None,
             part_number: None,
             expires: 0,
+            length: None,
+            content_type: None,
         };
         for pair in query.split('&') {
             match pair.split_once('=') {
                 Some(("uploadId", v)) => parsed.upload_id = Some(v.to_owned()),
                 Some(("partNumber", v)) => parsed.part_number = v.parse().ok(),
                 Some(("expires", v)) => parsed.expires = v.parse().unwrap_or(0),
+                Some(("length", v)) => parsed.length = v.parse().ok(),
+                Some(("ct", v)) => parsed.content_type = Some(v.replace("%2F", "/")),
                 _ => {}
             }
         }
@@ -125,7 +151,27 @@ impl InMemoryStore {
         let (Some(upload_id), Some(part)) = (p.upload_id, p.part_number) else {
             return Err(StorageError::InvalidRequest("not a part url".into()));
         };
+        check_signed_length(p.length, body.len())?;
         self.put_part(&p.key, &upload_id, part, body)
+    }
+
+    /// Simulate the PUT of a whole object to a URL from `presign_put` (signed type + length).
+    pub fn put_object_url(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<(), StorageError> {
+        let p = self.parse_url(url)?;
+        if p.upload_id.is_some() || p.content_type.is_none() {
+            return Err(StorageError::InvalidRequest("not an object put url".into()));
+        }
+        check_signed_length(p.length, body.len())?;
+        if p.content_type.as_deref() != Some(content_type) {
+            return Err(signature_mismatch());
+        }
+        self.put_object(&p.key, body.to_vec(), content_type);
+        Ok(())
     }
 
     /// Store a part directly.
@@ -211,20 +257,40 @@ impl ObjectStore for InMemoryStore {
         key: &str,
         upload_id: &str,
         part_number: u32,
+        content_length: u64,
         ttl: Duration,
     ) -> Result<String, StorageError> {
         validate_object_key(key)?;
         if part_number == 0 || part_number > MAX_PARTS {
             return Err(StorageError::InvalidRequest("bad part number".into()));
         }
+        if content_length == 0 || content_length > MAX_PART_SIZE {
+            return Err(StorageError::InvalidRequest("bad part length".into()));
+        }
         let expires = unix_now() + clamp_part_ttl(ttl).as_secs();
         Ok(format!(
-            "{}/{key}?uploadId={upload_id}&partNumber={part_number}&expires={expires}",
+            "{}/{key}?uploadId={upload_id}&partNumber={part_number}&length={content_length}&expires={expires}",
             self.base_url
         ))
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<PartEtag>, StorageError> {
+        Ok(self
+            .list_parts_detailed(key, upload_id)
+            .await?
+            .into_iter()
+            .map(|p| PartEtag {
+                part_number: p.part_number,
+                etag: p.etag,
+            })
+            .collect())
+    }
+
+    async fn list_parts_detailed(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Vec<PartInfo>, StorageError> {
         let st = self.state();
         let up = st
             .uploads
@@ -234,9 +300,10 @@ impl ObjectStore for InMemoryStore {
         Ok(up
             .parts
             .iter()
-            .map(|(n, b)| PartEtag {
+            .map(|(n, b)| PartInfo {
                 part_number: *n,
                 etag: etag_of(b),
+                size_bytes: b.len() as u64,
             })
             .collect())
     }
@@ -319,7 +386,31 @@ impl ObjectStore for InMemoryStore {
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, StorageError> {
         validate_object_key(key)?;
         let expires = unix_now() + clamp_get_ttl(ttl).as_secs();
-        Ok(format!("{}/{key}?expires={expires}", self.base_url))
+        let mut url = format!("{}/{key}?expires={expires}", self.base_url);
+        for (k, v) in response_overrides(key) {
+            url.push_str(&format!("&{k}={}", v.replace('/', "%2F")));
+        }
+        Ok(url)
+    }
+
+    fn presign_put(
+        &self,
+        key: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl: Duration,
+    ) -> Result<String, StorageError> {
+        validate_object_key(key)?;
+        validate_content_type(content_type)?;
+        if content_length == 0 || content_length > MAX_PART_SIZE {
+            return Err(StorageError::InvalidRequest("bad object length".into()));
+        }
+        let expires = unix_now() + clamp_part_ttl(ttl).as_secs();
+        Ok(format!(
+            "{}/{key}?ct={}&length={content_length}&expires={expires}",
+            self.base_url,
+            content_type.replace('/', "%2F")
+        ))
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectHead>, StorageError> {
@@ -345,12 +436,22 @@ mod tests {
         let store = InMemoryStore::default().with_min_part_size(4);
         let id = store.create_multipart("a/b", "video/mp4").await.unwrap();
         let u1 = store
-            .presign_upload_part("a/b", &id, 1, Duration::from_secs(60))
+            .presign_upload_part("a/b", &id, 1, 8, Duration::from_secs(60))
             .unwrap();
         let u2 = store
-            .presign_upload_part("a/b", &id, 2, Duration::from_secs(60))
+            .presign_upload_part("a/b", &id, 2, 4, Duration::from_secs(60))
             .unwrap();
+        // SEC-006: a body longer than the signed length is rejected.
+        assert!(store.put_part_url(&u2, b"tail+").is_err());
         let e2 = store.put_part_url(&u2, b"tail").unwrap();
+        let sizes: Vec<u64> = store
+            .list_parts_detailed("a/b", &id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.size_bytes)
+            .collect();
+        assert_eq!(sizes, [4]);
         assert_eq!(store.list_parts("a/b", &id).await.unwrap().len(), 1);
         let e1 = store.put_part_url(&u1, b"headhead").unwrap();
         // equal-size rule: part 1 is 8 bytes and part 2 is 4 -> fine (last is smaller)
@@ -379,6 +480,18 @@ mod tests {
         assert_eq!(store.get_url(&get).unwrap(), b"headheadtail");
         store.delete("a/b").await.unwrap();
         assert!(store.head("a/b").await.unwrap().is_none());
+
+        let put = store
+            .presign_put("t/x.jpg", "image/jpeg", 3, Duration::from_secs(60))
+            .unwrap();
+        assert!(store.put_object_url(&put, b"abcd", "image/jpeg").is_err());
+        assert!(store.put_object_url(&put, b"abc", "image/png").is_err());
+        store.put_object_url(&put, b"abc", "image/jpeg").unwrap();
+        let head = store.head("t/x.jpg").await.unwrap().unwrap();
+        assert_eq!(
+            (head.size_bytes, head.content_type.as_deref()),
+            (3, Some("image/jpeg"))
+        );
     }
 
     #[tokio::test]

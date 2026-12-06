@@ -14,6 +14,7 @@ use crate::engine::{PipelineError, VideoEncoder};
 use crate::mux::{VideoCodecConfig, nal};
 use bytes::Bytes;
 use csl_contracts::clip::VideoCodec;
+use csl_contracts::desktop::{EncoderInfo, EncoderVendor};
 use csl_contracts::settings::{EncoderPreference, RateControl, VideoSettings};
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -125,6 +126,58 @@ fn enumerate(subtype: GUID, hardware: bool) -> Vec<Candidate> {
     // SAFETY: every slot was moved out above; frees the array allocated by MFTEnumEx.
     unsafe { CoTaskMemFree(Some(ptr as *const _)) };
     out
+}
+
+/// The vendor shown to the user for an encoder MFT.
+fn encoder_vendor(vendor: Option<u32>, name: &str) -> EncoderVendor {
+    match vendor {
+        Some(VENDOR_NVIDIA) => EncoderVendor::Nvidia,
+        Some(VENDOR_AMD) => EncoderVendor::Amd,
+        Some(VENDOR_INTEL) => EncoderVendor::Intel,
+        Some(_) => EncoderVendor::Other,
+        None if name.to_ascii_lowercase().contains("microsoft") => EncoderVendor::Microsoft,
+        None => EncoderVendor::Other,
+    }
+}
+
+/// Every H.264/HEVC encoder MFT accepting NV12: hardware first (as sorted by Media
+/// Foundation), then software. One entry per MFT (CLSID), listing the codecs it supports.
+/// Empty if Media Foundation is unavailable.
+pub fn list_encoders() -> Vec<EncoderInfo> {
+    if let Err(e) = super::ensure_winrt().and_then(|()| mf_startup()) {
+        tracing::warn!(error = %e, "cannot list encoders");
+        return Vec::new();
+    }
+    let mut list: Vec<EncoderInfo> = Vec::new();
+    for hardware in [true, false] {
+        for (codec, subtype) in [
+            (VideoCodec::H264, MFVideoFormat_H264),
+            (VideoCodec::Hevc, MFVideoFormat_HEVC),
+        ] {
+            for c in enumerate(subtype, hardware) {
+                // SAFETY: GetGUID is a plain attribute query on a live activation object.
+                let id = match unsafe { c.activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) } {
+                    Ok(clsid) => format!("{{{clsid:?}}}"),
+                    Err(_) => format!("{}:{}", if hardware { "hw" } else { "sw" }, c.name),
+                };
+                match list.iter_mut().find(|e| e.id == id) {
+                    Some(e) => {
+                        if !e.codecs.contains(&codec) {
+                            e.codecs.push(codec);
+                        }
+                    }
+                    None => list.push(EncoderInfo {
+                        id,
+                        vendor: encoder_vendor(c.vendor, &c.name),
+                        name: c.name,
+                        codecs: vec![codec],
+                        hardware,
+                    }),
+                }
+            }
+        }
+    }
+    list
 }
 
 fn preferred_vendor(p: EncoderPreference) -> Option<u32> {
@@ -908,6 +961,42 @@ mod tests {
         assert_eq!(parse_vendor("ven_1002"), Some(VENDOR_AMD));
         assert_eq!(parse_vendor("VEN_8086&DEV_1234"), Some(VENDOR_INTEL));
         assert_eq!(parse_vendor("bogus"), None);
+    }
+
+    #[test]
+    fn encoder_vendors() {
+        assert_eq!(
+            encoder_vendor(Some(VENDOR_NVIDIA), "NVIDIA H.264 Encoder MFT"),
+            EncoderVendor::Nvidia
+        );
+        assert_eq!(encoder_vendor(Some(0x1234), "x"), EncoderVendor::Other);
+        assert_eq!(
+            encoder_vendor(None, "H264 Encoder MFT (Microsoft)"),
+            EncoderVendor::Microsoft
+        );
+        assert_eq!(encoder_vendor(None, "Some codec"), EncoderVendor::Other);
+    }
+
+    /// Needs Media Foundation encoders (absent on Windows N / Server Core without the Media
+    /// Feature Pack): skips with a reason instead of failing.
+    #[test]
+    fn lists_encoders_when_present() {
+        let list = list_encoders();
+        if list.is_empty() {
+            eprintln!("SKIP lists_encoders_when_present: no H.264/HEVC encoder MFT registered");
+            return;
+        }
+        for e in &list {
+            eprintln!("{e:?}");
+            assert!(!e.codecs.is_empty() && !e.name.is_empty() && !e.id.is_empty());
+        }
+        let mut ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), list.len(), "one entry per MFT");
+        // Hardware entries come first.
+        let first_sw = list.iter().position(|e| !e.hardware).unwrap_or(list.len());
+        assert!(list[first_sw..].iter().all(|e| !e.hardware));
     }
 
     #[test]

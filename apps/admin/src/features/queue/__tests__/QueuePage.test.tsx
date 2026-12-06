@@ -59,6 +59,21 @@ describe('QueuePage: filters <-> URL', () => {
     expect(screen.getByLabelText('Sort')).toHaveValue('score');
   });
 
+  it('sends the date range to the backend as created_from / created_to (no client filtering)', async () => {
+    const { calls } = renderSignedIn(<QueuePage />, {
+      roles: ['player', 'editor'],
+      handler: handler(),
+      route: '/?from=2026-12-02&to=2026-12-03',
+    });
+    // both items are shown even though their created_at is outside that range: the server filters
+    await screen.findByText('First clip');
+    expect(screen.getByText('Second clip')).toBeInTheDocument();
+    const q = lastQueueCall(calls)?.query;
+    expect(q?.get('created_from')).toBe(String(Date.parse('2026-12-02T00:00:00Z')));
+    expect(q?.get('created_to')).toBe(String(Date.parse('2026-12-04T00:00:00Z')));
+    expect(q?.has('from')).toBe(false);
+  });
+
   it('changing controls updates the URL (and refetches)', async () => {
     const user = userEvent.setup();
     const { calls } = renderSignedIn(<QueuePage />, {

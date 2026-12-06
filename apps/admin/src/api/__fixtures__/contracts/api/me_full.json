@@ -7,7 +7,10 @@
     "team_name": "Alpha Wolves"
   },
   "display_name": "Alpha_Ace",
-  "roles": ["player", "editor"],
+  "roles": [
+    "player",
+    "editor"
+  ],
   "steam_id": "76561198012345678",
   "user_id": "01920000-0000-7000-8000-00000000005e"
 }

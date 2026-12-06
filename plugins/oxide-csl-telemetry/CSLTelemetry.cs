@@ -31,6 +31,7 @@ namespace Oxide.Plugins
         private const string SpillPrefix = "CSLTelemetry/spill_";
         private const ulong MinSteamId = 76561197960265728UL; // 0x0110000100000000
         private const int SeqReserveBlock = 100;
+        private const float MaxBatchIntervalSeconds = 2f;
 
         // Limits mirrored from csl-telemetry::batch::BatchLimits so we never emit a batch the
         // backend would reject.
@@ -128,6 +129,8 @@ namespace Oxide.Plugins
             if (_cfg.MaxBatchSize < 1) _cfg.MaxBatchSize = 1;
             if (_cfg.MaxBatchSize > 500) _cfg.MaxBatchSize = 500;
             if (_cfg.BatchIntervalSeconds < 0.25f) _cfg.BatchIntervalSeconds = 0.25f;
+            // Highlight engine tick frontier tolerates 5 s; keep well below (ADR-0011 / AGENT-04).
+            if (_cfg.BatchIntervalSeconds > MaxBatchIntervalSeconds) _cfg.BatchIntervalSeconds = MaxBatchIntervalSeconds;
             if (_cfg.SpillChunkSize < 10) _cfg.SpillChunkSize = 10;
             if (_cfg.MaxSpillFiles < 1) _cfg.MaxSpillFiles = 1;
             if (_cfg.MaxMemoryEvents < _cfg.MaxBatchSize) _cfg.MaxMemoryEvents = _cfg.MaxBatchSize;
@@ -373,6 +376,14 @@ namespace Oxide.Plugins
             _state.SpillTail++;
             _state.SpillCounts.Add(n);
             SaveState();
+        }
+
+        // Round/match boundaries are flushed immediately (not on the next timer tick) so the
+        // backend sees them without waiting up to one interval. Flush() is a no-op while a
+        // request is in flight or during backoff; the timer then picks the events up.
+        private void FlushSoon()
+        {
+            if (_configOk) Flush();
         }
 
         private void Flush()
@@ -984,7 +995,7 @@ namespace Oxide.Plugins
 
             _match = new MatchState
             {
-                Key = "m-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6),
+                Key = NewEventId(), // globally unique UUID (UUIDv7-style), ADR-0011 / C-11
                 Format = fmt,
                 Region = reg,
                 ExternalRef = string.IsNullOrEmpty(externalRef) ? null : externalRef,
@@ -1014,6 +1025,7 @@ namespace Oxide.Plugins
             AppendOptString(sb, _match.Tournament, MaxTextBytes);
             sb.Append('}');
             Emit(sb.ToString(), true);
+            FlushSoon();
             return null;
         }
 
@@ -1026,6 +1038,7 @@ namespace Oxide.Plugins
             _match.DeadThisRound.Clear();
             _match.EliminatedThisRound.Clear();
             Emit("{\"type\":\"round_started\",\"round\":" + _match.Round.ToString(CultureInfo.InvariantCulture) + "}", true);
+            FlushSoon();
             return null;
         }
 
@@ -1046,6 +1059,7 @@ namespace Oxide.Plugins
             sb.Append('}');
             Emit(sb.ToString(), true);
             _match.RoundActive = false;
+            FlushSoon();
             return null;
         }
 
@@ -1073,6 +1087,7 @@ namespace Oxide.Plugins
             if (_match.RoundActive) EndRound(null); // never leave a dangling round
             Emit(BuildMatchEnded(winner, string.IsNullOrEmpty(reason) ? "completed" : reason), true);
             _match = null;
+            FlushSoon();
             return null;
         }
 
@@ -1109,12 +1124,12 @@ namespace Oxide.Plugins
             if (arg == null) return false;
             if (arg.Connection == null) return true; // server console / RCON
             BasePlayer p = arg.Player();
-            return p != null && (p.IsAdmin || permission.UserHasPermission(p.UserIDString, PermAdmin));
+            return p != null && ((p.IsAdmin && p.net != null && p.net.connection != null && p.net.connection.authLevel >= 2) || permission.UserHasPermission(p.UserIDString, PermAdmin));
         }
 
         private bool IsAuthorized(BasePlayer p)
         {
-            return p != null && (p.IsAdmin || permission.UserHasPermission(p.UserIDString, PermAdmin));
+            return p != null && ((p.IsAdmin && p.net != null && p.net.connection != null && p.net.connection.authLevel >= 2) || permission.UserHasPermission(p.UserIDString, PermAdmin));
         }
 
         private string Dispatch(string sub, string[] args)

@@ -6,9 +6,16 @@
 //!   [--log-level error|warn|info|debug|trace]   (default: info, or $CSL_RECORDER_LOG)
 //! DEV ONLY (feature `dev-synthetic`):
 //!   --dev-synthetic-video <file.h264|.hevc> [--dev-synthetic-fps <n>] [--dev-synthetic-audio <file.aac>]
+//!   --dev-crash <panic|native>[:<delay_ms>]   crash on purpose (tests the crash handler)
 //! ```
 //!
 //! Logs go to stderr; stdout carries protocol frames in `--stdio` mode.
+//!
+//! Exit codes ([`csl_capture::crash::exit_code`], classified by
+//! [`csl_capture::crash::classify_exit`]): 0 clean shutdown / desktop disconnected, 1 startup
+//! or protocol failure, 2 bad command line, 3 Rust panic (crash report written), an NTSTATUS
+//! exception code such as `0xC0000005` for a native crash (minidump written, Windows).
+//! Crash reports go to `%LOCALAPPDATA%\CSL Capture\crashes\` (override: `$CSL_CRASH_DIR`).
 
 use anyhow::{Context, Result, bail};
 use csl_capture::server::{ServeEnd, serve};
@@ -22,6 +29,26 @@ struct Args {
     log_level: Option<String>,
     #[cfg_attr(not(feature = "dev-synthetic"), allow(dead_code))]
     synthetic: Option<SyntheticArgs>,
+    #[cfg_attr(not(feature = "dev-synthetic"), allow(dead_code))]
+    dev_crash: Option<DevCrash>,
+}
+
+/// DEV ONLY: crash on purpose after a delay (`--dev-crash`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "dev-synthetic"), allow(dead_code))]
+enum DevCrash {
+    Panic(u64),
+    Native(u64),
+}
+
+fn parse_dev_crash(v: &str) -> Result<DevCrash> {
+    let (kind, delay) = v.split_once(':').unwrap_or((v, "0"));
+    let delay: u64 = delay.parse().context("--dev-crash delay")?;
+    match kind {
+        "panic" => Ok(DevCrash::Panic(delay)),
+        "native" => Ok(DevCrash::Native(delay)),
+        _ => bail!("--dev-crash expects panic[:ms] or native[:ms]"),
+    }
 }
 
 #[derive(Debug)]
@@ -50,12 +77,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
                     .context("--dev-synthetic-fps")?
             }
             "--dev-synthetic-audio" => audio = Some(value("--dev-synthetic-audio")?),
+            "--dev-crash" => a.dev_crash = Some(parse_dev_crash(&value("--dev-crash")?)?),
             "-h" | "--help" => bail!("{USAGE}"),
             other => bail!("unknown argument {other:?}\n{USAGE}"),
         }
     }
     if a.stdio == a.session.is_some() {
         bail!("exactly one of --session or --stdio is required\n{USAGE}");
+    }
+    if a.dev_crash.is_some() && !cfg!(feature = "dev-synthetic") {
+        bail!("--dev-crash needs a build with the `dev-synthetic` feature");
     }
     if let Some(video) = video {
         if !cfg!(feature = "dev-synthetic") {
@@ -144,31 +175,69 @@ fn run(args: &Args) -> Result<ServeEnd> {
     }
 }
 
+/// DEV ONLY: crash from a background thread after `delay` (the server keeps running until
+/// then, so tests can exchange messages first and check the report's last status).
+#[cfg(feature = "dev-synthetic")]
+fn schedule_dev_crash(crash: DevCrash) {
+    let delay = match crash {
+        DevCrash::Panic(ms) | DevCrash::Native(ms) => std::time::Duration::from_millis(ms),
+    };
+    tracing::warn!(?crash, "DEV ONLY: crashing on purpose");
+    let spawned = std::thread::Builder::new()
+        .name("csl-dev-crash".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            match crash {
+                DevCrash::Panic(_) => panic!("DEV ONLY: --dev-crash panic"),
+                #[cfg(windows)]
+                DevCrash::Native(_) => csl_capture::win::crash::raise_test_exception(),
+                #[cfg(not(windows))]
+                DevCrash::Native(_) => panic!("--dev-crash native is Windows-only"),
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "dev crash thread");
+    }
+}
+
+fn exit(code: i32) -> std::process::ExitCode {
+    // The `exit_code` constants all fit in a u8.
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
 fn main() -> std::process::ExitCode {
+    use csl_capture::crash::exit_code;
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e:#}");
-            return std::process::ExitCode::from(2);
+            return exit(exit_code::USAGE);
         }
     };
     init_logging(args.log_level.as_deref());
+    let crash_dir = csl_capture::crash::install(csl_capture::server::BUILD);
     #[cfg(windows)]
     csl_capture::win::init_process();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "csl-recorder starting");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        crash_dir = %crash_dir.display(),
+        "csl-recorder starting"
+    );
+    #[cfg(feature = "dev-synthetic")]
+    if let Some(crash) = args.dev_crash {
+        schedule_dev_crash(crash);
+    }
     match run(&args) {
         Ok(end) => {
             tracing::info!(?end, "csl-recorder exiting");
             match end {
-                ServeEnd::Shutdown | ServeEnd::PeerClosed => std::process::ExitCode::SUCCESS,
-                ServeEnd::ProtocolError(_) | ServeEnd::StartFailed(_) => {
-                    std::process::ExitCode::FAILURE
-                }
+                ServeEnd::Shutdown | ServeEnd::PeerClosed => exit(exit_code::CLEAN),
+                ServeEnd::ProtocolError(_) | ServeEnd::StartFailed(_) => exit(exit_code::FAILURE),
             }
         }
         Err(e) => {
             tracing::error!("{e:#}");
-            std::process::ExitCode::FAILURE
+            exit(exit_code::FAILURE)
         }
     }
 }
@@ -194,5 +263,13 @@ mod tests {
             p(&["--stdio", "--dev-synthetic-video", "v.h264"]).is_ok(),
             cfg!(feature = "dev-synthetic")
         );
+        assert_eq!(
+            p(&["--stdio", "--dev-crash", "panic:250"])
+                .ok()
+                .and_then(|a| a.dev_crash),
+            cfg!(feature = "dev-synthetic").then_some(DevCrash::Panic(250))
+        );
+        assert!(p(&["--stdio", "--dev-crash", "boom"]).is_err());
+        assert!(p(&["--stdio", "--dev-crash", "native:x"]).is_err());
     }
 }

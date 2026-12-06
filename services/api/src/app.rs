@@ -2,7 +2,7 @@
 
 use crate::error::ApiErr;
 use crate::state::{AppState, now_ms};
-use crate::{admin, auth, clips, realtime, telemetry, uploads};
+use crate::{account, admin, auth, clips, realtime, telemetry, uploads};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -59,14 +59,28 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/device/token", post(auth::routes::device_token))
         .route("/v1/auth/refresh", post(auth::routes::refresh))
         .route("/v1/auth/logout", post(auth::routes::logout))
-        .route("/v1/me", get(auth::routes::me))
-        .route("/auth/steam/start", get(auth::routes::steam_start))
-        .route("/auth/steam/deny", get(auth::routes::steam_deny))
+        .route("/v1/me", get(auth::routes::me).delete(account::delete))
+        .route("/v1/me/export", get(account::export))
+        // SEC-001/SEC-012: GET only renders the confirmation page; confirm/deny are CSRF-checked
+        // POSTs.
+        .route(
+            "/auth/steam/start",
+            get(auth::routes::steam_start).post(auth::routes::steam_confirm),
+        )
+        .route(
+            "/auth/steam/deny",
+            get(auth::routes::steam_start).post(auth::routes::steam_deny),
+        )
         .route("/auth/steam/callback", get(auth::routes::steam_callback))
         // clips & uploads
         .route("/v1/clips", post(clips::register).get(clips::list))
         .route("/v1/clips/{id}", get(clips::get).delete(clips::delete))
         .route("/v1/clips/{id}/upload", post(uploads::create))
+        .route("/v1/clips/{id}/thumbnail", post(clips::thumbnail_upload))
+        .route(
+            "/v1/clips/{id}/thumbnail/complete",
+            post(clips::thumbnail_complete),
+        )
         .route("/v1/uploads/{id}/parts", post(uploads::presign))
         .route("/v1/uploads/{id}/complete", post(uploads::complete))
         .route("/v1/uploads/{id}", delete(uploads::abort))
@@ -76,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/telemetry/batch", post(telemetry::ingest))
         // admin
         .route("/v1/admin/highlights", get(admin::queue))
+        .route("/v1/admin/clips/{id}", get(admin::clip_get))
         .route("/v1/admin/clips/{id}/download", get(admin::download))
         .route("/v1/admin/clips/{id}/review", post(admin::review))
         .route("/v1/admin/clips/{id}/assign", post(admin::assign))
@@ -83,10 +98,19 @@ pub fn router(state: AppState) -> Router {
             "/v1/admin/collections",
             get(admin::collections_list).post(admin::collection_create),
         )
-        .route("/v1/admin/collections/{id}", get(admin::collection_get))
+        .route(
+            "/v1/admin/collections/{id}",
+            get(admin::collection_get)
+                .patch(admin::collection_update)
+                .delete(admin::collection_delete),
+        )
         .route(
             "/v1/admin/collections/{id}/items",
-            post(admin::collection_add_item),
+            post(admin::collection_add_item).put(admin::collection_reorder),
+        )
+        .route(
+            "/v1/admin/collections/{id}/items/{clip_id}",
+            delete(admin::collection_remove_item),
         )
         .route("/v1/admin/storage", get(admin::storage))
         .route(
@@ -106,6 +130,11 @@ pub fn router(state: AppState) -> Router {
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(cfg.json_body_limit));
 
+    // Admin SPA (`CSL_ADMIN_DIR`) under /admin; outside the API body-limit/CORS layers.
+    if let Some(dir) = &cfg.admin_dir {
+        app = app.merge(crate::spa::router(dir));
+    }
+
     let origins: Vec<HeaderValue> = cfg
         .admin_origins
         .iter()
@@ -115,7 +144,14 @@ pub fn router(state: AppState) -> Router {
         app = app.layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(origins))
-                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
                 .max_age(std::time::Duration::from_secs(600)),
         );

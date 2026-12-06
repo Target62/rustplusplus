@@ -28,10 +28,13 @@ export type HighlightKind =
   | { type: 'match_win' }
   | { type: 'headshot' }
   | { type: 'long_shot'; distance_m: number }
-  | { type: 'manual' };
+  | { type: 'manual' }
+  /** Forward-compat fallback for kinds this build does not know (render generic "Highlight"). */
+  | { type: 'unknown' };
 
 export type HighlightKindTag = HighlightKind['type'];
-export const HIGHLIGHT_KIND_TAGS: readonly HighlightKindTag[] = [
+/** Kinds an operator can filter by (`unknown` is only a display fallback). */
+export const HIGHLIGHT_FILTER_TAGS: readonly HighlightKindTag[] = [
   'kill',
   'multi_kill',
   'kill_streak',
@@ -42,6 +45,10 @@ export const HIGHLIGHT_KIND_TAGS: readonly HighlightKindTag[] = [
   'headshot',
   'long_shot',
   'manual',
+];
+export const HIGHLIGHT_KIND_TAGS: readonly HighlightKindTag[] = [
+  ...HIGHLIGHT_FILTER_TAGS,
+  'unknown',
 ];
 
 export type HighlightSource = { type: 'telemetry'; verified: boolean } | { type: 'manual' };
@@ -132,6 +139,33 @@ export interface ApiErrorBody {
   message: string;
 }
 
+/** `ApiError.code` values the console knows; anything else is `unknown`. */
+export const API_ERROR_CODES = [
+  'unauthorized',
+  'forbidden',
+  'not_found',
+  'conflict',
+  'duplicate_clip',
+  'validation_failed',
+  'too_large',
+  'rate_limited',
+  'slow_down',
+  'storage_error',
+  'internal',
+  'unknown',
+] as const;
+export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+/** Maps any wire code string onto the known union (unknown codes become `unknown`). */
+export function apiErrorCode(code: string): ApiErrorCode {
+  return (API_ERROR_CODES as readonly string[]).includes(code) ? (code as ApiErrorCode) : 'unknown';
+}
+
+/** 409 body of `POST /v1/clips` (`duplicate_clip`). */
+export interface ClipConflict extends ApiErrorBody {
+  existing_clip_id: Uuid;
+  existing?: ClipMetadata | null;
+}
+
 export interface DeviceAuthStart {
   device_code: string;
   user_code: string;
@@ -150,6 +184,8 @@ export type DeviceTokenResponse =
   | { status: 'pending' }
   | { status: 'expired' }
   | { status: 'denied' }
+  /** HTTP 200 (not 429): adopt `interval_s` as the new poll interval. */
+  | { status: 'slow_down'; interval_s: number }
   | { status: 'complete'; tokens: TokenPair };
 
 export type Role = 'player' | 'editor' | 'admin';
@@ -193,6 +229,10 @@ export interface AdminClipItem {
   review_note?: string | null;
   assigned_editor?: Uuid | null;
   tournament_name?: string | null;
+  /** Short-lived presigned GET of a small JPEG poster. Absent on older backends / no thumbnail yet. */
+  thumbnail_url?: string | null;
+  /** Display name of `assigned_editor` (readable by editors, unlike `/v1/admin/users`). */
+  assigned_editor_name?: string | null;
 }
 
 export interface ReviewRequest {
@@ -221,6 +261,15 @@ export interface Collection {
 export interface CreateCollectionRequest {
   name: string;
   description?: string | null;
+}
+
+export interface UpdateCollectionRequest {
+  name?: string | null;
+  description?: string | null;
+}
+
+export interface ReorderCollectionRequest {
+  clip_ids: Uuid[];
 }
 
 export interface AddCollectionItemRequest {
@@ -311,6 +360,18 @@ export interface AdminMatchTeam {
   team_key: string;
   name: string;
   score: number;
+}
+
+/**
+ * Mirror of `realtime::LiveTeam`. `alive` is omitted for players (ADR-0012); this staff console
+ * may receive it, but must tolerate its absence. Live data is staff-only: never shown to players.
+ */
+export interface LiveTeam {
+  team_key: string;
+  name: string;
+  score: number;
+  alive?: number;
+  size: number;
 }
 
 export interface AdminMatch {

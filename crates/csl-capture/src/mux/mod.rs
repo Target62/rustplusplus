@@ -12,10 +12,21 @@
 //!   1 kHz. `ctts` is written when pts ≠ dts. `stco` switches to `co64` above 4 GiB.
 //! * Every track gets an edit list so all tracks start presenting at the first video frame:
 //!   audio that starts earlier is skipped via `media_time`, later tracks get an empty edit.
+//! * AAC priming / pre-roll: audio `pts_us` is the capture time of the first PCM sample an AU
+//!   decodes to (encoder delay already applied, `csl-audio` convention), but the first
+//!   decoded AU of a track is never presentable — at a stream start it is the encoder's
+//!   priming, after a cut it lacks its MDCT overlap partner. The edit list therefore always
+//!   skips at least [`audio_pre_roll_samples`] (`max(priming, 1024)`) samples: `elst`
+//!   `media_time` = the priming at a stream start, or the exact offset to the first video
+//!   frame when the snapshot carries an earlier AU (the replay buffer adds one AU of
+//!   pre-roll).
 //! * Output goes to `<path>.part`, is fsynced and atomically renamed.
 
 pub mod aac;
 pub mod nal;
+mod remux;
+
+pub use remux::{RemuxInfo, remux_without_roles};
 
 use crate::audio::AudioTrackConfig;
 use crate::buffer::EncodedPacket;
@@ -45,6 +56,9 @@ pub enum MuxError {
     TooManyAudioTracks(usize),
     #[error("internal muxer error: {0}")]
     Internal(String),
+    /// The input of [`remux_without_roles`] is not an MP4 this muxer can rewrite.
+    #[error("invalid MP4 input: {0}")]
+    InvalidMp4(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -303,6 +317,8 @@ struct TrackPlan {
     end_us: i64,
     /// Media time at which presentation starts (track ticks).
     media_start: i64,
+    /// Media ticks after `media_start` that must never be presented (AAC priming/pre-roll).
+    pre_roll: i64,
 }
 
 #[derive(Debug)]
@@ -399,8 +415,18 @@ fn plan_track(
         first_pts_us: if n == 0 { 0 } else { first_pts_us },
         end_us: if n == 0 { 0 } else { end_us },
         media_start,
+        pre_roll: 0,
     })
 }
+
+/// Samples at the start of an AAC track that are never presented: the encoder's priming
+/// (stream start) and at least one AU of MDCT pre-roll (after a cut).
+pub fn audio_pre_roll_samples(config: &AudioTrackConfig) -> u32 {
+    config.priming_samples.max(AAC_FRAME_SAMPLES)
+}
+
+/// Samples per AAC-LC access unit.
+pub const AAC_FRAME_SAMPLES: u32 = 1024;
 
 fn plan(
     video: MuxVideoTrack<'_>,
@@ -446,6 +472,7 @@ fn plan(
             t.first_pts_us = t0_us;
             t.end_us = t0_us;
         }
+        t.pre_roll = i64::from(audio_pre_roll_samples(a.config));
         tracks.push(t);
     }
 
@@ -584,12 +611,22 @@ fn track_edit(plan: &Plan, t: &TrackPlan) -> (u64, i64, u64) {
     if t.samples.is_empty() {
         return (0, 0, 0);
     }
-    if t.first_pts_us >= t0 {
-        let empty = us_to_movie(t.first_pts_us - t0);
-        (empty, t.media_start, us_to_movie(t.end_us - t.first_pts_us))
+    // Media ticks from the track's first sample to the first video frame (negative when the
+    // track starts after it).
+    let to_t0 = us_to_ticks(t0 - t.first_pts_us, t.timescale);
+    if to_t0 >= t.pre_roll {
+        (0, t.media_start + to_t0, us_to_movie(t.end_us - t0))
     } else {
-        let skip = us_to_ticks(t0 - t.first_pts_us, t.timescale);
-        (0, t.media_start + skip, us_to_movie(t.end_us - t0))
+        // Starts presenting after the first video frame: an empty edit, then the media from
+        // the end of its pre-roll.
+        let start_us = t.first_pts_us
+            + (t.pre_roll as i128 * 1_000_000 / i128::from(t.timescale.max(1))) as i64;
+        let empty = us_to_movie(start_us - t0);
+        (
+            empty,
+            t.media_start + t.pre_roll,
+            us_to_movie(t.end_us - start_us),
+        )
     }
 }
 

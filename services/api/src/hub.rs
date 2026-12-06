@@ -1,5 +1,29 @@
 //! Per-user realtime fan-out. Each WebSocket connection owns a bounded queue; a consumer that
 //! cannot keep up (queue full) is dropped instead of back-pressuring ingest or other users.
+//!
+//! # Scaling to several API instances (F-08d, documented, not implemented)
+//!
+//! The hub is process-local, which is correct for the single-instance deployment. All realtime
+//! delivery goes through two entry points, [`Hub::send`] (one user) and [`Hub::send_staff`]
+//! (staff observers), plus `connected_users`/`connected_staff`/`is_connected` (cheap "anyone
+//! listening?" checks). To run N instances, replace only the *inside* of these:
+//!
+//! 1. `send*` publishes `(target, ServerMessage)` as JSON on a Postgres channel with
+//!    `SELECT pg_notify('csl_rt', $1)` (payload <= 8000 bytes: send the message id/row key and
+//!    let receivers load it when larger, e.g. highlights by id from `highlights`).
+//! 2. Every instance runs one dedicated `LISTEN csl_rt` connection (`sqlx::PgListener`) and, on
+//!    each notification, performs today's local delivery (the current `send` body) to its own
+//!    connections. Delivery counts become best-effort, so `highlights.status = 'delivered'`
+//!    must move to the instance that actually delivered (the listener), or be derived from the
+//!    client's `HighlightAck`.
+//! 3. The "anyone connected?" short-circuits stay local-only (a miss only skips work on an
+//!    instance with no sockets) or consult a `ws_connections` presence table.
+//! 4. The in-process rate limiter ([`crate::ratelimit`]) needs the same treatment (shared
+//!    counters in Postgres/Redis) and the highlight engine must run on exactly one instance per
+//!    game server (advisory lock `pg_try_advisory_lock(hashtext(server_id))` around
+//!    [`crate::highlights::EngineSink`]), since its state is per server.
+//!
+//! No caller outside this module and `highlights`/`realtime` fan-out touches connection maps.
 
 use csl_contracts::ids::UserId;
 use csl_contracts::realtime::ServerMessage;
@@ -10,6 +34,8 @@ use tokio::sync::mpsc;
 
 struct Conn {
     id: u64,
+    /// Staff (editor/admin) connection: may receive observer views (ADR-0012).
+    staff: bool,
     tx: mpsc::Sender<ServerMessage>,
 }
 
@@ -41,9 +67,17 @@ impl Hub {
     }
 
     pub fn subscribe(&self, user: UserId) -> Subscription {
+        self.subscribe_as(user, false)
+    }
+
+    /// Subscribe; `staff` marks editor/admin connections eligible for observer messages.
+    pub fn subscribe_as(&self, user: UserId, staff: bool) -> Subscription {
         let (tx, rx) = mpsc::channel(self.queue);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().entry(user).or_default().push(Conn { id, tx });
+        self.lock()
+            .entry(user)
+            .or_default()
+            .push(Conn { id, staff, tx });
         Subscription { id, user, rx }
     }
 
@@ -65,6 +99,15 @@ impl Hub {
         self.lock().keys().copied().collect()
     }
 
+    /// Users with at least one staff connection.
+    pub fn connected_staff(&self) -> Vec<UserId> {
+        self.lock()
+            .iter()
+            .filter(|(_, v)| v.iter().any(|c| c.staff))
+            .map(|(u, _)| *u)
+            .collect()
+    }
+
     /// Number of connections dropped because their queue was full.
     pub fn dropped_slow_consumers(&self) -> u64 {
         self.dropped_slow.load(Ordering::Relaxed)
@@ -73,22 +116,36 @@ impl Hub {
     /// Deliver to every connection of `user`; returns how many accepted the message.
     /// Full queues are removed (their receiver observes a closed channel after draining).
     pub fn send(&self, user: UserId, msg: &ServerMessage) -> usize {
+        self.send_filtered(user, msg, false)
+    }
+
+    /// Deliver to the **staff** connections of `user` only (observer views; ADR-0012).
+    pub fn send_staff(&self, user: UserId, msg: &ServerMessage) -> usize {
+        self.send_filtered(user, msg, true)
+    }
+
+    fn send_filtered(&self, user: UserId, msg: &ServerMessage, staff_only: bool) -> usize {
         let mut map = self.lock();
         let Some(conns) = map.get_mut(&user) else {
             return 0;
         };
         let mut delivered = 0;
-        conns.retain(|c| match c.tx.try_send(msg.clone()) {
-            Ok(()) => {
-                delivered += 1;
-                true
+        conns.retain(|c| {
+            if staff_only && !c.staff {
+                return true;
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped_slow.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(user = %user, "dropping slow realtime consumer");
-                false
+            match c.tx.try_send(msg.clone()) {
+                Ok(()) => {
+                    delivered += 1;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.dropped_slow.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(user = %user, "dropping slow realtime consumer");
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         if conns.is_empty() {
             map.remove(&user);

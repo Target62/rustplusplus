@@ -28,6 +28,7 @@ use crate::clock;
 use crate::pacer::{MAX_FPS, MIN_FPS};
 use capture::{CaptureParams, CaptureReport};
 use csl_contracts::clip::VideoCodec;
+use csl_contracts::recorder::AudioSourceStatus;
 use csl_contracts::recorder::{
     RecorderCommand, RecorderConfig, RecorderError, RecorderErrorCode, RecorderEvent,
     RecorderRequest, RecorderState, RecorderStatus, SaveClipRequest,
@@ -43,6 +44,8 @@ use std::time::{Duration, Instant};
 
 /// How long `StartBuffer` waits for the capture thread's first report.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Audio feed poll period (errors, meters for `RecorderStatus.audio`): ~4 Hz.
+const AUDIO_POLL: Duration = Duration::from_millis(250);
 
 /// Input of the engine thread.
 #[derive(Debug)]
@@ -133,6 +136,9 @@ pub(crate) struct Engine<B: MediaBackend> {
     buffering: Arc<AtomicBool>,
     audio: Option<Box<dyn AudioFeed>>,
     audio_tracks: Vec<AudioTrackConfig>,
+    /// Latest meters from the audio feed (refreshed every [`AUDIO_POLL`]).
+    audio_status: Vec<AudioSourceStatus>,
+    last_audio_poll: Instant,
     saver: Saver,
     fps_window: (Instant, u64),
     fps_actual: f32,
@@ -211,6 +217,8 @@ impl<B: MediaBackend> Engine<B> {
             buffering: Arc::new(AtomicBool::new(false)),
             audio: None,
             audio_tracks: Vec::new(),
+            audio_status: Vec::new(),
+            last_audio_poll: Instant::now(),
             fps_window: (Instant::now(), 0),
             fps_actual: 0.0,
         }
@@ -246,13 +254,12 @@ impl<B: MediaBackend> Engine<B> {
             buffered_bytes: b.bytes,
             encode_latency_us: self.stats.latency_ewma_us.load(Ordering::Relaxed),
             target_process,
-            // Per-source meters arrive with the csl-audio adapter (F-02a/F-03b, T2.1).
-            audio: Vec::new(),
+            audio: self.audio_status.clone(),
         }
     }
 
-    /// Periodic housekeeping (fps measurement). Called by [`Engine::run`] at least every
-    /// 500 ms.
+    /// Periodic housekeeping (fps measurement, audio feed poll). Called by [`Engine::run`]
+    /// after every input and at least every 250 ms.
     pub(crate) fn tick(&mut self) {
         let (t0, n0) = self.fps_window;
         let elapsed = t0.elapsed();
@@ -260,6 +267,25 @@ impl<B: MediaBackend> Engine<B> {
             let n = self.stats.frames_encoded.load(Ordering::Relaxed);
             self.fps_actual = ((n - n0) as f64 / elapsed.as_secs_f64()) as f32;
             self.fps_window = (Instant::now(), n);
+        }
+        if self.last_audio_poll.elapsed() >= AUDIO_POLL {
+            self.last_audio_poll = Instant::now();
+            self.poll_audio();
+        }
+    }
+
+    /// Forward audio errors (video keeps running) and refresh the audio meters.
+    fn poll_audio(&mut self) {
+        let Some(feed) = self.audio.as_mut() else {
+            return;
+        };
+        let report = feed.poll();
+        self.audio_status = report.sources;
+        for mut error in report.errors {
+            // Audio problems never stop video; the feed retries on its own.
+            error.recoverable = true;
+            tracing::warn!(code = ?error.code, message = %error.message, "audio error");
+            self.emit(RecorderEvent::Error { error });
         }
     }
 
@@ -355,17 +381,41 @@ impl<B: MediaBackend> Engine<B> {
         Flow::Continue
     }
 
+    /// Apply a configuration. While buffering: buffer limits apply at once; audio-only
+    /// changes are applied live (volumes, `include_voice_in_mix`) or by restarting just the
+    /// audio feed, so video is never interrupted for them; any video change (or disabling the
+    /// replay buffer) restarts the whole pipeline.
     fn configure(&mut self, config: RecorderConfig) -> Result<(), RecorderError> {
         validate_config(&config)?;
         self.ring
             .set_limits(BufferLimits::from_settings(&config.replay));
-        let restart = self.capture.is_some() && self.config.as_ref() != Some(&config);
-        self.config = Some(config);
-        if restart {
-            self.stop_pipeline();
-            self.start_buffer()?;
+        let old = self.config.replace(config.clone());
+        let Some(old) = old.filter(|_| self.capture.is_some()) else {
+            return Ok(());
+        };
+        if old == config {
+            return Ok(());
         }
-        Ok(())
+        if old.video == config.video && old.replay.enabled == config.replay.enabled {
+            if old.audio != config.audio {
+                self.reconfigure_audio(&config);
+            }
+            return Ok(());
+        }
+        self.stop_pipeline();
+        self.start_buffer()
+    }
+
+    fn reconfigure_audio(&mut self, config: &RecorderConfig) {
+        if let Some(feed) = self.audio.as_mut()
+            && feed.update(&config.audio)
+        {
+            tracing::info!("audio settings applied live");
+            return;
+        }
+        tracing::info!("restarting the audio feed for new settings");
+        self.stop_audio();
+        self.start_audio(config);
     }
 
     fn start_buffer(&mut self) -> Result<(), RecorderError> {
@@ -445,10 +495,13 @@ impl<B: MediaBackend> Engine<B> {
         if !(a.game.enabled || a.voice.enabled || a.microphone.enabled) {
             return;
         }
-        let Some(mut feed) = self.backend.open_audio() else {
+        let Some(mut feed) = self.backend.open_audio(&config.video) else {
             tracing::info!("no audio backend available; recording video only");
             return;
         };
+        // A new feed starts a new audio timeline: drop older audio so every buffered track
+        // stays one continuous run of access units (the muxer relies on it).
+        self.ring.lock().clear_audio();
         match feed.start(a, AudioSink::new(self.ring.clone())) {
             Ok(tracks) => {
                 let mut ring = self.ring.lock();
@@ -458,6 +511,7 @@ impl<B: MediaBackend> Engine<B> {
                 drop(ring);
                 self.audio_tracks = tracks;
                 self.audio = Some(feed);
+                self.last_audio_poll = Instant::now();
             }
             Err(mut e) => {
                 // Audio problems never prevent video recording.
@@ -467,11 +521,16 @@ impl<B: MediaBackend> Engine<B> {
         }
     }
 
-    fn stop_pipeline(&mut self) {
-        self.buffering.store(false, Ordering::Release);
+    fn stop_audio(&mut self) {
         if let Some(mut feed) = self.audio.take() {
             feed.stop();
         }
+        self.audio_status.clear();
+    }
+
+    fn stop_pipeline(&mut self) {
+        self.buffering.store(false, Ordering::Release);
+        self.stop_audio();
         if let Some(c) = self.capture.take() {
             c.stop.store(true, Ordering::Release);
             if c.join.join().is_err() {

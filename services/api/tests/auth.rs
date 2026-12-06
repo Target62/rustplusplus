@@ -159,7 +159,7 @@ async fn confirmation_page_shows_user_code() {
 
 /// Every invalid assertion must be rejected and must leave the device request pending.
 async fn assert_rejected(app: &TestApp, start: &csl_contracts::api::DeviceAuthStart, url: String) {
-    let r = app.client.get(url).send().await.unwrap();
+    let r = app.callback(url).await;
     assert!(r.status().is_client_error(), "got {}", r.status());
     let polled: DeviceTokenResponse = app
         .poll_token(&start.device_code)
@@ -269,8 +269,20 @@ async fn forged_or_invalid_assertions_are_rejected() {
 async fn callback_with_wrong_state_or_code_is_rejected() {
     let app = TestApp::spawn().await;
     let (start, return_to) = app.begin_login().await;
-    // an attacker-chosen state cannot be bound to this request
+    // an attacker-chosen state cannot be bound to this request (even from the right browser)
+    let real_state = url::Url::parse(&return_to)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
     let forged_return = return_to.replace("state=", "state=x");
+    let cookie = app.login_cookies.lock().unwrap()[&real_state].clone();
+    app.login_cookies
+        .lock()
+        .unwrap()
+        .insert(format!("x{real_state}"), cookie);
     let params = app.assertion_params(&forged_return, STEAM_A);
     assert_rejected(&app, &start, app.callback_url(&forged_return, &params)).await;
     // missing state / code
@@ -298,12 +310,7 @@ async fn openid_nonce_replay_is_rejected() {
             }
         }
     }
-    let r = app
-        .client
-        .get(app.callback_url(&rt1, &p1))
-        .send()
-        .await
-        .unwrap();
+    let r = app.callback(app.callback_url(&rt1, &p1)).await;
     assert_eq!(r.status(), 200);
     assert_rejected(&app, &start2, app.callback_url(&rt2, &p2)).await;
     // the first login still completes
@@ -361,12 +368,32 @@ async fn device_denied_expired_and_unknown() {
         .json()
         .await
         .unwrap();
+    // SEC-012: a GET only shows the page; cancelling is a CSRF-protected POST.
     let r = app
         .client
         .get(app.url(&format!("/auth/steam/deny?user_code={}", start.user_code)))
         .send()
         .await
         .unwrap();
+    assert_eq!(r.status(), 200);
+    let d: DeviceTokenResponse = app
+        .poll_token(&start.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d, DeviceTokenResponse::Pending);
+    let page = app.open_confirm_page(&start.verification_url, None).await;
+    let r = app
+        .post_form(
+            "/auth/steam/deny",
+            &[
+                ("user_code", &start.user_code),
+                ("csrf", page.csrf.as_deref().unwrap()),
+            ],
+            &[("__Host-csl_csrf", page.csrf_cookie.as_deref().unwrap())],
+        )
+        .await;
     assert_eq!(r.status(), 200);
     let d: DeviceTokenResponse = app
         .poll_token(&start.device_code)
@@ -399,7 +426,7 @@ async fn device_denied_expired_and_unknown() {
     assert_eq!(d, DeviceTokenResponse::Expired);
     let r = app
         .client
-        .get(format!("{}&confirm=1", start.verification_url))
+        .get(&start.verification_url)
         .send()
         .await
         .unwrap();

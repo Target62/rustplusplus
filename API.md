@@ -19,7 +19,10 @@ Auth: `Authorization: Bearer <access_token>` unless **public**. Errors: `ApiErro
 `ApiErrorCode::Unknown`, treat by HTTP status): 400 `validation_failed`, 401 `unauthorized`,
 403 `forbidden`, 404 `not_found`, 409 `conflict` / `duplicate_clip`, 413 `too_large`,
 429 `rate_limited` (`Retry-After`), 502 `storage_error`, 5xx `internal`. Error bodies may carry
-extra fields (e.g. `ClipConflict`).
+extra fields (e.g. `ClipConflict`). T2.2b: 403 `reauth_required` (+`reauth_window_s`; decodes
+as `Unknown` → treat as 403, sign in again and retry) for role changes and server secret
+operations from a session older than 10 min; quota errors carry `reason`
+(`quota_exceeded` → 413, `daily_upload_cap` → 429), `tier`, `limit_bytes`, `used_bytes`.
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
@@ -27,20 +30,25 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 otherwise; no `/v1`) |
 | `GET /v1/time` | public | → `ServerTime` |
 | `POST /v1/auth/device` | public, IP-limited | → `DeviceAuthStart` |
-| `GET /auth/steam/start?user_code=[&confirm=1]` | public (browser) | HTML confirmation page; with `confirm=1` 302 → Steam OpenID |
-| `GET /auth/steam/deny?user_code=` | public (browser) | marks the request `denied` |
-| `GET /auth/steam/callback?user_code=&state=&openid.*` | public (browser) | verifies the assertion (`check_authentication`), approves device; HTML |
+| `GET /auth/steam/start?user_code=` (also `GET /auth/steam/deny`) | public (browser) | HTML confirmation page (code, request age, requester IP/app, different-network warning); sets the `__Host-csl_csrf` cookie. Never changes state |
+| `POST /auth/steam/start` form `user_code, csrf[, confirm=1]` | public (browser), CSRF + same-origin | 303 → Steam OpenID; sets `__Host-csl_login` (Secure, HttpOnly, SameSite=Lax, Path=/, 15 min) whose hash binds the request to this browser (SEC-001). 403 bad CSRF, 409 bound to another browser |
+| `POST /auth/steam/deny` form `user_code, csrf` | public (browser), CSRF + same-origin | marks the request `denied`; HTML |
+| `GET /auth/steam/callback?user_code=&state=&openid.*` | public (browser) + `__Host-csl_login` cookie | 400 without the confirming browser's cookie; verifies the assertion (`check_authentication`), approves device; HTML; clears the cookie |
 | `POST /v1/auth/device/token` | public | `DeviceTokenRequest` → `DeviceTokenResponse` (`pending` / `slow_down{interval_s}` / `approved` / `denied` / `expired`; **200** for all, ADR-0011) |
 | `POST /v1/auth/refresh` | public, IP-limited | `RefreshRequest` → `TokenPair` (rotates; reuse → 401 + family revoked) |
 | `POST /v1/auth/logout` | user | 204, revokes the refresh family (open sockets get `Goodbye{session_revoked}`) |
 | `GET /v1/me` | user | → `Me` |
+| `GET /v1/me/export` | user, 2/min | → `AccountExport` (profile, clips, sessions, highlights; `Content-Disposition: attachment`) |
+| `DELETE /v1/me` | user | 204: revokes sessions, deletes clips/objects/rows, anonymises audit (SEC-009); 409 for the last admin |
 | `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds) |
 | `GET /v1/clips?cursor=&limit=` | user | → `Page<ClipMetadata>` (own clips) |
 | `GET /v1/clips/{id}` | owner/editor | → `ClipMetadata` |
-| `DELETE /v1/clips/{id}` | owner/admin | 204 (object + row) |
-| `POST /v1/clips/{id}/upload` | owner | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload) |
-| `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` |
-| `POST /v1/uploads/{id}/complete` | owner | `CompleteUploadRequest` → `ClipMetadata` (idempotent; resolves a pending `highlight_id`) |
+| `DELETE /v1/clips/{id}` | owner/admin | 204 (object + thumbnail + row) |
+| `POST /v1/clips/{id}/thumbnail` | owner | `ThumbnailUploadRequest {content_type:"image/jpeg", size_bytes ≤ 524288}` → `DownloadUrl` (presigned PUT of `thumbs/{user}/{clip}.jpg`, type and length signed, ≤ 15 min) |
+| `POST /v1/clips/{id}/thumbnail/complete` | owner | 204 (HEAD: present, `image/jpeg`, ≤ 512 KiB → `has_thumbnail`); 409 not uploaded; 400 wrong object (deleted) |
+| `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429 |
+| `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` (each URL signs `content-length` = planned part size: all parts `part_size` ≥ 5 MiB, the last the remainder) |
+| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`) |
 | `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent) |
 | `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime]; subprotocol `csl.v1, bearer.<token>` or `?access_token=` |
 | `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when none; `LiveTeam.alive` omitted, ADR-0012) |
@@ -58,20 +66,25 @@ Admin (`editor` or `admin` role):
 
 | Method & path | Role | Request → Response |
 |---|---|---|
-| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&assigned_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips) |
+| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&assigned_to=&created_from=&created_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips; `created_from` inclusive / `created_to` exclusive, Unix ms). Items carry `thumbnail_url` (presigned GET ≤ 10 min, when a thumbnail exists) and `assigned_editor_name` |
+| `GET /v1/admin/clips/{id}` | editor | → `AdminClipItem` (any upload/review state) |
 | `GET /v1/admin/clips/{id}/download` | editor | → `DownloadUrl` (presigned GET, 10 min) |
 | `POST /v1/admin/clips/{id}/review` | editor | `ReviewRequest` → `AdminClipItem` |
 | `POST /v1/admin/clips/{id}/assign` | admin | `AssignRequest` → `AdminClipItem` |
 | `GET /v1/admin/collections`, `POST /v1/admin/collections` | editor | → `Page<Collection>`; `CreateCollectionRequest` → 201 `Collection` |
 | `GET /v1/admin/collections/{id}` | editor | → `CollectionDetail` |
+| `PATCH /v1/admin/collections/{id}` | editor | `UpdateCollectionRequest {name?, description?}` (`""` clears the description) → `Collection` |
+| `DELETE /v1/admin/collections/{id}` | editor | 204 (items removed, clips kept) |
 | `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate) |
+| `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
+| `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
 | `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
-| `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
-| `POST /v1/admin/servers/{id}/rotate` | admin | → `ServerSecret` |
+| `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
+| `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
 | `GET /v1/admin/users?query=&cursor=&limit=` | admin | → `Page<AdminUser>` |
 | `GET /v1/admin/users/{id}/roles` | admin | → `AdminUser` |
-| `POST /v1/admin/users/{id}/roles` | admin | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin) |
+| `POST /v1/admin/users/{id}/roles` | admin, recent login (≤ 10 min, else 403 `reauth_required`) | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin; a change revokes the target's sessions) |
 | `GET /v1/admin/tournaments` | editor | → `Page<AdminTournament>` |
 | `GET /v1/admin/matches?tournament=&status=live\|ended` | editor | → `Page<AdminMatch>` |
 

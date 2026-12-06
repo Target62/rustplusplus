@@ -15,17 +15,23 @@
 //! reach the recorder at most ≈ `deadline_us` + one block + encoder delay after their capture
 //! time. Track layout: Mix (always track 0), then Game, Voice, Microphone (each only when
 //! `separate_tracks` is set and the source is enabled).
+//!
+//! ## Privacy (ADR-0013)
+//! Voice and Microphone are mixed into the Mix track only when
+//! `AudioSettings::include_voice_in_mix` is set; otherwise they exist only in their own
+//! tracks. A voice/mic source that would end up in no track at all (`separate_tracks` off and
+//! not included in the mix) is not captured ([`enabled_source_roles`]).
 
 use crate::aac::{
     AAC_FRAME_SAMPLES, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame, TrackEncoder,
 };
 use crate::error::{AudioError, Result};
-use crate::mixer::{GainRamp, LIMITER_THRESHOLD, Level, Limiter};
+use crate::mixer::{GainRamp, LIMITER_THRESHOLD, Level, Limiter, MeterWindow};
 use crate::resampler::ResamplerQuality;
 use crate::sync::{SourcePacket, SourceSync, SyncConfig};
 use crate::timeline::TimelineFifo;
 use csl_contracts::clip::AudioRole;
-use csl_contracts::recorder::RecorderError;
+use csl_contracts::recorder::{AudioSourceStatus, RecorderError};
 use csl_contracts::settings::{AudioSettings, AudioSourceSettings};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -111,12 +117,45 @@ pub fn source_settings(settings: &AudioSettings, role: AudioRole) -> Option<&Aud
     }
 }
 
-/// Source roles enabled in `settings`, in canonical track order.
+/// Whether `role` is a privacy-sensitive source (voice chat, microphone; ADR-0013).
+pub fn is_voice_role(role: AudioRole) -> bool {
+    matches!(role, AudioRole::Voice | AudioRole::Microphone)
+}
+
+/// Whether a source of `role` contributes to the Mix track (ADR-0013: voice/mic only when
+/// `include_voice_in_mix`).
+pub fn role_in_mix(role: AudioRole, include_voice_in_mix: bool) -> bool {
+    match role {
+        AudioRole::Game => true,
+        AudioRole::Voice | AudioRole::Microphone => include_voice_in_mix,
+        AudioRole::Mix => false,
+    }
+}
+
+/// Source roles to capture for `settings`, in canonical track order: enabled sources that end
+/// up in at least one track (a voice/mic source that is neither mixed nor written to its own
+/// track is not captured at all).
 pub fn enabled_source_roles(settings: &AudioSettings) -> Vec<AudioRole> {
     [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
         .into_iter()
         .filter(|r| source_settings(settings, *r).is_some_and(|s| s.enabled))
+        .filter(|r| settings.separate_tracks || role_in_mix(*r, settings.include_voice_in_mix))
         .collect()
+}
+
+/// Whether switching a running engine from `old` to `new` needs a restart (new sources,
+/// tracks, devices or encoder settings). Volume changes and — as long as the captured
+/// sources stay the same — `include_voice_in_mix` are applied live with
+/// [`AudioEngine::set_volumes`].
+pub fn requires_restart(old: &AudioSettings, new: &AudioSettings) -> bool {
+    enabled_source_roles(old) != enabled_source_roles(new)
+        || old.separate_tracks != new.separate_tracks
+        || old.sample_rate != new.sample_rate
+        || old.bitrate_kbps != new.bitrate_kbps
+        || old.voice_process_names != new.voice_process_names
+        || old.game.device_id != new.game.device_id
+        || old.voice.device_id != new.voice.device_id
+        || old.microphone.device_id != new.microphone.device_id
 }
 
 fn target_gain(s: &AudioSourceSettings) -> f32 {
@@ -200,6 +239,11 @@ pub struct EngineCore {
     /// Track 0 is the mix.
     tracks: Vec<Track>,
     mix_level: Level,
+    /// ADR-0013: whether Voice/Microphone are added to the Mix track.
+    include_voice_in_mix: bool,
+    /// Metering windows since the last [`EngineCore::take_meters`]: index 0 = Mix, then one
+    /// per source.
+    meters: Vec<MeterWindow>,
     mix_limiter_min_gain: f32,
     blocks_emitted: u64,
     scratch: Vec<f32>,
@@ -262,6 +306,7 @@ impl EngineCore {
             });
         }
         let deadline_frames = cfg.deadline_us * rate as i64 / 1_000_000;
+        let meters = vec![MeterWindow::default(); 1 + sources.len()];
         Ok(Self {
             cfg,
             epoch_us,
@@ -270,6 +315,8 @@ impl EngineCore {
             sources,
             tracks,
             mix_level: Level::default(),
+            include_voice_in_mix: settings.include_voice_in_mix,
+            meters,
             mix_limiter_min_gain: 1.0,
             blocks_emitted: 0,
             scratch: vec![0.0; BLOCK * 2],
@@ -296,8 +343,10 @@ impl EngineCore {
             .collect()
     }
 
-    /// Update gains / enable flags of the running sources (ramped).
+    /// Update gains / enable flags of the running sources (ramped) and whether voice/mic are
+    /// mixed into the Mix track (ADR-0013; takes effect at the next block).
     pub fn set_volumes(&mut self, settings: &AudioSettings) {
+        self.include_voice_in_mix = settings.include_voice_in_mix;
         for s in &mut self.sources {
             if let Some(src) = source_settings(settings, s.role) {
                 s.gain.set_target(target_gain(src));
@@ -365,7 +414,8 @@ impl EngineCore {
             .split_first_mut()
             .ok_or_else(|| AudioError::InvalidConfig("no mix track".into()))?;
         mix.buf.fill(0.0);
-        for s in &mut self.sources {
+        let include_voice = self.include_voice_in_mix;
+        for (i, s) in self.sources.iter_mut().enumerate() {
             let present = s.fifo.read(self.cursor, &mut self.scratch);
             // Underrun: the source is streaming but its data for this block has not arrived
             // by the deadline (its production frontier is still before the block end).
@@ -377,8 +427,13 @@ impl EngineCore {
             }
             s.gain.apply(&mut self.scratch);
             s.level = Level::measure(&self.scratch);
-            for (m, v) in mix.buf.iter_mut().zip(&self.scratch) {
-                *m += v;
+            if let Some(m) = self.meters.get_mut(i + 1) {
+                m.add(&s.level, self.scratch.len());
+            }
+            if role_in_mix(s.role, include_voice) {
+                for (m, v) in mix.buf.iter_mut().zip(&self.scratch) {
+                    *m += v;
+                }
             }
             if let Some(t) = s.track {
                 // Track indices ≥ 1 live in `rest`.
@@ -389,6 +444,9 @@ impl EngineCore {
         }
         mix.limiter.process(&mut mix.buf);
         self.mix_level = Level::measure(&mix.buf);
+        if let Some(m) = self.meters.first_mut() {
+            m.add(&self.mix_level, mix.buf.len());
+        }
         self.mix_limiter_min_gain = self.mix_limiter_min_gain.min(mix.limiter.take_min_gain());
         mix.encoder.encode(&mix.buf, out)?;
         for t in rest {
@@ -398,6 +456,20 @@ impl EngineCore {
         self.cursor += BLOCK as i64;
         self.blocks_emitted += 1;
         Ok(())
+    }
+
+    /// Roles of the metering windows: Mix, then the sources in push order.
+    pub fn meter_roles(&self) -> Vec<AudioRole> {
+        std::iter::once(AudioRole::Mix)
+            .chain(self.sources.iter().map(|s| s.role))
+            .collect()
+    }
+
+    /// Metering windows accumulated since the previous call (Mix first, then the sources in
+    /// push order, see [`EngineCore::meter_roles`]); resets them.
+    pub fn take_meters(&mut self) -> Vec<MeterWindow> {
+        let n = self.meters.len();
+        std::mem::replace(&mut self.meters, vec![MeterWindow::default(); n])
     }
 
     /// Statistics snapshot (resets the limiter min-gain window).
@@ -478,6 +550,28 @@ enum Control {
 /// Capture-clock source used by the engine thread.
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// Metering shared between the engine thread (accumulates) and the reader (takes).
+#[derive(Debug, Clone, Default)]
+struct SharedMeters {
+    roles: Vec<AudioRole>,
+    windows: Vec<MeterWindow>,
+}
+
+impl SharedMeters {
+    fn merge(&mut self, windows: &[MeterWindow]) {
+        if self.windows.len() != windows.len() {
+            self.windows = vec![MeterWindow::default(); windows.len()];
+        }
+        for (a, b) in self.windows.iter_mut().zip(windows) {
+            a.merge(b);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Threaded audio engine.
 pub struct AudioEngine {
     track_configs: Vec<AudioTrackConfig>,
@@ -487,6 +581,7 @@ pub struct AudioEngine {
     errors: Receiver<RecorderError>,
     control: Sender<Control>,
     stats: Arc<Mutex<AudioStats>>,
+    meters: Arc<Mutex<SharedMeters>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -538,6 +633,11 @@ impl AudioEngine {
         let (control, control_rx) = mpsc::channel();
         let stats = Arc::new(Mutex::new(core.stats()));
         let stats_thread = Arc::clone(&stats);
+        let meters = Arc::new(Mutex::new(SharedMeters {
+            roles: core.meter_roles(),
+            windows: core.take_meters(),
+        }));
+        let meters_thread = Arc::clone(&meters);
         let thread = std::thread::Builder::new()
             .name("csl-audio-engine".into())
             .spawn(move || {
@@ -545,9 +645,12 @@ impl AudioEngine {
                     core,
                     sources,
                     frame_tx,
-                    error_tx,
                     control_rx,
-                    stats_thread,
+                    Published {
+                        errors: error_tx,
+                        stats: stats_thread,
+                        meters: meters_thread,
+                    },
                     options,
                     clock,
                 )
@@ -561,6 +664,7 @@ impl AudioEngine {
             errors,
             control,
             stats,
+            meters,
             thread: Some(thread),
         })
     }
@@ -586,6 +690,15 @@ impl AudioEngine {
         &self.frames
     }
 
+    /// Move the frame receiver out of the engine, e.g. to a dedicated consumer thread (the
+    /// engine itself is not `Sync`). The receiver yields every frame including the encoder
+    /// flush at [`AudioEngine::stop`] and disconnects once the engine thread has ended.
+    /// Afterwards [`AudioEngine::frames`] returns an empty, disconnected receiver.
+    pub fn take_frames(&mut self) -> Receiver<EncodedAudioFrame> {
+        let (_, empty) = mpsc::sync_channel(0);
+        std::mem::replace(&mut self.frames, empty)
+    }
+
     /// Recoverable/unrecoverable errors reported since the last call.
     pub fn take_errors(&self) -> Vec<RecorderError> {
         self.errors.try_iter().collect()
@@ -599,10 +712,47 @@ impl AudioEngine {
     }
 
     pub fn stats(&self) -> AudioStats {
-        match self.stats.lock() {
-            Ok(s) => s.clone(),
-            Err(p) => p.into_inner().clone(),
-        }
+        lock(&self.stats).clone()
+    }
+
+    /// Per-source meters for the recorder status / UI VU meters (F-03b): Mix first, then the
+    /// captured sources in track order. Levels are the peak and RMS over everything mixed
+    /// since the previous call (the window is reset; if no block was mixed in between, the
+    /// last block's levels are repeated). `connected` = the source delivered audio within the
+    /// last second (Mix: any source did).
+    pub fn source_status(&self) -> Vec<AudioSourceStatus> {
+        let stats = self.stats();
+        let (roles, windows) = {
+            let mut m = lock(&self.meters);
+            let n = m.windows.len();
+            let w = std::mem::replace(&mut m.windows, vec![MeterWindow::default(); n]);
+            (m.roles.clone(), w)
+        };
+        let any_active = stats.sources.iter().any(|s| s.active);
+        roles
+            .iter()
+            .enumerate()
+            .map(|(i, role)| {
+                let window = windows.get(i).copied().unwrap_or_default();
+                let src = i.checked_sub(1).and_then(|j| stats.sources.get(j));
+                let (last_rms, last_peak) = match src {
+                    Some(s) => (s.rms_dbfs, s.peak_dbfs),
+                    None => (stats.mix_rms_dbfs, stats.mix_peak_dbfs),
+                };
+                let (level_db, peak_db) = if window.is_empty() {
+                    (last_rms, last_peak)
+                } else {
+                    (window.rms_dbfs(), window.peak_dbfs())
+                };
+                AudioSourceStatus {
+                    role: *role,
+                    level_db,
+                    peak_db,
+                    drift_ppm: src.map_or(0.0, |s| s.drift_ppm as f32),
+                    connected: src.map_or(any_active, |s| s.active),
+                }
+            })
+            .collect()
     }
 
     /// Stop capture, flush the encoders (remaining frames are delivered to `frames()` if
@@ -628,14 +778,19 @@ impl Drop for AudioEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// State the engine thread publishes for readers.
+struct Published {
+    errors: Sender<RecorderError>,
+    stats: Arc<Mutex<AudioStats>>,
+    meters: Arc<Mutex<SharedMeters>>,
+}
+
 fn engine_thread(
     mut core: EngineCore,
     mut sources: Vec<Box<dyn CaptureSource>>,
     frame_tx: SyncSender<EncodedAudioFrame>,
-    error_tx: Sender<RecorderError>,
     control_rx: Receiver<Control>,
-    stats: Arc<Mutex<AudioStats>>,
+    published: Published,
     options: EngineOptions,
     clock: ClockFn,
 ) {
@@ -673,7 +828,7 @@ fn engine_thread(
                     SourceEvent::Error(e) => {
                         tracing::warn!(role = ?src.role(), error = %e, "audio source error");
                         core.note_error(i);
-                        let _ = error_tx.send(e.to_recorder_error());
+                        let _ = published.errors.send(e.to_recorder_error());
                     }
                 }
             }
@@ -685,7 +840,7 @@ fn engine_thread(
         };
         if let Err(e) = result {
             tracing::error!(error = %e, "audio encoder failure");
-            let _ = error_tx.send(e.to_recorder_error());
+            let _ = published.errors.send(e.to_recorder_error());
             stopping = true;
         }
         send(&mut frames, &mut sent, &mut dropped);
@@ -694,10 +849,9 @@ fn engine_thread(
             let mut snapshot = core.stats();
             snapshot.frames_sent = sent;
             snapshot.frames_dropped = dropped;
-            match stats.lock() {
-                Ok(mut s) => *s = snapshot,
-                Err(p) => *p.into_inner() = snapshot,
-            }
+            *lock(&published.stats) = snapshot;
+            let windows = core.take_meters();
+            lock(&published.meters).merge(&windows);
         }
         if !stopping {
             std::thread::sleep(options.poll_interval);
@@ -815,6 +969,152 @@ mod tests {
         assert_eq!(core.track_configs().len(), 1);
     }
 
+    /// DC source levels per role for the ADR-0013 tests.
+    fn dc_level(role: AudioRole) -> f32 {
+        match role {
+            AudioRole::Game => 0.1,
+            AudioRole::Voice => 0.2,
+            AudioRole::Microphone => 0.3,
+            AudioRole::Mix => 0.0,
+        }
+    }
+
+    /// Run `blocks` of DC input through a core; returns the decoded PCM per output role.
+    fn run_dc(
+        core: &mut EngineCore,
+        roles: &[AudioRole],
+        from: i64,
+        to: i64,
+    ) -> Vec<EncodedAudioFrame> {
+        let mut frames = Vec::new();
+        for k in from..to {
+            for (i, role) in roles.iter().enumerate() {
+                let pkt = SourcePacket {
+                    sample_rate: 48_000,
+                    samples: vec![dc_level(*role); 960],
+                    timestamp_us: k * 10_000,
+                    device_position: Some(k as u64 * 480),
+                    discontinuity: false,
+                };
+                core.push(i, &pkt, k * 10_000 + 10_000);
+            }
+            core.process(k * 10_000 + 10_000, &mut frames).unwrap();
+        }
+        frames
+    }
+
+    fn steady(frames: &[EncodedAudioFrame], role: AudioRole) -> f32 {
+        let pcm: Vec<f32> = frames
+            .iter()
+            .filter(|f| f.role == role)
+            .flat_map(|f| PcmTestEncoder::decode(&f.data))
+            .collect();
+        assert!(pcm.len() > 40_000, "{role:?}: {} samples", pcm.len());
+        // Middle of the run, after the resampler start-up transient.
+        let mid = &pcm[pcm.len() / 2..pcm.len() / 2 + 2_000];
+        let v = mid[0];
+        assert!(
+            mid.iter().all(|x| (x - v).abs() < 1e-3),
+            "{role:?} not steady"
+        );
+        v
+    }
+
+    #[test]
+    fn adr0013_voice_and_mic_are_kept_out_of_the_mix_by_default() {
+        let mut s = settings();
+        s.include_voice_in_mix = false;
+        let roles = enabled_source_roles(&s);
+        assert_eq!(
+            roles,
+            [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
+        );
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let frames = run_dc(&mut core, &roles, 0, 100);
+        // Mix = game only; voice/mic only in their own tracks.
+        assert!((steady(&frames, AudioRole::Mix) - 0.1).abs() < 1e-3);
+        assert!((steady(&frames, AudioRole::Game) - 0.1).abs() < 1e-3);
+        assert!((steady(&frames, AudioRole::Voice) - 0.2).abs() < 1e-3);
+        assert!((steady(&frames, AudioRole::Microphone) - 0.3).abs() < 1e-3);
+        let meters = core.take_meters();
+        assert_eq!(core.meter_roles()[0], AudioRole::Mix);
+        // Peaks include the resampler's start-up ringing on the DC step (< 15 %).
+        assert!(
+            (0.099..0.115).contains(&meters[0].peak),
+            "mix meter = mix content: {:?}",
+            meters[0]
+        );
+        assert!(
+            (0.299..0.345).contains(&meters[3].peak),
+            "mic meter {:?}",
+            meters[3]
+        );
+        assert!(core.take_meters().iter().all(|m| m.is_empty()), "reset");
+
+        // Opt in live: voice and mic join the mix (after the 20 ms gain/flag change).
+        s.include_voice_in_mix = true;
+        core.set_volumes(&s);
+        let frames = run_dc(&mut core, &roles, 100, 200);
+        assert!((steady(&frames, AudioRole::Mix) - 0.6).abs() < 1e-3);
+        assert!((steady(&frames, AudioRole::Voice) - 0.2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn adr0013_track_layout_and_capture_set() {
+        let mut s = settings();
+        s.include_voice_in_mix = false;
+        // Voice disabled: no Voice track, not captured.
+        s.voice.enabled = false;
+        assert_eq!(
+            enabled_source_roles(&s),
+            [AudioRole::Game, AudioRole::Microphone]
+        );
+        // Single-track recordings never capture voice/mic unless they go into the mix.
+        s.voice.enabled = true;
+        s.separate_tracks = false;
+        assert_eq!(enabled_source_roles(&s), [AudioRole::Game]);
+        s.include_voice_in_mix = true;
+        assert_eq!(
+            enabled_source_roles(&s),
+            [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
+        );
+        // Defaults (ADR-0013): game only.
+        assert_eq!(
+            enabled_source_roles(&AudioSettings::default()),
+            [AudioRole::Game]
+        );
+        assert!(!role_in_mix(AudioRole::Voice, false));
+        assert!(role_in_mix(AudioRole::Game, false));
+    }
+
+    #[test]
+    fn restart_classification() {
+        let a = settings();
+        let mut b = a.clone();
+        b.game.volume = 0.5;
+        b.microphone.volume = 1.5;
+        assert!(!requires_restart(&a, &b), "volumes are live");
+        b.include_voice_in_mix = false;
+        assert!(
+            !requires_restart(&a, &b),
+            "mix inclusion is live with separate tracks"
+        );
+        b.voice.enabled = false;
+        assert!(requires_restart(&a, &b), "source set changed");
+        let mut c = a.clone();
+        c.microphone.device_id = Some("{mic}".into());
+        assert!(requires_restart(&a, &c));
+        let mut d = a.clone();
+        d.separate_tracks = false;
+        d.include_voice_in_mix = false;
+        assert!(requires_restart(&a, &d));
+        let mut e = a.clone();
+        e.bitrate_kbps = 128;
+        assert!(requires_restart(&a, &e));
+    }
+
     #[test]
     fn mix_applies_gain_and_silent_source_is_exact_zero() {
         // Game at DC 0.25 with gain 2.0; the microphone never delivers.
@@ -888,6 +1188,24 @@ mod tests {
         .unwrap();
         assert_eq!(engine.track_configs().len(), 4);
         std::thread::sleep(Duration::from_millis(500));
+        let meters = engine.source_status();
+        let roles: Vec<AudioRole> = meters.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                AudioRole::Mix,
+                AudioRole::Game,
+                AudioRole::Voice,
+                AudioRole::Microphone
+            ]
+        );
+        for m in &meters {
+            assert!(m.connected, "{m:?}");
+            // 0.2 sine: peak −14 dBFS, RMS −17 dBFS (the mix of three in-phase tones is louder).
+            assert!(m.peak_db > -15.0 && m.peak_db <= 0.0, "{m:?}");
+            assert!(m.level_db > -18.0 && m.level_db < m.peak_db, "{m:?}");
+            assert!(m.drift_ppm.abs() < 1_000.0, "{m:?}");
+        }
         let mut silenced = settings();
         silenced.game.volume = 0.0;
         silenced.voice.enabled = false;

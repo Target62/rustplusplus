@@ -74,6 +74,9 @@ where
                 if broken {
                     continue;
                 }
+                if let RecorderEvent::Status { status, .. } = &ev {
+                    crate::crash::record_status(status);
+                }
                 if let Err(e) = write_frame(&mut writer, &ev) {
                     tracing::warn!(error = %e, "event write failed; dropping further events");
                     broken = true;

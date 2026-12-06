@@ -65,6 +65,30 @@ describe('pollDeviceFlow', () => {
     ]);
   });
 
+  it('adopts interval_s from a 200 slow_down body (ADR-0011) permanently', async () => {
+    const { deps, waits } = harness([
+      { status: 'slow_down', interval_s: 10 },
+      { status: 'pending' },
+      { status: 'complete', tokens },
+    ]);
+    const r = await pollDeviceFlow(start, deps, new AbortController().signal);
+    expect(r.status).toBe('complete');
+    expect(waits.map((w) => [w.ms, w.reason])).toEqual([
+      [5000, 'interval'],
+      [10000, 'slow_down'],
+      [10000, 'interval'],
+    ]);
+  });
+
+  it('never shortens the interval on slow_down', async () => {
+    const { deps, waits } = harness([
+      { status: 'slow_down', interval_s: 1 },
+      { status: 'complete', tokens },
+    ]);
+    await pollDeviceFlow(start, deps, new AbortController().signal);
+    expect(waits[1]).toEqual({ ms: 5000, reason: 'slow_down' });
+  });
+
   it('slow_down without a usable Retry-After still grows by 5 s', async () => {
     const { deps, waits } = harness([http429('slow_down', null), { status: 'complete', tokens }]);
     await pollDeviceFlow(start, deps, new AbortController().signal);

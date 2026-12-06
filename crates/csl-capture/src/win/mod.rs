@@ -9,15 +9,16 @@
 //! validated on real machines (see the report's hardware validation checklist).
 
 pub mod convert;
+pub mod crash;
 pub mod d3d;
 pub mod mf;
 pub mod pipe;
 pub mod wgc;
 pub mod window;
 
-use crate::audio::AudioFeed;
+use crate::audio::{AudioFeed, CslAudioFeed};
 use crate::engine::{CaptureSource, MediaBackend, PipelineError};
-use csl_contracts::settings::VideoSettings;
+use csl_contracts::settings::{CaptureTarget, VideoSettings};
 use std::cell::Cell;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -53,8 +54,8 @@ fn ensure_winrt() -> Result<(), PipelineError> {
     Ok(())
 }
 
-/// The production backend: WGC capture + Media Foundation encoding. No audio until the
-/// `csl-audio` adapter is wired in (P2).
+/// The production backend: WGC capture + Media Foundation encoding, audio through
+/// `csl-audio` (WASAPI process loopback / microphone + Media Foundation AAC).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsBackend;
 
@@ -77,7 +78,92 @@ impl MediaBackend for WindowsBackend {
         mf::MfEncoder::open(&source.gpu, settings, (info.width, info.height))
     }
 
-    fn open_audio(&self) -> Option<Box<dyn AudioFeed>> {
-        None
+    fn open_audio(&self, video: &VideoSettings) -> Option<Box<dyn AudioFeed>> {
+        // Game audio follows the captured game; with monitor capture the default game
+        // executable is used.
+        let game = match &video.capture_target {
+            CaptureTarget::GameWindow { exe_name } => exe_name.clone(),
+            CaptureTarget::Monitor { .. } => csl_audio::EngineOptions::default().game_process,
+        };
+        Some(Box::new(CslAudioFeed::windows(game)))
+    }
+}
+
+/// Hardware smoke tests. They need a GPU, a display and Media Foundation encoders; on CI
+/// runners / VMs without them they print `SKIP <test>: <reason>` and pass.
+#[cfg(test)]
+mod hw_tests {
+    use super::*;
+    use crate::buffer::EncodedPacket;
+    use crate::engine::{CaptureEvent, VideoEncoder};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn d3d_device_on_default_adapter() {
+        match d3d::create_device(None) {
+            Ok(gpu) => {
+                eprintln!("adapter {} vendor {:04x}", gpu.adapter_name, gpu.vendor_id);
+                assert!(!gpu.adapter_name.is_empty());
+            }
+            Err(e) => eprintln!("SKIP d3d_device_on_default_adapter: no D3D11 device ({e})"),
+        }
+    }
+
+    /// WGC monitor capture → D3D11 conversion → MF encoder: a keyframe comes out within 3 s.
+    #[test]
+    fn monitor_capture_encodes_a_keyframe() {
+        if window::monitors().is_empty() {
+            eprintln!("SKIP monitor_capture_encodes_a_keyframe: no display attached");
+            return;
+        }
+        let settings = VideoSettings {
+            capture_target: CaptureTarget::Monitor { index: 0 },
+            ..VideoSettings::default()
+        };
+        let backend = WindowsBackend;
+        let mut source = match backend.open_source(&settings) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SKIP monitor_capture_encodes_a_keyframe: capture unavailable ({e})");
+                return;
+            }
+        };
+        let mut encoder = match backend.open_encoder(&settings, &source) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("SKIP monitor_capture_encodes_a_keyframe: no encoder ({e})");
+                return;
+            }
+        };
+        eprintln!("encoder: {}", encoder.describe());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut packets: Vec<EncodedPacket> = Vec::new();
+        let mut last = None;
+        let mut n = 0i64;
+        while Instant::now() < deadline && !packets.iter().any(|p| p.keyframe) {
+            match source.next_frame(Duration::from_millis(50)) {
+                Ok(CaptureEvent::Frame(f)) => last = Some(f.frame),
+                Ok(CaptureEvent::Timeout) => {}
+                Ok(CaptureEvent::TargetLost) => panic!("monitor lost"),
+                Err(e) => panic!("capture: {e}"),
+            }
+            // A static desktop delivers no new frames: re-encode the last one.
+            if let Some(frame) = &last {
+                encoder
+                    .encode(frame, n * 16_667, 16_667, n == 0)
+                    .expect("encode");
+                n += 1;
+            }
+            encoder.drain(&mut packets).expect("drain");
+        }
+        if last.is_none() {
+            eprintln!("SKIP monitor_capture_encodes_a_keyframe: the display produced no frame");
+            return;
+        }
+        encoder.flush(&mut packets).expect("flush");
+        assert!(
+            packets.iter().any(|p| p.keyframe),
+            "no keyframe after {n} frames"
+        );
     }
 }
