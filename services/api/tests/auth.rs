@@ -20,7 +20,15 @@ async fn health_and_time_are_public() {
     let r = app.client.get(app.url("/health")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "ok");
-    let t: ServerTime = app.client.get(app.url("/v1/time")).send().await.unwrap().json().await.unwrap();
+    let t: ServerTime = app
+        .client
+        .get(app.url("/v1/time"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert!((t.server_time_ms - now_ms()).abs() < 5_000);
     // unknown routes use the uniform error body
     let (status, e) = error_code(app.client.get(app.url("/v1/nope")).send().await.unwrap()).await;
@@ -39,7 +47,10 @@ async fn device_login_end_to_end_and_me() {
     // Steam was asked to verify with check_authentication carrying the assertion fields
     let form = app.steam.last_form.lock().unwrap().clone().unwrap();
     assert_eq!(form["openid.mode"], "check_authentication");
-    assert_eq!(form["openid.claimed_id"], format!("https://steamcommunity.com/openid/id/{STEAM_A}"));
+    assert_eq!(
+        form["openid.claimed_id"],
+        format!("https://steamcommunity.com/openid/id/{STEAM_A}")
+    );
 
     // same user logging in again keeps the identity
     let s2 = app.login(STEAM_A).await;
@@ -48,11 +59,13 @@ async fn device_login_end_to_end_and_me() {
     let ttl = s.tokens.access_expires_at - now_ms();
     assert!((14 * 60_000..=15 * 60_000 + 5_000).contains(&ttl), "{ttl}");
     // tokens are stored hashed
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_tokens WHERE token_hash = convert_to($1, 'UTF8')")
-        .bind(&s.tokens.access_token)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM access_tokens WHERE token_hash = convert_to($1, 'UTF8')",
+    )
+    .bind(&s.tokens.access_token)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
     assert_eq!(n, 0);
 }
 
@@ -62,7 +75,10 @@ async fn steam_profile_is_fetched_when_key_configured() {
     let s = app.login(STEAM_B).await;
     let me: Me = app.get(&s, "/v1/me").await.json().await.unwrap();
     assert_eq!(me.display_name, "Steam Persona 0002");
-    assert_eq!(me.avatar_url.as_deref(), Some("https://avatars.example.com/a.jpg"));
+    assert_eq!(
+        me.avatar_url.as_deref(),
+        Some("https://avatars.example.com/a.jpg")
+    );
 }
 
 #[tokio::test]
@@ -99,22 +115,45 @@ async fn confirmation_page_shows_user_code() {
     assert!(start.verification_url.starts_with(&app.base));
     assert_eq!(start.poll_interval_s, 5);
     assert_eq!(start.expires_in_s, 600);
-    let page = app.client.get(&start.verification_url).send().await.unwrap();
+    let page = app
+        .client
+        .get(&start.verification_url)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(page.status(), 200);
-    assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'")
+    );
     let html = page.text().await.unwrap();
     assert!(html.contains(&start.user_code) && html.contains("Continue with Steam"));
     // lowercase input is normalised
     let r = app
         .client
-        .get(app.url(&format!("/auth/steam/start?user_code={}", start.user_code.to_lowercase())))
+        .get(app.url(&format!(
+            "/auth/steam/start?user_code={}",
+            start.user_code.to_lowercase()
+        )))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    let r = app.client.get(app.url("/auth/steam/start?user_code=NOPE")).send().await.unwrap();
+    let r = app
+        .client
+        .get(app.url("/auth/steam/start?user_code=NOPE"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
-    let r = app.client.get(app.url("/auth/steam/start?user_code=BCDF-GHJK")).send().await.unwrap();
+    let r = app
+        .client
+        .get(app.url("/auth/steam/start?user_code=BCDF-GHJK"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 404);
 }
 
@@ -122,7 +161,12 @@ async fn confirmation_page_shows_user_code() {
 async fn assert_rejected(app: &TestApp, start: &csl_contracts::api::DeviceAuthStart, url: String) {
     let r = app.client.get(url).send().await.unwrap();
     assert!(r.status().is_client_error(), "got {}", r.status());
-    let polled: DeviceTokenResponse = app.poll_token(&start.device_code).await.json().await.unwrap();
+    let polled: DeviceTokenResponse = app
+        .poll_token(&start.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(polled, DeviceTokenResponse::Pending);
 }
 
@@ -140,27 +184,63 @@ async fn forged_or_invalid_assertions_are_rejected() {
             assert_rejected(app, &start, url).await;
         }
     };
-    fn set(p: &mut Vec<(String, String)>, k: &str, v: &str) {
+    fn set(p: &mut [(String, String)], k: &str, v: &str) {
         for e in p.iter_mut() {
             if e.0 == k {
                 e.1 = v.into();
             }
         }
     }
-    case(|p| set(p, "openid.op_endpoint", "https://evil.example.com/openid/login")).await;
-    case(|p| set(p, "openid.return_to", "http://evil.example.com/cb")).await;
-    case(|p| set(p, "openid.claimed_id", "https://steamcommunity.com/openid/id/123")).await;
     case(|p| {
-        set(p, "openid.claimed_id", "https://evil.com/openid/id/76561198000000001");
-        set(p, "openid.identity", "https://evil.com/openid/id/76561198000000001");
+        set(
+            p,
+            "openid.op_endpoint",
+            "https://evil.example.com/openid/login",
+        )
+    })
+    .await;
+    case(|p| set(p, "openid.return_to", "http://evil.example.com/cb")).await;
+    case(|p| {
+        set(
+            p,
+            "openid.claimed_id",
+            "https://steamcommunity.com/openid/id/123",
+        )
+    })
+    .await;
+    case(|p| {
+        set(
+            p,
+            "openid.claimed_id",
+            "https://evil.com/openid/id/76561198000000001",
+        );
+        set(
+            p,
+            "openid.identity",
+            "https://evil.com/openid/id/76561198000000001",
+        );
     })
     .await;
     // identity differs from claimed_id
-    case(|p| set(p, "openid.identity", "https://steamcommunity.com/openid/id/76561198000000009")).await;
+    case(|p| {
+        set(
+            p,
+            "openid.identity",
+            "https://steamcommunity.com/openid/id/76561198000000009",
+        )
+    })
+    .await;
     case(|p| set(p, "openid.mode", "cancel")).await;
     case(|p| set(p, "openid.ns", "http://openid.net/signon/1.1")).await;
     // return_to not covered by the signature
-    case(|p| set(p, "openid.signed", "signed,op_endpoint,claimed_id,identity,response_nonce,assoc_handle")).await;
+    case(|p| {
+        set(
+            p,
+            "openid.signed",
+            "signed,op_endpoint,claimed_id,identity,response_nonce,assoc_handle",
+        )
+    })
+    .await;
     case(|p| p.retain(|(k, _)| k != "openid.sig")).await;
     // stale nonce
     case(|p| {
@@ -178,7 +258,10 @@ async fn forged_or_invalid_assertions_are_rejected() {
     let params = app.assertion_params(&return_to, STEAM_A);
     assert_rejected(&app, &start, app.callback_url(&return_to, &params)).await;
     assert_eq!(app.steam.check_calls.load(Ordering::SeqCst), 1);
-    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&app.db).await.unwrap();
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
     assert_eq!(users, 0, "no user may be created from a rejected assertion");
 }
 
@@ -215,14 +298,29 @@ async fn openid_nonce_replay_is_rejected() {
             }
         }
     }
-    let r = app.client.get(app.callback_url(&rt1, &p1)).send().await.unwrap();
+    let r = app
+        .client
+        .get(app.callback_url(&rt1, &p1))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     assert_rejected(&app, &start2, app.callback_url(&rt2, &p2)).await;
     // the first login still completes
-    let done: DeviceTokenResponse = app.poll_token(&start1.device_code).await.json().await.unwrap();
+    let done: DeviceTokenResponse = app
+        .poll_token(&start1.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert!(matches!(done, DeviceTokenResponse::Complete { .. }));
     // and is single use
-    let again: DeviceTokenResponse = app.poll_token(&start1.device_code).await.json().await.unwrap();
+    let again: DeviceTokenResponse = app
+        .poll_token(&start1.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(again, DeviceTokenResponse::Expired);
 }
 
@@ -232,25 +330,36 @@ async fn device_poll_is_rate_limited_with_slow_down() {
     let (start, _) = app.begin_login().await;
     let first = app.poll_token(&start.device_code).await;
     assert_eq!(first.status(), 200);
-    assert_eq!(first.json::<DeviceTokenResponse>().await.unwrap(), DeviceTokenResponse::Pending);
+    assert_eq!(
+        first.json::<DeviceTokenResponse>().await.unwrap(),
+        DeviceTokenResponse::Pending
+    );
     let fast = app.poll_token(&start.device_code).await;
     assert_eq!(fast.status(), 429);
     assert!(fast.headers().contains_key("retry-after"));
     let e: ApiError = fast.json().await.unwrap();
     assert_eq!(e.code, "slow_down");
     // the interval was increased
-    let interval: i32 = sqlx::query_scalar("SELECT poll_interval_s FROM device_auth_requests LIMIT 1")
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+    let interval: i32 =
+        sqlx::query_scalar("SELECT poll_interval_s FROM device_auth_requests LIMIT 1")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
     assert_eq!(interval, 10);
 }
 
 #[tokio::test]
 async fn device_denied_expired_and_unknown() {
     let app = TestApp::spawn().await;
-    let start: csl_contracts::api::DeviceAuthStart =
-        app.client.post(app.url("/v1/auth/device")).send().await.unwrap().json().await.unwrap();
+    let start: csl_contracts::api::DeviceAuthStart = app
+        .client
+        .post(app.url("/v1/auth/device"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let r = app
         .client
         .get(app.url(&format!("/auth/steam/deny?user_code={}", start.user_code)))
@@ -258,19 +367,41 @@ async fn device_denied_expired_and_unknown() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    let d: DeviceTokenResponse = app.poll_token(&start.device_code).await.json().await.unwrap();
+    let d: DeviceTokenResponse = app
+        .poll_token(&start.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(d, DeviceTokenResponse::Denied);
 
-    let start: csl_contracts::api::DeviceAuthStart =
-        app.client.post(app.url("/v1/auth/device")).send().await.unwrap().json().await.unwrap();
+    let start: csl_contracts::api::DeviceAuthStart = app
+        .client
+        .post(app.url("/v1/auth/device"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     sqlx::query("UPDATE device_auth_requests SET expires_at = 1 WHERE user_code = $1")
         .bind(&start.user_code)
         .execute(&app.db)
         .await
         .unwrap();
-    let d: DeviceTokenResponse = app.poll_token(&start.device_code).await.json().await.unwrap();
+    let d: DeviceTokenResponse = app
+        .poll_token(&start.device_code)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(d, DeviceTokenResponse::Expired);
-    let r = app.client.get(format!("{}&confirm=1", start.verification_url)).send().await.unwrap();
+    let r = app
+        .client
+        .get(format!("{}&confirm=1", start.verification_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 404);
 
     let d: DeviceTokenResponse = app.poll_token("nonsense").await.json().await.unwrap();
@@ -286,7 +417,9 @@ async fn refresh_rotates_and_detects_reuse() {
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: old_refresh.clone() })
+        .json(&RefreshRequest {
+            refresh_token: old_refresh.clone(),
+        })
         .send()
         .await
         .unwrap();
@@ -296,35 +429,56 @@ async fn refresh_rotates_and_detects_reuse() {
     assert_ne!(rotated.access_token, s.tokens.access_token);
 
     // the new access token works
-    let me = app.client.get(app.url("/v1/me")).bearer_auth(&rotated.access_token).send().await.unwrap();
+    let me = app
+        .client
+        .get(app.url("/v1/me"))
+        .bearer_auth(&rotated.access_token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(me.status(), 200);
 
     // replaying the old refresh token = theft signal: 401 and the whole family is revoked
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: old_refresh })
+        .json(&RefreshRequest {
+            refresh_token: old_refresh,
+        })
         .send()
         .await
         .unwrap();
     let (status, e) = error_code(r).await;
     assert_eq!((status, e.code.as_str()), (401, "unauthorized"));
-    let me = app.client.get(app.url("/v1/me")).bearer_auth(&rotated.access_token).send().await.unwrap();
-    assert_eq!(me.status(), 401, "access tokens of the family must be revoked");
+    let me = app
+        .client
+        .get(app.url("/v1/me"))
+        .bearer_auth(&rotated.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        me.status(),
+        401,
+        "access tokens of the family must be revoked"
+    );
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: rotated.refresh_token })
+        .json(&RefreshRequest {
+            refresh_token: rotated.refresh_token,
+        })
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 401, "the legitimate descendant is revoked too");
 
     // audited
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'auth.refresh_reuse'")
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'auth.refresh_reuse'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
     assert_eq!(n, 1);
     // other families of the same user are unaffected
     let s2 = app.login(STEAM_A).await;
@@ -337,7 +491,9 @@ async fn refresh_rejects_garbage_and_expired() {
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: "nope".into() })
+        .json(&RefreshRequest {
+            refresh_token: "nope".into(),
+        })
         .send()
         .await
         .unwrap();
@@ -350,12 +506,21 @@ async fn refresh_rejects_garbage_and_expired() {
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: s.tokens.refresh_token })
+        .json(&RefreshRequest {
+            refresh_token: s.tokens.refresh_token,
+        })
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
-    let r = app.client.post(app.url("/v1/auth/refresh")).body("{").header("content-type", "application/json").send().await.unwrap();
+    let r = app
+        .client
+        .post(app.url("/v1/auth/refresh"))
+        .body("{")
+        .header("content-type", "application/json")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
 }
 
@@ -364,13 +529,17 @@ async fn logout_revokes_family() {
     let app = TestApp::spawn().await;
     let s = app.login(STEAM_A).await;
     let other = app.login(STEAM_A).await;
-    let r = app.post_json(&s, "/v1/auth/logout", &serde_json::json!({})).await;
+    let r = app
+        .post_json(&s, "/v1/auth/logout", &serde_json::json!({}))
+        .await;
     assert_eq!(r.status(), 204);
     assert_eq!(app.get(&s, "/v1/me").await.status(), 401);
     let r = app
         .client
         .post(app.url("/v1/auth/refresh"))
-        .json(&RefreshRequest { refresh_token: s.tokens.refresh_token.clone() })
+        .json(&RefreshRequest {
+            refresh_token: s.tokens.refresh_token.clone(),
+        })
         .send()
         .await
         .unwrap();
@@ -382,7 +551,12 @@ async fn logout_revokes_family() {
 async fn missing_malformed_or_expired_bearer_is_401() {
     let app = TestApp::spawn().await;
     let s = app.login(STEAM_A).await;
-    for auth in [None, Some("Bearer nope"), Some("Basic abc"), Some("Bearer ")] {
+    for auth in [
+        None,
+        Some("Bearer nope"),
+        Some("Basic abc"),
+        Some("Bearer "),
+    ] {
         let mut req = app.client.get(app.url("/v1/me"));
         if let Some(a) = auth {
             req = req.header("authorization", a);
@@ -390,7 +564,10 @@ async fn missing_malformed_or_expired_bearer_is_401() {
         let (status, e) = error_code(req.send().await.unwrap()).await;
         assert_eq!((status, e.code.as_str()), (401, "unauthorized"), "{auth:?}");
     }
-    sqlx::query("UPDATE access_tokens SET expires_at = 1").execute(&app.db).await.unwrap();
+    sqlx::query("UPDATE access_tokens SET expires_at = 1")
+        .execute(&app.db)
+        .await
+        .unwrap();
     assert_eq!(app.get(&s, "/v1/me").await.status(), 401);
 }
 
@@ -398,9 +575,22 @@ async fn missing_malformed_or_expired_bearer_is_401() {
 async fn public_auth_endpoints_are_rate_limited_per_ip() {
     let app = TestApp::spawn_with(|c| c.rl_auth_ip_per_min = 3).await;
     for _ in 0..3 {
-        assert_eq!(app.client.post(app.url("/v1/auth/device")).send().await.unwrap().status(), 200);
+        assert_eq!(
+            app.client
+                .post(app.url("/v1/auth/device"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
     }
-    let r = app.client.post(app.url("/v1/auth/device")).send().await.unwrap();
+    let r = app
+        .client
+        .post(app.url("/v1/auth/device"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 429);
     assert!(r.headers().contains_key("retry-after"));
     assert_eq!(r.json::<ApiError>().await.unwrap().code, "rate_limited");

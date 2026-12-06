@@ -64,12 +64,17 @@ macro_rules! impl_dyn_store {
                 &'a self,
                 key: &'a str,
                 content_type: &'a str,
-            ) -> $crate::__private::futures_util::future::BoxFuture<'a, $crate::store::StoreResult<String>> {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::create_multipart(
-                    self,
-                    key,
-                    content_type,
-                ))
+            ) -> $crate::__private::futures_util::future::BoxFuture<
+                'a,
+                $crate::store::StoreResult<String>,
+            > {
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::create_multipart(
+                        self,
+                        key,
+                        content_type,
+                    ),
+                )
             }
             fn presign_upload_part(
                 &self,
@@ -92,30 +97,44 @@ macro_rules! impl_dyn_store {
                 upload_id: &'a str,
             ) -> $crate::__private::futures_util::future::BoxFuture<
                 'a,
-                $crate::store::StoreResult<::std::vec::Vec<$crate::__private::csl_storage::PartEtag>>,
+                $crate::store::StoreResult<
+                    ::std::vec::Vec<$crate::__private::csl_storage::PartEtag>,
+                >,
             > {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::list_parts(
-                    self, key, upload_id,
-                ))
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::list_parts(
+                        self, key, upload_id,
+                    ),
+                )
             }
             fn complete_multipart<'a>(
                 &'a self,
                 key: &'a str,
                 upload_id: &'a str,
                 parts: &'a [$crate::__private::csl_storage::PartEtag],
-            ) -> $crate::__private::futures_util::future::BoxFuture<'a, $crate::store::StoreResult<()>> {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::complete_multipart(
-                    self, key, upload_id, parts,
-                ))
+            ) -> $crate::__private::futures_util::future::BoxFuture<
+                'a,
+                $crate::store::StoreResult<()>,
+            > {
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::complete_multipart(
+                        self, key, upload_id, parts,
+                    ),
+                )
             }
             fn abort_multipart<'a>(
                 &'a self,
                 key: &'a str,
                 upload_id: &'a str,
-            ) -> $crate::__private::futures_util::future::BoxFuture<'a, $crate::store::StoreResult<()>> {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::abort_multipart(
-                    self, key, upload_id,
-                ))
+            ) -> $crate::__private::futures_util::future::BoxFuture<
+                'a,
+                $crate::store::StoreResult<()>,
+            > {
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::abort_multipart(
+                        self, key, upload_id,
+                    ),
+                )
             }
             fn presign_get(
                 &self,
@@ -129,15 +148,24 @@ macro_rules! impl_dyn_store {
                 key: &'a str,
             ) -> $crate::__private::futures_util::future::BoxFuture<
                 'a,
-                $crate::store::StoreResult<::std::option::Option<$crate::__private::csl_storage::ObjectHead>>,
+                $crate::store::StoreResult<
+                    ::std::option::Option<$crate::__private::csl_storage::ObjectHead>,
+                >,
             > {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::head(self, key))
+                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::head(
+                    self, key,
+                ))
             }
             fn delete<'a>(
                 &'a self,
                 key: &'a str,
-            ) -> $crate::__private::futures_util::future::BoxFuture<'a, $crate::store::StoreResult<()>> {
-                ::std::boxed::Box::pin(<$ty as $crate::__private::csl_storage::ObjectStore>::delete(self, key))
+            ) -> $crate::__private::futures_util::future::BoxFuture<
+                'a,
+                $crate::store::StoreResult<()>,
+            > {
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::delete(self, key),
+                )
             }
         }
     };

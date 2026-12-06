@@ -2,8 +2,8 @@
 //! plan an upload, then for short-lived presigned part URLs, PUTs parts straight to R2, and
 //! finally asks us to complete (we verify the part set and the final object size).
 
-use crate::clips::{fetch_clip, verify_highlight};
 use crate::auth::AuthUser;
+use crate::clips::{fetch_clip, verify_highlight};
 use crate::config::{MAX_PARTS, MIB, MIN_PART_SIZE};
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::state::{AppJson, AppState, now_ms};
@@ -131,12 +131,16 @@ pub async fn create(
         return Err(ApiErr::too_large("clip exceeds the maximum size"));
     }
     if i64::try_from(req.size_bytes).ok() != Some(clip_size) {
-        return Err(ApiErr::validation("size_bytes does not match the registered clip"));
+        return Err(ApiErr::validation(
+            "size_bytes does not match the registered clip",
+        ));
     }
     if let Some(s) = &clip_sha
         && *s != sha
     {
-        return Err(ApiErr::validation("sha256 does not match the registered clip"));
+        return Err(ApiErr::validation(
+            "sha256 does not match the registered clip",
+        ));
     }
     if upload_status == "uploaded" {
         return Err(ApiErr::conflict("clip is already uploaded"));
@@ -152,7 +156,11 @@ pub async fn create(
     .map(|r| UploadRow::from_row(&r))
     .transpose()?;
     if let Some(u) = active {
-        match state.store.list_parts(&u.object_key, &u.provider_upload_id).await {
+        match state
+            .store
+            .list_parts(&u.object_key, &u.provider_upload_id)
+            .await
+        {
             Ok(parts) => {
                 return Ok(Json(CreateUploadResponse {
                     upload_id: UploadId(u.id),
@@ -197,14 +205,19 @@ pub async fn create(
         match r {
             Ok(_) => {}
             Err(e) if is_unique_violation(&e) => {
-                return Err(ApiErr::conflict("a clip with the same content is already registered"));
+                return Err(ApiErr::conflict(
+                    "a clip with the same content is already registered",
+                ));
             }
             Err(e) => return Err(e.into()),
         }
     }
 
     let (part_size, part_count) = plan_parts(req.size_bytes, state.cfg.default_part_size);
-    let provider_id = state.store.create_multipart(&key, &req.content_type).await?;
+    let provider_id = state
+        .store
+        .create_multipart(&key, &req.content_type)
+        .await?;
     let upload_id = Uuid::now_v7();
     let now = now_ms();
     let inserted = sqlx::query(
@@ -270,7 +283,9 @@ pub async fn presign(
     let count = u32::try_from(u.part_count).unwrap_or(0);
     let wanted: BTreeSet<u32> = req.part_numbers.iter().copied().collect();
     if wanted.iter().any(|n| *n == 0 || *n > count) {
-        return Err(ApiErr::validation(format!("part numbers must be within 1..={count}")));
+        return Err(ApiErr::validation(format!(
+            "part numbers must be within 1..={count}"
+        )));
     }
     let ttl = Duration::from_secs(state.cfg.presign_ttl_s);
     let expires_at = now_ms() + i64::try_from(state.cfg.presign_ttl_s).unwrap_or(900) * 1000;
@@ -304,7 +319,9 @@ pub async fn complete(
     match u.state.as_str() {
         "completed" => {
             // Idempotent retry.
-            let clip = fetch_clip(&state, u.clip_id).await?.ok_or_else(ApiErr::internal)?;
+            let clip = fetch_clip(&state, u.clip_id)
+                .await?
+                .ok_or_else(ApiErr::internal)?;
             return Ok(Json(clip));
         }
         "aborted" => return Err(ApiErr::conflict("upload was aborted")),
@@ -344,7 +361,9 @@ pub async fn complete(
         Ok(()) => {}
         Err(StorageError::InvalidRequest(m)) => return Err(ApiErr::validation(m)),
         Err(StorageError::NotFound) => {
-            return Err(ApiErr::conflict("upload session no longer exists at the provider"));
+            return Err(ApiErr::conflict(
+                "upload session no longer exists at the provider",
+            ));
         }
         Err(e) => return Err(e.into()),
     }
@@ -371,7 +390,9 @@ pub async fn complete(
     }
 
     // Re-verify the highlight now (telemetry may have arrived after registration).
-    let clip_now = fetch_clip(&state, u.clip_id).await?.ok_or_else(ApiErr::internal)?;
+    let clip_now = fetch_clip(&state, u.clip_id)
+        .await?
+        .ok_or_else(ApiErr::internal)?;
     let mut verified = None;
     if let Some(h) = &clip_now.highlight
         && matches!(h.source, HighlightSource::Telemetry { .. })
@@ -380,11 +401,13 @@ pub async fn complete(
     }
     let now = now_ms();
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE uploads SET state = 'completed', updated_at = $2, completed_at = $2 WHERE id = $1")
-        .bind(u.id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE uploads SET state = 'completed', updated_at = $2, completed_at = $2 WHERE id = $1",
+    )
+    .bind(u.id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE clips SET upload_status = 'uploaded', uploaded_at = $2,
                 verified = COALESCE($3, verified)
@@ -397,7 +420,9 @@ pub async fn complete(
     .await?;
     tx.commit().await?;
     let _ = u.sha256;
-    let clip = fetch_clip(&state, u.clip_id).await?.ok_or_else(ApiErr::internal)?;
+    let clip = fetch_clip(&state, u.clip_id)
+        .await?
+        .ok_or_else(ApiErr::internal)?;
     Ok(Json(clip))
 }
 
@@ -413,7 +438,11 @@ pub async fn abort(
         "completed" => return Err(ApiErr::conflict("upload already completed")),
         _ => {}
     }
-    match state.store.abort_multipart(&u.object_key, &u.provider_upload_id).await {
+    match state
+        .store
+        .abort_multipart(&u.object_key, &u.provider_upload_id)
+        .await
+    {
         Ok(()) | Err(StorageError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
@@ -456,7 +485,10 @@ mod tests {
             assert!(u64::from(count) >= 1);
             // parts cover the object, and only the last may be short
             assert!(ps * u64::from(count) >= size);
-            assert!(ps * u64::from(count - 1) < size, "size {size}: last part empty");
+            assert!(
+                ps * u64::from(count - 1) < size,
+                "size {size}: last part empty"
+            );
         }
         assert_eq!(plan_parts(4 * GIB, 16 * MIB), (16 * MIB, 256));
         assert_eq!(plan_parts(10, 16 * MIB), (16 * MIB, 1));

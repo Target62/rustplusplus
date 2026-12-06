@@ -66,6 +66,8 @@ pub struct Config {
 
     pub ws_heartbeat: Duration,
     pub ws_idle_timeout: Duration,
+    /// How often a socket re-checks that its token family is still valid.
+    pub ws_revalidate: Duration,
     pub ws_queue: usize,
 }
 
@@ -75,7 +77,10 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("bind_addr", &self.bind_addr)
             .field("public_base_url", &self.public_base_url)
-            .field("steam_api_key", &self.steam_api_key.as_ref().map(|_| "<set>"))
+            .field(
+                "steam_api_key",
+                &self.steam_api_key.as_ref().map(|_| "<set>"),
+            )
             .field("r2", &self.r2.as_ref().map(|r| &r.bucket))
             .finish_non_exhaustive()
     }
@@ -118,6 +123,7 @@ impl Config {
             request_timeout: Duration::from_secs(30),
             ws_heartbeat: Duration::from_secs(20),
             ws_idle_timeout: Duration::from_secs(60),
+            ws_revalidate: Duration::from_secs(60),
             ws_queue: 256,
         }
     }
@@ -133,7 +139,11 @@ impl Config {
                 .filter(|v| !v.trim().is_empty())
                 .with_context(|| format!("missing required environment variable {k}"))
         };
-        let opt = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let opt = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         fn num<T: std::str::FromStr>(k: &str, v: Option<String>, default: T) -> anyhow::Result<T> {
             match v {
                 None => Ok(default),
@@ -172,8 +182,9 @@ impl Config {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(|s| {
-                    s.parse::<u64>()
-                        .with_context(|| format!("invalid steam id {s:?} in CSL_BOOTSTRAP_ADMIN_STEAM_IDS"))
+                    s.parse::<u64>().with_context(|| {
+                        format!("invalid steam id {s:?} in CSL_BOOTSTRAP_ADMIN_STEAM_IDS")
+                    })
                 })
                 .collect::<anyhow::Result<_>>()?;
         }
@@ -184,7 +195,12 @@ impl Config {
             opt("CSL_R2_BUCKET"),
         ];
         if r2.iter().any(Option::is_some) {
-            let [Some(account_id), Some(access_key_id), Some(secret_access_key), Some(bucket)] = r2
+            let [
+                Some(account_id),
+                Some(access_key_id),
+                Some(secret_access_key),
+                Some(bucket),
+            ] = r2
             else {
                 bail!(
                     "CSL_R2_ACCOUNT_ID, CSL_R2_ACCESS_KEY_ID, CSL_R2_SECRET_ACCESS_KEY and CSL_R2_BUCKET must be set together"
@@ -200,12 +216,36 @@ impl Config {
         }
         c.trust_proxy = matches!(opt("CSL_TRUST_PROXY").as_deref(), Some("1" | "true"));
         c.access_ttl_s = num("CSL_ACCESS_TTL_S", opt("CSL_ACCESS_TTL_S"), c.access_ttl_s)?;
-        c.refresh_ttl_s = num("CSL_REFRESH_TTL_S", opt("CSL_REFRESH_TTL_S"), c.refresh_ttl_s)?;
-        c.max_clip_bytes = num("CSL_MAX_CLIP_BYTES", opt("CSL_MAX_CLIP_BYTES"), c.max_clip_bytes)?;
-        c.user_quota_bytes = num("CSL_USER_QUOTA_BYTES", opt("CSL_USER_QUOTA_BYTES"), c.user_quota_bytes)?;
-        c.default_part_size = num("CSL_PART_SIZE_BYTES", opt("CSL_PART_SIZE_BYTES"), c.default_part_size)?;
-        c.presign_ttl_s = num("CSL_PRESIGN_TTL_S", opt("CSL_PRESIGN_TTL_S"), c.presign_ttl_s)?;
-        c.rl_auth_ip_per_min = num("CSL_RL_AUTH_IP_PER_MIN", opt("CSL_RL_AUTH_IP_PER_MIN"), c.rl_auth_ip_per_min)?;
+        c.refresh_ttl_s = num(
+            "CSL_REFRESH_TTL_S",
+            opt("CSL_REFRESH_TTL_S"),
+            c.refresh_ttl_s,
+        )?;
+        c.max_clip_bytes = num(
+            "CSL_MAX_CLIP_BYTES",
+            opt("CSL_MAX_CLIP_BYTES"),
+            c.max_clip_bytes,
+        )?;
+        c.user_quota_bytes = num(
+            "CSL_USER_QUOTA_BYTES",
+            opt("CSL_USER_QUOTA_BYTES"),
+            c.user_quota_bytes,
+        )?;
+        c.default_part_size = num(
+            "CSL_PART_SIZE_BYTES",
+            opt("CSL_PART_SIZE_BYTES"),
+            c.default_part_size,
+        )?;
+        c.presign_ttl_s = num(
+            "CSL_PRESIGN_TTL_S",
+            opt("CSL_PRESIGN_TTL_S"),
+            c.presign_ttl_s,
+        )?;
+        c.rl_auth_ip_per_min = num(
+            "CSL_RL_AUTH_IP_PER_MIN",
+            opt("CSL_RL_AUTH_IP_PER_MIN"),
+            c.rl_auth_ip_per_min,
+        )?;
         c.rl_presign_user_per_min = num(
             "CSL_RL_PRESIGN_USER_PER_MIN",
             opt("CSL_RL_PRESIGN_USER_PER_MIN"),
@@ -245,7 +285,8 @@ impl Config {
         }
         let steam = url::Url::parse(&self.steam_openid_endpoint)
             .with_context(|| "CSL_STEAM_OPENID_ENDPOINT is not a valid URL")?;
-        if steam.scheme() != "https" && !matches!(steam.host_str(), Some("127.0.0.1" | "localhost")) {
+        if steam.scheme() != "https" && !matches!(steam.host_str(), Some("127.0.0.1" | "localhost"))
+        {
             bail!("CSL_STEAM_OPENID_ENDPOINT must be https");
         }
         Ok(())

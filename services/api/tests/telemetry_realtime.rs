@@ -1,0 +1,908 @@
+mod common;
+
+use common::*;
+use csl_contracts::api::{ApiError, Role, TelemetryAck};
+use csl_contracts::ids::{HighlightId, MatchId, ServerId};
+use csl_contracts::realtime::{ClientMessage, LiveMatch, ServerMessage};
+use csl_contracts::telemetry::{TelemetryEvent, TelemetryEventKind};
+use futures_util::{SinkExt, StreamExt};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const P1: u64 = 76561198000000001;
+const P2: u64 = 76561198000000002;
+const P3: u64 = 76561198000000003;
+const P4: u64 = 76561198000000004;
+
+type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn admin_and_server(app: &TestApp) -> (Session, ServerId, String) {
+    let admin = app.login_as(76561198000000099, &[Role::Admin]).await;
+    let (sid, secret) = app.register_server(&admin, "eu-1").await;
+    (admin, sid, secret)
+}
+
+async fn ack(r: reqwest::Response) -> TelemetryAck {
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn count(app: &TestApp, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+// ------------------------------------------------------------------ telemetry
+
+#[tokio::test]
+async fn signed_batch_is_accepted_and_state_is_built() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let events = vec![
+        match_started(
+            1,
+            "m1",
+            &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
+        ),
+        ev(2, Some("m1"), TelemetryEventKind::RoundStarted { round: 1 }),
+        kill(3, Some("m1"), P1, P3),
+        kill(4, Some("m1"), P1, P4),
+        ev(
+            5,
+            Some("m1"),
+            TelemetryEventKind::RoundEnded {
+                round: 1,
+                winner_team_key: Some("a".into()),
+            },
+        ),
+    ];
+    let a = ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
+    assert_eq!(
+        a,
+        TelemetryAck {
+            accepted: 5,
+            duplicates: 0
+        }
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 5);
+    assert_eq!(count(&app, "matches").await, 1);
+    assert_eq!(count(&app, "match_players").await, 4);
+    assert_eq!(count(&app, "tournaments").await, 1);
+    let (round, status, ext): (Option<i32>, String, Option<String>) =
+        sqlx::query_as("SELECT current_round, status, external_ref FROM matches")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (round, status.as_str(), ext.as_deref()),
+        (Some(1), "live", Some("8v8gg-1234"))
+    );
+    let (score_a, score_b): (i32, i32) = sqlx::query_as(
+        "SELECT (SELECT score FROM match_teams WHERE team_key='a'), (SELECT score FROM match_teams WHERE team_key='b')",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!((score_a, score_b), (1, 0));
+    let dead: i64 = sqlx::query_scalar("SELECT count(*) FROM match_players WHERE NOT alive")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(dead, 2);
+    let seen: Option<i64> = sqlx::query_scalar("SELECT last_seen_at FROM game_servers")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(seen.is_some());
+    // events keep their match linkage and the involved players
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM telemetry_events WHERE match_id IS NOT NULL AND kind = 'player_killed' AND cardinality(involved) = 2",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(linked, 2);
+
+    // next round resets alive state; match end is recorded
+    let events = vec![
+        ev(6, Some("m1"), TelemetryEventKind::RoundStarted { round: 2 }),
+        ev(
+            7,
+            Some("m1"),
+            TelemetryEventKind::MatchEnded {
+                winner_team_key: Some("a".into()),
+                reason: Some("score".into()),
+            },
+        ),
+    ];
+    ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
+    let dead: i64 = sqlx::query_scalar("SELECT count(*) FROM match_players WHERE NOT alive")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(dead, 0);
+    let (st, w): (String, Option<String>) =
+        sqlx::query_as("SELECT status, winner_team_key FROM matches")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!((st.as_str(), w.as_deref()), ("ended", Some("a")));
+}
+
+#[tokio::test]
+async fn replays_duplicates_and_late_events() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let b = batch(sid, vec![kill(10, None, P1, P2), kill(11, None, P1, P2)]);
+    let ts = now_s();
+    assert_eq!(
+        ack(app.send_batch_at(sid, &secret, &b, ts).await).await,
+        TelemetryAck {
+            accepted: 2,
+            duplicates: 0
+        }
+    );
+    // byte-identical replay of a captured request
+    assert_eq!(
+        ack(app.send_batch_at(sid, &secret, &b, ts).await).await,
+        TelemetryAck {
+            accepted: 0,
+            duplicates: 2
+        }
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 2);
+
+    // late event: lower seq than already stored, never seen before -> accepted
+    let late = kill(5, None, P2, P1);
+    assert_eq!(
+        ack(app
+            .send_batch(sid, &secret, &batch(sid, vec![late.clone()]))
+            .await)
+        .await,
+        TelemetryAck {
+            accepted: 1,
+            duplicates: 0
+        }
+    );
+    // same seq, different event -> duplicate by (server, seq)
+    let clash = kill(10, None, P3, P4);
+    // same event id under a new seq -> duplicate by event_id
+    let mut same_id = kill(500, None, P1, P2);
+    same_id.event_id = late.event_id;
+    let mixed = batch(sid, vec![clash, same_id, kill(12, None, P1, P2)]);
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &mixed).await).await,
+        TelemetryAck {
+            accepted: 1,
+            duplicates: 2
+        }
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 4);
+    // empty batch is fine
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &batch(sid, vec![])).await)
+            .await
+            .accepted,
+        0
+    );
+}
+
+#[tokio::test]
+async fn bad_signatures_and_headers_are_rejected_without_side_effects() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let b = batch(sid, vec![kill(1, None, P1, P2)]);
+    let body = serde_json::to_vec(&b).unwrap();
+    let ts = now_s();
+
+    async fn code(r: reqwest::Response) -> (u16, String) {
+        let s = r.status().as_u16();
+        (
+            s,
+            r.json::<ApiError>()
+                .await
+                .map(|e| e.code)
+                .unwrap_or_default(),
+        )
+    }
+    // wrong secret
+    assert_eq!(
+        code(app.send_batch(sid, "not-the-secret", &b).await).await,
+        (401, "unauthorized".into())
+    );
+    // signature computed over a different body
+    let sig = csl_telemetry::signing::sign(secret.as_bytes(), &ts.to_string(), b"{}");
+    let r = app
+        .client
+        .post(app.url("/v1/telemetry/batch"))
+        .header("X-CSL-Server", sid.to_string())
+        .header("X-CSL-Timestamp", ts.to_string())
+        .header("X-CSL-Signature", sig)
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // skew
+    assert_eq!(
+        code(app.send_batch_at(sid, &secret, &b, ts - 400).await)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        code(app.send_batch_at(sid, &secret, &b, ts + 400).await)
+            .await
+            .0,
+        401
+    );
+    // missing headers
+    let r = app
+        .client
+        .post(app.url("/v1/telemetry/batch"))
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // unknown server
+    let ghost = ServerId::new();
+    assert_eq!(
+        code(app.send_raw_batch(ghost, &secret, body.clone(), ts).await)
+            .await
+            .0,
+        401
+    );
+    // no bearer token path: a user token is not accepted for telemetry
+    let user = app.login(P1).await;
+    let r = app
+        .client
+        .post(app.url("/v1/telemetry/batch"))
+        .bearer_auth(user.bearer())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(count(&app, "telemetry_events").await, 0);
+
+    // authentic signature but invalid content -> 400
+    let mut wrong_server = b.clone();
+    wrong_server.server_id = ServerId::new();
+    assert_eq!(
+        code(app.send_batch(sid, &secret, &wrong_server).await).await,
+        (400, "validation_failed".into())
+    );
+    let mut proto = b.clone();
+    proto.protocol = 99;
+    assert_eq!(app.send_batch(sid, &secret, &proto).await.status(), 400);
+    assert_eq!(
+        app.send_raw_batch(sid, &secret, b"{not json".to_vec(), ts)
+            .await
+            .status(),
+        400
+    );
+    let too_many = batch(sid, (0..501).map(|i| kill(i + 1, None, P1, P2)).collect());
+    assert_eq!(app.send_batch(sid, &secret, &too_many).await.status(), 400);
+    let no_key = batch(sid, vec![match_started(1, "x", &[("a", "A", &[P1])])]);
+    let mut no_key = no_key;
+    no_key.events[0].match_key = None;
+    assert_eq!(app.send_batch(sid, &secret, &no_key).await.status(), 400);
+    let mut future = b.clone();
+    future.events[0].occurred_at = now_ms() + 7_200_000;
+    assert_eq!(app.send_batch(sid, &secret, &future).await.status(), 400);
+    assert_eq!(count(&app, "telemetry_events").await, 0);
+
+    // body limit: 1 MiB
+    let huge = vec![b' '; 1024 * 1024 + 1];
+    let r = app.send_raw_batch(sid, &secret, huge, ts).await;
+    assert_eq!(r.status(), 413);
+
+    // a good one still works afterwards
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &b).await).await.accepted,
+        1
+    );
+}
+
+#[tokio::test]
+async fn secret_rotation_and_deactivation() {
+    let app = TestApp::spawn().await;
+    let (admin, sid, secret) = admin_and_server(&app).await;
+    assert_eq!(
+        ack(app
+            .send_batch(sid, &secret, &batch(sid, vec![kill(1, None, P1, P2)]))
+            .await)
+        .await
+        .accepted,
+        1
+    );
+
+    // secret is encrypted at rest and decryptable only with the server key
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT secret_enc FROM game_servers")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&enc).contains(&secret));
+    let sb = csl_api::crypto::SecretBox::new(&[7u8; 32]);
+    assert_eq!(sb.open(sid.0.as_bytes(), &enc).unwrap(), secret.as_bytes());
+    assert!(
+        sb.open(ServerId::new().0.as_bytes(), &enc).is_err(),
+        "bound to the server id"
+    );
+
+    let r = app
+        .post_json(
+            &admin,
+            &format!("/v1/admin/servers/{sid}/rotate"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let rotated: csl_contracts::api::ServerSecret = r.json().await.unwrap();
+    assert_eq!(rotated.server_id, sid);
+    assert_ne!(rotated.secret, secret);
+    // old secret is dead immediately
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, vec![kill(2, None, P1, P2)]))
+            .await
+            .status(),
+        401
+    );
+    // new secret works; seq restarts at 1 after rotation without colliding with old rows
+    assert_eq!(
+        ack(app
+            .send_batch(
+                sid,
+                &rotated.secret,
+                &batch(sid, vec![kill(1, None, P1, P2)])
+            )
+            .await)
+        .await
+        .accepted,
+        1
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 2);
+
+    let r = app
+        .delete(&admin, &format!("/v1/admin/servers/{sid}"))
+        .await;
+    assert_eq!(r.status(), 204);
+    assert_eq!(
+        app.send_batch(
+            sid,
+            &rotated.secret,
+            &batch(sid, vec![kill(9, None, P1, P2)])
+        )
+        .await
+        .status(),
+        401
+    );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'server.%'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(audited, 3);
+    // secrets never end up in the audit log
+    let dump: String = sqlx::query_scalar("SELECT string_agg(details::text, ',') FROM audit_log")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(!dump.contains(&secret) && !dump.contains(&rotated.secret));
+}
+
+#[tokio::test]
+async fn highlight_sink_receives_only_new_events_and_results_are_stored() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let user = app.login(P1).await;
+    let k1 = kill(1, None, P1, P2);
+    let k2 = kill(2, None, P1, P2);
+    let h = highlight_for(P1, &[&k1, &k2], None);
+    let h_id = h.id;
+    {
+        let mut slot = app.sink.f.lock().unwrap();
+        let mut once = Some(h);
+        *slot = Some(Box::new(move |b| {
+            assert_eq!(b.events.len(), 2);
+            once.take().into_iter().collect()
+        }));
+    }
+    let b = batch(sid, vec![k1.clone(), k2.clone()]);
+    let ts = now_s();
+    ack(app.send_batch_at(sid, &secret, &b, ts).await).await;
+    // replay: nothing new, so the sink is not invoked with events (and the closure above would
+    // assert on a non-2 length)
+    ack(app.send_batch_at(sid, &secret, &b, ts).await).await;
+    assert_eq!(app.sink.seen_events.lock().unwrap().len(), 2);
+
+    let (uid, player, score, status): (uuid::Uuid, i64, f32, String) = sqlx::query_as(
+        "SELECT user_id, player_steam_id, score, status FROM highlights WHERE id = $1",
+    )
+    .bind(h_id.0)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (uid, player as u64, score, status.as_str()),
+        (user.user_id.0, P1, 72.5, "detected")
+    );
+}
+
+#[tokio::test]
+async fn live_match_endpoint_tracks_state() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let p1 = app.login(P1).await;
+    let outsider = app.login(P4 + 100).await;
+    let r = app.get(&p1, "/v1/matches/live").await;
+    assert_eq!(r.status(), 200);
+    assert!(r.json::<Option<LiveMatch>>().await.unwrap().is_none());
+
+    let events = vec![
+        match_started(
+            1,
+            "m1",
+            &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
+        ),
+        ev(2, Some("m1"), TelemetryEventKind::RoundStarted { round: 1 }),
+        kill(3, Some("m1"), P1, P3),
+        ev(
+            4,
+            Some("m1"),
+            TelemetryEventKind::RoundEnded {
+                round: 1,
+                winner_team_key: Some("a".into()),
+            },
+        ),
+    ];
+    ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
+    let live: LiveMatch = app
+        .get(&p1, "/v1/matches/live")
+        .await
+        .json::<Option<LiveMatch>>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.round, Some(1));
+    assert_eq!(live.own_team_key.as_deref(), Some("a"));
+    assert_eq!(live.tournament_name.as_deref(), Some("CSL Spring Cup"));
+    let a = live.teams.iter().find(|t| t.team_key == "a").unwrap();
+    let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
+    assert_eq!((a.score, a.alive, a.size), (1, 2, 2));
+    assert_eq!((b.score, b.alive, b.size), (0, 1, 2));
+    assert!(
+        app.get(&outsider, "/v1/matches/live")
+            .await
+            .json::<Option<LiveMatch>>()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    ack(app
+        .send_batch(
+            sid,
+            &secret,
+            &batch(
+                sid,
+                vec![ev(
+                    5,
+                    Some("m1"),
+                    TelemetryEventKind::MatchEnded {
+                        winner_team_key: None,
+                        reason: None,
+                    },
+                )],
+            ),
+        )
+        .await)
+    .await;
+    assert!(
+        app.get(&p1, "/v1/matches/live")
+            .await
+            .json::<Option<LiveMatch>>()
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+// ------------------------------------------------------------------ realtime
+
+async fn ws_connect_with(
+    app: &TestApp,
+    token: &str,
+    header: bool,
+) -> Result<(Ws, Option<String>), tokio_tungstenite::tungstenite::Error> {
+    let url = if header {
+        format!("{}/v1/realtime", app.ws_base)
+    } else {
+        format!("{}/v1/realtime?access_token={token}", app.ws_base)
+    };
+    let mut req = url.into_client_request().unwrap();
+    if header {
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("csl.v1, bearer.{token}").parse().unwrap(),
+        );
+    }
+    let (ws, resp) = connect_async(req).await?;
+    let proto = resp
+        .headers()
+        .get("sec-websocket-protocol")
+        .map(|v| v.to_str().unwrap().to_owned());
+    Ok((ws, proto))
+}
+
+async fn ws_connect(app: &TestApp, s: &Session) -> Ws {
+    ws_connect_with(app, &s.bearer(), true).await.unwrap().0
+}
+
+async fn next_msg(ws: &mut Ws) -> ServerMessage {
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for a message")
+            .expect("socket closed")
+            .expect("ws error");
+        match m {
+            Message::Text(t) => return serde_json::from_str(&t).expect("valid ServerMessage"),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+async fn expect_no_msg(ws: &mut Ws, ms: u64) {
+    loop {
+        match tokio::time::timeout(Duration::from_millis(ms), ws.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            Ok(other) => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+async fn send_client(ws: &mut Ws, m: &ClientMessage) {
+    ws.send(Message::Text(serde_json::to_string(m).unwrap().into()))
+        .await
+        .unwrap();
+}
+
+async fn expect_close(ws: &mut Ws, secs: u64) -> Option<u16> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => panic!("socket not closed in time"),
+            Ok(None) | Ok(Some(Err(_))) => return None,
+            Ok(Some(Ok(Message::Close(f)))) => return f.map(|f| u16::from(f.code)),
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_hello_ping_pong_and_auth_modes() {
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+
+    let (mut ws, proto) = ws_connect_with(&app, &s.bearer(), true).await.unwrap();
+    assert_eq!(proto.as_deref(), Some("csl.v1"));
+    match next_msg(&mut ws).await {
+        ServerMessage::Hello {
+            protocol,
+            server_time_ms,
+        } => {
+            assert_eq!(protocol, csl_contracts::PROTOCOL_VERSION);
+            assert!((server_time_ms - now_ms()).abs() < 5_000);
+        }
+        other => panic!("first message must be Hello, got {other:?}"),
+    }
+    let t0 = now_ms();
+    send_client(&mut ws, &ClientMessage::Ping { client_time_ms: t0 }).await;
+    match next_msg(&mut ws).await {
+        ServerMessage::Pong {
+            client_time_ms,
+            server_time_ms,
+        } => {
+            assert_eq!(client_time_ms, t0);
+            assert!((server_time_ms - t0).abs() < 5_000);
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+    // query-string token also works
+    let (mut ws2, _) = ws_connect_with(&app, &s.bearer(), false).await.unwrap();
+    assert!(matches!(
+        next_msg(&mut ws2).await,
+        ServerMessage::Hello { .. }
+    ));
+
+    // missing / invalid token: handshake refused with 401
+    for token in ["", "garbage"] {
+        let err = ws_connect_with(&app, token, !token.is_empty())
+            .await
+            .expect_err("must be refused");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(r) => assert_eq!(r.status(), 401),
+            other => panic!("{other:?}"),
+        }
+    }
+    // the hub tracks connections and cleans up on disconnect
+    assert!(app.state.hub.is_connected(s.user_id));
+    drop(ws);
+    drop(ws2);
+    for _ in 0..50 {
+        if !app.state.hub.is_connected(s.user_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!app.state.hub.is_connected(s.user_id));
+}
+
+#[tokio::test]
+async fn highlight_is_pushed_to_the_right_user_and_ack_is_recorded() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let p1 = app.login(P1).await;
+    let p2 = app.login(P2).await;
+    let mut ws1 = ws_connect(&app, &p1).await;
+    let mut ws2 = ws_connect(&app, &p2).await;
+    assert!(matches!(
+        next_msg(&mut ws1).await,
+        ServerMessage::Hello { .. }
+    ));
+    assert!(matches!(
+        next_msg(&mut ws2).await,
+        ServerMessage::Hello { .. }
+    ));
+
+    let k1 = kill(1, None, P1, P3);
+    let k2 = kill(2, None, P1, P3);
+    let h = highlight_for(P1, &[&k1, &k2], None);
+    let h_id = h.id;
+    {
+        let mut once = Some(h.clone());
+        *app.sink.f.lock().unwrap() = Some(Box::new(move |_| once.take().into_iter().collect()));
+    }
+    ack(app
+        .send_batch(sid, &secret, &batch(sid, vec![k1, k2]))
+        .await)
+    .await;
+
+    match next_msg(&mut ws1).await {
+        ServerMessage::HighlightDetected { highlight } => {
+            assert_eq!(highlight.id, h_id);
+            assert_eq!(highlight.player.0, P1);
+            assert_eq!(highlight.event_ids.len(), 2);
+            assert_eq!(highlight.window, h.window);
+        }
+        other => panic!("expected HighlightDetected, got {other:?}"),
+    }
+    expect_no_msg(&mut ws2, 300).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM highlights WHERE id = $1")
+        .bind(h_id.0)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "delivered");
+
+    // another user's ack must not change the highlight; the owner's does
+    send_client(
+        &mut ws2,
+        &ClientMessage::HighlightAck {
+            highlight_id: h_id,
+            saved: false,
+        },
+    )
+    .await;
+    send_client(
+        &mut ws1,
+        &ClientMessage::HighlightAck {
+            highlight_id: h_id,
+            saved: true,
+        },
+    )
+    .await;
+    for _ in 0..50 {
+        let st: String = sqlx::query_scalar("SELECT status FROM highlights WHERE id = $1")
+            .bind(h_id.0)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        if st == "saved" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("ack not recorded");
+}
+
+#[tokio::test]
+async fn match_updates_and_feed_events_reach_rostered_players() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let p1 = app.login(P1).await;
+    let outsider = app.login(P4 + 100).await;
+    let mut ws = ws_connect(&app, &p1).await;
+    let mut ws_out = ws_connect(&app, &outsider).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Hello { .. }
+    ));
+    assert!(matches!(
+        next_msg(&mut ws_out).await,
+        ServerMessage::Hello { .. }
+    ));
+
+    let events = vec![
+        match_started(
+            1,
+            "m1",
+            &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
+        ),
+        ev(2, Some("m1"), TelemetryEventKind::RoundStarted { round: 1 }),
+        kill(3, Some("m1"), P1, P3),
+    ];
+    let kill_event_id = events[2].event_id;
+    ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
+
+    let mut feed = None;
+    let mut update = None;
+    for _ in 0..2 {
+        match next_msg(&mut ws).await {
+            ServerMessage::FeedEvent { event_id, text, .. } => feed = Some((event_id, text)),
+            ServerMessage::MatchUpdate { live } => update = Some(live),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let (event_id, text) = feed.expect("feed event");
+    assert_eq!(event_id, kill_event_id);
+    assert!(
+        text.contains(&P1.to_string()) && text.contains("rifle.ak"),
+        "{text}"
+    );
+    let live = update.expect("match update");
+    assert_eq!(live.own_team_key.as_deref(), Some("a"));
+    assert_eq!(live.round, Some(1));
+    let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
+    assert_eq!(b.alive, 1);
+    expect_no_msg(&mut ws_out, 300).await;
+
+    // a client connecting mid-match is caught up right after Hello
+    let mut late = ws_connect(&app, &p1).await;
+    assert!(matches!(
+        next_msg(&mut late).await,
+        ServerMessage::Hello { .. }
+    ));
+    assert!(matches!(
+        next_msg(&mut late).await,
+        ServerMessage::MatchUpdate { .. }
+    ));
+
+    // match end
+    let end = ev(
+        4,
+        Some("m1"),
+        TelemetryEventKind::MatchEnded {
+            winner_team_key: Some("a".into()),
+            reason: None,
+        },
+    );
+    ack(app.send_batch(sid, &secret, &batch(sid, vec![end])).await).await;
+    match next_msg(&mut ws).await {
+        ServerMessage::MatchEnded {
+            winner_team_key,
+            match_id,
+        } => {
+            assert_eq!(winner_team_key.as_deref(), Some("a"));
+            let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM matches")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(match_id, MatchId(id));
+        }
+        other => panic!("expected MatchEnded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ws_misbehaviour_and_session_lifecycle() {
+    let app = TestApp::spawn_with(|c| {
+        c.ws_idle_timeout = Duration::from_millis(900);
+        c.ws_heartbeat = Duration::from_millis(200);
+        c.ws_revalidate = Duration::from_millis(250);
+    })
+    .await;
+    let s = app.login(P1).await;
+
+    // binary frames are refused
+    let mut ws = ws_connect(&app, &s).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Hello { .. }
+    ));
+    ws.send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    assert_eq!(expect_close(&mut ws, 5).await, Some(1003));
+
+    // repeated garbage closes the socket, a little garbage does not
+    let mut ws = ws_connect(&app, &s).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Hello { .. }
+    ));
+    for _ in 0..3 {
+        ws.send(Message::Text("not json".into())).await.unwrap();
+    }
+    send_client(&mut ws, &ClientMessage::Ping { client_time_ms: 1 }).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Pong { .. }
+    ));
+    for _ in 0..11 {
+        ws.send(Message::Text("{\"type\":\"nope\"}".into()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(expect_close(&mut ws, 5).await, Some(1008));
+
+    // a silent client is dropped after the idle timeout (we do not read, so no pongs are sent)
+    let mut idle = ws_connect(&app, &s).await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    // (reading now makes the client answer the queued pings on a socket the server has already
+    // closed, so the close frame may surface as a plain end-of-stream; both mean "dropped")
+    let code = expect_close(&mut idle, 5).await;
+    assert!(code.is_none() || code == Some(1001), "{code:?}");
+
+    // logout revokes the family: its sockets are closed
+    let mut ws = ws_connect(&app, &s).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Hello { .. }
+    ));
+    assert_eq!(
+        app.post_json(&s, "/v1/auth/logout", &serde_json::json!({}))
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(expect_close(&mut ws, 5).await, Some(1008));
+}
+
+#[tokio::test]
+async fn heartbeats_keep_active_clients_connected() {
+    let app = TestApp::spawn_with(|c| {
+        c.ws_idle_timeout = Duration::from_millis(900);
+        c.ws_heartbeat = Duration::from_millis(200);
+    })
+    .await;
+    let s = app.login(P1).await;
+    let mut ws = ws_connect(&app, &s).await;
+    assert!(matches!(
+        next_msg(&mut ws).await,
+        ServerMessage::Hello { .. }
+    ));
+    // keep talking for longer than the idle timeout
+    for i in 0..8 {
+        send_client(&mut ws, &ClientMessage::Ping { client_time_ms: i }).await;
+        assert!(matches!(
+            next_msg(&mut ws).await,
+            ServerMessage::Pong { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[allow(dead_code)]
+fn _types(_: HighlightId, _: TelemetryEvent) {}

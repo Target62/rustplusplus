@@ -24,12 +24,10 @@ use csl_contracts::telemetry::TelemetryEventKind;
 use serde::Deserialize;
 use sqlx::Row;
 use std::collections::HashMap;
-use std::time::Duration;
 use uuid::Uuid;
 
 pub const SUBPROTOCOL: &str = "csl.v1";
 const MAX_WS_MESSAGE: usize = 64 * 1024;
-const REVALIDATE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 pub struct WsQuery {
@@ -119,7 +117,7 @@ async fn run_session(
     let mut heartbeat = tokio::time::interval(state.cfg.ws_heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
-    let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
+    let mut revalidate = tokio::time::interval(state.cfg.ws_revalidate);
     revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revalidate.tick().await;
     let mut last_inbound = tokio::time::Instant::now();
@@ -267,10 +265,7 @@ pub async fn live_match(
 }
 
 /// The user's most recent live match, if any.
-pub async fn current_live_match(
-    state: &AppState,
-    user: &AuthUser,
-) -> ApiResult<Option<LiveMatch>> {
+pub async fn current_live_match(state: &AppState, user: &AuthUser) -> ApiResult<Option<LiveMatch>> {
     let row = sqlx::query(
         "SELECT m.id, mp.team_key FROM matches m
          JOIN match_players mp ON mp.match_id = m.id AND mp.steam_id = $1
@@ -343,8 +338,8 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         .copied()
         .chain(outcome.ended.iter().map(|(id, _)| *id))
     {
-        if !members.contains_key(&id) {
-            members.insert(id, connected_members(state, id).await?);
+        if let std::collections::hash_map::Entry::Vacant(slot) = members.entry(id) {
+            slot.insert(connected_members(state, id).await?);
         }
     }
 
@@ -392,7 +387,10 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
                     "{} killed {}{}{}",
                     name(a.0),
                     name(victim.0),
-                    weapon.as_deref().map(|w| format!(" with {w}")).unwrap_or_default(),
+                    weapon
+                        .as_deref()
+                        .map(|w| format!(" with {w}"))
+                        .unwrap_or_default(),
                     if *headshot { " (headshot)" } else { "" }
                 ),
                 None => format!("{} died", name(victim.0)),

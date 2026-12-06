@@ -113,7 +113,10 @@ impl ObjectStore for MemStore {
         ttl: Duration,
     ) -> Result<String, StorageError> {
         let mut g = self.lock();
-        g.calls.push(format!("presign_part:{key}:{part_number}:{}", ttl.as_secs()));
+        g.calls.push(format!(
+            "presign_part:{key}:{part_number}:{}",
+            ttl.as_secs()
+        ));
         if !g.uploads.contains_key(upload_id) {
             return Err(StorageError::NotFound);
         }
@@ -191,7 +194,10 @@ impl ObjectStore for MemStore {
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, StorageError> {
         let mut g = self.lock();
         g.calls.push(format!("presign_get:{key}:{}", ttl.as_secs()));
-        Ok(format!("https://mem-store.invalid/{key}?get&ttl={}", ttl.as_secs()))
+        Ok(format!(
+            "https://mem-store.invalid/{key}?get&ttl={}",
+            ttl.as_secs()
+        ))
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectHead>, StorageError> {

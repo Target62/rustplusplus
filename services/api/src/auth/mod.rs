@@ -160,7 +160,9 @@ pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sq
 }
 
 fn to_ms(secs: u64) -> i64 {
-    i64::try_from(secs).unwrap_or(i64::MAX / 1000).saturating_mul(1000)
+    i64::try_from(secs)
+        .unwrap_or(i64::MAX / 1000)
+        .saturating_mul(1000)
 }
 
 /// Mint a fresh access + refresh token inside `family_id`.
@@ -224,13 +226,22 @@ pub async fn revoke_family(
 }
 
 pub enum RefreshOutcome {
-    Rotated { pair: TokenPair, user_id: UserId },
+    Rotated {
+        pair: TokenPair,
+        user_id: UserId,
+    },
     Invalid,
     /// An already-used refresh token was presented; the family has been revoked.
-    Reuse { user_id: UserId, family_id: Uuid },
+    Reuse {
+        user_id: UserId,
+        family_id: Uuid,
+    },
 }
 
-pub async fn rotate_refresh(state: &AppState, refresh_token: &str) -> Result<RefreshOutcome, sqlx::Error> {
+pub async fn rotate_refresh(
+    state: &AppState,
+    refresh_token: &str,
+) -> Result<RefreshOutcome, sqlx::Error> {
     let now = now_ms();
     let mut tx = state.db.begin().await?;
     let Some(row) = sqlx::query(
@@ -282,7 +293,7 @@ pub async fn rotate_refresh(state: &AppState, refresh_token: &str) -> Result<Ref
         .bind(now)
         .execute(&mut *tx)
         .await?;
-    let pair = issue_tokens(state, &mut *tx, user_id, family_id).await?;
+    let pair = issue_tokens(state, &mut tx, user_id, family_id).await?;
     tx.commit().await?;
     Ok(RefreshOutcome::Rotated { pair, user_id })
 }

@@ -6,8 +6,8 @@
 //! (late and out-of-order events are accepted) while updating match/round/roster state in
 //! the same transaction -> [`HighlightSink`] -> realtime fan-out.
 
-use crate::highlights::SinkBatch;
 use crate::error::{ApiErr, ApiResult};
+use crate::highlights::SinkBatch;
 use crate::realtime;
 use crate::state::{AppState, ClientIp, now_ms};
 use axum::Json;
@@ -59,9 +59,16 @@ pub fn validate_batch(batch: &TelemetryBatch, now_ms: i64) -> Result<(), String>
     }
     for ev in &batch.events {
         if ev.occurred_at <= 0 || ev.occurred_at > now_ms + MAX_FUTURE_EVENT_MS {
-            return Err(format!("event {} has an implausible occurred_at", ev.event_id));
+            return Err(format!(
+                "event {} has an implausible occurred_at",
+                ev.event_id
+            ));
         }
-        if ev.match_key.as_deref().is_some_and(|k| k.is_empty() || k.chars().count() > 128) {
+        if ev
+            .match_key
+            .as_deref()
+            .is_some_and(|k| k.is_empty() || k.chars().count() > 128)
+        {
             return Err("match_key must be 1..=128 characters".into());
         }
         if ev.round.is_some_and(|r| r > 10_000) {
@@ -88,8 +95,12 @@ pub fn validate_batch(batch: &TelemetryBatch, now_ms: i64) -> Result<(), String>
             }) {
                 return Err("invalid team roster".into());
             }
-            if external_ref.as_deref().is_some_and(|s| s.chars().count() > 200)
-                || tournament_name.as_deref().is_some_and(|s| s.chars().count() > 200)
+            if external_ref
+                .as_deref()
+                .is_some_and(|s| s.chars().count() > 200)
+                || tournament_name
+                    .as_deref()
+                    .is_some_and(|s| s.chars().count() > 200)
             {
                 return Err("external_ref/tournament_name too long".into());
             }
@@ -107,8 +118,12 @@ fn tag(kind: &TelemetryEventKind) -> String {
 
 fn involved(kind: &TelemetryEventKind) -> Vec<i64> {
     let ids: Vec<Option<u64>> = match kind {
-        TelemetryEventKind::PlayerDowned { attacker, victim, .. }
-        | TelemetryEventKind::PlayerKilled { attacker, victim, .. } => {
+        TelemetryEventKind::PlayerDowned {
+            attacker, victim, ..
+        }
+        | TelemetryEventKind::PlayerKilled {
+            attacker, victim, ..
+        } => {
             vec![attacker.map(|a| a.0), Some(victim.0)]
         }
         TelemetryEventKind::PlayerRevived { player, reviver } => {
@@ -145,12 +160,11 @@ pub async fn ingest(
         .await
         .map_err(|_| ApiErr::too_large("telemetry batch too large"))?;
 
-    let row = sqlx::query(
-        "SELECT secret_enc, secret_epoch FROM game_servers WHERE id = $1 AND active",
-    )
-    .bind(server_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let row =
+        sqlx::query("SELECT secret_enc, secret_epoch FROM game_servers WHERE id = $1 AND active")
+            .bind(server_id)
+            .fetch_optional(&state.db)
+            .await?;
     let Some(row) = row else {
         tracing::warn!(server = %server_id, "telemetry from unknown or inactive server");
         return Err(unauthorized());
@@ -268,10 +282,12 @@ async fn store_and_push_highlight(
             },
         );
         if delivered > 0 {
-            sqlx::query("UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'")
-                .bind(h.id.0)
-                .execute(&state.db)
-                .await?;
+            sqlx::query(
+                "UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'",
+            )
+            .bind(h.id.0)
+            .execute(&state.db)
+            .await?;
         }
     }
     Ok(())
@@ -505,21 +521,25 @@ async fn apply_state(
         }
         K::PlayerKilled { victim, .. } => {
             if let Some(id) = match_id {
-                sqlx::query("UPDATE match_players SET alive = false WHERE match_id = $1 AND steam_id = $2")
-                    .bind(id)
-                    .bind(i64::try_from(victim.0).unwrap_or(0))
-                    .execute(&mut **tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE match_players SET alive = false WHERE match_id = $1 AND steam_id = $2",
+                )
+                .bind(id)
+                .bind(i64::try_from(victim.0).unwrap_or(0))
+                .execute(&mut **tx)
+                .await?;
                 out.touched.insert(id);
             }
         }
         K::PlayerRevived { player, .. } => {
             if let Some(id) = match_id {
-                sqlx::query("UPDATE match_players SET alive = true WHERE match_id = $1 AND steam_id = $2")
-                    .bind(id)
-                    .bind(i64::try_from(player.0).unwrap_or(0))
-                    .execute(&mut **tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE match_players SET alive = true WHERE match_id = $1 AND steam_id = $2",
+                )
+                .bind(id)
+                .bind(i64::try_from(player.0).unwrap_or(0))
+                .execute(&mut **tx)
+                .await?;
                 out.touched.insert(id);
             }
         }

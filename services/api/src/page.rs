@@ -31,7 +31,9 @@ pub fn decode_i64(cursor: Option<&str>) -> ApiResult<(Option<i64>, Option<Uuid>)
         None => Ok((None, None)),
         Some(c) => {
             let (k, id) = decode(c)?;
-            let k = k.parse::<i64>().map_err(|_| ApiErr::validation("invalid cursor"))?;
+            let k = k
+                .parse::<i64>()
+                .map_err(|_| ApiErr::validation("invalid cursor"))?;
             Ok((Some(k), Some(id)))
         }
     }

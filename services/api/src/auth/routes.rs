@@ -1,7 +1,10 @@
 //! Auth endpoints: device flow, Steam OpenID browser pages, refresh, logout, `/v1/me`.
 
 use super::steam::{self, VerifyError};
-use super::{AuthUser, RefreshOutcome, create_family, issue_tokens, parse_roles, revoke_family, rotate_refresh};
+use super::{
+    AuthUser, RefreshOutcome, create_family, issue_tokens, parse_roles, revoke_family,
+    rotate_refresh,
+};
 use crate::audit;
 use crate::crypto::{hash_token, normalize_user_code, random_token, random_user_code};
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
@@ -101,9 +104,12 @@ pub async fn device_token(
         "consumed" => Ok(Json(DeviceTokenResponse::Expired)),
         "pending" => {
             // 200 ms tolerance for client timer jitter.
-            let too_fast = last_polled
-                .is_some_and(|l| now - l < i64::from(interval) * 1000 - 200);
-            let new_interval = if too_fast { (interval + 5).min(60) } else { interval };
+            let too_fast = last_polled.is_some_and(|l| now - l < i64::from(interval) * 1000 - 200);
+            let new_interval = if too_fast {
+                (interval + 5).min(60)
+            } else {
+                interval
+            };
             sqlx::query(
                 "UPDATE device_auth_requests SET last_polled_at = $2, poll_interval_s = $3 WHERE id = $1",
             )
@@ -171,9 +177,14 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
     );
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     resp
 }
 
@@ -226,7 +237,12 @@ pub async fn steam_start(
     }
     let req = match find_pending(&state, q.user_code.as_deref()).await {
         Ok(r) => r,
-        Err(e) => return error_page(e.status, "This sign-in code is invalid or has expired. Start again from CSL Capture."),
+        Err(e) => {
+            return error_page(
+                e.status,
+                "This sign-in code is invalid or has expired. Start again from CSL Capture.",
+            );
+        }
     };
     let code_esc = html_escape(&req.code);
     if q.confirm.as_deref() != Some("1") {
@@ -289,12 +305,27 @@ pub async fn steam_deny(
         Ok(r) => r,
         Err(e) => return error_page(e.status, "This sign-in code is invalid or has expired."),
     };
-    let _ = sqlx::query("UPDATE device_auth_requests SET status = 'denied' WHERE id = $1 AND status = 'pending'")
-        .bind(req.id)
-        .execute(&state.db)
-        .await;
-    audit::record(&state, None, "auth.device_denied", None, None, Some(&ip), json!({})).await;
-    page(StatusCode::OK, "Sign-in cancelled", "<h1>Sign-in cancelled</h1><p>You can close this tab.</p>")
+    let _ = sqlx::query(
+        "UPDATE device_auth_requests SET status = 'denied' WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(req.id)
+    .execute(&state.db)
+    .await;
+    audit::record(
+        &state,
+        None,
+        "auth.device_denied",
+        None,
+        None,
+        Some(&ip),
+        json!({}),
+    )
+    .await;
+    page(
+        StatusCode::OK,
+        "Sign-in cancelled",
+        "<h1>Sign-in cancelled</h1><p>You can close this tab.</p>",
+    )
 }
 
 /// `GET /auth/steam/callback` — Steam returns here; verify, link user, approve the device request.
@@ -317,7 +348,16 @@ pub async fn steam_callback(
             ),
         ),
         Err(CallbackError::Api(e)) => {
-            audit::record(&state, None, "auth.login_failed", None, None, Some(&ip), json!({ "reason": e.message })).await;
+            audit::record(
+                &state,
+                None,
+                "auth.login_failed",
+                None,
+                None,
+                Some(&ip),
+                json!({ "reason": e.message }),
+            )
+            .await;
             error_page(e.status, &e.message)
         }
     }
@@ -496,7 +536,9 @@ pub async fn refresh(
                 json!({}),
             )
             .await;
-            Err(ApiErr::unauthorized("refresh token already used; please sign in again"))
+            Err(ApiErr::unauthorized(
+                "refresh token already used; please sign in again",
+            ))
         }
     }
 }

@@ -253,7 +253,10 @@ impl TestApp {
     pub fn assertion_params(&self, return_to: &str, steam_id: u64) -> Vec<(String, String)> {
         let claimed = format!("https://steamcommunity.com/openid/id/{steam_id}");
         vec![
-            ("openid.ns".into(), "http://specs.openid.net/auth/2.0".into()),
+            (
+                "openid.ns".into(),
+                "http://specs.openid.net/auth/2.0".into(),
+            ),
             ("openid.mode".into(), "id_res".into()),
             ("openid.op_endpoint".into(), self.steam.endpoint()),
             ("openid.claimed_id".into(), claimed.clone()),
@@ -263,7 +266,8 @@ impl TestApp {
             ("openid.assoc_handle".into(), "1234567890".into()),
             (
                 "openid.signed".into(),
-                "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle".into(),
+                "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle"
+                    .into(),
             ),
             ("openid.sig".into(), "c2ln".into()),
         ]
@@ -321,9 +325,19 @@ impl TestApp {
     pub async fn login(&self, steam_id: u64) -> Session {
         let (start, return_to) = self.begin_login().await;
         let params = self.assertion_params(&return_to, steam_id);
-        let cb = self.client.get(self.callback_url(&return_to, &params)).send().await.unwrap();
+        let cb = self
+            .client
+            .get(self.callback_url(&return_to, &params))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(cb.status(), 200, "{}", cb.text().await.unwrap());
-        let resp: DeviceTokenResponse = self.poll_token(&start.device_code).await.json().await.unwrap();
+        let resp: DeviceTokenResponse = self
+            .poll_token(&start.device_code)
+            .await
+            .json()
+            .await
+            .unwrap();
         let DeviceTokenResponse::Complete { tokens } = resp else {
             panic!("expected complete, got {resp:?}")
         };
@@ -545,8 +559,13 @@ pub async fn upload_clip(app: &TestApp, s: &Session, clip: &ClipMetadata) -> Cli
         } else {
             clip.size_bytes - up.part_size * u64::from(up.part_count - 1)
         };
-        let etag = app.store.put_part(&provider_id(app, up.upload_id.0).await, n, len);
-        parts.push(CompletedPart { part_number: n, etag });
+        let etag = app
+            .store
+            .put_part(&provider_id(app, up.upload_id.0).await, n, len);
+        parts.push(CompletedPart {
+            part_number: n,
+            etag,
+        });
     }
     let r = app
         .post_json(
@@ -570,6 +589,101 @@ pub async fn provider_id(app: &TestApp, upload: Uuid) -> String {
 
 pub async fn register_clip(app: &TestApp, s: &Session, clip: &ClipMetadata) -> ClipMetadata {
     let r = app.post_json(s, "/v1/clips", clip).await;
-    assert!(r.status() == 201 || r.status() == 200, "{}", r.text().await.unwrap());
+    assert!(
+        r.status() == 201 || r.status() == 200,
+        "{}",
+        r.text().await.unwrap()
+    );
     r.json().await.unwrap()
+}
+
+// ---------------------------------------------------------------- telemetry builders
+
+use csl_contracts::highlight::{HighlightKind, HighlightSource, TimeWindow};
+use csl_contracts::ids::{EventId, HighlightId, MatchId, SteamId};
+use csl_contracts::telemetry::{Region, TeamFormat, TeamRoster, TelemetryEventKind};
+
+pub fn batch(server: ServerId, events: Vec<TelemetryEvent>) -> TelemetryBatch {
+    TelemetryBatch {
+        protocol: 1,
+        server_id: server,
+        plugin_version: "csl-telemetry/test".into(),
+        events,
+    }
+}
+
+pub fn ev(seq: u64, match_key: Option<&str>, kind: TelemetryEventKind) -> TelemetryEvent {
+    TelemetryEvent {
+        event_id: EventId::new(),
+        seq,
+        occurred_at: now_ms(),
+        match_key: match_key.map(str::to_owned),
+        round: None,
+        kind,
+    }
+}
+
+pub fn kill(seq: u64, match_key: Option<&str>, attacker: u64, victim: u64) -> TelemetryEvent {
+    ev(
+        seq,
+        match_key,
+        TelemetryEventKind::PlayerKilled {
+            attacker: Some(SteamId(attacker)),
+            victim: SteamId(victim),
+            weapon: Some("rifle.ak".into()),
+            distance_m: Some(30.0),
+            headshot: false,
+        },
+    )
+}
+
+pub fn match_started(seq: u64, key: &str, teams: &[(&str, &str, &[u64])]) -> TelemetryEvent {
+    ev(
+        seq,
+        Some(key),
+        TelemetryEventKind::MatchStarted {
+            format: TeamFormat::TwoVTwo,
+            region: Region::Eu,
+            teams: teams
+                .iter()
+                .map(|(k, n, p)| TeamRoster {
+                    team_key: (*k).into(),
+                    name: (*n).into(),
+                    players: p.iter().map(|s| SteamId(*s)).collect(),
+                })
+                .collect(),
+            external_ref: Some("8v8gg-1234".into()),
+            tournament_name: Some("CSL Spring Cup".into()),
+        },
+    )
+}
+
+pub fn highlight_for(
+    player: u64,
+    events: &[&TelemetryEvent],
+    match_id: Option<MatchId>,
+) -> Highlight {
+    let peak = events
+        .iter()
+        .map(|e| e.occurred_at)
+        .max()
+        .unwrap_or_else(now_ms);
+    Highlight {
+        id: HighlightId::new(),
+        player: SteamId(player),
+        kinds: vec![HighlightKind::MultiKill {
+            count: events.len() as u32,
+        }],
+        score: 72.5,
+        window: TimeWindow {
+            start_ms: peak - 8_000,
+            end_ms: peak + 4_000,
+        },
+        peak_ms: peak,
+        event_ids: events.iter().map(|e| e.event_id).collect(),
+        match_id,
+        round: Some(1),
+        source: HighlightSource::Telemetry { verified: true },
+        title: "Double kill".into(),
+    }
 }

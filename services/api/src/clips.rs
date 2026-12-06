@@ -43,11 +43,10 @@ pub fn kind_tag(k: &HighlightKind) -> String {
 
 /// Rebuild the public [`ClipMetadata`] from a row selected with [`CLIP_COLS`].
 pub fn clip_from_row(row: &PgRow) -> ApiResult<ClipMetadata> {
-    let mut clip: ClipMetadata = serde_json::from_value(row.try_get("metadata")?)
-        .map_err(|e| {
-            tracing::error!(error = %e, "stored clip metadata is corrupt");
-            ApiErr::internal()
-        })?;
+    let mut clip: ClipMetadata = serde_json::from_value(row.try_get("metadata")?).map_err(|e| {
+        tracing::error!(error = %e, "stored clip metadata is corrupt");
+        ApiErr::internal()
+    })?;
     let owner: Uuid = row.try_get("owner_id")?;
     let status: String = row.try_get("upload_status")?;
     let uploaded_at: Option<i64> = row.try_get("uploaded_at")?;
@@ -97,8 +96,14 @@ fn validate(state: &AppState, c: &mut ClipMetadata) -> ApiResult<()> {
             return Err(ApiErr::validation("sha256 must be 64 hex characters"));
         }
     }
-    if c.tags.len() > 20 || c.tags.iter().any(|t| t.is_empty() || t.chars().count() > 40) {
-        return Err(ApiErr::validation("tags: at most 20, each 1..=40 characters"));
+    if c.tags.len() > 20
+        || c.tags
+            .iter()
+            .any(|t| t.is_empty() || t.chars().count() > 40)
+    {
+        return Err(ApiErr::validation(
+            "tags: at most 20, each 1..=40 characters",
+        ));
     }
     if c.audio_tracks.len() > 8 {
         return Err(ApiErr::validation("too many audio tracks"));
@@ -224,11 +229,16 @@ pub async fn register(
             h.source = HighlightSource::Telemetry { verified };
         }
     }
-    let claimed_match: Option<Uuid> = clip
-        .match_context
-        .as_ref()
-        .map(|m| m.match_id.0)
-        .or_else(|| clip.highlight.as_ref().and_then(|h| h.match_id).map(|m| m.0));
+    let claimed_match: Option<Uuid> =
+        clip.match_context
+            .as_ref()
+            .map(|m| m.match_id.0)
+            .or_else(|| {
+                clip.highlight
+                    .as_ref()
+                    .and_then(|h| h.match_id)
+                    .map(|m| m.0)
+            });
     let mut link: Option<MatchLink> = None;
     if let Some(mid) = claimed_match
         && let Some((l, format, region)) = link_match(&state, user.steam_id.0, mid).await?
@@ -238,8 +248,10 @@ pub async fn register(
             match_id: MatchId(l.match_id),
             tournament_id: l.tournament_id.map(TournamentId),
             tournament_name: l.tournament_name.clone(),
-            format: serde_json::from_value(json!(format)).unwrap_or(csl_contracts::telemetry::TeamFormat::Other),
-            region: serde_json::from_value(json!(region)).unwrap_or(csl_contracts::telemetry::Region::Other),
+            format: serde_json::from_value(json!(format))
+                .unwrap_or(csl_contracts::telemetry::TeamFormat::Other),
+            region: serde_json::from_value(json!(region))
+                .unwrap_or(csl_contracts::telemetry::Region::Other),
             round: ctx.as_ref().and_then(|c| c.round),
             teams: l.teams.clone(),
         });
@@ -297,7 +309,9 @@ pub async fn register(
         Ok(r) if r.rows_affected() == 1 => {}
         Ok(_) => {
             // Lost a race with a concurrent identical registration.
-            let existing = fetch_clip(&state, clip_id).await?.ok_or_else(ApiErr::internal)?;
+            let existing = fetch_clip(&state, clip_id)
+                .await?
+                .ok_or_else(ApiErr::internal)?;
             return if existing.owner == Some(user.user_id) {
                 Ok((StatusCode::OK, Json(existing)))
             } else {
@@ -314,13 +328,17 @@ pub async fn register(
         }
         Err(e) => return Err(e.into()),
     }
-    let stored = fetch_clip(&state, clip_id).await?.ok_or_else(ApiErr::internal)?;
+    let stored = fetch_clip(&state, clip_id)
+        .await?
+        .ok_or_else(ApiErr::internal)?;
     Ok((StatusCode::CREATED, Json(stored)))
 }
 
 fn dup_error(existing: &ClipMetadata) -> ApiErr {
-    ApiErr::conflict("a clip with the same content is already registered")
-        .with_extra("existing", serde_json::to_value(existing).unwrap_or_default())
+    ApiErr::conflict("a clip with the same content is already registered").with_extra(
+        "existing",
+        serde_json::to_value(existing).unwrap_or_default(),
+    )
 }
 
 pub async fn fetch_clip(state: &AppState, id: Uuid) -> ApiResult<Option<ClipMetadata>> {

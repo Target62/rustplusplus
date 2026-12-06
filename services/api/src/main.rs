@@ -44,7 +44,8 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             s.recv().await;
         }
     };
@@ -62,8 +63,12 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     let cfg = Config::from_env().context("invalid configuration")?;
     let store = build_store(&cfg)?;
-    let pool = csl_api::db::connect(&cfg).await.context("database connection failed")?;
-    csl_api::db::migrate(&pool).await.context("database migration failed")?;
+    let pool = csl_api::db::connect(&cfg)
+        .await
+        .context("database connection failed")?;
+    csl_api::db::migrate(&pool)
+        .await
+        .context("database migration failed")?;
 
     let bind = cfg.bind_addr;
     let state = csl_api::build_state(cfg, pool, store, Arc::new(NoHighlights))?;

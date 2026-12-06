@@ -29,8 +29,18 @@ use uuid::Uuid;
 fn like(s: &str) -> String {
     format!(
         "%{}%",
-        s.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        s.trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
     )
+}
+
+/// A full 17-digit SteamID64 (shorter digit strings are treated as name fragments).
+fn steam_id_arg(s: &str) -> Option<i64> {
+    (s.len() == 17 && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
 fn review_str(s: ReviewStatus) -> &'static str {
@@ -64,7 +74,9 @@ fn item_from_row(row: &PgRow) -> ApiResult<AdminClipItem> {
         owner_display_name: row.try_get("owner_name")?,
         review_status: parse_review(&row.try_get::<String, _>("review_status")?),
         review_note: row.try_get("review_note")?,
-        assigned_editor: row.try_get::<Option<Uuid>, _>("assigned_editor")?.map(UserId),
+        assigned_editor: row
+            .try_get::<Option<Uuid>, _>("assigned_editor")?
+            .map(UserId),
         tournament_name: row.try_get("tournament_name")?,
     })
 }
@@ -138,7 +150,7 @@ pub async fn queue(
             .push(")");
     }
     if let Some(p) = q.player.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        if let Ok(steam) = p.parse::<i64>() {
+        if let Some(steam) = steam_id_arg(p) {
             qb.push(" AND (c.player_steam_id = ")
                 .push_bind(steam)
                 .push(" OR u.steam_id = ")
@@ -149,7 +161,9 @@ pub async fn queue(
         }
     }
     if let Some(k) = q.kind.as_deref().filter(|k| !k.is_empty()) {
-        qb.push(" AND ").push_bind(k.to_owned()).push(" = ANY(c.highlight_kinds)");
+        qb.push(" AND ")
+            .push_bind(k.to_owned())
+            .push(" = ANY(c.highlight_kinds)");
     }
     if let Some(s) = q.min_score {
         qb.push(" AND c.highlight_score >= ").push_bind(s);
@@ -263,7 +277,11 @@ pub async fn review(
     Path(id): Path<ClipId>,
     AppJson(req): AppJson<ReviewRequest>,
 ) -> ApiResult<Json<AdminClipItem>> {
-    if req.note.as_deref().is_some_and(|n| n.chars().count() > 2000) {
+    if req
+        .note
+        .as_deref()
+        .is_some_and(|n| n.chars().count() > 2000)
+    {
         return Err(ApiErr::validation("note too long"));
     }
     let updated = sqlx::query(
@@ -291,7 +309,9 @@ pub async fn review(
         json!({ "status": review_str(req.status) }),
     )
     .await;
-    let item = fetch_item(&state, id.0).await?.ok_or_else(ApiErr::internal)?;
+    let item = fetch_item(&state, id.0)
+        .await?
+        .ok_or_else(ApiErr::internal)?;
     Ok(Json(item))
 }
 
@@ -310,7 +330,9 @@ pub async fn assign(
     .fetch_one(&state.db)
     .await?;
     if !is_editor {
-        return Err(ApiErr::validation("assignee must have the editor or admin role"));
+        return Err(ApiErr::validation(
+            "assignee must have the editor or admin role",
+        ));
     }
     let updated = sqlx::query(
         "UPDATE clips SET assigned_editor = $2, assigned_at = $3 WHERE id = $1 AND upload_status = 'uploaded'",
@@ -334,7 +356,9 @@ pub async fn assign(
         json!({ "editor": req.editor_user_id.to_string() }),
     )
     .await;
-    let item = fetch_item(&state, id.0).await?.ok_or_else(ApiErr::internal)?;
+    let item = fetch_item(&state, id.0)
+        .await?
+        .ok_or_else(ApiErr::internal)?;
     Ok(Json(item))
 }
 
@@ -380,9 +404,15 @@ pub async fn collections_list(
     .fetch_all(&state.db)
     .await?;
     let take = usize::try_from(limit).unwrap_or(50);
-    let items = rows.iter().take(take).map(collection_from_row).collect::<ApiResult<Vec<_>>>()?;
+    let items = rows
+        .iter()
+        .take(take)
+        .map(collection_from_row)
+        .collect::<ApiResult<Vec<_>>>()?;
     let next_cursor = if rows.len() > take {
-        items.last().map(|c| page::encode(&c.created_at.to_string(), c.id))
+        items
+            .last()
+            .map(|c| page::encode(&c.created_at.to_string(), c.id))
     } else {
         None
     };
@@ -400,7 +430,11 @@ pub async fn collection_create(
     if name.is_empty() || name.chars().count() > 120 {
         return Err(ApiErr::validation("name must be 1..=120 characters"));
     }
-    if req.description.as_deref().is_some_and(|d| d.chars().count() > 2000) {
+    if req
+        .description
+        .as_deref()
+        .is_some_and(|d| d.chars().count() > 2000)
+    {
         return Err(ApiErr::validation("description too long"));
     }
     let id = Uuid::now_v7();
@@ -464,10 +498,11 @@ pub async fn collection_add_item(
     Path(id): Path<Uuid>,
     AppJson(req): AppJson<AddCollectionItemRequest>,
 ) -> ApiResult<(StatusCode, Json<Collection>)> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&state.db)
-        .await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await?;
     if !exists {
         return Err(ApiErr::not_found("collection not found"));
     }
@@ -631,7 +666,8 @@ fn server_info(r: &PgRow) -> ApiResult<GameServerInfo> {
     Ok(GameServerInfo {
         server_id: ServerId(r.try_get("id")?),
         name: r.try_get("name")?,
-        region: serde_json::from_value(json!(region)).unwrap_or(csl_contracts::telemetry::Region::Other),
+        region: serde_json::from_value(json!(region))
+            .unwrap_or(csl_contracts::telemetry::Region::Other),
         active: r.try_get("active")?,
         created_at: r.try_get("created_at")?,
         rotated_at: r.try_get("rotated_at")?,
@@ -650,7 +686,9 @@ pub async fn servers_list(
     )
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(rows.iter().map(server_info).collect::<ApiResult<_>>()?))
+    Ok(Json(
+        rows.iter().map(server_info).collect::<ApiResult<_>>()?,
+    ))
 }
 
 /// `POST /v1/admin/servers` — returns the secret exactly once.
@@ -689,7 +727,13 @@ pub async fn servers_register(
         json!({ "name": name }),
     )
     .await;
-    Ok((StatusCode::CREATED, Json(ServerSecret { server_id: ServerId(id), secret })))
+    Ok((
+        StatusCode::CREATED,
+        Json(ServerSecret {
+            server_id: ServerId(id),
+            secret,
+        }),
+    ))
 }
 
 /// `POST /v1/admin/servers/{id}/rotate` — new secret (old one stops working immediately).
@@ -724,7 +768,10 @@ pub async fn servers_rotate(
         json!({}),
     )
     .await;
-    Ok(Json(ServerSecret { server_id: id, secret }))
+    Ok(Json(ServerSecret {
+        server_id: id,
+        secret,
+    }))
 }
 
 /// `DELETE /v1/admin/servers/{id}` — deactivate (telemetry from it is rejected).
@@ -791,7 +838,7 @@ pub async fn users_list(
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!("{USER_SELECT} WHERE true"));
     if let Some(s) = q.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         qb.push(" AND (u.display_name ILIKE ").push_bind(like(s));
-        if let Ok(steam) = s.parse::<i64>() {
+        if let Some(steam) = steam_id_arg(s) {
             qb.push(" OR u.steam_id = ").push_bind(steam);
         }
         qb.push(")");
@@ -803,12 +850,19 @@ pub async fn users_list(
             .push_bind(id)
             .push(")");
     }
-    qb.push(" ORDER BY u.created_at DESC, u.id DESC LIMIT ").push_bind(limit + 1);
+    qb.push(" ORDER BY u.created_at DESC, u.id DESC LIMIT ")
+        .push_bind(limit + 1);
     let rows = qb.build().fetch_all(&state.db).await?;
     let take = usize::try_from(limit).unwrap_or(50);
-    let items = rows.iter().take(take).map(admin_user).collect::<ApiResult<Vec<_>>>()?;
+    let items = rows
+        .iter()
+        .take(take)
+        .map(admin_user)
+        .collect::<ApiResult<Vec<_>>>()?;
     let next_cursor = if rows.len() > take {
-        items.last().map(|u| page::encode(&u.created_at.to_string(), u.user_id.0))
+        items
+            .last()
+            .map(|u| page::encode(&u.created_at.to_string(), u.user_id.0))
     } else {
         None
     };
@@ -838,7 +892,9 @@ pub async fn user_roles_set(
     AppJson(req): AppJson<SetRolesRequest>,
 ) -> ApiResult<Json<AdminUser>> {
     if id == actor.user_id && !req.roles.contains(&Role::Admin) {
-        return Err(ApiErr::conflict("admins cannot remove their own admin role"));
+        return Err(ApiErr::conflict(
+            "admins cannot remove their own admin role",
+        ));
     }
     let mut wanted: Vec<Role> = req.roles.clone();
     wanted.push(Role::Player);
@@ -928,7 +984,9 @@ pub async fn tournaments(
         })
         .collect::<ApiResult<Vec<_>>>()?;
     let next_cursor = if rows.len() > take {
-        items.last().map(|t| page::encode(&t.created_at.to_string(), t.id.0))
+        items
+            .last()
+            .map(|t| page::encode(&t.created_at.to_string(), t.id.0))
     } else {
         None
     };
@@ -977,7 +1035,8 @@ pub async fn matches(
             .push_bind(id)
             .push(")");
     }
-    qb.push(" ORDER BY m.started_at DESC, m.id DESC LIMIT ").push_bind(limit + 1);
+    qb.push(" ORDER BY m.started_at DESC, m.id DESC LIMIT ")
+        .push_bind(limit + 1);
     let rows = qb.build().fetch_all(&state.db).await?;
     let take = usize::try_from(limit).unwrap_or(50);
     let mut items = Vec::new();
@@ -990,7 +1049,10 @@ pub async fn matches(
                     .map(|t| AdminMatchTeam {
                         team_key: t["team_key"].as_str().unwrap_or_default().to_owned(),
                         name: t["name"].as_str().unwrap_or_default().to_owned(),
-                        score: t["score"].as_u64().and_then(|s| u32::try_from(s).ok()).unwrap_or(0),
+                        score: t["score"]
+                            .as_u64()
+                            .and_then(|s| u32::try_from(s).ok())
+                            .unwrap_or(0),
                     })
                     .collect()
             })
@@ -1001,9 +1063,13 @@ pub async fn matches(
         items.push(AdminMatch {
             id: MatchId(r.try_get("id")?),
             server_id: ServerId(r.try_get("server_id")?),
-            format: serde_json::from_value(json!(format)).unwrap_or(csl_contracts::telemetry::TeamFormat::Other),
-            region: serde_json::from_value(json!(region)).unwrap_or(csl_contracts::telemetry::Region::Other),
-            tournament_id: r.try_get::<Option<Uuid>, _>("tournament_id")?.map(TournamentId),
+            format: serde_json::from_value(json!(format))
+                .unwrap_or(csl_contracts::telemetry::TeamFormat::Other),
+            region: serde_json::from_value(json!(region))
+                .unwrap_or(csl_contracts::telemetry::Region::Other),
+            tournament_id: r
+                .try_get::<Option<Uuid>, _>("tournament_id")?
+                .map(TournamentId),
             tournament_name: r.try_get("tournament_name")?,
             external_ref: r.try_get("external_ref")?,
             status: r.try_get("status")?,
@@ -1014,7 +1080,9 @@ pub async fn matches(
         });
     }
     let next_cursor = if rows.len() > take {
-        items.last().map(|m| page::encode(&m.started_at.to_string(), m.id.0))
+        items
+            .last()
+            .map(|m| page::encode(&m.started_at.to_string(), m.id.0))
     } else {
         None
     };
