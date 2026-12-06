@@ -116,6 +116,8 @@ export function kindLabel(kind: HighlightKind): string {
       return `${Math.round(kind.distance_m)} m shot`;
     case 'manual':
       return 'Manual';
+    case 'unknown':
+      return 'Highlight';
   }
 }
 

@@ -1,0 +1,579 @@
+//! Realtime client (`GET /v1/realtime`, API.md §3): one WebSocket while signed in, bearer auth
+//! via `Sec-WebSocket-Protocol: csl.v1, bearer.<token>`, `Hello` protocol check, `Ping` every
+//! 10 s feeding [`TimeSync`], reconnect with exponential backoff (1 s → 60 s, jittered), and
+//! the `Goodbye` reasons (revoked session → sign out; expired token → refresh and reconnect).
+//!
+//! What the messages *mean* for the app (gate, auto-clip, status) is the [`RealtimeHandler`]'s
+//! business (core.rs); this module only keeps the connection healthy.
+
+use crate::auth::{Auth, AuthError};
+use crate::timesync::TimeSync;
+use crate::util::now_ms;
+use async_trait::async_trait;
+use csl_contracts::realtime::{ClientMessage, GoodbyeReason, ServerMessage};
+use futures_util::{SinkExt, StreamExt};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+pub const PING_EVERY: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// No frame at all (Pong included) for this long: the connection is dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A connection that lasted this long resets the backoff.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// The account session as the realtime client needs it ([`Auth`] in the app, a fake in tests).
+#[async_trait]
+pub trait SessionSource: Send + Sync + 'static {
+    fn signed_in(&self) -> watch::Receiver<bool>;
+    async fn access_token(&self) -> Result<String, AuthError>;
+    async fn invalidate(&self);
+    /// The server revoked the session (`Goodbye { session_revoked }`).
+    async fn revoked(&self);
+}
+
+#[async_trait]
+impl SessionSource for Auth {
+    fn signed_in(&self) -> watch::Receiver<bool> {
+        self.subscribe()
+    }
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Auth::access_token(self).await
+    }
+    async fn invalidate(&self) {
+        self.invalidate_access().await;
+    }
+    async fn revoked(&self) {
+        self.sign_out().await;
+    }
+}
+
+/// Receives the app-level messages (everything but `Hello`/`Pong`/`Goodbye`/`Error`).
+pub trait RealtimeHandler: Send + Sync + 'static {
+    fn connected(&self, connected: bool);
+    /// `out` sends client messages (e.g. `HighlightAck`) on the current connection.
+    fn message(&self, msg: ServerMessage, out: &mpsc::UnboundedSender<ClientMessage>);
+}
+
+/// `https://host` → `wss://host/v1/realtime` (`http` → `ws` for local dev).
+pub fn realtime_url(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    let ws = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_owned()
+    };
+    format!("{ws}/v1/realtime")
+}
+
+fn backoff(attempt: u32) -> Duration {
+    let exp = BACKOFF_BASE
+        .saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX))
+        .min(BACKOFF_MAX);
+    exp.mul_f64(0.5 + 0.5 * fastrand::f64())
+}
+
+#[derive(Clone)]
+pub struct RealtimeHandle {
+    time: Arc<Mutex<TimeSync>>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl RealtimeHandle {
+    /// Current server-offset estimate (min-RTT filtered).
+    pub fn time_sync(&self) -> TimeSync {
+        self.time.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+pub fn spawn(
+    url: String,
+    session: Arc<dyn SessionSource>,
+    handler: Arc<dyn RealtimeHandler>,
+) -> RealtimeHandle {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let handle = RealtimeHandle {
+        time: Arc::new(Mutex::new(TimeSync::default())),
+        shutdown,
+    };
+    let client = Client {
+        url,
+        session,
+        handler,
+        time: Arc::clone(&handle.time),
+    };
+    tokio::spawn(client.run(shutdown_rx));
+    handle
+}
+
+enum End {
+    Shutdown,
+    /// Reconnect after a backoff.
+    Retry(String),
+    /// Reconnect right away (fresh token).
+    Immediate,
+    /// Wait until signed in again.
+    SignedOut,
+    /// Protocol mismatch: reconnecting will not help until the app is updated.
+    Incompatible(u32),
+}
+
+struct Client {
+    url: String,
+    session: Arc<dyn SessionSource>,
+    handler: Arc<dyn RealtimeHandler>,
+    time: Arc<Mutex<TimeSync>>,
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl Client {
+    async fn run(self, mut shutdown: watch::Receiver<bool>) {
+        let mut signed_in = self.session.signed_in();
+        let mut attempt = 0u32;
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            if !*signed_in.borrow_and_update() {
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    r = signed_in.changed() => if r.is_err() { return },
+                }
+                continue;
+            }
+            let started = tokio::time::Instant::now();
+            let end = self.session_once(&mut shutdown, &mut signed_in).await;
+            self.handler.connected(false);
+            if started.elapsed() >= STABLE_AFTER {
+                attempt = 0;
+            }
+            let wait = match end {
+                End::Shutdown => return,
+                End::SignedOut => continue,
+                End::Immediate => {
+                    attempt = 0;
+                    Duration::from_millis(200)
+                }
+                End::Retry(why) => {
+                    let d = backoff(attempt);
+                    attempt = attempt.saturating_add(1);
+                    tracing::info!(%why, delay_ms = d.as_millis() as u64, "realtime reconnecting");
+                    d
+                }
+                End::Incompatible(server) => {
+                    tracing::error!(
+                        server,
+                        ours = csl_contracts::PROTOCOL_VERSION,
+                        "realtime protocol mismatch; update CSL Capture"
+                    );
+                    BACKOFF_MAX * 10
+                }
+            };
+            tokio::select! {
+                _ = shutdown.changed() => {}
+                _ = signed_in.changed() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn connect(&self, token: &str) -> Result<Ws, String> {
+        let mut req = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        let protocols = HeaderValue::from_str(&format!("csl.v1, bearer.{token}"))
+            .map_err(|_| "access token is not a valid header value".to_owned())?;
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocols);
+        match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+            Err(_) => Err("connect timed out".into()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok((ws, _))) => Ok(ws),
+        }
+    }
+
+    async fn session_once(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        signed_in: &mut watch::Receiver<bool>,
+    ) -> End {
+        let token = match self.session.access_token().await {
+            Ok(t) => t,
+            Err(AuthError::NotSignedIn | AuthError::SessionExpired) => return End::SignedOut,
+            Err(e) => return End::Retry(e.to_string()),
+        };
+        let mut ws = match self.connect(&token).await {
+            Ok(ws) => ws,
+            Err(e) => {
+                if e.contains("401") {
+                    self.session.invalidate().await;
+                }
+                return End::Retry(e);
+            }
+        };
+
+        // Hello first.
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, next_server_message(&mut ws)).await;
+        match hello {
+            Ok(Some(ServerMessage::Hello {
+                protocol,
+                server_time_ms,
+            })) => {
+                if protocol != csl_contracts::PROTOCOL_VERSION {
+                    let _ = ws.close(None).await;
+                    return End::Incompatible(protocol);
+                }
+                let mut ts = self.time.lock().unwrap_or_else(|p| p.into_inner());
+                ts.clear();
+                ts.seed_from_hello(server_time_ms, now_ms());
+            }
+            Ok(Some(other)) => return End::Retry(format!("expected hello, got {other:?}")),
+            Ok(None) => return End::Retry("closed before hello".into()),
+            Err(_) => return End::Retry("no hello".into()),
+        }
+        self.handler.connected(true);
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_frame = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    let _ = ws.close(None).await;
+                    return End::Shutdown;
+                }
+                _ = signed_in.changed() => {
+                    if !*signed_in.borrow() {
+                        let _ = ws.close(None).await;
+                        return End::SignedOut;
+                    }
+                }
+                _ = ping.tick() => {
+                    if last_frame.elapsed() > IDLE_TIMEOUT {
+                        return End::Retry("connection idle".into());
+                    }
+                    if let Err(e) = send(&mut ws, &ClientMessage::Ping { client_time_ms: now_ms() }).await {
+                        return End::Retry(e);
+                    }
+                }
+                Some(out) = out_rx.recv() => {
+                    if let Err(e) = send(&mut ws, &out).await {
+                        return End::Retry(e);
+                    }
+                }
+                frame = ws.next() => {
+                    last_frame = tokio::time::Instant::now();
+                    let text = match frame {
+                        None => return End::Retry("connection closed".into()),
+                        Some(Err(e)) => return End::Retry(e.to_string()),
+                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Close(_))) => return End::Retry("server closed".into()),
+                        Some(Ok(_)) => continue,
+                    };
+                    let msg = match serde_json::from_str::<ServerMessage>(text.as_str()) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "unparsable realtime message ignored");
+                            continue;
+                        }
+                    };
+                    match msg {
+                        ServerMessage::Pong { client_time_ms, server_time_ms } => {
+                            self.time
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .add(client_time_ms, server_time_ms, now_ms());
+                        }
+                        ServerMessage::Hello { .. } | ServerMessage::Unknown => {}
+                        ServerMessage::Error { code, message } => {
+                            tracing::warn!(%code, %message, "realtime server rejected a frame");
+                        }
+                        ServerMessage::Goodbye { reason } => {
+                            tracing::info!(?reason, "realtime goodbye");
+                            return match reason {
+                                GoodbyeReason::SessionRevoked => {
+                                    self.session.revoked().await;
+                                    End::SignedOut
+                                }
+                                GoodbyeReason::TokenExpired => {
+                                    self.session.invalidate().await;
+                                    End::Immediate
+                                }
+                                other => End::Retry(format!("goodbye: {other:?}")),
+                            };
+                        }
+                        other => self.handler.message(other, &out_tx),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn next_server_message(ws: &mut Ws) -> Option<ServerMessage> {
+    while let Some(frame) = ws.next().await {
+        match frame {
+            Ok(Message::Text(t)) => match serde_json::from_str(t.as_str()) {
+                Ok(m) => return Some(m),
+                Err(e) => tracing::warn!(error = %e, "unparsable realtime message ignored"),
+            },
+            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
+async fn send(ws: &mut Ws, msg: &ClientMessage) -> Result<(), String> {
+    let text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    ws.send(Message::text(text))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::extract::ws::{Message as AxMsg, WebSocket, WebSocketUpgrade};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use csl_contracts::ids::MatchId;
+    use csl_contracts::realtime::LiveMatch;
+    use csl_contracts::telemetry::{Region, TeamFormat};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn urls() {
+        assert_eq!(
+            realtime_url("https://api.example.test/"),
+            "wss://api.example.test/v1/realtime"
+        );
+        assert_eq!(
+            realtime_url("http://127.0.0.1:8080"),
+            "ws://127.0.0.1:8080/v1/realtime"
+        );
+    }
+
+    #[test]
+    fn backoff_is_bounded_and_jittered() {
+        for a in 0..40 {
+            let d = backoff(a);
+            assert!(d <= BACKOFF_MAX && d >= BACKOFF_BASE / 2, "{a}: {d:?}");
+        }
+    }
+
+    struct FakeSession {
+        signed_in: watch::Sender<bool>,
+        invalidated: AtomicU32,
+    }
+
+    #[async_trait]
+    impl SessionSource for FakeSession {
+        fn signed_in(&self) -> watch::Receiver<bool> {
+            self.signed_in.subscribe()
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok(format!("tok{}", self.invalidated.load(Ordering::SeqCst)))
+        }
+        async fn invalidate(&self) {
+            self.invalidated.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn revoked(&self) {
+            let _ = self.signed_in.send(false);
+        }
+    }
+
+    #[derive(Default)]
+    struct Handler {
+        log: Mutex<Vec<String>>,
+    }
+    impl RealtimeHandler for Handler {
+        fn connected(&self, c: bool) {
+            self.log.lock().unwrap().push(format!("connected:{c}"));
+        }
+        fn message(&self, msg: ServerMessage, out: &mpsc::UnboundedSender<ClientMessage>) {
+            if let ServerMessage::MatchUpdate { live } = &msg {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("match:{}", live.round.unwrap_or(0)));
+                let _ = out.send(ClientMessage::HighlightAck {
+                    highlight_id: csl_contracts::ids::HighlightId::new(),
+                    saved: true,
+                });
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Server {
+        connections: AtomicU32,
+        protocols: Mutex<Vec<String>>,
+        acks: AtomicU32,
+        pings: AtomicU32,
+    }
+
+    async fn ws_route(
+        State(s): State<Arc<Server>>,
+        headers: HeaderMap,
+        ws: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        let proto = headers
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        s.protocols.lock().unwrap().push(proto);
+        ws.protocols(["csl.v1"])
+            .on_upgrade(move |socket| serve_socket(s, socket))
+    }
+
+    fn live(round: u32) -> LiveMatch {
+        LiveMatch {
+            match_id: MatchId::new(),
+            format: TeamFormat::FiveVFive,
+            region: Region::Eu,
+            tournament_name: None,
+            teams: vec![],
+            round: Some(round),
+            started_at: 0,
+            own_team_key: None,
+        }
+    }
+
+    async fn serve_socket(s: Arc<Server>, mut socket: WebSocket) {
+        let n = s.connections.fetch_add(1, Ordering::SeqCst) + 1;
+        let send = |m: &ServerMessage| AxMsg::Text(serde_json::to_string(m).unwrap().into());
+        let _ = socket
+            .send(send(&ServerMessage::Hello {
+                protocol: csl_contracts::PROTOCOL_VERSION,
+                server_time_ms: now_ms() + 500,
+            }))
+            .await;
+        let _ = socket
+            .send(send(&ServerMessage::MatchUpdate { live: live(n) }))
+            .await;
+        while let Some(Ok(AxMsg::Text(t))) = socket.recv().await {
+            match serde_json::from_str::<ClientMessage>(t.as_str()).unwrap() {
+                ClientMessage::Ping { client_time_ms } => {
+                    s.pings.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket
+                        .send(send(&ServerMessage::Pong {
+                            client_time_ms,
+                            server_time_ms: now_ms() + 500,
+                        }))
+                        .await;
+                }
+                ClientMessage::HighlightAck { .. } => {
+                    s.acks.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        // First connection: the token expired.
+                        let _ = socket
+                            .send(send(&ServerMessage::Goodbye {
+                                reason: GoodbyeReason::TokenExpired,
+                            }))
+                            .await;
+                        return;
+                    }
+                    if n == 2 {
+                        let _ = socket
+                            .send(send(&ServerMessage::Goodbye {
+                                reason: GoodbyeReason::SessionRevoked,
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+                ClientMessage::Unknown => {}
+            }
+        }
+    }
+
+    async fn wait_for(mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn connects_syncs_time_and_handles_goodbyes() {
+        let server = Arc::new(Server::default());
+        let app = axum::Router::new()
+            .route("/v1/realtime", get(ws_route))
+            .with_state(Arc::clone(&server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tx, _) = watch::channel(true);
+        let session = Arc::new(FakeSession {
+            signed_in: tx,
+            invalidated: AtomicU32::new(0),
+        });
+        let handler = Arc::new(Handler::default());
+        let rt = spawn(
+            realtime_url(&format!("http://{addr}")),
+            Arc::clone(&session) as Arc<dyn SessionSource>,
+            Arc::clone(&handler) as Arc<dyn RealtimeHandler>,
+        );
+
+        // Connection 1 → TokenExpired → immediate reconnect with a fresh token → connection 2
+        // → SessionRevoked → signed out, no further connection.
+        wait_for(|| !*session.signed_in.borrow()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(session.invalidated.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *server.protocols.lock().unwrap(),
+            vec![
+                "csl.v1, bearer.tok0".to_owned(),
+                "csl.v1, bearer.tok1".to_owned()
+            ]
+        );
+        assert_eq!(server.acks.load(Ordering::SeqCst), 2);
+        let log = handler.log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "connected:true",
+                "match:1",
+                "connected:false",
+                "connected:true",
+                "match:2",
+                "connected:false"
+            ]
+        );
+        // Offset ≈ +500 ms from the Hello seed or a Pong sample.
+        let (offset, _) = rt.time_sync().estimate().unwrap();
+        assert!((400..=600).contains(&offset), "{offset}");
+
+        // Signing in again reconnects.
+        let _ = session.signed_in.send(true);
+        wait_for(|| server.connections.load(Ordering::SeqCst) == 3).await;
+        rt.shutdown();
+    }
+}

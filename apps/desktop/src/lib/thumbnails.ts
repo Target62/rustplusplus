@@ -10,14 +10,22 @@
  * Keys are `<clip id>:<size_bytes>` so a re-written file never shows a stale frame. Work is
  * de-duplicated and limited to two concurrent decodes so scrolling a large library never
  * stalls the UI or the game. Nothing is generated for clips that are not on screen.
+ *
+ * Cloud poster: when a frame is freshly decoded, a 640×360 JPEG (≤ 512 KiB) is also handed to
+ * the core (`set_clip_thumbnail`), which keeps it next to the library and uploads it with the
+ * clip (`POST /v1/clips/{id}/thumbnail`). The UI already decodes clips for the library, so the
+ * core needs no video decoder of its own.
  */
 import { useEffect, useState } from 'react';
-import { assetUrl, hasTransport } from './api';
-import type { ClipMetadata } from './contracts';
+import { api, assetUrl, hasTransport } from './api';
+import { MAX_THUMBNAIL_BYTES, type ClipMetadata } from './contracts';
 import { peakOffsetSeconds } from './format';
 
 export const THUMB_WIDTH = 384;
 export const THUMB_HEIGHT = 216;
+/** Poster uploaded with the clip. */
+export const POSTER_WIDTH = 640;
+export const POSTER_HEIGHT = 360;
 const MEMORY_LIMIT = 300;
 const CONCURRENCY = 2;
 const TIMEOUT_MS = 10_000;
@@ -114,8 +122,35 @@ function once(target: HTMLVideoElement, event: string): Promise<void> {
   });
 }
 
-/** Decode one frame of `src` at `atSeconds` into a WebP blob. */
-export async function captureFrame(src: string, atSeconds: number | null): Promise<Blob | null> {
+function draw(video: HTMLVideoElement, width: number, height: number): HTMLCanvasElement | null {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx || !video.videoWidth) return null;
+  // Cover-fit into 16:9.
+  const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
+  const w = video.videoWidth * scale;
+  const h = video.videoHeight * scale;
+  ctx.drawImage(video, (width - w) / 2, (height - h) / 2, w, h);
+  return canvas;
+}
+
+function toBlob(canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob(resolve, type, quality);
+  });
+}
+
+export interface Frame {
+  /** Library thumbnail (WebP, 384×216). */
+  thumb: Blob;
+  /** Cloud poster (JPEG, 640×360), when it fits the size limit. */
+  poster: Blob | null;
+}
+
+/** Decode one frame of `src` at `atSeconds` into a WebP thumbnail and a JPEG poster. */
+export async function captureFrame(src: string, atSeconds: number | null): Promise<Frame | null> {
   const video = document.createElement('video');
   video.muted = true;
   video.preload = 'auto';
@@ -137,19 +172,15 @@ export async function captureFrame(src: string, atSeconds: number | null): Promi
         video.currentTime = t;
         await seeked;
       }
-      const canvas = document.createElement('canvas');
-      canvas.width = THUMB_WIDTH;
-      canvas.height = THUMB_HEIGHT;
-      const ctx = canvas.getContext('2d');
-      if (!ctx || !video.videoWidth) return null;
-      // Cover-fit into 16:9.
-      const scale = Math.max(THUMB_WIDTH / video.videoWidth, THUMB_HEIGHT / video.videoHeight);
-      const w = video.videoWidth * scale;
-      const h = video.videoHeight * scale;
-      ctx.drawImage(video, (THUMB_WIDTH - w) / 2, (THUMB_HEIGHT - h) / 2, w, h);
-      return await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob(resolve, 'image/webp', 0.82);
-      });
+      const small = draw(video, THUMB_WIDTH, THUMB_HEIGHT);
+      const thumb = small ? await toBlob(small, 'image/webp', 0.82) : null;
+      if (!thumb) return null;
+      const large = draw(video, POSTER_WIDTH, POSTER_HEIGHT);
+      const poster = large ? await toBlob(large, 'image/jpeg', 0.85) : null;
+      return {
+        thumb,
+        poster: poster && poster.size <= MAX_THUMBNAIL_BYTES ? poster : null,
+      };
     })();
     return await Promise.race([work, timeout]);
   } catch {
@@ -158,6 +189,24 @@ export async function captureFrame(src: string, atSeconds: number | null): Promi
     clearTimeout(timer);
     video.removeAttribute('src');
     video.load();
+  }
+}
+
+async function toBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Hand the poster to the core for the cloud upload (best effort; it validates the JPEG). */
+async function sendPoster(clip: ClipMetadata, poster: Blob): Promise<void> {
+  try {
+    await api.setClipThumbnail({ id: clip.id, jpeg_base64: await toBase64(poster) });
+  } catch {
+    // Not fatal: the clip uploads without a poster and the library thumbnail still works.
   }
 }
 
@@ -191,8 +240,14 @@ export function getThumbnail(clip: ClipMetadata): Promise<string | null> {
   const job = (async () => {
     let blob = await idbGet(key);
     if (!blob) {
-      blob = await withSlot(() => captureFrame(assetUrl(localPath), peakOffsetSeconds(clip)));
-      if (blob) void idbPut(key, blob);
+      const frame = await withSlot(() =>
+        captureFrame(assetUrl(localPath), peakOffsetSeconds(clip)),
+      );
+      blob = frame?.thumb ?? null;
+      if (frame) {
+        void idbPut(key, frame.thumb);
+        if (frame.poster) void sendPoster(clip, frame.poster);
+      }
     }
     if (!blob) {
       failed.add(key);

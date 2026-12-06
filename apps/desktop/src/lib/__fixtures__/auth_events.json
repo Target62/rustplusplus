@@ -1,0 +1,19 @@
+[
+  {
+    "state": "pending",
+    "user_code": "KXRT-4QPL"
+  },
+  {
+    "state": "complete"
+  },
+  {
+    "state": "denied"
+  },
+  {
+    "state": "expired"
+  },
+  {
+    "message": "Could not reach CSL Capture cloud",
+    "state": "failed"
+  }
+]

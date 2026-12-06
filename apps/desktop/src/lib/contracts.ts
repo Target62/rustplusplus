@@ -24,14 +24,18 @@ export type HighlightId = Uuid;
 export type MatchId = Uuid;
 export type EventId = Uuid;
 export type TournamentId = Uuid;
-/** SteamID64 serialized as a decimal string. */
+/** Individual SteamID64 serialized as a decimal string. */
 export type SteamId = string;
+/** Server-assigned multipart upload id (UUID). */
+export type UploadId = Uuid;
 /** Unix epoch milliseconds (UTC). */
 export type UnixMillis = number;
 
 // ---------------------------------------------------------------- telemetry enums
 
+/** Unknown strings from a newer peer deserialize as `'other'` (forward compatible). */
 export type TeamFormat = '1v1' | '2v2' | '5v5' | '8v8' | 'other';
+/** Unknown strings from a newer peer deserialize as `'other'` (forward compatible). */
 export type Region = 'na' | 'eu' | 'other';
 
 // ---------------------------------------------------------------- highlight
@@ -46,10 +50,13 @@ export type HighlightKind =
   | { type: 'match_win' }
   | { type: 'headshot' }
   | { type: 'long_shot'; distance_m: number }
-  | { type: 'manual' };
+  | { type: 'manual' }
+  /** A kind this build does not know (newer backend): render a generic "Highlight". */
+  | { type: 'unknown' };
 
 export type HighlightSource = { type: 'telemetry'; verified: boolean } | { type: 'manual' };
 
+/** Invariant: `end_ms > start_ms` (server wall clock). */
 export interface TimeWindow {
   start_ms: UnixMillis;
   end_ms: UnixMillis;
@@ -136,6 +143,15 @@ export interface ClipMetadata {
 
 export type RecorderState = 'idle' | 'waiting_for_target' | 'buffering' | 'error';
 
+/** Per-source audio meter. dB values are >= the -120 dBFS floor (never -inf). */
+export interface AudioSourceStatus {
+  role: AudioRole;
+  level_db: number;
+  peak_db: number;
+  drift_ppm: number;
+  connected: boolean;
+}
+
 export interface RecorderStatus {
   state: RecorderState;
   encoder: string | null;
@@ -147,6 +163,8 @@ export interface RecorderStatus {
   buffered_bytes: number;
   encode_latency_us: number;
   target_process: string | null;
+  /** Empty when audio is off or not reported. */
+  audio: AudioSourceStatus[];
 }
 
 // ---------------------------------------------------------------- realtime
@@ -155,7 +173,11 @@ export interface LiveTeam {
   team_key: string;
   name: string;
   score: number;
-  alive: number;
+  /**
+   * Players alive. Withheld (omitted) for players while a round is live (ADR-0012): the
+   * desktop UI never shows it.
+   */
+  alive?: number;
   size: number;
 }
 
@@ -170,7 +192,111 @@ export interface LiveMatch {
   own_team_key: string | null;
 }
 
+// ---------------------------------------------------------------- realtime messages
+// Consumed by the Rust core only (the UI gets the derived `app://…` events); mirrored so the
+// wire protocol is documented in one place for TypeScript readers.
+
+export type GoodbyeReason =
+  | 'session_revoked'
+  | 'token_expired'
+  | 'idle_timeout'
+  | 'protocol_violation'
+  | 'server_shutdown'
+  /** Also any reason this build does not know. */
+  | 'other';
+
+export type ServerMessage =
+  | { type: 'hello'; protocol: number; server_time_ms: UnixMillis }
+  | { type: 'pong'; client_time_ms: UnixMillis; server_time_ms: UnixMillis }
+  | { type: 'match_update'; live: LiveMatch }
+  | { type: 'match_ended'; match_id: MatchId; winner_team_key: string | null }
+  | { type: 'highlight_detected'; highlight: Highlight }
+  | { type: 'round_ended'; match_id: MatchId; round: number; winner_team_key: string | null }
+  /** ADR-0012: only for rounds that have ended; the desktop does not show a kill feed. */
+  | { type: 'feed_event'; event_id: EventId; text: string; occurred_at: UnixMillis }
+  | { type: 'error'; code: string; message: string }
+  | { type: 'goodbye'; reason: GoodbyeReason }
+  /** Unknown `type` from a newer server: ignored. */
+  | { type: 'unknown' };
+
+export type ClientMessage =
+  | { type: 'ping'; client_time_ms: UnixMillis }
+  | { type: 'highlight_ack'; highlight_id: HighlightId; saved: boolean };
+
 // ---------------------------------------------------------------- api
+
+/** `ApiError.code` / realtime `error.code`; kept `string` on the wire (unknown → `'unknown'`). */
+export type ApiErrorCode =
+  | 'validation_failed'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'conflict'
+  | 'duplicate_clip'
+  | 'too_large'
+  | 'rate_limited'
+  | 'slow_down'
+  | 'storage_error'
+  | 'internal'
+  | 'unknown';
+
+export interface ApiError {
+  code: string;
+  message: string;
+}
+
+/**
+ * `POST /v1/clips` body (sent by the core's uploader, never by the UI). No `owner`,
+ * `local_path`, `upload` or `favorite`; a telemetry highlight is referenced by `highlight_id`
+ * (ADR-0014), a hotkey clip carries a `manual_highlight` (kinds `manual`, source `manual`).
+ */
+export interface RegisterClipRequest {
+  id: ClipId;
+  created_at: UnixMillis;
+  title: string;
+  duration_ms: number;
+  video: VideoInfo;
+  audio_tracks: AudioTrackInfo[];
+  size_bytes: number;
+  /** Lowercase hex SHA-256 (64 chars). */
+  sha256: string;
+  highlight_id?: HighlightId;
+  manual_highlight?: Highlight;
+  match_context: MatchContext | null;
+  tags: string[];
+}
+
+/** 409 `duplicate_clip` body of `POST /v1/clips`. */
+export interface ClipConflict {
+  code: string;
+  message: string;
+  existing_clip_id: ClipId;
+  existing?: ClipMetadata;
+}
+
+export interface TokenPair {
+  access_token: string;
+  access_expires_at: UnixMillis;
+  refresh_token: string;
+}
+
+/** `POST /v1/auth/device/token` (HTTP 200 for every state, including `slow_down`). */
+export type DeviceTokenResponse =
+  | { status: 'pending' }
+  | { status: 'slow_down'; interval_s: number }
+  | { status: 'expired' }
+  | { status: 'denied' }
+  | { status: 'complete'; tokens: TokenPair };
+
+/** Cursor pagination query (`?cursor=&limit=`; limit default 50, max 200). */
+export interface PageQuery {
+  cursor?: string;
+  limit?: number;
+}
+
+export interface Health {
+  status: string;
+}
 
 export type Role = 'player' | 'editor' | 'admin';
 
@@ -236,6 +362,10 @@ export interface AudioSettings {
   voice_process_names: string[];
   microphone: AudioSourceSettings;
   separate_tracks: boolean;
+  /**
+   * ADR-0013: also mix enabled voice/mic into the Mix track. Default false (Mix = game only).
+   */
+  include_voice_in_mix: boolean;
   sample_rate: number;
   bitrate_kbps: number;
 }
@@ -261,6 +391,8 @@ export interface UploadSettings {
   max_upload_kbps: number;
   throttle_during_match: boolean;
   in_match_max_upload_kbps: number;
+  /** ADR-0013: upload Voice/Microphone tracks. Default false (stripped before upload). */
+  upload_voice_tracks: boolean;
 }
 
 export interface HotkeySettings {
@@ -293,6 +425,10 @@ export interface AppStatus {
 
 export type ClipSort = 'newest' | 'oldest' | 'score' | 'size';
 
+/**
+ * `list_clips` query as serialized by Rust. Every field is optional on input
+ * ([`ClipQueryInput`]): `{}` = newest first, `limit` 50 (0 = default, capped at 200).
+ */
 export interface ClipQuery {
   search: string | null;
   favorites_only: boolean;
@@ -303,9 +439,25 @@ export interface ClipQuery {
   offset: number;
 }
 
+export type ClipQueryInput = Partial<ClipQuery>;
+
 export interface ClipList {
   items: ClipMetadata[];
   total: number;
+}
+
+/** `update_clip` patch: absent fields are left unchanged; `tags` replaces the whole list. */
+export interface UpdateClipRequest {
+  id: ClipId;
+  title?: string;
+  favorite?: boolean;
+  tags?: string[];
+}
+
+export interface DeleteClipRequest {
+  id: ClipId;
+  /** Also delete the `.mp4` from disk. */
+  delete_file: boolean;
 }
 
 export interface ClipSavedNotice {
@@ -327,22 +479,26 @@ export interface Notice {
   body: string;
 }
 
-// ---------------------------------------------------------------- desktop-local (contracts_ext.rs)
+// ---------------------------------------------------------------- desktop commands
 
 export type ErrorCode =
   | 'recorder_unavailable'
+  | 'recorder_error'
   | 'not_integrated'
   | 'not_signed_in'
   | 'not_found'
   | 'validation_failed'
+  | 'network'
   | 'io'
   | 'internal';
 
+/** `SettingsError` in csl-contracts (`save_settings` validation errors). */
 export interface FieldError {
   /** Dotted path, e.g. `video.fps`. */
   field: string;
   message: string;
 }
+export type SettingsError = FieldError;
 
 export interface CommandErrorBody {
   code: ErrorCode;
@@ -359,10 +515,12 @@ export interface AudioDeviceInfo {
   is_default: boolean;
 }
 
+export type EncoderVendor = 'nvidia' | 'amd' | 'intel' | 'microsoft' | 'other';
+
 export interface EncoderInfo {
   id: string;
   name: string;
-  vendor: string;
+  vendor: EncoderVendor;
   codecs: VideoCodec[];
   hardware: boolean;
 }
@@ -377,12 +535,61 @@ export interface AppInfo {
   data_dir: string;
   logs_dir: string;
   clips_dir: string;
+  /** CSL Capture cloud origin; `null` when this build has no endpoint configured. */
+  api_base_url: string | null;
 }
 
 export type FolderKind = 'clips' | 'logs' | 'data';
 
+// ---------------------------------------------------------------- desktop-local (contracts_ext.rs)
+
+/**
+ * `app://feed`. ADR-0012: only information that is public once a round is over (round and
+ * match results). Kill-feed events are never shown to players.
+ */
 export interface FeedItem {
   event_id: EventId;
   text: string;
   occurred_at: UnixMillis;
 }
+
+export type RecorderProcessState = 'starting' | 'running' | 'restarting' | 'stopped';
+
+/** `app://recorder` / `get_recorder_health`: the supervisor's view of `csl-recorder`. */
+export interface RecorderHealth {
+  state: RecorderProcessState;
+  /** Unexpected exits since the app started. */
+  crash_count: number;
+  last_error: string | null;
+  build: string | null;
+  pid: number | null;
+  /** While restarting: delay before the next launch. */
+  restart_in_ms: number | null;
+}
+
+/** `app://auth`: outcome of the device-code sign-in started by `sign_in`. */
+export type AuthEvent =
+  | { state: 'pending'; user_code: string }
+  | { state: 'complete' }
+  | { state: 'denied' }
+  | { state: 'expired' }
+  | { state: 'failed'; message: string };
+
+/** First-run privacy step (ADR-0013). */
+export interface FirstRunState {
+  privacy_acknowledged: boolean;
+}
+
+/** `export_account_data`: where the JSON export was saved. */
+export interface ExportResult {
+  path: string;
+  bytes: number;
+}
+
+/** `set_clip_thumbnail` argument (JPEG ≤ 512 KiB, base64). */
+export interface ClipThumbnail {
+  id: ClipId;
+  jpeg_base64: string;
+}
+
+export const MAX_THUMBNAIL_BYTES = 512 * 1024;

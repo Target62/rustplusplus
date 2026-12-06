@@ -8,37 +8,38 @@ import type {
   AppSettings,
   AppStatus,
   AudioDeviceInfo,
+  AuthEvent,
   ClipId,
   ClipList,
   ClipMetadata,
-  ClipQuery,
+  ClipQueryInput,
   ClipSavedNotice,
+  ClipThumbnail,
   CommandErrorBody,
   DeviceAuthStart,
   EncoderInfo,
   ErrorCode,
+  ExportResult,
   FeedItem,
   FieldError,
+  FirstRunState,
   FolderKind,
   Highlight,
   Me,
   Notice,
+  RecorderHealth,
+  UpdateClipRequest,
   UploadProgress,
 } from './contracts';
 
-export interface UpdateClipArgs {
-  id: ClipId;
-  title?: string;
-  favorite?: boolean;
-  tags?: string[];
-}
+export type UpdateClipArgs = UpdateClipRequest;
 
 /** Command name → `{args, result}`; names and argument keys exactly as in API.md §5. */
 export interface CommandMap {
   get_status: { args: undefined; result: AppStatus };
   get_settings: { args: undefined; result: AppSettings };
   save_settings: { args: { settings: AppSettings }; result: AppSettings };
-  list_clips: { args: { query: ClipQuery }; result: ClipList };
+  list_clips: { args: { query: ClipQueryInput }; result: ClipList };
   get_clip: { args: { id: ClipId }; result: ClipMetadata };
   update_clip: { args: UpdateClipArgs; result: ClipMetadata };
   delete_clip: { args: { id: ClipId; delete_file: boolean }; result: null };
@@ -57,20 +58,32 @@ export interface CommandMap {
   get_app_info: { args: undefined; result: AppInfo };
   open_folder: { args: { kind: FolderKind }; result: null };
   pause_upload: { args: { id: ClipId }; result: null };
+  get_recorder_health: { args: undefined; result: RecorderHealth };
+  set_clip_thumbnail: { args: { thumbnail: ClipThumbnail }; result: null };
+  export_account_data: { args: undefined; result: ExportResult };
+  delete_account: { args: undefined; result: null };
+  get_first_run: { args: undefined; result: FirstRunState };
+  complete_first_run: { args: undefined; result: FirstRunState };
 }
 
 export type CommandName = keyof CommandMap;
 export type ArgsOf<C extends CommandName> = CommandMap[C]['args'];
 export type ResultOf<C extends CommandName> = CommandMap[C]['result'];
 
-/** Event name → payload (API.md §5 plus `app://feed`). */
+/** Event name → payload (API.md §5 plus the desktop additions). */
 export interface EventMap {
   'app://status': AppStatus;
   'app://clip-saved': ClipSavedNotice;
+  /** A library entry changed outside a UI command (upload state, cloud link). */
+  'app://clip-updated': ClipMetadata;
   'app://upload-progress': UploadProgress;
   'app://notification': Notice;
+  /** ADR-0012: only delivered after the round of the highlight has ended. */
   'app://highlight': Highlight;
+  /** ADR-0012: round/match results only (no kill feed). */
   'app://feed': FeedItem;
+  'app://recorder': RecorderHealth;
+  'app://auth': AuthEvent;
 }
 export type EventName = keyof EventMap;
 export type Unlisten = () => void;
@@ -93,12 +106,14 @@ export interface Transport {
   readonly window: WindowControls;
 }
 
-const ERROR_CODES: readonly ErrorCode[] = [
+export const ERROR_CODES: readonly ErrorCode[] = [
   'recorder_unavailable',
+  'recorder_error',
   'not_integrated',
   'not_signed_in',
   'not_found',
   'validation_failed',
+  'network',
   'io',
   'internal',
 ];
@@ -166,7 +181,7 @@ export const api = {
   getStatus: () => call('get_status', undefined),
   getSettings: () => call('get_settings', undefined),
   saveSettings: (settings: AppSettings) => call('save_settings', { settings }),
-  listClips: (query: ClipQuery) => call('list_clips', { query }),
+  listClips: (query: ClipQueryInput) => call('list_clips', { query }),
   getClip: (id: ClipId) => call('get_clip', { id }),
   updateClip: (args: UpdateClipArgs) => call('update_clip', args),
   deleteClip: (id: ClipId, deleteFile: boolean) =>
@@ -186,6 +201,12 @@ export const api = {
   listEncoders: () => call('list_encoders', undefined),
   getAppInfo: () => call('get_app_info', undefined),
   openFolder: (kind: FolderKind) => call('open_folder', { kind }),
+  getRecorderHealth: () => call('get_recorder_health', undefined),
+  setClipThumbnail: (thumbnail: ClipThumbnail) => call('set_clip_thumbnail', { thumbnail }),
+  exportAccountData: () => call('export_account_data', undefined),
+  deleteAccount: () => call('delete_account', undefined),
+  getFirstRun: () => call('get_first_run', undefined),
+  completeFirstRun: () => call('complete_first_run', undefined),
 };
 
 export function listen<E extends EventName>(

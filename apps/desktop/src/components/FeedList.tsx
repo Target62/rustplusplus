@@ -3,7 +3,7 @@ import type { FeedEntry } from '../state/app';
 import { ScoreBadge } from './clipBits';
 import { cx } from './ui';
 
-/** Live match feed rows (kills, rounds, own highlights), newest first. */
+/** Live match feed rows (round/match results, own highlights; ADR-0012), newest first. */
 export function FeedList({
   entries,
   compact = false,

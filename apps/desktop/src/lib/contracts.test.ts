@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import appInfo from './__fixtures__/app_info.json';
 import appSettings from './__fixtures__/app_settings.default.json';
+import authEvents from './__fixtures__/auth_events.json';
 import statusDisconnected from './__fixtures__/app_status.disconnected.json';
 import statusLive from './__fixtures__/app_status.live.json';
 import audioDevices from './__fixtures__/audio_devices.json';
@@ -17,11 +18,14 @@ import clipSaved from './__fixtures__/clip_saved_notice.json';
 import commandErrors from './__fixtures__/command_errors.json';
 import deviceAuth from './__fixtures__/device_auth_start.json';
 import encoders from './__fixtures__/encoders.json';
+import exportResult from './__fixtures__/export_result.json';
 import feedItems from './__fixtures__/feed_items.json';
+import firstRun from './__fixtures__/first_run.json';
 import highlight from './__fixtures__/highlight.json';
 import liveMatch from './__fixtures__/live_match.json';
 import me from './__fixtures__/me.json';
 import notices from './__fixtures__/notices.json';
+import recorderHealth from './__fixtures__/recorder_health.json';
 import uploadProgress from './__fixtures__/upload_progress.json';
 import type * as C from './contracts';
 import {
@@ -35,6 +39,7 @@ import {
   opt,
   str,
   tagged,
+  taggedOn,
   type Infer,
   type Same,
 } from '../test/schema';
@@ -44,6 +49,7 @@ import {
 const teamFormat = lit('1v1', '2v2', '5v5', '8v8', 'other');
 const region = lit('na', 'eu', 'other');
 const videoCodec = lit('h264', 'hevc', 'av1');
+const audioRole = lit('mix', 'game', 'voice', 'microphone');
 
 const highlightKind = tagged({
   kill: {},
@@ -56,6 +62,7 @@ const highlightKind = tagged({
   headshot: {},
   long_shot: { distance_m: num },
   manual: {},
+  unknown: {},
 });
 
 const highlightS = obj({
@@ -98,7 +105,7 @@ const clipMetadata = obj({
   audio_tracks: arr(
     obj({
       index: int,
-      role: lit('mix', 'game', 'voice', 'microphone'),
+      role: audioRole,
       codec: lit('aac', 'opus'),
       sample_rate: int,
       channels: int,
@@ -130,7 +137,8 @@ const liveMatchS = obj({
   format: teamFormat,
   region,
   tournament_name: nullable(str),
-  teams: arr(obj({ team_key: str, name: str, score: int, alive: int, size: int })),
+  // ADR-0012: `alive` is withheld from players during live rounds (absent in fixtures).
+  teams: arr(obj({ team_key: str, name: str, score: int, alive: opt(int), size: int })),
   round: nullable(int),
   started_at: int,
   own_team_key: nullable(str),
@@ -148,6 +156,9 @@ const appStatus = obj({
     buffered_bytes: int,
     encode_latency_us: int,
     target_process: nullable(str),
+    audio: arr(
+      obj({ role: audioRole, level_db: num, peak_db: num, drift_ppm: num, connected: bool }),
+    ),
   }),
   recorder_connected: bool,
   signed_in: bool,
@@ -180,6 +191,7 @@ const appSettingsS = obj({
     voice_process_names: arr(str),
     microphone: audioSource,
     separate_tracks: bool,
+    include_voice_in_mix: bool,
     sample_rate: int,
     bitrate_kbps: int,
   }),
@@ -197,6 +209,7 @@ const appSettingsS = obj({
     max_upload_kbps: int,
     throttle_during_match: bool,
     in_match_max_upload_kbps: int,
+    upload_voice_tracks: bool,
   }),
   hotkeys: obj({ save_clip: str, toggle_buffer: str }),
   launch_on_startup: bool,
@@ -227,10 +240,12 @@ const clipQueryS = obj({
 const commandErrorS = obj({
   code: lit(
     'recorder_unavailable',
+    'recorder_error',
     'not_integrated',
     'not_signed_in',
     'not_found',
     'validation_failed',
+    'network',
     'io',
     'internal',
   ),
@@ -255,7 +270,13 @@ const deviceAuthS = obj({
   poll_interval_s: int,
 });
 const audioDeviceS = obj({ id: str, name: str, kind: lit('input', 'output'), is_default: bool });
-const encoderS = obj({ id: str, name: str, vendor: str, codecs: arr(videoCodec), hardware: bool });
+const encoderS = obj({
+  id: str,
+  name: str,
+  vendor: lit('nvidia', 'amd', 'intel', 'microsoft', 'other'),
+  codecs: arr(videoCodec),
+  hardware: bool,
+});
 const appInfoS = obj({
   name: str,
   version: str,
@@ -266,8 +287,26 @@ const appInfoS = obj({
   data_dir: str,
   logs_dir: str,
   clips_dir: str,
+  api_base_url: nullable(str),
 });
 const feedItemS = obj({ event_id: str, text: str, occurred_at: int });
+const recorderHealthS = obj({
+  state: lit('starting', 'running', 'restarting', 'stopped'),
+  crash_count: int,
+  last_error: nullable(str),
+  build: nullable(str),
+  pid: nullable(int),
+  restart_in_ms: nullable(int),
+});
+const authEventS = taggedOn('state', {
+  pending: { user_code: str },
+  complete: {},
+  denied: {},
+  expired: {},
+  failed: { message: str },
+});
+const firstRunS = obj({ privacy_acknowledged: bool });
+const exportResultS = obj({ path: str, bytes: int });
 
 // ---------------------------------------------------------------- compile-time: schema ≡ contract
 
@@ -291,7 +330,15 @@ const typeChecks: [
   Same<Infer<typeof encoderS>, C.EncoderInfo>,
   Same<Infer<typeof appInfoS>, C.AppInfo>,
   Same<Infer<typeof feedItemS>, C.FeedItem>,
+  Same<Infer<typeof recorderHealthS>, C.RecorderHealth>,
+  Same<Infer<typeof authEventS>, C.AuthEvent>,
+  Same<Infer<typeof firstRunS>, C.FirstRunState>,
+  Same<Infer<typeof exportResultS>, C.ExportResult>,
 ] = [
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -329,6 +376,7 @@ const negativeChecks: [
 const FIXTURES: [string, unknown, { validate: (v: unknown, p: string) => string[] }][] = [
   ['app_info', appInfo, appInfoS],
   ['app_settings.default', appSettings, appSettingsS],
+  ['auth_events', authEvents, arr(authEventS)],
   ['app_status.disconnected', statusDisconnected, appStatus],
   ['app_status.live', statusLive, appStatus],
   ['audio_devices', audioDevices, arr(audioDeviceS)],
@@ -338,11 +386,14 @@ const FIXTURES: [string, unknown, { validate: (v: unknown, p: string) => string[
   ['command_errors', commandErrors, arr(commandErrorS)],
   ['device_auth_start', deviceAuth, deviceAuthS],
   ['encoders', encoders, arr(encoderS)],
+  ['export_result', exportResult, exportResultS],
   ['feed_items', feedItems, arr(feedItemS)],
+  ['first_run', firstRun, firstRunS],
   ['highlight', highlight, highlightS],
   ['live_match', liveMatch, liveMatchS],
   ['me', me, meS],
   ['notices', notices, arr(noticeS)],
+  ['recorder_health', recorderHealth, arr(recorderHealthS)],
   ['upload_progress', uploadProgress, arr(uploadProgressS)],
 ];
 
@@ -359,7 +410,7 @@ describe('contract fixtures generated by csl-contracts', () => {
     expect(s.validate(json, '$')).toEqual([]);
   });
 
-  it('exercises every UploadStatus and HighlightKind variant', () => {
+  it('exercises every UploadStatus and HighlightKind variant (except forward-compat unknown)', () => {
     const clips = (clipList as unknown as C.ClipList).items;
     const uploads = new Set(clips.map((c) => c.upload.type));
     expect([...uploads].sort()).toEqual([
@@ -389,7 +440,22 @@ describe('contract fixtures generated by csl-contracts', () => {
 
   it('every command error code round-trips', () => {
     const codes = (commandErrors as unknown as C.CommandErrorBody[]).map((e) => e.code);
-    expect(new Set(codes).size).toBe(7);
+    expect(new Set(codes).size).toBe(9);
+  });
+
+  it('ADR-0012/0013: no alive counts, voice and mic off by default', () => {
+    expect(JSON.stringify(liveMatch)).not.toContain('alive');
+    expect(JSON.stringify(statusLive)).not.toContain('alive');
+    const s = appSettings as unknown as C.AppSettings;
+    expect(s.audio.voice.enabled).toBe(false);
+    expect(s.audio.microphone.enabled).toBe(false);
+    expect(s.audio.include_voice_in_mix).toBe(false);
+    expect(s.upload.upload_voice_tracks).toBe(false);
+  });
+
+  it('every AuthEvent variant is covered', () => {
+    const states = (authEvents as unknown as C.AuthEvent[]).map((e) => e.state);
+    expect(states.sort()).toEqual(['complete', 'denied', 'expired', 'failed', 'pending']);
   });
 });
 

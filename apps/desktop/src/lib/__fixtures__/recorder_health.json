@@ -1,0 +1,26 @@
+[
+  {
+    "build": "csl-recorder/0.1.0",
+    "crash_count": 0,
+    "last_error": null,
+    "pid": 11840,
+    "restart_in_ms": null,
+    "state": "running"
+  },
+  {
+    "build": "csl-recorder/0.1.0",
+    "crash_count": 2,
+    "last_error": "csl-recorder exited with code 1",
+    "pid": null,
+    "restart_in_ms": 4000,
+    "state": "restarting"
+  },
+  {
+    "build": null,
+    "crash_count": 0,
+    "last_error": "csl-recorder speaks protocol 2, this app needs 1. Reinstall CSL Capture.",
+    "pid": null,
+    "restart_in_ms": null,
+    "state": "stopped"
+  }
+]

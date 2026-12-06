@@ -324,26 +324,6 @@
   letter-spacing: 0.08em;
 }
 
-.pips {
-  display: inline-flex;
-  gap: 3px;
-}
-
-.pip {
-  width: 14px;
-  height: 5px;
-  border-radius: 1px;
-  background: var(--surface-4);
-}
-
-.pip.is-alive {
-  background: var(--text-2);
-}
-
-.team--own .pip.is-alive {
-  background: var(--volt);
-}
-
 .livescore__extra {
   display: flex;
   gap: var(--s-4);
@@ -999,6 +979,17 @@
 }
 
 .feed__text .subtle {
+  font-size: var(--fs-xs);
+}
+
+.first-run {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.feed__note {
+  margin: var(--s-3) 0 0;
   font-size: var(--fs-xs);
 }
 

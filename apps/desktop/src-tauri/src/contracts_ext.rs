@@ -1,38 +1,44 @@
-//! Desktop wire types that API.md §5 describes but `csl-contracts` does not define (yet).
+//! Desktop wire types that `csl-contracts` does not define (yet).
 //!
-//! These are mirrored by hand in `src/lib/contracts.ts` and covered by the fixture round-trip
-//! test like every other contract type. They are listed as *contract change requests* in
-//! `docs/agents/AGENT-07-desktop-ui.md`; once Agent 01 adds them to `csl_contracts::desktop`
-//! this module becomes a re-export.
+//! Since T2.0 (ADR-0011) the device/encoder lists, the clip patch/delete payloads and the
+//! settings validation error live in `csl_contracts::desktop`/`settings`; they are re-exported
+//! here so the rest of the desktop core has one import path. Everything defined below is still
+//! desktop-local, mirrored by hand in `src/lib/contracts.ts`, covered by the fixture round-trip
+//! test, and listed as a contract change request in `docs/agents/AGENT-07-desktop-ui.md`.
 
-use csl_contracts::clip::VideoCodec;
-use csl_contracts::ids::EventId;
+use csl_contracts::ids::{ClipId, EventId};
 use csl_contracts::time::UnixMillis;
 use serde::{Deserialize, Serialize};
+
+pub use csl_contracts::desktop::{
+    AudioDeviceInfo, AudioDeviceKind, DeleteClipRequest, EncoderInfo, EncoderVendor,
+    UpdateClipRequest,
+};
+pub use csl_contracts::settings::SettingsError;
 
 /// Machine-readable error code returned (as `CommandError.code`) by every failing command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// The `csl-recorder` process is not running / not connected (P2 integration pending).
+    /// The `csl-recorder` process is not running / not connected.
     RecorderUnavailable,
-    /// The feature depends on a component that is not wired into the desktop core yet
-    /// (backend auth, cloud uploads, audio device enumeration).
+    /// The recorder is connected but refused the request (`Nack`), e.g. encoder unavailable.
+    RecorderError,
+    /// The feature depends on a component that is not wired into this build (missing helper
+    /// from another crate, no backend URL configured).
     NotIntegrated,
     NotSignedIn,
     NotFound,
     ValidationFailed,
+    /// The CSL Capture backend could not be reached or answered with an error.
+    Network,
     Io,
     Internal,
 }
 
-/// A single invalid field reported with `ErrorCode::ValidationFailed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FieldError {
-    /// Dotted path into the request payload, e.g. `video.fps`.
-    pub field: String,
-    pub message: String,
-}
+/// A single invalid field reported with `ErrorCode::ValidationFailed`. Same shape as
+/// `csl_contracts::settings::SettingsError` (`{field, message}`).
+pub type FieldError = SettingsError;
 
 /// Error body of every rejected desktop command (`invoke` rejects with this object).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -55,14 +61,20 @@ impl CommandError {
     pub fn recorder_unavailable() -> Self {
         Self::new(
             ErrorCode::RecorderUnavailable,
-            "The recorder is not running. Recording controls become available once the \
+            "The recorder is not running. Recording controls come back as soon as the \
              csl-recorder process is connected.",
         )
     }
     pub fn not_integrated(what: &str) -> Self {
         Self::new(
             ErrorCode::NotIntegrated,
-            format!("{what} is not connected in this build yet."),
+            format!("{what} is not available in this build yet."),
+        )
+    }
+    pub fn not_signed_in() -> Self {
+        Self::new(
+            ErrorCode::NotSignedIn,
+            "Sign in with Steam first (Tournament → Account).",
         )
     }
     pub fn not_found(what: &str) -> Self {
@@ -75,38 +87,21 @@ impl CommandError {
             fields,
         }
     }
+    pub fn invalid(field: &str, message: impl Into<String>) -> Self {
+        Self::validation(vec![FieldError {
+            field: field.into(),
+            message: message.into(),
+        }])
+    }
+    pub fn network(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Network, message)
+    }
     pub fn io(context: &str, err: &std::io::Error) -> Self {
         Self::new(ErrorCode::Io, format!("{context}: {err}"))
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioDeviceKind {
-    Input,
-    Output,
-}
-
-/// `list_audio_devices` item (API.md §5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioDeviceInfo {
-    pub id: String,
-    pub name: String,
-    pub kind: AudioDeviceKind,
-    pub is_default: bool,
-}
-
-/// `list_encoders` item (API.md §5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncoderInfo {
-    pub id: String,
-    pub name: String,
-    pub vendor: String,
-    pub codecs: Vec<VideoCodec>,
-    pub hardware: bool,
 }
 
 /// `get_app_info` (desktop addition): version and the folders shown in Settings → About.
@@ -122,6 +117,9 @@ pub struct AppInfo {
     pub logs_dir: String,
     /// Effective clips folder (settings `clips.output_dir` or the default).
     pub clips_dir: String,
+    /// Backend origin this build talks to (`None`: cloud features unavailable).
+    #[serde(default)]
+    pub api_base_url: Option<String>,
 }
 
 /// `open_folder` argument (desktop addition).
@@ -133,8 +131,9 @@ pub enum FolderKind {
     Data,
 }
 
-/// `app://feed` payload (desktop addition): forwarded `ServerMessage::FeedEvent` for the
-/// tournament kill feed.
+/// `app://feed` payload (desktop addition). ADR-0012: only items that are public once a round
+/// is over — round/match results and the player's own highlights (released after the round
+/// ended). The backend's kill-feed `FeedEvent`s are not forwarded to the player UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedItem {
     pub event_id: EventId,
@@ -142,12 +141,90 @@ pub struct FeedItem {
     pub occurred_at: UnixMillis,
 }
 
-/// Event names emitted by the core (API.md §5 + `app://feed`).
+/// Supervisor view of the recorder process (`app://recorder`, `get_recorder_health`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderProcessState {
+    /// Launching / waiting for the `Hello` handshake.
+    #[default]
+    Starting,
+    /// Connected and configured.
+    Running,
+    /// Exited unexpectedly; restarting after a backoff.
+    Restarting,
+    /// Not restarted (version mismatch, missing binary, app quitting).
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RecorderHealth {
+    pub state: RecorderProcessState,
+    /// Unexpected exits since the app started.
+    pub crash_count: u32,
+    /// Last failure (exit code, handshake error, …), human readable.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Recorder build from its `Hello`, e.g. `csl-recorder/0.1.0`.
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// When `state == restarting`: delay before the next launch.
+    #[serde(default)]
+    pub restart_in_ms: Option<u64>,
+}
+
+/// Outcome of the device-code sign-in started by `sign_in` (`app://auth`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AuthEvent {
+    /// Still waiting for the browser approval.
+    Pending {
+        user_code: String,
+    },
+    /// Signed in; `app://status` follows with `signed_in: true`.
+    Complete,
+    Denied,
+    Expired,
+    /// Network/backend failure while polling; sign-in must be restarted.
+    Failed {
+        message: String,
+    },
+}
+
+/// `get_first_run` / `complete_first_run`: the privacy step (ADR-0013) shown once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FirstRunState {
+    pub privacy_acknowledged: bool,
+}
+
+/// `export_account_data` result: where the JSON export was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// `set_clip_thumbnail` argument: a JPEG poster frame generated by the UI (≤ 512 KiB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipThumbnail {
+    pub id: ClipId,
+    /// Base64 (standard alphabet) of the JPEG bytes.
+    pub jpeg_base64: String,
+}
+
+/// Largest thumbnail the backend accepts.
+pub const MAX_THUMBNAIL_BYTES: usize = csl_contracts::api::MAX_THUMBNAIL_BYTES as usize;
+
+/// Event names emitted by the core (API.md §5 + desktop additions).
 pub mod events {
     pub const STATUS: &str = "app://status";
     pub const CLIP_SAVED: &str = "app://clip-saved";
+    pub const CLIP_UPDATED: &str = "app://clip-updated";
     pub const UPLOAD_PROGRESS: &str = "app://upload-progress";
     pub const NOTIFICATION: &str = "app://notification";
     pub const HIGHLIGHT: &str = "app://highlight";
     pub const FEED: &str = "app://feed";
+    pub const RECORDER: &str = "app://recorder";
+    pub const AUTH: &str = "app://auth";
 }

@@ -28,10 +28,16 @@ import {
   cx,
 } from '../components/ui';
 import { api } from '../lib/api';
-import type { AppStatus, ClipQuery } from '../lib/contracts';
+import type { AppStatus, ClipQuery, RecorderHealth } from '../lib/contracts';
 import { formatBytes, formatDuration, resolutionLabel, splitEncoder } from '../lib/format';
 import { useClipQuery } from '../state/useClips';
-import { feedStore, settingsStore, statusStore, toastError } from '../state/app';
+import {
+  feedStore,
+  recorderHealthStore,
+  settingsStore,
+  statusStore,
+  toastError,
+} from '../state/app';
 import { useStore } from '../state/store';
 
 const RECENT_QUERY: ClipQuery = {
@@ -60,8 +66,22 @@ function heroState(status: AppStatus | null) {
   }
 }
 
+/** Why the recorder is offline, from the supervisor's health report. */
+function offlineText(health: RecorderHealth | null): string {
+  if (health?.state === 'restarting') {
+    const secs = health.restart_in_ms != null ? Math.ceil(health.restart_in_ms / 1000) : null;
+    return `The recorder stopped unexpectedly${health.crash_count > 1 ? ` (${health.crash_count} times so far)` : ''} and restarts${secs !== null ? ` in ${secs} s` : ' shortly'}. Nothing is captured until it is back.`;
+  }
+  if (health?.state === 'starting') return 'Starting the recorder…';
+  if (health?.state === 'stopped' && health.last_error) {
+    return `The recorder is not running: ${health.last_error}`;
+  }
+  return 'The csl-recorder process is not running, so nothing is being captured. Recording controls unlock as soon as it connects.';
+}
+
 function BufferHero() {
   const status = useStore(statusStore);
+  const health = useStore(recorderHealthStore);
   const settings = useStore(settingsStore);
   const [busy, setBusy] = useState(false);
   const state = heroState(status);
@@ -95,8 +115,7 @@ function BufferHero() {
             {state.title}
           </h1>
           <p className="hero__lede">
-            {state.key === 'offline' &&
-              'The csl-recorder process is not running, so nothing is being captured. Recording controls unlock as soon as it connects.'}
+            {state.key === 'offline' && offlineText(health)}
             {state.key === 'buffering' &&
               `Keeping the last ${formatDuration(capacityMs)} in memory. Highlights from your CSL match are clipped automatically.`}
             {state.key === 'waiting' &&

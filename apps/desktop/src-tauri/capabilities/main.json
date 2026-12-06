@@ -20,18 +20,24 @@
     "allow-update-clip",
     "allow-delete-clip",
     "allow-reveal-clip",
+    "allow-set-clip-thumbnail",
     "allow-save-clip-now",
     "allow-start-buffer",
     "allow-stop-buffer",
+    "allow-get-recorder-health",
     "allow-upload-clip",
     "allow-cancel-upload",
     "allow-pause-upload",
     "allow-sign-in",
     "allow-sign-out",
     "allow-get-me",
+    "allow-export-account-data",
+    "allow-delete-account",
     "allow-list-audio-devices",
     "allow-list-encoders",
     "allow-get-app-info",
-    "allow-open-folder"
+    "allow-open-folder",
+    "allow-get-first-run",
+    "allow-complete-first-run"
   ]
 }

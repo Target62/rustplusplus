@@ -3,7 +3,7 @@ name = "csl-capture-desktop"
 description = "CSL Capture desktop shell (Tauri v2 core). Owned by Agent 07 (Desktop UI/UX)."
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "LicenseRef-CSL-Proprietary"
 publish = false
 default-run = "csl-capture-desktop"
@@ -21,6 +21,10 @@ tauri-build = { version = "2.5", features = [] }
 
 [dependencies]
 csl-contracts = { path = "../../../crates/csl-contracts" }
+csl-localdb = { path = "../../../crates/csl-localdb" }
+csl-uploader = { path = "../../../crates/csl-uploader" }
+csl-capture = { path = "../../../crates/csl-capture" }
+csl-audio = { path = "../../../crates/csl-audio" }
 tauri = { version = "2.13", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
@@ -33,12 +37,25 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "fs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+async-trait = "0.1"
+base64 = "0.22"
+fastrand = "2"
+
+# Refresh tokens live in Windows Credential Manager. Other platforms are dev-only and use a
+# 0600 file in the app config dir (see src/token_store.rs); no D-Bus/secret-service build dep.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
 
 [dev-dependencies]
 tempfile = "3"
+axum = { version = "0.8", features = ["ws"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

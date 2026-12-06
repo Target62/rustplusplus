@@ -1,27 +1,17 @@
 [
   {
     "event_id": "0193a5f0-0000-7007-8000-000000000000",
-    "occurred_at": 1796582400000,
-    "text": "vexa eliminated Kord with an LR-300 (headshot)"
+    "occurred_at": 1796582388000,
+    "text": "Round 8 won by Northline"
   },
   {
     "event_id": "0193a5f0-0000-7007-8000-000000000001",
-    "occurred_at": 1796582382000,
-    "text": "Northline won round 8"
+    "occurred_at": 1796582195000,
+    "text": "Round 7 won by Ember Wolves"
   },
   {
     "event_id": "0193a5f0-0000-7007-8000-000000000002",
-    "occurred_at": 1796582359000,
-    "text": "Mallo eliminated pike with a Bolt Action Rifle (187 m)"
-  },
-  {
-    "event_id": "0193a5f0-0000-7007-8000-000000000003",
-    "occurred_at": 1796582334000,
-    "text": "vexa eliminated Rusk with an LR-300"
-  },
-  {
-    "event_id": "0193a5f0-0000-7007-8000-000000000004",
-    "occurred_at": 1796582310000,
-    "text": "Ember Wolves won round 7"
+    "occurred_at": 1796582010000,
+    "text": "Round 6 won by Northline"
   }
 ]

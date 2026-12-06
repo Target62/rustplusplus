@@ -8,8 +8,9 @@
 //! Shared by `examples/gen_fixtures.rs` (writes) and `tests/fixtures_up_to_date.rs` (checks).
 
 use csl_capture_desktop_lib::contracts_ext::{
-    AppInfo, AudioDeviceInfo, AudioDeviceKind, CommandError, EncoderInfo, ErrorCode, FeedItem,
-    FieldError,
+    AppInfo, AudioDeviceInfo, AudioDeviceKind, AuthEvent, CommandError, EncoderInfo, EncoderVendor,
+    ErrorCode, ExportResult, FeedItem, FieldError, FirstRunState, RecorderHealth,
+    RecorderProcessState,
 };
 use csl_contracts::api::{CslAccountLink, DeviceAuthStart, Me, Role};
 use csl_contracts::clip::{
@@ -22,7 +23,7 @@ use csl_contracts::desktop::{
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource, TimeWindow};
 use csl_contracts::ids::{ClipId, EventId, HighlightId, MatchId, SteamId, TournamentId, UserId};
 use csl_contracts::realtime::{LiveMatch, LiveTeam};
-use csl_contracts::recorder::{RecorderState, RecorderStatus};
+use csl_contracts::recorder::{AudioSourceStatus, RecorderState, RecorderStatus};
 use csl_contracts::settings::AppSettings;
 use csl_contracts::telemetry::{Region, TeamFormat};
 use serde_json::{Value, to_value};
@@ -440,16 +441,25 @@ pub fn clips() -> Vec<ClipMetadata> {
 fn recorder_idle() -> RecorderStatus {
     RecorderStatus {
         state: RecorderState::Idle,
-        encoder: None,
-        capture_width: 0,
-        capture_height: 0,
-        fps_actual: 0.0,
-        frames_dropped: 0,
-        buffered_ms: 0,
-        buffered_bytes: 0,
-        encode_latency_us: 0,
-        target_process: None,
+        ..RecorderStatus::default()
     }
+}
+
+/// Default capture (ADR-0013): game audio and the mix only; voice and microphone are off.
+fn meters() -> Vec<AudioSourceStatus> {
+    [
+        (AudioRole::Mix, -14.5, -3.2),
+        (AudioRole::Game, -16.0, -4.1),
+    ]
+    .into_iter()
+    .map(|(role, level_db, peak_db)| AudioSourceStatus {
+        role,
+        level_db,
+        peak_db,
+        drift_ppm: 0.0,
+        connected: true,
+    })
+    .collect()
 }
 
 pub fn live_match() -> LiveMatch {
@@ -463,14 +473,14 @@ pub fn live_match() -> LiveMatch {
                 team_key: "t1".into(),
                 name: "Northline".into(),
                 score: 5,
-                alive: 4,
+                alive: None,
                 size: 5,
             },
             LiveTeam {
                 team_key: "t2".into(),
                 name: "Ember Wolves".into(),
                 score: 3,
-                alive: 2,
+                alive: None,
                 size: 5,
             },
         ],
@@ -505,6 +515,7 @@ pub fn status_live() -> AppStatus {
             buffered_bytes: 361_000_000,
             encode_latency_us: 1_850,
             target_process: Some("RustClient.exe".into()),
+            audio: meters(),
         },
         recorder_connected: true,
         signed_in: true,
@@ -531,13 +542,12 @@ pub fn me() -> Me {
     }
 }
 
+/// ADR-0012: only results of rounds that are over (no kill feed for players).
 pub fn feed() -> Vec<FeedItem> {
     [
-        (0, "vexa eliminated Kord with an LR-300 (headshot)"),
-        (18, "Northline won round 8"),
-        (41, "Mallo eliminated pike with a Bolt Action Rifle (187 m)"),
-        (66, "vexa eliminated Rusk with an LR-300"),
-        (90, "Ember Wolves won round 7"),
+        (12, "Round 8 won by Northline"),
+        (205, "Round 7 won by Ember Wolves"),
+        (390, "Round 6 won by Northline"),
     ]
     .into_iter()
     .enumerate()
@@ -647,10 +657,12 @@ pub fn all() -> Vec<(&'static str, Value)> {
             to(to_value(
                 [
                     ErrorCode::RecorderUnavailable,
+                    ErrorCode::RecorderError,
                     ErrorCode::NotIntegrated,
                     ErrorCode::NotSignedIn,
                     ErrorCode::NotFound,
                     ErrorCode::ValidationFailed,
+                    ErrorCode::Network,
                     ErrorCode::Io,
                     ErrorCode::Internal,
                 ]
@@ -705,21 +717,21 @@ pub fn all() -> Vec<(&'static str, Value)> {
                 EncoderInfo {
                     id: "nvenc".into(),
                     name: "NVIDIA NVENC".into(),
-                    vendor: "NVIDIA".into(),
+                    vendor: EncoderVendor::Nvidia,
                     codecs: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
                     hardware: true,
                 },
                 EncoderInfo {
                     id: "qsv".into(),
                     name: "Intel Quick Sync".into(),
-                    vendor: "Intel".into(),
+                    vendor: EncoderVendor::Intel,
                     codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
                     hardware: true,
                 },
                 EncoderInfo {
                     id: "mf-sw".into(),
                     name: "Software (Media Foundation)".into(),
-                    vendor: "Microsoft".into(),
+                    vendor: EncoderVendor::Microsoft,
                     codecs: vec![VideoCodec::H264],
                     hardware: false,
                 },
@@ -730,15 +742,76 @@ pub fn all() -> Vec<(&'static str, Value)> {
             to(to_value(AppInfo {
                 name: "CSL Capture".into(),
                 version: "0.1.0".into(),
-                identifier: "gg.cslcapture.desktop".into(),
+                identifier: "gg.csl.capture".into(),
                 tauri_version: "2.13.0".into(),
                 protocol_version: csl_contracts::PROTOCOL_VERSION,
-                config_dir: "C:\\Users\\player\\AppData\\Roaming\\gg.cslcapture.desktop".into(),
-                data_dir: "C:\\Users\\player\\AppData\\Roaming\\gg.cslcapture.desktop".into(),
-                logs_dir: "C:\\Users\\player\\AppData\\Local\\gg.cslcapture.desktop\\logs".into(),
+                config_dir: "C:\\Users\\player\\AppData\\Roaming\\gg.csl.capture".into(),
+                data_dir: "C:\\Users\\player\\AppData\\Roaming\\gg.csl.capture".into(),
+                logs_dir: "C:\\Users\\player\\AppData\\Local\\gg.csl.capture\\logs".into(),
                 clips_dir: "C:\\Users\\player\\Videos\\CSL Capture".into(),
+                api_base_url: Some("https://api.example.invalid".into()),
             })),
         ),
         ("feed_items", to(to_value(feed()))),
+        (
+            "recorder_health",
+            to(to_value(vec![
+                RecorderHealth {
+                    state: RecorderProcessState::Running,
+                    crash_count: 0,
+                    last_error: None,
+                    build: Some("csl-recorder/0.1.0".into()),
+                    pid: Some(11_840),
+                    restart_in_ms: None,
+                },
+                RecorderHealth {
+                    state: RecorderProcessState::Restarting,
+                    crash_count: 2,
+                    last_error: Some("csl-recorder exited with code 1".into()),
+                    build: Some("csl-recorder/0.1.0".into()),
+                    pid: None,
+                    restart_in_ms: Some(4_000),
+                },
+                RecorderHealth {
+                    state: RecorderProcessState::Stopped,
+                    crash_count: 0,
+                    last_error: Some(
+                        "csl-recorder speaks protocol 2, this app needs 1. Reinstall CSL Capture."
+                            .into(),
+                    ),
+                    build: None,
+                    pid: None,
+                    restart_in_ms: None,
+                },
+            ])),
+        ),
+        (
+            "auth_events",
+            to(to_value(vec![
+                AuthEvent::Pending {
+                    user_code: "KXRT-4QPL".into(),
+                },
+                AuthEvent::Complete,
+                AuthEvent::Denied,
+                AuthEvent::Expired,
+                AuthEvent::Failed {
+                    message: "Could not reach CSL Capture cloud".into(),
+                },
+            ])),
+        ),
+        (
+            "first_run",
+            to(to_value(FirstRunState {
+                privacy_acknowledged: false,
+            })),
+        ),
+        (
+            "export_result",
+            to(to_value(ExportResult {
+                path: "C:\\Users\\player\\Downloads\\csl-capture-export-20261206-184000.json"
+                    .into(),
+                bytes: 48_213,
+            })),
+        ),
     ]
 }

@@ -19,7 +19,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'docs/screenshots');
 const FIRST_CLIP = '0193a5f0-0000-7005-8000-000000000001';
 
-/** @type {{name: string, scenario?: string, hash: string, act?: (page: import('playwright').Page) => Promise<void>}[]} */
+/** @type {{name: string, scenario?: string, query?: Record<string, string>, hash: string, act?: (page: import('playwright').Page) => Promise<void>}[]} */
 const SHOTS = [
   { name: '01-home-live', hash: '/' },
   { name: '02-home-disconnected', scenario: 'disconnected', hash: '/' },
@@ -103,6 +103,24 @@ const SHOTS = [
       await page.getByRole('dialog').waitFor();
     },
   },
+  {
+    name: '23-first-run-privacy',
+    query: { first_run: '1' },
+    hash: '/',
+    act: async (page) => {
+      await page.getByRole('dialog').waitFor();
+    },
+  },
+  { name: '24-home-recorder-crashed', scenario: 'crashed', hash: '/' },
+  { name: '25-settings-account', hash: '/settings/account' },
+  {
+    name: '26-delete-account-dialog',
+    hash: '/settings/account',
+    act: async (page) => {
+      await page.getByRole('button', { name: 'Delete account' }).click();
+      await page.getByRole('dialog').waitFor();
+    },
+  },
 ];
 
 async function settle(page) {
@@ -152,7 +170,9 @@ async function main() {
       page.on('console', (m) => {
         if (m.type() === 'error') errors.push(`${shot.name}: ${m.text()}`);
       });
-      const qs = shot.scenario ? `?scenario=${shot.scenario}` : '';
+      const params = new URLSearchParams(shot.query ?? {});
+      if (shot.scenario) params.set('scenario', shot.scenario);
+      const qs = params.size ? `?${params}` : '';
       await page.goto(`${base}${qs}#${shot.hash}`, { waitUntil: 'networkidle' });
       await page.locator('.app').waitFor();
       await settle(page);
