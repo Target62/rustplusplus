@@ -10,7 +10,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ▶ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
 - ▶ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
 - ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
-- ▶ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
+- ✅ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
 - ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
 - ▶ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
 - ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
@@ -27,3 +27,8 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P3 Hardening (queued)
 - ☐ T3.1 Security audit (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
+
+## Follow-ups from P1 reports
+- ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
+- ☐ F-06b Re-verify R2 cost model against live Cloudflare pricing page; `terraform init/validate` with registry access (blocked in sandbox)
+- ⛔ F-06c Live R2 validation — needs Cloudflare account/bucket/token (human)
