@@ -24,6 +24,7 @@ kill_timeout = "30s"
   CSL_PUBLIC_BASE_URL = "https://csl-api.fly.dev" # set to the real domain once attached
   CSL_BIND_ADDR = "0.0.0.0:8080"
   CSL_TRUST_PROXY = "true"
+  CSL_TLS_TERMINATED_UPSTREAM = "true" # Fly edge terminates TLS and adds no HSTS
   RUST_LOG = "info,sqlx=warn"
 
 [http_service]

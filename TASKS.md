@@ -58,14 +58,17 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
 - ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
-- ▶ F-19 (T2.8, Agent 08) Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
+- ✅ F-19 (T2.8 merged) Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
 - ✅ F-21 Medal.tv: keep CSL Capture separate (owner decision 2026-12-06, ADR-0015)
 - ☐ F-22 Recorder: clip spanning an audio-device restart has audio only from restart; WER LocalDumps for fastfail/abort (Agent 02)
 - ☐ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13)
 - ✅ F-24 Desktop supervisor uses `csl_capture::crash::classify_exit` for restart policy (exit 0/1/2/3/0xC…) (Agent 07)
-- ▶ F-25 (T2.8) Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
+- ✅ F-25 (T2.8 merged; sha256 verify → F-27) Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
 - ☐ F-26 ADR: sqlx 0.9 (MSRV 1.94) to drop rusqlite 0.32 from root lockfile (SEC-022 residual) (Agent 01)
+- ☐ F-27 Backend: async sha256 verifier job for completed uploads (design in services/api/src/integrity.rs); ranged-read sniff to verify on live R2 (Agent 08)
+- ☐ F-28 Admin contracts.ts: `reauth_required` error code, `MatchContext.map`; messages for `upload_capacity` / `not_mp4` (Agent 09)
+- ☐ F-29 Telemetry: `is_valid_map_name` in `csl_telemetry::batch::validate_batch`; plugin `server.level`/`levelurl` staging check (Agent 05)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)
