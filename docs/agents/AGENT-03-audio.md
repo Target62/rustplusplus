@@ -1,0 +1,249 @@
+# Agent 03 — Audio Engineering — report
+
+## 2026-12-06 — T1.03 Audio engine
+
+### Summary
+`crates/csl-audio` now contains a complete audio engine: a platform-independent DSP core
+(format conversion → clock sync / drift correction → resampling → mixing → limiting → AAC
+framing/timestamps), fully unit- and simulation-tested on Linux, plus Windows backends
+(WASAPI process loopback / system loopback / microphone, device enumeration and hot-plug,
+process discovery, Media Foundation AAC encoder). The Windows backends pass
+`cargo check` / `cargo clippy -D warnings` for `x86_64-pc-windows-msvc` but **have not been
+executed** (no Windows host here) — see the hardware validation checklist.
+
+### Interface delivered to Agent 02 (exactly as agreed)
+```rust
+// csl_audio::{EncodedAudioFrame, AudioTrackConfig} (defined in csl_audio::aac)
+pub struct EncodedAudioFrame { pub role: AudioRole, pub pts_us: i64, pub duration_us: i64, pub data: Vec<u8> }
+pub struct AudioTrackConfig { pub role: AudioRole, pub sample_rate: u32, pub channels: u16, pub bitrate_kbps: u32, pub audio_specific_config: Vec<u8> }
+csl_audio::clock::now_us()   // (qpc as i128 * 1_000_000 / freq as i128) as i64; Instant-based off Windows
+```
+Engine API (`csl_audio::AudioEngine`):
+* `AudioEngine::start(&AudioSettings)` (Windows) / `start_with_options(&AudioSettings, EngineOptions { game_process, frame_queue, poll_interval })`;
+  `start_with(settings, sources, encoder_factory, options, clock)` for any `CaptureSource`s (used by tests). Off Windows, `start` returns `AudioError::Unsupported`.
+* `track_configs()` — Mix is always track 0, then Game, Voice, Microphone (each only if
+  `separate_tracks` and the source is enabled at start).
+* `frames()` → `&Receiver<EncodedAudioFrame>` (bounded `sync_channel`, default 1024 frames across
+  tracks; if the consumer stalls, new frames are dropped and counted in `stats().frames_dropped`;
+  the audio thread never blocks).
+* `set_volumes(&AudioSettings)` live (20 ms linear ramps; `enabled=false` ramps to 0).
+* `stats()` → per source: active, peak/RMS dBFS (post-gain, per 1024-frame block, for VU
+  meters), gain, drift ppm, ratio adjustment ppm, phase error µs, underruns, late/overflow
+  frames, silence inserted, dropped, discontinuities, anchors, packets, buffered/max buffered,
+  errors; mix peak/RMS, limiter min gain, blocks, frames sent/dropped, emitted-until, latency.
+* `take_errors()` → `Vec<RecorderError>` (`AudioDeviceLost`, `recoverable: true` for device
+  loss / open failures; sources retry with 250 ms → 5 s exponential back-off).
+* `stop()` flushes the encoders and returns the final stats. `epoch_us()` = capture time of
+  timeline sample 0 (start of every track); `priming_samples()` per track (informational).
+* `csl_audio::devices::list_devices()` → `[AudioDevice { id, name, kind: Input|Output, is_default }]`.
+
+### Design decisions
+1. **Own resampler, not `rubato`.** The drift controller needs the exact fractional input
+   position of the next output sample (to predict where a packet lands on the timeline) and
+   nudges the ratio ~100×/s. A single `f64` phase accumulator gives phase-continuous ratio
+   changes at any granularity, exact position bookkeeping, zero group delay in timestamp terms
+   (centred kernel), arbitrary chunk sizes and no allocation on the hot path. Kernel:
+   Kaiser-windowed sinc (β = 8), 16 zero crossings/side (32 taps at unity, widened by in/out
+   for down-sampling), cutoff 0.91 × lower Nyquist, 512 phases with linear interpolation,
+   per-phase DC normalisation. Measured: ≥ 87 dB SNR (1 kHz, 44.1→48 kHz and 48→48 kHz with
+   ±1000 ppm steering flipped every 10 ms), 15 kHz passband > 60 dB SNR, 30 kHz alias at
+   96→48 kHz < −70 dB, no step discontinuities under steering.
+2. **Sync model.** Output timeline at 48 kHz anchored at `epoch_us` (engine start, QPC µs).
+   Per packet: phase error `e = predicted − target` (predicted from resampler state, target from
+   the WASAPI QPC timestamp). Large errors (> 250 ms, first packet, restart) re-anchor; gaps
+   insert silence — *exact* frame count from the device position when trusted
+   (`DevicePositionFilter`: only after two contiguous packets; disabled if it stalls/goes
+   backwards), otherwise from timestamps (> 20 ms, or > 2 ms when WASAPI flags
+   `DATA_DISCONTINUITY` without positions); overlaps (> 20 ms) drop input. Residual error
+   → 1-pole pre-filter (τ = 0.5 s, ±4 ms innovation clamp against timestamp spikes) → PI
+   controller on the resampler ratio (critically damped, ωn = 0.5 rad/s for 15 s acquisition /
+   5 s after a re-anchor, 0.1 rad/s tracking; output clamped to ±1000 ppm, anti-windup by
+   integrator clamp). The integrator is the drift estimate (reported as `drift_ppm`).
+3. **Mixer emission rule.** 1024-frame blocks emitted when every source has buffered them or
+   when older than 150 ms (deadline); a late source contributes silence for that block and its
+   late data is discarded (counted). Per-source FIFOs are hard-capped at 2 s. Consequence:
+   encoded frames reach the recorder ≤ ~150 ms + 21 ms + encoder delay after capture time.
+4. **Gain/limiter.** Linear 20 ms gain ramps (no zipper noise; unity is bit-exact).
+   Stereo-linked peak limiter on every track: −1 dBFS threshold, instantaneous attack,
+   100 ms exponential release, **zero latency** (no look-ahead → timestamps untouched);
+   signals below threshold pass bit-exactly.
+5. **Downmix.** ITU-R BS.775 Lo/Ro coefficients (C and surrounds −3 dB, back/top centre
+   −6 dB, LFE dropped), generic over `dwChannelMask` (defaults by channel count if absent);
+   intentionally not normalised (stereo content on a 7.1 endpoint would lose 7.7 dB); peaks
+   are caught by the limiter. Mono → both channels at unity. Formats: u8, i16, i24 packed,
+   i24-in-32 (MSB-aligned, padding ignored), i32, f32, f64.
+6. **AAC timestamps (important for the muxer).** `pts_us` of AU `k` = capture time of
+   timeline sample `k·1024 − priming`, `duration_us` = difference to the next AU (21 333/21 334 µs,
+   exact integer arithmetic, no drift). I.e. **`pts_us` is the capture time of the first PCM
+   sample the AU decodes to, priming already accounted for.** ASC generated in pure Rust
+   (48 kHz stereo LC = `11 90`), cross-checked against FFmpeg's encoder in a test.
+7. **Windows capture.** Each source owns an MMCSS ("Pro Audio" → "Audio") thread:
+   process loopback via `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+   IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS{PROCESS_LOOPBACK, {pid,
+   INCLUDE_TARGET_PROCESS_TREE}})` with an `IActivateAudioInterfaceCompletionHandler`
+   (windows-rs `#[implement]`, agile), 48 kHz f32 stereo requested with
+   `LOOPBACK|EVENTCALLBACK|AUTOCONVERTPCM|SRC_DEFAULT_QUALITY`, 100 ms buffer, event wait with
+   10 ms timeout (so silent loopback streams are still drained). Build < 19041 (via
+   `RtlGetVersion`) or activation failure → Game falls back to default-render-endpoint system
+   loopback (limitation: Discord and everything else is then in the Game track); Voice is
+   disabled in that case. Targets re-resolved every 2 s (exit via `WaitForSingleObject` on a
+   SYNCHRONIZE handle, root-PID change) and while not running. Discord: the **root**
+   `Discord.exe` (parent not Discord) with the largest same-named tree
+   (`procs::select_root_process`, unit-tested). Microphone: shared-mode event capture of the
+   selected endpoint (falls back to the default console capture endpoint if missing, and
+   switches back when it reappears) using the device mix format. Hot-plug via
+   `IMMNotificationClient` → reopen. Timestamps from `GetBuffer`'s QPC position (100 ns → µs);
+   fallback `now − packet duration` on `TIMESTAMP_ERROR`/0. `SILENT` → zeros.
+8. **MF AAC encoder.** `MFTEnumEx(AUDIO_ENCODER, PCM→AAC, SYNCMFT|LOCALMFT|SORTANDFILTER)` →
+   fallback `CoCreateInstance(CLSID_AACMFTEncoder)`; input 16-bit PCM (the MFT rejects float),
+   output `MF_MT_AAC_PAYLOAD_TYPE=0` (raw AUs), profile 0x29, bitrate via
+   `MF_MT_AUDIO_AVG_BYTES_PER_SECOND` snapped to 96/128/160/192 kbit/s (the only values the
+   MFT accepts; default 160 is exact). Created lazily on the engine thread (probe instance
+   validates availability at start). MF's `MF_MT_USER_DATA` ASC is compared with ours (warn on
+   mismatch). **Priming assumed 1024 samples — unverified** (see checklist).
+9. `windows` crate **0.62** (well-known API; 0.101 exists — the lead may want to align with
+   Agent 02's choice; only `Cargo.toml` versions + possibly a few signatures change).
+
+### Files
+Created/modified (all under `crates/csl-audio/`): `Cargo.toml`, `src/lib.rs`, `src/error.rs`,
+`src/clock.rs`, `src/format.rs`, `src/resampler.rs`, `src/sync.rs`, `src/timeline.rs`,
+`src/mixer.rs`, `src/aac.rs`, `src/engine.rs`, `src/procs.rs`, `src/devices.rs`, `src/sim.rs`
+(test-only), `src/win/{mod,capture,devices,process,mf_aac}.rs`, `examples/dsp_bench.rs`;
+`Cargo.lock` (windows 0.62 deps); this report.
+
+### Tests (Linux container)
+```
+cargo fmt --all --check                                                         → clean
+cargo clippy -p csl-audio --all-targets -- -D warnings                          → clean
+cargo clippy --target x86_64-pc-windows-msvc -p csl-audio --all-targets -- -D warnings → clean
+cargo check  --target x86_64-pc-windows-msvc -p csl-audio --all-targets         → clean
+cargo test -p csl-audio      → test result: ok. 44 passed; 0 failed; 1 ignored (debug, 68 s on the shared box)
+cargo test -p csl-audio --release four_hours_skew_jitter_dropouts_full_rate -- --include-ignored
+                              → test result: ok. 1 passed (157 s on the shared box)
+```
+Coverage: format conversion (all sample formats, 5.1/7.1 coefficients, default masks, mono,
+partial frames); resampler (SNR, alias rejection, steering click-freedom, exact output counts
+under ±1000 ppm, DC gain, zero-delay timing, chunking invariance); timeline FIFO (holes, late
+data, hard cap); sync (anchoring, exact position-gap repair, timestamp gap/overlap, jitter
+absorption, re-anchor, rate change, position filter); mixer (gain accuracy < 0.01 dB, zipper
+bound, limiter ceiling / transparency / release, meters); AAC (ASC for all rates, parse,
+ADTS, FFmpeg cross-check, pts/duration with priming and encoder buffering); engine (track
+layout, gain into mix, exact silence for a never-delivering source, threaded engine with live
+volume change and stop, config validation); process selection (Discord root, largest tree,
+PID-reuse cycles).
+
+**Drift / A/V simulations** (`src/sim.rs`, simulated time, no sleeping). Three sources:
+Game 48 kHz **+300 ppm**, device positions, 50 ms flagged dropouts every ~17 min, one 30 s
+stall; Voice 44.1 kHz **−300 ppm**, *no* device positions, 100 ms unflagged gaps every ~23 min,
+one 120 s stall; Mic 96 kHz +150 ppm, 20 ms flagged dropouts every ~7 min, starts 5 s late.
+Timestamp jitter ±1 ms uniform (mic ±0.5 ms) plus 0.5 % late spikes up to 8 ms; engine thread
+hiccups of 120/140/300 ms. Markers (impulses at known true capture times) are located in each
+decoded separate track; the offset is exactly the A/V error vs. video on the same clock.
+Assertions: max |error| < 2 ms (after 30 s), last-window max < 1 ms, RMS < 0.5 ms, drift
+estimate within 25 ppm, max buffering < 0.75 s, no overflow.
+
+4 h, production config (48 kHz, sinc, priming 2112), release:
+```
+Game:  skew +300 est +299.8 ppm | markers 3587 missing 0 | err mean +14.4 rms 30.5 max 401.3 µs final 78.6 µs | buffered max 320.9 ms overflow 0
+Voice: skew −300 est −301.0 ppm | markers 3561 missing 0 | err mean +14.8 rms 32.7 max 619.2 µs final 69.1 µs | buffered max 321.0 ms overflow 0
+Mic:   skew +150 est +149.2 ppm | markers 3593 missing 0 | err mean  +5.2 rms 12.6 max  45.0 µs final 30.0 µs | buffered max 311.7 ms overflow 0
+```
+(max buffering = 150 ms deadline + the injected 300 ms engine stall; steady state ≈ 170 ms.)
+The same 4 h scenario also runs in the default debug suite at a 1/24-scaled sample rate with
+the linear kernel (timing behaviour is rate-independent; 1 sample = 500 µs, so quantisation is
+coarser), and a 3-minute full-rate sinc run:
+```
+4 h scaled:  Game max 517 µs final 78 µs | Voice max 1077 µs final 691 µs | Mic max 49 µs final 27 µs | drift est. within 0.8 ppm
+3 min 48 kHz: Game max 140 µs | Voice max 323 µs | Mic max 30 µs
+```
+
+### Benchmark — DSP chain CPU cost
+Method: `cargo run -p csl-audio --release --example dsp_bench`. Feeds 120 s of audio in 10 ms
+ticks: Game 48 kHz f32 stereo (+250 ppm), Voice 48 kHz f32 stereo (−180 ppm), Mic 44.1 kHz i16
+mono (+90 ppm) as raw device bytes → `Downmixer` → `EngineCore` (sync, sinc resampling, gain,
+mix, limiter ×4, meters, 4 tracks to a null encoder). Wall time / ticks; 5 runs after warm-up,
+median. Host: shared 4-vCPU Intel Xeon @ 2.1 GHz container, load average ≈ 2.3 from other agents.
+
+| Workload | µs per 10 ms of audio | % of one core |
+|---|---|---|
+| 3 sources → 4 tracks, AAC excluded | **103.5** (runs 100.5–111.3) | **1.03 %** |
+
+AAC encoding (MF MFT, 4 tracks) is not measurable here; to be measured on Windows (checklist).
+Headroom exists if needed (explicit SIMD for the 32-tap dot products, skipping per-track
+limiters when gains ≤ 1).
+
+### Hardware validation checklist (Windows 10 19041+ / Windows 11, Rust + Discord running)
+1. `list_devices()` shows all active mics/outputs with friendly names; `is_default` correct.
+2. Game: start `AudioEngine` before and after launching `RustClient.exe`; Game track contains
+   only game audio (no Discord/browser), source re-attaches after the game is restarted (≤ 2 s).
+3. Voice: Discord in a call — Voice track contains other participants, not game audio; works
+   with Discord started before/after the engine and after a Discord restart / update (root PID
+   change). Check Discord PTB/Canary via `voice_process_names`.
+4. Process loopback timestamps: log `qpc_pos` vs `now_us()` and `device_pos` continuity in
+   process-loopback mode (if positions are 0/stalled the filter must disable them — verify
+   `stats().sources[..].discontinuities` stays ~0 in a clean session).
+5. Silence behaviour: with the game muted/paused, confirm whether process loopback keeps
+   delivering (silent-flag) packets or stops (both are handled; note which for docs).
+6. Microphone: selected device, default device, unplug USB mic mid-session (→ `AudioDeviceLost`
+   recoverable error, fallback to default, switch back on re-plug), change default device in
+   Windows settings (reopen when following default).
+7. Fallback: on a Windows 10 1909 VM, game audio falls back to system loopback (warning
+   logged), Voice reports "process loopback unsupported".
+8. **AAC priming**: feed a click at a known timeline index through `MfAacEncoder`, write the
+   AUs to ADTS (`aac::adts_header`) or MP4, decode with `ffmpeg -i x.aac -f f32le`, measure the
+   click offset → set `MF_AAC_PRIMING_SAMPLES` (currently assumed 1024). Also confirm the MF
+   `MF_MT_USER_DATA` ASC equals `11 90` (log line) and one AU is produced per 1024 samples.
+9. **A/V sync end-to-end** with Agent 02's muxer: record a clap/beep test (e.g. a video of a
+   flashing screen + click played by a test app), check offset < 5 ms in the saved MP4 at
+   start and after a 4 h session; check `drift_ppm` values are plausible (|ppm| < 300).
+10. Long run (4 h): stats show bounded `buffered_frames`, `underruns`/`late_frames` ≈ 0, no
+    growth in memory/handles; CPU of the capture + engine threads < 1–2 % of one core
+    including AAC (Task Manager / ETW).
+11. Bitrate snapping (e.g. 140 kbit/s → 128) and 44.1 kHz output setting.
+12. MMCSS: verify registration succeeds (no warning) and capture survives heavy game CPU load
+    without discontinuities.
+
+### Verified vs. type-checked only
+* Verified by tests on Linux: everything outside `src/win/`.
+* Type-checked only (cargo check/clippy for x86_64-pc-windows-msvc): `src/win/*`
+  (WASAPI, MMDevice notifications, Toolhelp, MF AAC), `clock::now_us` on Windows.
+
+### Contract change requests (none implemented; all additive)
+1. `csl_contracts::desktop`: `AudioDeviceInfo { id, name, kind: "input"|"output", is_default }`
+   for the settings UI device picker (mirror of `csl_audio::devices::AudioDevice`).
+2. `csl_contracts::recorder::RecorderStatus`: optional
+   `audio: Vec<AudioSourceStatus { role, active, peak_dbfs, rms_dbfs, drift_ppm, underruns }>`
+   (`#[serde(default)]`) so the desktop VU meters can be fed from the recorder process.
+
+### Dependencies on other agents
+* **Agent 02 (recorder/muxer):**
+  - Consume `AudioEngine::frames()` continuously (bounded channel; drops if not drained).
+  - Use `pts_us` as the decoded-PCM time of each AU (priming already applied); `mp4a` track
+    timescale = `sample_rate`, sample duration 1024, `esds` with `audio_specific_config`.
+  - On clip cut at `T`: start one AU before the first AU covering `T` (MDCT pre-roll) and
+    write an `elst` with `media_time = round((T − pts_first)·rate/1e6)`; optionally `sgpd/sbgp`
+    `roll` with distance −1.
+  - Audio arrives up to ~150 ms (+ 21 ms block + encoder delay ≈ 200 ms) after capture time;
+    include that in "end of clip" readiness (post-roll is 4 s, so normally irrelevant).
+  - Pass the game exe from `VideoSettings.capture_target` via
+    `EngineOptions.game_process`; forward `take_errors()` as `RecorderEvent::Error`.
+  - Every track starts at `epoch_us()` and is continuous (silence when a source is absent).
+* **Agent 07 (desktop UI):** VU meters from `stats()` (peak/RMS dBFS per source + mix, ~10 Hz);
+  device pickers from `list_devices()`; `set_volumes` is live; enabling a source that was
+  disabled at start needs a pipeline restart (Configure).
+* **Agent 01:** contract requests above; choose a single `windows` crate version workspace-wide.
+
+### Outstanding issues
+* MF AAC priming value unverified (affects absolute A/V offset by up to ~21 ms if wrong).
+* Windows code never executed; process-loopback QPC/device-position semantics unverified.
+* Voice targets the first running name of `voice_process_names` only (no simultaneous
+  Discord + TeamSpeak capture).
+* System-loopback fallback mixes Discord into Game (documented limitation).
+* Default debug test suite spends ~70 s in csl-audio (4 h scaled + 3 min full-rate sims) on
+  the shared box.
+
+### Recommended next steps
+1. Run the hardware checklist on a Windows 11 + Windows 10 1909 machine; fix priming.
+2. Windows CI job: `cargo test -p csl-audio` (pure parts) + an MF AAC smoke test
+   (encode 1 s of tone, check AU count and ASC) — hosted runners have the in-box AAC MFT.
+3. Integrate with Agent 02's muxer and run the clap-test A/V measurement.
