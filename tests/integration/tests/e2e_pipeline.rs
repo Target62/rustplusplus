@@ -1,18 +1,15 @@
 //! End-to-end pipeline skeleton (T2.6, Agent 12): telemetry -> backend -> highlight -> desktop
 //! (simulated recorder) -> upload -> admin visibility.
 //!
-//! Every test is `#[ignore]` until the components land; each step carries a `TODO(T2.x)` marker
-//! naming the task that unblocks it. The skeleton compiles today and the pieces that already
-//! exist (simulator, signing, harness env discovery, reference model) are wired in, so filling a
-//! step is a local change.
+//! The **server-side** pipeline is implemented and runs in `e2e_server_pipeline.rs`
+//! (`tools/qa/e2e.sh`): admin server registration, signed telemetry ingest and its negative
+//! paths, server-authored highlights scored against the QA oracle, device-code sign-in through a
+//! fake Steam OpenID provider, realtime ADR-0012 checks, multipart upload to the S3 emulator,
+//! quotas, the admin queue/review/collection/download flow and GDPR export/delete. The
+//! adversarial-telemetry and false-positive scenarios that used to live here moved there.
 //!
-//! Run (once components exist):
-//! ```text
-//! tools/qa/pg.sh reset csl_qa_e2e
-//! eval "$(tools/qa/s3-emulator.sh start | grep ^export)"
-//! CSL_QA_DATABASE_URL=$(tools/qa/pg.sh url csl_qa_e2e) CSL_QA_API_URL=http://127.0.0.1:18080 \
-//!   cargo test -p csl-integration-tests --test e2e_pipeline -- --ignored --test-threads=1
-//! ```
+//! What remains `#[ignore]` here needs the **desktop** side (recorder IPC, desktop uploader,
+//! desktop time sync); each step carries a `TODO(T2.x)` marker naming the task that unblocks it.
 //!
 //! Linux-only by design: the real recorder (WGC/MF) cannot run here, so the desktop side is a
 //! *simulated recorder* that speaks the real IPC contract and writes real (ffmpeg-generated) MP4s.
@@ -220,49 +217,6 @@ fn e2e_clutch_from_telemetry_to_admin_dashboard() -> Result<()> {
     //    GET /v1/admin/highlights?kind=clutch&min_score=..; GET /v1/admin/clips/{id}/download;
     //    bytes sha256 == clip sha256; POST review approve; status persists.
     pending::<()>("T2.4", "admin highlight queue + download")?;
-    Ok(())
-}
-
-/// Authenticity: forged, replayed, skewed and oversize telemetry never create highlights.
-#[test]
-#[ignore = "T2.6: needs backend telemetry ingest + highlight engine (T1.08/T2.2)"]
-fn e2e_adversarial_telemetry_produces_no_highlights() -> Result<()> {
-    let w = World::boot()?;
-    for s in [
-        Scenario::BadSignature,
-        Scenario::SkewedTimestamp,
-        Scenario::ServerMismatch,
-        Scenario::OversizeBatch,
-        Scenario::ReplayedSeq,
-        Scenario::Duplicates,
-    ] {
-        let p = plan(s, &w.sim_cfg);
-        w.send_telemetry(&p)?; // asserts per-request expectation
-        // TODO(T2.2): assert via admin API / DB that exactly the accepted events were stored and
-        //   duplicates/replays added nothing; assert no HighlightDetected for rejected batches.
-    }
-    Ok(())
-}
-
-/// False-positive reduction: teamkills and noise never become highlights; full matches at every
-/// format produce only highlights that the ground truth supports.
-#[test]
-#[ignore = "T2.6: needs highlight engine wired into backend (T2.2)"]
-fn e2e_false_positive_reduction() -> Result<()> {
-    let w = World::boot()?;
-    for s in [
-        Scenario::TeamKill,
-        Scenario::Match1v1,
-        Scenario::Match2v2,
-        Scenario::Match5v5,
-        Scenario::Match8v8,
-    ] {
-        let p = plan(s, &w.sim_cfg);
-        w.send_telemetry(&p)?;
-        // TODO(T2.2): fetch produced highlights; assert no highlight credits a TeamKill, every
-        //   highlight's event_ids exist in the ingested events, scores within 0..=100, and every
-        //   GroundTruth::{Clutch,TeamWipe,MultiKill} yields a matching highlight kind.
-    }
     Ok(())
 }
 

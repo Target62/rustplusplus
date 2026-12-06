@@ -286,6 +286,9 @@ pub struct SimConfig {
     /// Max events per request (<= 500).
     pub chunk_size: usize,
     pub match_key: String,
+    /// `seq` of the first event (default 1). A plugin's `seq` increases per server across
+    /// matches, so several plans replayed against one registered server need disjoint ranges.
+    pub first_seq: u64,
 }
 
 impl SimConfig {
@@ -299,6 +302,7 @@ impl SimConfig {
             now_unix_s,
             chunk_size: 100,
             match_key: "sim-match-1".into(),
+            first_seq: 1,
         }
     }
 }
@@ -395,7 +399,7 @@ impl MatchBuilder {
             ],
             events: Vec::new(),
             t_ms: 0,
-            seq: 1,
+            seq: cfg.first_seq.max(1),
             match_key: cfg.match_key.clone(),
             round: 0,
             kills: BTreeMap::new(),
@@ -963,7 +967,7 @@ pub fn plan(scenario: Scenario, cfg: &SimConfig) -> Plan {
         Scenario::OversizeBatch => {
             let (e, t) = short_2v2(cfg);
             let mut events = Vec::with_capacity(MAX_BATCH_EVENTS + 1);
-            let mut seq = 1u64;
+            let mut seq = cfg.first_seq.max(1);
             while events.len() <= MAX_BATCH_EVENTS {
                 for ev in &e {
                     if events.len() > MAX_BATCH_EVENTS {

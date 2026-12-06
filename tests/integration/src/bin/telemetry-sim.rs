@@ -50,6 +50,9 @@ struct Common {
     /// Plugin-local match key.
     #[arg(long, default_value = "sim-match-1")]
     match_key: String,
+    /// `seq` of the first event (use disjoint ranges when replaying several plans to one server).
+    #[arg(long, default_value_t = 1)]
+    first_seq: u64,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +115,7 @@ fn build(common: &Common) -> Result<(Scenario, csl_integration_tests::sim::Plan)
     cfg.seed = common.seed;
     cfg.chunk_size = common.chunk;
     cfg.match_key.clone_from(&common.match_key);
+    cfg.first_seq = common.first_seq.max(1);
     Ok((scenario, plan(scenario, &cfg)))
 }
 
