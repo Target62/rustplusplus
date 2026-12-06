@@ -24,6 +24,8 @@ pub mod maintenance;
 pub mod page;
 pub mod ratelimit;
 pub mod realtime;
+pub mod seqguard;
+pub mod spa;
 pub mod state;
 pub mod store;
 pub mod telemetry;

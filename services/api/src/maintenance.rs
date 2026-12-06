@@ -28,6 +28,8 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?
         .rows_affected();
+    // Sequence numbers that fell out of the replay window can never be accepted again.
+    n += crate::seqguard::prune(&state.db).await?;
     Ok(n)
 }
 

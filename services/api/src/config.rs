@@ -14,14 +14,46 @@ pub const MAX_PARTS: u64 = 10_000;
 /// Presigned part URLs live at most this long (SECURITY.md).
 pub const MAX_PRESIGN_TTL_S: u64 = 900;
 
-#[derive(Debug, Clone)]
+/// Object-storage settings (`CSL_R2_*`). Maps 1:1 onto `csl_storage::R2Config`.
+#[derive(Clone)]
 pub struct R2Config {
-    pub account_id: String,
+    /// Cloudflare account id; only used to derive the endpoint when `CSL_R2_ENDPOINT` is unset.
+    pub account_id: Option<String>,
     pub access_key_id: String,
     pub secret_access_key: String,
     pub bucket: String,
-    /// Optional endpoint override (S3-compatible emulator in tests).
-    pub endpoint: Option<String>,
+    /// S3 endpoint: `CSL_R2_ENDPOINT`, or `https://<account_id>.r2.cloudflarestorage.com`.
+    pub endpoint: String,
+    /// `CSL_R2_REGION` (R2 only accepts `auto`).
+    pub region: String,
+    /// `CSL_R2_PATH_STYLE` (default true).
+    pub path_style: bool,
+}
+
+impl std::fmt::Debug for R2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Config")
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl R2Config {
+    /// The `csl-storage` configuration for this backend configuration.
+    pub fn storage_config(&self) -> csl_storage::R2Config {
+        csl_storage::R2Config {
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            region: self.region.clone(),
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: csl_storage::Secret::new(self.secret_access_key.clone()),
+            path_style: self.path_style,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -42,6 +74,15 @@ pub struct Config {
     /// SteamID64s that receive the `admin` role on login (bootstrap of the first admin).
     pub bootstrap_admin_steam_ids: Vec<u64>,
     pub r2: Option<R2Config>,
+    /// Directory holding the built admin SPA (`CSL_ADMIN_DIR`); served under `/admin`.
+    pub admin_dir: Option<std::path::PathBuf>,
+    /// Apply embedded migrations at startup (`CSL_AUTO_MIGRATE`, default true). With `false`
+    /// the process refuses to start while migrations are pending (run `csl-api migrate`).
+    pub auto_migrate: bool,
+    /// Highlight engine `tick(now)` period (`CSL_HIGHLIGHT_TICK_MS`, AGENT-04: 250..=1000).
+    pub highlight_tick: Duration,
+    /// How often dirty highlight-engine snapshots are persisted (`CSL_HIGHLIGHT_SNAPSHOT_S`).
+    pub highlight_snapshot_every: Duration,
     /// Trust the last `X-Forwarded-For` entry as the client IP (only behind a proxy you control).
     pub trust_proxy: bool,
 
@@ -105,6 +146,10 @@ impl Config {
             steam_api_base_url: "https://api.steampowered.com".into(),
             bootstrap_admin_steam_ids: vec![],
             r2: None,
+            admin_dir: None,
+            auto_migrate: true,
+            highlight_tick: Duration::from_millis(500),
+            highlight_snapshot_every: Duration::from_secs(5),
             trust_proxy: false,
             access_ttl_s: 15 * 60,
             refresh_ttl_s: 60 * 24 * 3600,
@@ -188,32 +233,29 @@ impl Config {
                 })
                 .collect::<anyhow::Result<_>>()?;
         }
-        let r2 = [
-            opt("CSL_R2_ACCOUNT_ID"),
-            opt("CSL_R2_ACCESS_KEY_ID"),
-            opt("CSL_R2_SECRET_ACCESS_KEY"),
-            opt("CSL_R2_BUCKET"),
-        ];
-        if r2.iter().any(Option::is_some) {
-            let [
-                Some(account_id),
-                Some(access_key_id),
-                Some(secret_access_key),
-                Some(bucket),
-            ] = r2
-            else {
-                bail!(
-                    "CSL_R2_ACCOUNT_ID, CSL_R2_ACCESS_KEY_ID, CSL_R2_SECRET_ACCESS_KEY and CSL_R2_BUCKET must be set together"
-                );
-            };
-            c.r2 = Some(R2Config {
-                account_id,
-                access_key_id,
-                secret_access_key,
-                bucket,
-                endpoint: opt("CSL_R2_ENDPOINT"),
-            });
+        c.r2 = parse_r2(&opt)?;
+        if let Some(v) = opt("CSL_ADMIN_DIR") {
+            let dir = std::path::PathBuf::from(v);
+            if dir.join("index.html").is_file() {
+                c.admin_dir = Some(dir);
+            } else {
+                // The image always sets CSL_ADMIN_DIR, even when built without the SPA.
+                tracing::warn!(dir = %dir.display(), "CSL_ADMIN_DIR has no index.html: /admin is not served");
+            }
         }
+        if let Some(v) = opt("CSL_AUTO_MIGRATE") {
+            c.auto_migrate = parse_bool("CSL_AUTO_MIGRATE", &v)?;
+        }
+        let tick_ms: u64 = num("CSL_HIGHLIGHT_TICK_MS", opt("CSL_HIGHLIGHT_TICK_MS"), 500)?;
+        if !(100..=5_000).contains(&tick_ms) {
+            bail!("CSL_HIGHLIGHT_TICK_MS must be 100..=5000 (AGENT-04 recommends 250..=1000)");
+        }
+        c.highlight_tick = Duration::from_millis(tick_ms);
+        c.highlight_snapshot_every = Duration::from_secs(num(
+            "CSL_HIGHLIGHT_SNAPSHOT_S",
+            opt("CSL_HIGHLIGHT_SNAPSHOT_S"),
+            5,
+        )?);
         c.trust_proxy = matches!(opt("CSL_TRUST_PROXY").as_deref(), Some("1" | "true"));
         c.access_ttl_s = num("CSL_ACCESS_TTL_S", opt("CSL_ACCESS_TTL_S"), c.access_ttl_s)?;
         c.refresh_ttl_s = num(
@@ -293,6 +335,81 @@ impl Config {
     }
 }
 
+fn parse_bool(name: &str, v: &str) -> anyhow::Result<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("{name} must be true or false, got {other:?}"),
+    }
+}
+
+/// `CSL_R2_*`: nothing set -> `None`; anything set -> everything required must be set, with a
+/// message naming each missing variable (fail fast at startup, never a half-configured store).
+fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<R2Config>> {
+    const ALL: [&str; 7] = [
+        "CSL_R2_ACCOUNT_ID",
+        "CSL_R2_ENDPOINT",
+        "CSL_R2_ACCESS_KEY_ID",
+        "CSL_R2_SECRET_ACCESS_KEY",
+        "CSL_R2_BUCKET",
+        "CSL_R2_REGION",
+        "CSL_R2_PATH_STYLE",
+    ];
+    if ALL.iter().all(|k| opt(k).is_none()) {
+        return Ok(None);
+    }
+    let mut missing: Vec<&str> = [
+        "CSL_R2_ACCESS_KEY_ID",
+        "CSL_R2_SECRET_ACCESS_KEY",
+        "CSL_R2_BUCKET",
+    ]
+    .into_iter()
+    .filter(|k| opt(k).is_none())
+    .collect();
+    if opt("CSL_R2_ENDPOINT").is_none() && opt("CSL_R2_ACCOUNT_ID").is_none() {
+        missing.push("CSL_R2_ENDPOINT (or CSL_R2_ACCOUNT_ID)");
+    }
+    if !missing.is_empty() {
+        bail!(
+            "incomplete object storage configuration: missing {}",
+            missing.join(", ")
+        );
+    }
+    let account_id = opt("CSL_R2_ACCOUNT_ID");
+    let endpoint = match opt("CSL_R2_ENDPOINT") {
+        Some(e) => e.trim_end_matches('/').to_owned(),
+        None => format!(
+            "https://{}.r2.cloudflarestorage.com",
+            account_id.as_deref().unwrap_or_default()
+        ),
+    };
+    let ep = url::Url::parse(&endpoint).with_context(|| "CSL_R2_ENDPOINT is not a valid URL")?;
+    let local = matches!(ep.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if ep.scheme() != "https" && !(ep.scheme() == "http" && local) {
+        bail!("CSL_R2_ENDPOINT must be https (http is allowed only for localhost emulators)");
+    }
+    let path_style = match opt("CSL_R2_PATH_STYLE") {
+        Some(v) => parse_bool("CSL_R2_PATH_STYLE", &v)?,
+        None => true,
+    };
+    let (Some(access_key_id), Some(secret_access_key), Some(bucket)) = (
+        opt("CSL_R2_ACCESS_KEY_ID"),
+        opt("CSL_R2_SECRET_ACCESS_KEY"),
+        opt("CSL_R2_BUCKET"),
+    ) else {
+        bail!("incomplete object storage configuration");
+    };
+    Ok(Some(R2Config {
+        account_id,
+        access_key_id,
+        secret_access_key,
+        bucket,
+        endpoint,
+        region: opt("CSL_R2_REGION").unwrap_or_else(|| "auto".to_owned()),
+        path_style,
+    }))
+}
+
 /// 32 bytes as 64 hex chars or base64 (standard or URL-safe, padded or not).
 pub fn parse_secret_key(s: &str) -> anyhow::Result<[u8; 32]> {
     let s = s.trim();
@@ -355,8 +472,71 @@ mod tests {
         assert!(with(("CSL_PART_SIZE_BYTES", "1024")).is_err());
         assert!(with(("CSL_PRESIGN_TTL_S", "3600")).is_err());
         assert!(with(("CSL_R2_BUCKET", "b")).is_err());
+        assert!(with(("CSL_AUTO_MIGRATE", "maybe")).is_err());
+        assert!(
+            with(("CSL_ADMIN_DIR", "/definitely/not/here"))
+                .unwrap()
+                .admin_dir
+                .is_none(),
+            "a missing SPA only disables /admin"
+        );
+        assert!(with(("CSL_HIGHLIGHT_TICK_MS", "5")).is_err());
         assert!(with(("CSL_BOOTSTRAP_ADMIN_STEAM_IDS", "abc")).is_err());
         assert!(Config::from_lookup(env(&[("CSL_DATABASE_URL", "x")])).is_err());
+    }
+
+    #[test]
+    fn r2_config_is_complete_or_rejected_with_names() {
+        let base = [
+            ("CSL_DATABASE_URL", "postgres://x"),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v))
+        };
+        let full = [
+            ("CSL_R2_ACCOUNT_ID", "acc123"),
+            ("CSL_R2_ACCESS_KEY_ID", "k"),
+            ("CSL_R2_SECRET_ACCESS_KEY", "topsecretvalue"),
+            ("CSL_R2_BUCKET", "clips"),
+        ];
+        let r2 = with(&full).unwrap().r2.unwrap();
+        assert_eq!(r2.endpoint, "https://acc123.r2.cloudflarestorage.com");
+        assert_eq!(r2.region, "auto");
+        assert!(r2.path_style);
+        assert!(!format!("{r2:?}").contains("topsecretvalue"));
+        // terraform `backend_env` shape: endpoint instead of account id
+        let tf = with(&[
+            ("CSL_R2_ENDPOINT", "https://x.r2.cloudflarestorage.com/"),
+            ("CSL_R2_ACCESS_KEY_ID", "k"),
+            ("CSL_R2_SECRET_ACCESS_KEY", "s"),
+            ("CSL_R2_BUCKET", "clips"),
+            ("CSL_R2_REGION", "auto"),
+            ("CSL_R2_PATH_STYLE", "false"),
+        ])
+        .unwrap()
+        .r2
+        .unwrap();
+        assert_eq!(tf.endpoint, "https://x.r2.cloudflarestorage.com");
+        assert!(!tf.path_style);
+        let e = with(&[("CSL_R2_BUCKET", "b"), ("CSL_R2_ACCOUNT_ID", "a")]).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("CSL_R2_ACCESS_KEY_ID") && msg.contains("CSL_R2_SECRET_ACCESS_KEY"),
+            "{msg}"
+        );
+        assert!(
+            with(&[
+                ("CSL_R2_ENDPOINT", "http://evil.example.com"),
+                ("CSL_R2_ACCESS_KEY_ID", "k"),
+                ("CSL_R2_SECRET_ACCESS_KEY", "s"),
+                ("CSL_R2_BUCKET", "b"),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
