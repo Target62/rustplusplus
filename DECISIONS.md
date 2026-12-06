@@ -185,3 +185,8 @@ Decision (project owner, 2026-12-06): keep CSL Capture **separate** from Medal f
 * No code depends on Medal, so revisiting this later (coexist/replace) is a product change,
   not a migration.
 Consequences: brand brief §9 updated; any future link-out to 8v8.gg pages needs owner approval.
+Amendment (owner, 2026-12-06): the project owner states CSL Capture is built **as a partner of
+CSL**. The apps may therefore present themselves as an official CSL partner product and use the
+CSL artwork supplied by the league. Separation from Medal is unchanged. Features are still only
+described as they actually work: no claim of League Highlights/XP integration until such an
+integration exists, and no CSL API is assumed until CSL provides its documentation.
