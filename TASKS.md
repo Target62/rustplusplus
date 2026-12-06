@@ -23,7 +23,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ▶ T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
 - ▶ T2.2b Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
 - ▶ T2.4b Admin round 2: TS contract updates, brand unification, fixtures, new endpoints (Agent 09)
-- ▶ T2.7 SEC-016, plugin flush/UUID match keys (Agent 05)
+- ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
@@ -66,6 +66,6 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
 - ☐ SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
 - ☐ SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
-- ☐ SEC-015/016 (L) timestamp overflow in skew check; directory client allows http:// — Agent 05 (tests in tests/integration/tests/security_round1.rs)
+- ✅ SEC-015/016 (L) fixed (T2.0, T2.7); regression tests un-ignored
 - ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
