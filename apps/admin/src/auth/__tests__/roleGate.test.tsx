@@ -66,7 +66,7 @@ function boot(roles: Role[] | null, extra?: (path: string) => Response | undefin
 describe('role gate', () => {
   it('signed-out visitors are sent to the sign-in screen', async () => {
     boot(null);
-    expect(await screen.findByRole('button', { name: 'Sign in with Steam' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Login with Steam' })).toBeInTheDocument();
     expect(screen.queryByText('QUEUE PAGE')).not.toBeInTheDocument();
   });
 
@@ -81,12 +81,12 @@ describe('role gate', () => {
   it('players can sign out from the denied page', async () => {
     const user = userEvent.setup();
     const { session, calls } = boot(['player']);
-    await user.click(await screen.findByRole('button', { name: 'Sign out' }));
+    await user.click(await screen.findByRole('button', { name: 'Log out' }));
     await waitFor(() => {
       expect(session.refreshToken).toBeNull();
     });
     expect(calls.some((c) => c.path === '/v1/auth/logout')).toBe(true);
-    expect(await screen.findByRole('button', { name: 'Sign in with Steam' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Login with Steam' })).toBeInTheDocument();
   });
 
   it('editors see the console without administration navigation', async () => {
@@ -118,7 +118,7 @@ describe('role gate', () => {
     const session = new Session(memoryStorage());
     session.setTokens({ access_token: 'old', access_expires_at: 1, refresh_token: 'rt' });
     render(<App client={new ApiClient({ session, fetchImpl })} />);
-    expect(await screen.findByRole('button', { name: 'Sign in with Steam' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Login with Steam' })).toBeInTheDocument();
   });
 });
 

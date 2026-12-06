@@ -34,11 +34,17 @@ async function waitForServer() {
 }
 
 const SCREENS = [
-  ['signin', null, '/', 'button:has-text("Sign in with Steam")'],
+  ['signin', null, '/', 'button:has-text("Login with Steam")'],
   ['denied', 'player', '/', 'h1:has-text("Access denied")'],
   ['queue-table', 'admin', '/', 'table.data-table tbody tr'],
   ['queue-grid', 'admin', '/?view=grid', 'ul.grid li'],
   ['queue-empty', 'admin', '/?min_score=99&kind=team_wipe', 'text=No clips match these filters'],
+  [
+    'queue-match-banner',
+    'admin',
+    '/?match=01920a7c-0000-7000-8000-000000000001',
+    '.format-banner img',
+  ],
   ['collections', 'admin', '/collections', 'table.data-table tbody tr'],
   [
     'collection-detail',

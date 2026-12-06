@@ -66,9 +66,9 @@ try {
   {
     const { ctx, page } = await session(null);
     await page.goto(`${BASE}/`);
-    await page.getByRole('button', { name: 'Sign in with Steam' }).waitFor();
+    await page.getByRole('button', { name: 'Login with Steam' }).waitFor();
     await shot(page, '01-signin');
-    await page.getByRole('button', { name: 'Sign in with Steam' }).click();
+    await page.getByRole('button', { name: 'Login with Steam' }).click();
     await page.getByText('WXYZ-1234').waitFor();
     await shot(page, '02-signin-waiting');
     await ctx.close();
@@ -129,6 +129,13 @@ try {
     await page.locator('table.data-table tbody tr').nth(1).hover();
     await page.waitForTimeout(300);
     await shot(page, '17-queue-hover-preview');
+
+    // queue scoped to one match: its format banner (format comes from the clips' match context)
+    await page.goto(`${BASE}/?match=01920a7c-0000-7000-8000-000000000001`);
+    await page.locator('.format-banner img').waitFor();
+    await page.locator('table.data-table tbody tr').first().waitFor();
+    await page.waitForTimeout(300);
+    await shot(page, '18-queue-match-banner');
 
     await page.goto(`${BASE}/storage`);
     await page.getByRole('heading', { name: 'Uploaded per day' }).waitFor();

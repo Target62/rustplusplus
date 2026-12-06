@@ -57,10 +57,10 @@ export function AccessDenied({ name, onSignOut }: { name: string; onSignOut: () 
       <p>
         <strong>{name}</strong> does not have the <code>editor</code> or <code>admin</code> role.
         The CSL Capture staff console is restricted to tournament staff. Ask a CSL admin to grant
-        you access, then sign in again.
+        you access, then log in again.
       </p>
       <Button icon={<LogOut size={14} aria-hidden />} onClick={onSignOut}>
-        Sign out
+        Log out
       </Button>
     </div>
   );

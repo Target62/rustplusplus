@@ -7,6 +7,7 @@ import { decodeDeviceAuthStart, decodeDeviceToken } from '../api/decoders';
 import { describeError } from '../api/errors';
 import { Button, CopyButton } from '../components/ui';
 import { BrandMark } from '../components/Shell';
+import { LOGIN_BACKGROUND, brandAsset } from '../components/brand/assets';
 import { useAuth } from './AuthProvider';
 import { abortableSleep, pollDeviceFlow } from './deviceFlow';
 
@@ -82,7 +83,7 @@ export function SignInPage() {
       );
       if (result.status === 'complete') await completeSignIn(result.tokens);
       else if (result.status === 'denied')
-        setPhase({ name: 'failed', message: 'Sign-in was denied in the browser.' });
+        setPhase({ name: 'failed', message: 'Login was denied in the browser.' });
       else if (result.status === 'expired')
         setPhase({ name: 'failed', message: 'The code expired. Start again.' });
     } catch (e) {
@@ -99,17 +100,27 @@ export function SignInPage() {
 
   return (
     <main className="signin">
+      <img
+        className="signin-bg"
+        src={brandAsset(LOGIN_BACKGROUND)}
+        alt=""
+        aria-hidden="true"
+        width={1672}
+        height={941}
+        decoding="async"
+        fetchPriority="low"
+      />
       <div className="signin-card">
         <BrandMark large />
         <h1>Staff console</h1>
         <p className="signin-lead">
-          Sign in with Steam to review and export tournament highlights. Access is limited to CSL
-          editors and admins.
+          Review, approve and export League <span className="accent-script">Highlights</span>.
+          Access is limited to CSL editors and admins.
         </p>
 
         {phase.name === 'waiting' ? (
           <div className="signin-wait">
-            <p className="signin-step">Confirm this code on the Steam sign-in page:</p>
+            <p className="signin-step">Confirm this code on the Steam login page:</p>
             <div className="usercode" aria-label={`Your code is ${phase.start.user_code}`}>
               {phase.start.user_code}
             </div>
@@ -121,7 +132,7 @@ export function SignInPage() {
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  <ExternalLink size={14} aria-hidden /> Open sign-in page
+                  <ExternalLink size={14} aria-hidden /> Open Steam login
                 </a>
               ) : null}
               <CopyButton value={phase.start.user_code} label="Copy code" size="md" />
@@ -157,7 +168,7 @@ export function SignInPage() {
               }}
               data-autofocus
             >
-              {phase.name === 'failed' ? 'Try again' : 'Sign in with Steam'}
+              {phase.name === 'failed' ? 'Try again' : 'Login with Steam'}
             </Button>
           </div>
         )}

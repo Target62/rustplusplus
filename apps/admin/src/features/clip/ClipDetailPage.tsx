@@ -30,9 +30,11 @@ import {
   formatBytes,
   formatDuration,
   formatWhenFull,
+  hubLabel,
   shortId,
   STATUS_LABEL,
 } from '../../lib/format';
+import { FormatBanner } from '../../components/brand/FormatBanner';
 import { useShortcuts } from '../../lib/shortcuts';
 import { useAssigneeNames } from '../useAssigneeNames';
 
@@ -131,6 +133,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
   return (
     <div className="page">
       <BackLink />
+      {mc ? <FormatBanner format={mc.format} region={mc.region} /> : null}
       <PageHeader
         title={title}
         subtitle={
@@ -235,8 +238,8 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
             {mc ? (
               <dl className="kv">
                 <Row k="Tournament">{mc.tournament_name ?? '—'}</Row>
-                <Row k="Teams">{mc.teams.join(' vs ') || '—'}</Row>
-                <Row k="Format">{`${mc.format} · ${mc.region.toUpperCase()}`}</Row>
+                <Row k="Clans">{mc.teams.join(' vs ') || '—'}</Row>
+                <Row k="Format">{`${mc.format} · ${hubLabel(mc.region)}`}</Row>
                 <Row k="Round">{mc.round ?? hl?.round ?? '—'}</Row>
                 <Row k="Match">
                   <Link to={`/?match=${mc.match_id}`}>{shortId(mc.match_id)}… clips</Link>

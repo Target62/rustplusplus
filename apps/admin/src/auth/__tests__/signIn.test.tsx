@@ -64,14 +64,14 @@ describe('sign-in (device flow)', () => {
       </ApiProvider>,
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Sign in with Steam' }));
+    await user.click(await screen.findByRole('button', { name: 'Login with Steam' }));
     expect(await screen.findByText('WXYZ-1234')).toBeInTheDocument();
     expect(open).toHaveBeenCalledWith(
       'https://api.example.test/auth/steam/start?user_code=WXYZ-1234',
       '_blank',
       'noopener,noreferrer',
     );
-    expect(screen.getByRole('link', { name: /Open sign-in page/ })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: /Open Steam login/ })).toHaveAttribute(
       'rel',
       'noopener noreferrer',
     );
@@ -117,7 +117,7 @@ describe('sign-in (device flow)', () => {
         </QueryClientProvider>
       </ApiProvider>,
     );
-    await user.click(await screen.findByRole('button', { name: 'Sign in with Steam' }));
+    await user.click(await screen.findByRole('button', { name: 'Login with Steam' }));
     expect(
       await screen.findByText(/denied in the browser/, {}, { timeout: 5000 }),
     ).toBeInTheDocument();

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { ShieldAlert } from 'lucide-react';
 import { useMatches, useTournaments } from '../../api/queries';
 import { EmptyState, ErrorState, PageHeader, SkeletonRows } from '../../components/ui';
-import { formatWhen } from '../../lib/format';
+import { formatWhen, hubCode } from '../../lib/format';
 
 export function TournamentsPage() {
   const tq = useTournaments();
@@ -13,7 +13,10 @@ export function TournamentsPage() {
 
   return (
     <div className="page">
-      <PageHeader title="Tournaments" subtitle="Tournaments and matches known to the backend" />
+      <PageHeader
+        title="Tournaments"
+        subtitle="League tournaments and matches known to the backend"
+      />
       <p className="notice" role="note">
         <ShieldAlert size={14} aria-hidden /> Staff only: live scores and match status shown here
         are not shown to players during a round (ADR-0012).
@@ -31,7 +34,11 @@ export function TournamentsPage() {
               }}
             />
           ) : tq.data.items.length === 0 ? (
-            <EmptyState title="No tournaments yet" hint="They are created when matches start." />
+            <EmptyState
+              compact
+              title="No tournaments yet"
+              hint="They are created when matches start."
+            />
           ) : (
             <ul className="list-select">
               <li>
@@ -93,7 +100,7 @@ export function TournamentsPage() {
             />
           ) : mq.data.items.length === 0 ? (
             <EmptyState
-              title="No matches"
+              title="No matches yet"
               hint="Matches appear when a registered server reports telemetry."
             />
           ) : (
@@ -128,7 +135,7 @@ export function TournamentsPage() {
                         ) : null}
                       </td>
                       <td>
-                        {m.format} · {m.region.toUpperCase()}
+                        {m.format} · {hubCode(m.region)}
                       </td>
                       <td>{m.tournament_name ?? <span className="muted">—</span>}</td>
                       <td>
