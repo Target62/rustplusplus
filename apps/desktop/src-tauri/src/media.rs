@@ -1,13 +1,10 @@
-//! In-process helpers from the media crates, behind one small adapter so the core compiles
-//! before every helper has landed on the integration branch.
-//!
-//! Target signatures (Agent 02, T2.1):
-//! * `csl_capture::list_encoders() -> Vec<EncoderInfo>`
-//! * `csl_capture::mux::remux_without_roles(src: &Path, dst: &Path, drop: &[AudioRole])
-//!    -> Result<RemuxInfo, MuxError>`
-//! * `csl_audio::list_devices() -> Vec<AudioDeviceInfo>`
+//! In-process helpers from the media crates, behind one small adapter so the core can be
+//! tested with fakes:
+//! * `csl_capture::list_encoders()`: Media Foundation H.264/HEVC encoders (Windows).
+//! * `csl_audio::list_devices()`: WASAPI endpoints (Windows).
+//! * `csl_capture::mux::remux_without_roles()`: ADR-0013 voice/mic strip before upload.
 
-use crate::contracts_ext::{AudioDeviceInfo, AudioDeviceKind, CommandError, EncoderInfo};
+use crate::contracts_ext::{AudioDeviceInfo, CommandError, EncoderInfo};
 use csl_contracts::clip::AudioRole;
 use std::path::Path;
 
@@ -15,6 +12,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remuxed {
     pub size_bytes: u64,
+    /// Audio roles left in the output, in track order.
+    pub audio_roles: Vec<AudioRole>,
 }
 
 /// Media helpers used by the core. [`NativeMedia`] calls the real crates; tests inject fakes.
@@ -35,51 +34,30 @@ pub struct NativeMedia;
 
 impl MediaTools for NativeMedia {
     fn list_encoders(&self) -> Result<Vec<EncoderInfo>, CommandError> {
-        // INTEGRATION(lead): replace with `Ok(csl_capture::list_encoders())` once Agent 02's
-        // helper is merged (it enumerates the Media Foundation hardware/software MFTs).
-        Err(CommandError::not_integrated("Encoder discovery"))
+        // Empty off Windows (no Media Foundation); the UI then offers "Automatic" only.
+        Ok(csl_capture::list_encoders())
     }
 
     fn list_audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, CommandError> {
-        // INTEGRATION(lead): switch to `Ok(csl_audio::list_devices())` (returns the contracts
-        // type directly) once Agent 02's helper is merged. Until then the existing WASAPI
-        // enumeration in `csl_audio::devices` is mapped here.
-        match csl_audio::devices::list_devices() {
-            Ok(list) => Ok(list
-                .into_iter()
-                .map(|d| AudioDeviceInfo {
-                    id: d.id,
-                    name: d.name,
-                    kind: match d.kind {
-                        csl_audio::devices::DeviceKind::Input => AudioDeviceKind::Input,
-                        csl_audio::devices::DeviceKind::Output => AudioDeviceKind::Output,
-                    },
-                    is_default: d.is_default,
-                })
-                .collect()),
-            Err(csl_audio::AudioError::Unsupported) => Err(CommandError::not_integrated(
-                "Audio device discovery on this platform",
-            )),
-            Err(e) => Err(CommandError::internal(format!(
-                "Could not list audio devices: {e}"
-            ))),
-        }
+        // Empty off Windows and when enumeration fails (logged by csl-audio).
+        Ok(csl_audio::list_devices())
     }
 
     fn remux_without_roles(
         &self,
-        _src: &Path,
-        _dst: &Path,
-        _drop: &[AudioRole],
+        src: &Path,
+        dst: &Path,
+        drop: &[AudioRole],
     ) -> Result<Remuxed, CommandError> {
-        // INTEGRATION(lead): replace with
-        //   csl_capture::mux::remux_without_roles(src, dst, drop)
-        //       .map(|i| Remuxed { size_bytes: <i.size_bytes or fs::metadata(dst)?.len()> })
-        //       .map_err(|e| CommandError::internal(format!("Could not remove voice tracks: {e}")))
-        // Until then clips with voice/mic tracks are not uploaded unless the user opted in.
-        Err(CommandError::not_integrated(
-            "Removing voice and microphone tracks before upload",
-        ))
+        csl_capture::mux::remux_without_roles(src, dst, drop)
+            .map(|info| Remuxed {
+                size_bytes: info.size_bytes,
+                audio_roles: info.audio_roles,
+            })
+            .map_err(|e| {
+                tracing::warn!(error = %e, src = %src.display(), "voice-track removal failed");
+                CommandError::internal(format!("Could not remove voice tracks: {e}"))
+            })
     }
 }
 
@@ -91,21 +69,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stubs_are_honest() {
+    fn native_helpers_report_errors_and_empty_lists_honestly() {
         let m = NativeMedia;
-        assert_eq!(
-            m.list_encoders().unwrap_err().code,
-            crate::contracts_ext::ErrorCode::NotIntegrated
-        );
-        assert!(
-            m.remux_without_roles(Path::new("a"), Path::new("b"), &PRIVATE_ROLES)
-                .is_err()
-        );
         if !cfg!(windows) {
-            assert_eq!(
-                m.list_audio_devices().unwrap_err().code,
-                crate::contracts_ext::ErrorCode::NotIntegrated
-            );
+            assert!(m.list_encoders().unwrap().is_empty());
+            assert!(m.list_audio_devices().unwrap().is_empty());
         }
+        let dir = tempfile::tempdir().unwrap();
+        let err = m
+            .remux_without_roles(
+                &dir.path().join("missing.mp4"),
+                &dir.path().join("out.mp4"),
+                &PRIVATE_ROLES,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::contracts_ext::ErrorCode::Internal);
+        assert!(!dir.path().join("out.mp4").exists());
     }
 }

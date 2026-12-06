@@ -6,12 +6,12 @@
 //! holds one async lock while refreshing so concurrent callers (uploader, realtime, commands)
 //! trigger a single `POST /v1/auth/refresh` and all receive the rotated token.
 
-use crate::contracts_ext::{AuthEvent, CommandError, ThumbnailUploadUrl};
+use crate::contracts_ext::{AuthEvent, CommandError};
 use crate::token_store::TokenStore;
 use crate::util::now_ms;
 use csl_contracts::api::{
-    ApiError, DeviceAuthStart, DeviceTokenRequest, DeviceTokenResponse, Me, RefreshRequest,
-    TokenPair,
+    ApiError, DeviceAuthStart, DeviceTokenRequest, DeviceTokenResponse, DownloadUrl, Me,
+    RefreshRequest, THUMBNAIL_CONTENT_TYPE, ThumbnailUploadRequest, TokenPair,
 };
 use csl_contracts::ids::ClipId;
 use csl_contracts::time::UnixMillis;
@@ -56,6 +56,18 @@ impl From<AuthError> for CommandError {
                 c
             }
             AuthError::Store(m) => CommandError::internal(m),
+            // Sensitive actions may ask for a fresh sign-in (T2.2b; generic 403 for now).
+            AuthError::Api {
+                status: 403,
+                ref error,
+            } if error.as_ref().is_some_and(|e| e.code == "reauth_required") => {
+                let mut c = CommandError::not_signed_in();
+                c.message = "For your security, sign in with Steam again, then retry.".into();
+                c
+            }
+            AuthError::Api { status: 429, .. } => CommandError::network(
+                "CSL Capture cloud is busy (too many requests). Try again in a minute.",
+            ),
             other => CommandError::network(other.to_string()),
         }
     }
@@ -386,18 +398,22 @@ impl Auth {
     /// `POST /v1/clips/{id}/thumbnail` → presigned PUT, PUT the JPEG, then
     /// `POST /v1/clips/{id}/thumbnail/complete`.
     pub async fn upload_thumbnail(&self, clip: ClipId, jpeg: Vec<u8>) -> Result<(), AuthError> {
-        let target: ThumbnailUploadUrl = self
+        let request = ThumbnailUploadRequest {
+            content_type: THUMBNAIL_CONTENT_TYPE.to_owned(),
+            size_bytes: jpeg.len() as u64,
+        };
+        let target: DownloadUrl = self
             .authed_json(
                 Method::POST,
                 &format!("/v1/clips/{clip}/thumbnail"),
-                None::<&()>,
+                Some(&request),
             )
             .await?;
         // The presigned URL carries its own authorization: no bearer token to R2.
         let resp = self
             .http
             .put(&target.url)
-            .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+            .header(reqwest::header::CONTENT_TYPE, THUMBNAIL_CONTENT_TYPE)
             .body(jpeg)
             .send()
             .await
@@ -463,6 +479,11 @@ pub(crate) mod tests {
         pub refreshes: AtomicU32,
         pub deleted: AtomicU32,
         pub reject_refresh: std::sync::atomic::AtomicBool,
+        pub base: std::sync::OnceLock<String>,
+        /// `(content_type, size_bytes)` of thumbnail requests, then the PUT's bytes.
+        pub thumb_request: Mutex<Option<ThumbnailUploadRequest>>,
+        pub thumb_put: Mutex<Option<(String, Vec<u8>)>>,
+        pub thumb_completed: AtomicU32,
     }
 
     fn pair(n: u32, ttl_ms: i64) -> TokenPair {
@@ -543,11 +564,50 @@ pub(crate) mod tests {
                 "/v1/me/export",
                 get(|| async { Json(serde_json::json!({"clips": []})) }),
             )
+            .route(
+                "/v1/clips/{id}/thumbnail",
+                post(
+                    |State(api): State<Arc<FakeApi>>,
+                     Json(req): Json<ThumbnailUploadRequest>| async move {
+                        *api.thumb_request.lock().await = Some(req);
+                        Json(DownloadUrl {
+                            url: format!("{}/r2/thumb.jpg?sig=x", api.base.get().unwrap()),
+                            expires_at: now_ms() + 600_000,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/r2/thumb.jpg",
+                axum::routing::put(
+                    |State(api): State<Arc<FakeApi>>,
+                     headers: HeaderMap,
+                     body: axum::body::Bytes| async move {
+                        // Presigned: no bearer token may be sent to storage.
+                        assert!(headers.get("authorization").is_none());
+                        let ct = headers
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *api.thumb_put.lock().await = Some((ct, body.to_vec()));
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .route(
+                "/v1/clips/{id}/thumbnail/complete",
+                post(|State(api): State<Arc<FakeApi>>| async move {
+                    api.thumb_completed.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }),
+            )
             .route("/v1/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
             .route("/unused", delete(|| async { StatusCode::NO_CONTENT }))
-            .with_state(api);
+            .with_state(api.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _ = api.base.set(format!("http://{addr}"));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}")
     }
@@ -582,10 +642,44 @@ pub(crate) mod tests {
         assert_eq!(api.refreshes.load(Ordering::SeqCst), 1);
 
         assert_eq!(auth.me().await.unwrap().display_name, "Tester");
+
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let clip = ClipId::new();
+        auth.upload_thumbnail(clip, jpeg.clone()).await.unwrap();
+        assert_eq!(
+            api.thumb_request.lock().await.clone(),
+            Some(ThumbnailUploadRequest {
+                content_type: "image/jpeg".into(),
+                size_bytes: 7,
+            })
+        );
+        assert_eq!(
+            api.thumb_put.lock().await.clone(),
+            Some(("image/jpeg".to_owned(), jpeg))
+        );
+        assert_eq!(api.thumb_completed.load(Ordering::SeqCst), 1);
         assert_eq!(auth.export().await.unwrap(), br#"{"clips":[]}"#);
         auth.delete_account().await.unwrap();
         assert_eq!(api.deleted.load(Ordering::SeqCst), 1);
         assert!(!auth.is_signed_in());
+    }
+
+    #[test]
+    fn reauth_and_rate_limits_have_clear_messages() {
+        let reauth = CommandError::from(AuthError::Api {
+            status: 403,
+            error: Some(ApiError {
+                code: "reauth_required".into(),
+                message: "x".into(),
+            }),
+        });
+        assert_eq!(reauth.code, crate::contracts_ext::ErrorCode::NotSignedIn);
+        let busy = CommandError::from(AuthError::Api {
+            status: 429,
+            error: None,
+        });
+        assert_eq!(busy.code, crate::contracts_ext::ErrorCode::Network);
+        assert!(busy.message.contains("Try again"));
     }
 
     #[tokio::test]

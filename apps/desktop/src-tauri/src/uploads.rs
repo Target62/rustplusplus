@@ -258,6 +258,13 @@ pub fn prepare_for_upload(
         .map_err(|e| CommandError::io("Could not prepare the upload", &e))?;
     let dst = staging_dir.join(format!("{}.mp4", clip.id));
     let out = media.remux_without_roles(&src, &dst, &PRIVATE_ROLES)?;
+    // Fail closed: never upload a file that still carries a private track.
+    if out.audio_roles.iter().any(|r| PRIVATE_ROLES.contains(r)) {
+        let _ = std::fs::remove_file(&dst);
+        return Err(CommandError::internal(
+            "Voice tracks could not be removed from this clip, so it was not uploaded.",
+        ));
+    }
     let mut copy = clip.clone();
     copy.audio_tracks
         .retain(|t| !PRIVATE_ROLES.contains(&t.role));
@@ -728,7 +735,10 @@ mod tests {
         ) -> Result<Remuxed, CommandError> {
             assert_eq!(drop, PRIVATE_ROLES);
             std::fs::copy(src, dst).unwrap();
-            Ok(Remuxed { size_bytes: 7 })
+            Ok(Remuxed {
+                size_bytes: 7,
+                audio_roles: vec![AudioRole::Mix],
+            })
         }
     }
 
@@ -767,10 +777,10 @@ mod tests {
             c
         );
 
-        // Fail closed when the helper is unavailable.
+        // Fail closed when the file cannot be remuxed (not an MP4 written by our muxer).
         c.audio_tracks = vec![track(AudioRole::Voice)];
         let err = prepare_for_upload(&c, false, &crate::media::NativeMedia, &staging).unwrap_err();
-        assert_eq!(err.code, crate::contracts_ext::ErrorCode::NotIntegrated);
+        assert_eq!(err.code, crate::contracts_ext::ErrorCode::Internal);
     }
 
     #[test]

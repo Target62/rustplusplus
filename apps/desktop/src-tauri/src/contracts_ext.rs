@@ -213,16 +213,8 @@ pub struct ClipThumbnail {
     pub jpeg_base64: String,
 }
 
-/// `POST /v1/clips/{id}/thumbnail` response (backend T2.2, Agent 08a/08b). Not in
-/// `csl-contracts` yet — INTEGRATION(lead): replace with the contracts type when it lands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThumbnailUploadUrl {
-    pub url: String,
-    pub expires_at: UnixMillis,
-}
-
 /// Largest thumbnail the backend accepts.
-pub const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
+pub const MAX_THUMBNAIL_BYTES: usize = csl_contracts::api::MAX_THUMBNAIL_BYTES as usize;
 
 /// Event names emitted by the core (API.md §5 + desktop additions).
 pub mod events {

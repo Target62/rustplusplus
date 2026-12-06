@@ -199,7 +199,8 @@ impl RecorderHandle {
     }
 }
 
-enum SessionEnd {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionEnd {
     Shutdown,
     /// Unexpected exit/disconnect: restart with backoff.
     Crashed(String),
@@ -598,11 +599,33 @@ async fn exit_reason(child: Option<tokio::process::Child>, what: &str) -> Sessio
         return SessionEnd::Crashed(what.to_owned());
     };
     match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
-        Ok(Ok(status)) => SessionEnd::Crashed(format!("{what} ({status})")),
+        Ok(Ok(status)) => classify_exit(status.code(), what),
         _ => {
             let _ = c.kill().await;
             SessionEnd::Crashed(what.to_owned())
         }
+    }
+}
+
+/// Restart policy from the recorder's exit code (`csl_capture::crash`, F-13c): restart with
+/// backoff after a failure, panic (exit 3, crash report written), native crash (`0xC…`) or a
+/// kill; do not restart after a clean exit or a usage error (exit 2: a packaging bug that a
+/// restart of the same binary cannot fix).
+pub(crate) fn classify_exit(code: Option<i32>, what: &str) -> SessionEnd {
+    use csl_capture::crash::ExitKind;
+    let kind = csl_capture::crash::classify_exit(code);
+    let detail = match (kind, code) {
+        (ExitKind::Panic, _) => "the recorder crashed; a crash report was saved".to_owned(),
+        (ExitKind::NativeCrash(c), _) => format!("the recorder crashed (0x{c:08X})"),
+        (ExitKind::Usage, _) => "the recorder rejected its command line".to_owned(),
+        (_, Some(c)) => format!("exit code {c}"),
+        (_, None) => "killed".to_owned(),
+    };
+    let msg = format!("{what} ({detail})");
+    if kind.should_restart() {
+        SessionEnd::Crashed(msg)
+    } else {
+        SessionEnd::Fatal(msg)
     }
 }
 
@@ -779,6 +802,21 @@ mod tests {
             h.call(RecorderCommand::Ping, DEFAULT_TIMEOUT).await,
             Err(CallError::NotConnected)
         ));
+    }
+
+    #[test]
+    fn exit_codes_follow_the_crash_policy() {
+        let restart = |code| matches!(classify_exit(code, "x"), SessionEnd::Crashed(_));
+        assert!(restart(Some(1)));
+        assert!(restart(Some(3)));
+        assert!(restart(Some(0xC000_0005_u32 as i32)));
+        assert!(restart(None));
+        assert!(!restart(Some(0)));
+        assert!(!restart(Some(2)));
+        assert_eq!(
+            classify_exit(Some(0xC000_0005_u32 as i32), "recorder exited"),
+            SessionEnd::Crashed("recorder exited (the recorder crashed (0xC0000005))".into())
+        );
     }
 
     #[tokio::test]

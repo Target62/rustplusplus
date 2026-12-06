@@ -243,9 +243,13 @@ async fn connect_pipe(
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(LaunchError::Failed(format!(
-                "csl-recorder exited during startup ({status})"
-            )));
+            let what = "csl-recorder exited during startup";
+            return Err(
+                match super::supervisor::classify_exit(status.code(), what) {
+                    super::supervisor::SessionEnd::Fatal(m) => LaunchError::Missing(m),
+                    _ => LaunchError::Failed(format!("{what} ({status})")),
+                },
+            );
         }
         if tokio::time::Instant::now() > deadline {
             return Err(LaunchError::Failed(
