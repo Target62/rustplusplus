@@ -18,10 +18,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 ## P2 Integration (queued)
 - ✅ T2.0 Contracts hardening v2 (Agent 01) — 403 workspace tests green, ADR-0011: resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
-- ▶ T2.1a Recorder ← csl-audio AudioFeed, AAC priming, ADR-0013 mix, remux_without_roles, crash handler (Agent 02)
+- ✅ T2.1a (merged cf48c60; Windows paths type-checked only) Recorder ← csl-audio AudioFeed, AAC priming, ADR-0013 mix, remux_without_roles, crash handler (Agent 02)
 - ▶ T2.1b/T2.3 Desktop integration: recorder supervisor, localdb, uploader, auth, realtime + time sync, ADR-0012/13 UX, packaging (Agent 07)
 - ▶ T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
-- ▶ T2.2b Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
+- ✅ T2.2b (merged 817e64b) Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
 - ✅ T2.4b Admin round 2 (Agent 09) — 118 tests, a11y 0 violations, brand unified (CSL Volt); new endpoint calls await T2.2b for live verification
 - ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
@@ -61,6 +61,11 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-19 Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
 - ⛔ F-21 Product decision: CSL Capture vs Medal.tv (currently 8v8.gg's "clip partner") — replace, coexist, or separate (CSL / owner)
+- ☐ F-22 Recorder: clip spanning an audio-device restart has audio only from restart; WER LocalDumps for fastfail/abort (Agent 02)
+- ☐ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13)
+- ☐ F-24 Desktop supervisor uses `csl_capture::crash::classify_exit` for restart policy (exit 0/1/2/3/0xC…) (Agent 07)
+- ☐ F-25 Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
+- ☐ F-26 ADR: sqlx 0.9 (MSRV 1.94) to drop rusqlite 0.32 from root lockfile (SEC-022 residual) (Agent 01)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)
