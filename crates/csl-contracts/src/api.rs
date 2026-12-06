@@ -148,7 +148,7 @@ pub struct CompleteUploadRequest {
     pub parts: Vec<CompletedPart>,
 }
 
-/// `DELETE /v1/uploads/{upload_id}` aborts.
+// `DELETE /v1/uploads/{upload_id}` aborts the multipart upload (no body).
 
 // ---------------------------------------------------------------- time sync
 
