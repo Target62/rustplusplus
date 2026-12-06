@@ -1,0 +1,432 @@
+//! The [`HighlightEngine`]: per-server ingest (dedupe, sanity checks, reorder buffer),
+//! frontier-driven processing and finalization, and serde snapshots.
+
+use crate::config::{EngineConfig, ScrimPolicy};
+use crate::matchstate::MatchState;
+use crate::output::{Ctx, EngineOutput, EngineStats, IgnoreReason};
+use crate::{ConfigError, SnapshotError};
+use csl_contracts::ids::{EventId, MatchId, ServerId};
+use csl_contracts::telemetry::{TelemetryEvent, TelemetryEventKind};
+use csl_contracts::time::UnixMillis;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+/// Version of the [`EngineSnapshot`] layout.
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// Per-event ingest metadata supplied by the caller (the backend telemetry endpoint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestMeta {
+    /// The batch carrying the event passed HMAC verification and replay protection.
+    pub verified: bool,
+    /// Backend wall clock when the batch was received (Unix ms).
+    pub received_at_ms: UnixMillis,
+}
+
+impl IngestMeta {
+    pub fn verified(received_at_ms: UnixMillis) -> Self {
+        Self {
+            verified: true,
+            received_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BufKey {
+    t: i64,
+    seq: u64,
+    id: EventId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Buffered {
+    event: TelemetryEvent,
+    verified: bool,
+}
+
+impl Buffered {
+    fn key(&self) -> BufKey {
+        BufKey {
+            t: self.event.occurred_at,
+            seq: self.event.seq,
+            id: self.event.event_id,
+        }
+    }
+}
+
+mod buffer_serde {
+    use super::{BufKey, Buffered};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(
+        m: &BTreeMap<BufKey, Buffered>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let v: Vec<&Buffered> = m.values().collect();
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<BufKey, Buffered>, D::Error> {
+        let v = Vec::<Buffered>::deserialize(d)?;
+        Ok(v.into_iter().map(|b| (b.key(), b)).collect())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ServerState {
+    #[serde(with = "buffer_serde")]
+    buffer: BTreeMap<BufKey, Buffered>,
+    /// Rebuilt from `seen_order` on restore.
+    #[serde(skip)]
+    seen: HashSet<EventId>,
+    seen_order: VecDeque<EventId>,
+    /// All events with `occurred_at <= frontier` have been processed; anything arriving at
+    /// or below it is late.
+    frontier: Option<i64>,
+    /// Max `occurred_at` accepted.
+    watermark: Option<i64>,
+    /// Estimate of `server_clock − backend_clock − min_latency` (conservative: never ahead).
+    clock_offset: Option<i64>,
+    last_received: Option<i64>,
+    active: Option<String>,
+    matches: BTreeMap<String, MatchState>,
+    scrim: Option<MatchState>,
+    /// `MatchId`s bound by the backend, possibly before the match state exists.
+    match_ids: BTreeMap<String, MatchId>,
+}
+
+impl ServerState {
+    fn remember(&mut self, id: EventId, cap: usize) {
+        if self.seen.insert(id) {
+            self.seen_order.push_back(id);
+            while self.seen_order.len() > cap {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn observe_clock(&mut self, occurred_at: i64, received_at: i64, max_skew: i64) {
+        let sample = (occurred_at - received_at).clamp(-max_skew, max_skew);
+        let est = match (self.clock_offset, self.last_received) {
+            // Decay 1 ms per second so the estimate follows slow drift downwards.
+            (Some(o), Some(lr)) => sample.max(o - (received_at - lr).max(0) / 1_000),
+            _ => sample,
+        };
+        self.clock_offset = Some(est);
+        self.last_received = Some(
+            self.last_received
+                .map_or(received_at, |l| l.max(received_at)),
+        );
+    }
+
+    fn matches_mut(&mut self) -> impl Iterator<Item = &mut MatchState> {
+        self.matches.values_mut().chain(self.scrim.iter_mut())
+    }
+
+    fn advance(&mut self, ctx: &mut Ctx<'_>, target: i64) {
+        if self.frontier.is_some_and(|f| target <= f) {
+            return;
+        }
+        self.frontier = Some(target);
+        while let Some(entry) = self.buffer.first_entry() {
+            if entry.key().t > target {
+                break;
+            }
+            let b = entry.remove();
+            let t = b.event.occurred_at;
+            for m in self.matches_mut() {
+                m.finalize_due(ctx, t, false);
+            }
+            self.process(ctx, b);
+            for m in self.matches_mut() {
+                m.flush_provisional(ctx);
+            }
+        }
+        for m in self.matches_mut() {
+            m.finalize_due(ctx, target, true);
+        }
+        let idle: Vec<String> = self
+            .matches
+            .iter()
+            .filter(|(_, m)| m.is_idle())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in idle {
+            self.matches.remove(&k);
+            self.match_ids.remove(&k);
+        }
+    }
+
+    fn process(&mut self, ctx: &mut Ctx<'_>, b: Buffered) {
+        ctx.stats.processed += 1;
+        let ev = &b.event;
+        if let TelemetryEventKind::MatchStarted {
+            format,
+            teams,
+            external_ref,
+            ..
+        } = &ev.kind
+        {
+            let Some(key) = &ev.match_key else {
+                ctx.ignore(ev.event_id, IgnoreReason::MissingMatchKey);
+                return;
+            };
+            if self.matches.get(key).is_some_and(|m| !m.ended) {
+                ctx.ignore(ev.event_id, IgnoreReason::DuplicateMatchStart);
+                return;
+            }
+            if let Some(old) = self.active.take()
+                && let Some(m) = self.matches.get_mut(&old)
+            {
+                m.abandon(ctx, ev);
+            }
+            if let Some(mut old) = self.matches.remove(key) {
+                // Same key reused after the previous match ended: flush what is left.
+                old.finalize_due(ctx, i64::MAX, true);
+            }
+            let m = MatchState::new(
+                key.clone(),
+                *format,
+                teams,
+                external_ref.clone(),
+                self.match_ids.get(key).copied(),
+                ev.occurred_at,
+            );
+            self.matches.insert(key.clone(), m);
+            self.active = Some(key.clone());
+            return;
+        }
+
+        let in_match = ev
+            .match_key
+            .as_ref()
+            .and_then(|k| self.matches.get_mut(k))
+            .filter(|m| !m.ended);
+        let m = match in_match {
+            Some(m) => m,
+            None => {
+                let combat = matches!(
+                    ev.kind,
+                    TelemetryEventKind::PlayerKilled { .. }
+                        | TelemetryEventKind::PlayerDowned { .. }
+                        | TelemetryEventKind::PlayerRevived { .. }
+                );
+                if combat && ctx.cfg.ingest.scrim_policy == ScrimPolicy::FreeForAll {
+                    self.scrim
+                        .get_or_insert_with(|| MatchState::new_ffa(ev.occurred_at))
+                } else {
+                    ctx.ignore(ev.event_id, IgnoreReason::OutsideMatch);
+                    return;
+                }
+            }
+        };
+        m.apply(ctx, ev, b.verified);
+        if matches!(ev.kind, TelemetryEventKind::MatchEnded { .. })
+            && self.active.is_some()
+            && self.active == ev.match_key
+        {
+            self.active = None;
+        }
+    }
+}
+
+/// Serializable engine state for persistence across backend restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub version: u32,
+    config: EngineConfig,
+    servers: BTreeMap<ServerId, ServerState>,
+    stats: EngineStats,
+}
+
+/// Telemetry-driven highlight detector. Deterministic: identical inputs (events, metadata,
+/// tick times) yield identical outputs; it never reads a clock or an RNG.
+#[derive(Debug, Clone)]
+pub struct HighlightEngine {
+    cfg: EngineConfig,
+    servers: BTreeMap<ServerId, ServerState>,
+    stats: EngineStats,
+}
+
+impl HighlightEngine {
+    pub fn new(config: EngineConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self {
+            cfg: config,
+            servers: BTreeMap::new(),
+            stats: EngineStats::default(),
+        })
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+
+    pub fn stats(&self) -> &EngineStats {
+        &self.stats
+    }
+
+    /// Number of open (not yet finalized) highlights across all servers.
+    pub fn pending_count(&self) -> usize {
+        self.servers
+            .values()
+            .flat_map(|s| s.matches.values().chain(s.scrim.iter()))
+            .map(MatchState::pending_len)
+            .sum()
+    }
+
+    /// Processing frontier of a server (server clock, ms), if any event was processed.
+    pub fn frontier(&self, server_id: ServerId) -> Option<UnixMillis> {
+        self.servers.get(&server_id).and_then(|s| s.frontier)
+    }
+
+    /// Associates the backend's `MatchId` with a plugin match key so highlights carry it.
+    /// May be called before or after the `MatchStarted` event is processed.
+    pub fn bind_match_id(&mut self, server_id: ServerId, match_key: &str, match_id: MatchId) {
+        let s = self.servers.entry(server_id).or_default();
+        if let Some(m) = s.matches.get_mut(match_key) {
+            m.match_id = Some(match_id);
+        }
+        s.match_ids.insert(match_key.to_owned(), match_id);
+        // Bound ids for matches never seen are pruned to keep memory bounded.
+        while s.match_ids.len() > 1_024 {
+            s.match_ids.pop_first();
+        }
+    }
+
+    /// Feeds one telemetry event. Returns provisional/final highlights and diagnostics
+    /// produced by events that became processable.
+    pub fn ingest(
+        &mut self,
+        server_id: ServerId,
+        event: &TelemetryEvent,
+        meta: IngestMeta,
+    ) -> Vec<EngineOutput> {
+        let mut out = Vec::new();
+        let cfg = &self.cfg;
+        let mut ctx = Ctx {
+            cfg,
+            server_id,
+            out: &mut out,
+            stats: &mut self.stats,
+        };
+        ctx.stats.received += 1;
+        if !meta.verified && !cfg.ingest.accept_unverified {
+            ctx.ignore(event.event_id, IgnoreReason::Unverified);
+            return out;
+        }
+        let server = self.servers.entry(server_id).or_default();
+        if server.seen.contains(&event.event_id) {
+            ctx.ignore(event.event_id, IgnoreReason::Duplicate);
+            return out;
+        }
+        let t = event.occurred_at;
+        let rx = meta.received_at_ms;
+        if t > rx.saturating_add(cfg.ingest.max_future_skew_ms)
+            || t < rx.saturating_sub(cfg.ingest.max_event_age_ms)
+        {
+            ctx.ignore(event.event_id, IgnoreReason::ClockOutOfRange);
+            return out;
+        }
+        if server.frontier.is_some_and(|f| t <= f) {
+            ctx.ignore(event.event_id, IgnoreReason::Late);
+            return out;
+        }
+        ctx.stats.accepted += 1;
+        server.remember(event.event_id, cfg.ingest.dedupe_capacity);
+        server.observe_clock(t, rx, cfg.ingest.max_future_skew_ms);
+        let b = Buffered {
+            event: sanitize(event),
+            verified: meta.verified,
+        };
+        server.buffer.insert(b.key(), b);
+        let wm = server.watermark.map_or(t, |w| w.max(t));
+        server.watermark = Some(wm);
+        server.advance(&mut ctx, wm - cfg.ingest.reorder_window_ms);
+        out
+    }
+
+    /// Feeds a batch (convenience; same as calling [`Self::ingest`] per event).
+    pub fn ingest_batch<'a>(
+        &mut self,
+        server_id: ServerId,
+        events: impl IntoIterator<Item = &'a TelemetryEvent>,
+        meta: IngestMeta,
+    ) -> Vec<EngineOutput> {
+        let mut out = Vec::new();
+        for e in events {
+            out.extend(self.ingest(server_id, e, meta));
+        }
+        out
+    }
+
+    /// Advances every server's frontier from the backend wall clock (`now_ms`, Unix ms) and
+    /// finalizes highlights whose post-roll has elapsed and that nothing can extend any more.
+    /// Call periodically (e.g. every 250–1000 ms).
+    pub fn tick(&mut self, now_ms: UnixMillis) -> Vec<EngineOutput> {
+        let mut out = Vec::new();
+        let cfg = &self.cfg;
+        for (sid, s) in &mut self.servers {
+            let Some(off) = s.clock_offset else { continue };
+            let target = now_ms
+                .saturating_add(off)
+                .saturating_sub(cfg.ingest.reorder_window_ms + cfg.ingest.clock_grace_ms);
+            let mut ctx = Ctx {
+                cfg,
+                server_id: *sid,
+                out: &mut out,
+                stats: &mut self.stats,
+            };
+            s.advance(&mut ctx, target);
+        }
+        out
+    }
+
+    /// Serializable copy of the full state (config included).
+    pub fn snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            version: SNAPSHOT_VERSION,
+            config: self.cfg.clone(),
+            servers: self.servers.clone(),
+            stats: self.stats.clone(),
+        }
+    }
+
+    /// Restores an engine from a snapshot.
+    pub fn from_snapshot(snapshot: EngineSnapshot) -> Result<Self, SnapshotError> {
+        if snapshot.version != SNAPSHOT_VERSION {
+            return Err(SnapshotError::Version {
+                found: snapshot.version,
+                expected: SNAPSHOT_VERSION,
+            });
+        }
+        snapshot.config.validate()?;
+        let mut servers = snapshot.servers;
+        for s in servers.values_mut() {
+            s.seen = s.seen_order.iter().copied().collect();
+        }
+        Ok(Self {
+            cfg: snapshot.config,
+            servers,
+            stats: snapshot.stats,
+        })
+    }
+}
+
+/// Drops non-finite / negative distances so state stays serializable and sane.
+fn sanitize(e: &TelemetryEvent) -> TelemetryEvent {
+    let mut e = e.clone();
+    if let TelemetryEventKind::PlayerKilled { distance_m, .. }
+    | TelemetryEventKind::PlayerDowned { distance_m, .. } = &mut e.kind
+        && distance_m.is_some_and(|d| !d.is_finite() || d < 0.0)
+    {
+        *distance_m = None;
+    }
+    e
+}
