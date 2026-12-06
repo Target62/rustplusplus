@@ -458,6 +458,7 @@ mod tests {
             round: Some(round),
             started_at: 0,
             own_team_key: None,
+            map: None,
         }
     }
 

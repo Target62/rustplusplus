@@ -57,6 +57,7 @@ fn ctx(
     region: Region,
     round: u32,
     teams: [&str; 2],
+    map: Option<&str>,
 ) -> MatchContext {
     MatchContext {
         match_id: m,
@@ -66,6 +67,7 @@ fn ctx(
         region,
         round: Some(round),
         teams: teams.iter().map(|t| t.to_string()).collect(),
+        map: map.map(str::to_string),
     }
 }
 
@@ -156,6 +158,8 @@ fn specs() -> Vec<Spec> {
             Region::Eu,
             r,
             ["Northline", "Ember Wolves"],
+            // F-19: unknown map (field omitted) -> the UI shows the format banner.
+            None,
         )
     };
     let b = |r| {
@@ -166,6 +170,8 @@ fn specs() -> Vec<Spec> {
             Region::Eu,
             r,
             ["Northline", "Ironclad Collective"],
+            // A map we have art for -> the UI shows the Boulderfields map art.
+            Some("Boulderfields"),
         )
     };
     let c = |r| {
@@ -176,6 +182,8 @@ fn specs() -> Vec<Spec> {
             Region::Na,
             r,
             ["Low Orbit", "Quarry Kings"],
+            // A real map name without CSL art -> format banner plus the name as text.
+            Some("Procedural Map"),
         )
     };
     let up = |m: i64| UploadStatus::Uploaded {
@@ -487,6 +495,7 @@ pub fn live_match() -> LiveMatch {
         round: Some(9),
         started_at: NOW_MS - 52 * 60_000,
         own_team_key: Some("t1".into()),
+        map: None,
     }
 }
 

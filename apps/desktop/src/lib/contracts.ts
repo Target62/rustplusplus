@@ -110,6 +110,11 @@ export interface MatchContext {
   round: number | null;
   /** Own team first when known. */
   teams: string[];
+  /**
+   * Map / level name reported by the game server's telemetry plugin (F-19). Omitted when
+   * unknown; never inferred. The UI shows map art only for a name it has art for.
+   */
+  map?: string | null;
 }
 
 export type UploadStatus =
@@ -190,6 +195,8 @@ export interface LiveMatch {
   round: number | null;
   started_at: UnixMillis;
   own_team_key: string | null;
+  /** Map / level name reported by the game server (F-19); omitted when unknown. */
+  map?: string | null;
 }
 
 // ---------------------------------------------------------------- realtime messages
@@ -230,6 +237,8 @@ export type ApiErrorCode =
   | 'validation_failed'
   | 'unauthorized'
   | 'forbidden'
+  /** 403: a sensitive staff action needs a recent login (T2.8, F-25). */
+  | 'reauth_required'
   | 'not_found'
   | 'conflict'
   | 'duplicate_clip'
