@@ -76,7 +76,13 @@ pub struct EngineStats {
     pub ignored_unverified: u64,
     pub ignored_duplicate: u64,
     pub ignored_late: u64,
+    /// Events whose `occurred_at` is implausibly far from `received_at` (too old OR too far
+    /// in the future); `ignored_stale` is the too-old subset.
     pub ignored_clock: u64,
+    /// Subset of `ignored_clock`: events older than `IngestConfig::max_event_age_ms` relative
+    /// to their batch's receive time (QA-E2E-03). A `MatchStarted` dropped here loses the whole
+    /// match's highlights; alert on a non-zero rate.
+    pub ignored_stale: u64,
     pub ignored_outside_match: u64,
     pub ignored_outside_round: u64,
     pub ignored_unknown_player: u64,

@@ -349,9 +349,11 @@ impl HighlightEngine {
         }
         let t = event.occurred_at;
         let rx = meta.received_at_ms;
-        if t > rx.saturating_add(cfg.ingest.max_future_skew_ms)
-            || t < rx.saturating_sub(cfg.ingest.max_event_age_ms)
-        {
+        let too_old = t < rx.saturating_sub(cfg.ingest.max_event_age_ms);
+        if too_old || t > rx.saturating_add(cfg.ingest.max_future_skew_ms) {
+            if too_old {
+                ctx.stats.ignored_stale += 1;
+            }
             ctx.ignore(event.event_id, IgnoreReason::ClockOutOfRange);
             return out;
         }

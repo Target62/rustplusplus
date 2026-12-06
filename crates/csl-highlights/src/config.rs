@@ -58,6 +58,12 @@ impl EngineConfig {
                 "reorder window must be >= 0 and dedupe capacity > 0",
             ));
         }
+        if i.max_event_age_ms <= i.reorder_window_ms + i.clock_grace_ms || i.max_future_skew_ms < 0
+        {
+            return Err(E::Invalid(
+                "max_event_age_ms must exceed reorder window + clock grace; skew >= 0",
+            ));
+        }
         self.scoring.validate()
     }
 
@@ -117,6 +123,13 @@ pub struct IngestConfig {
     /// (matches the telemetry signature skew budget).
     pub max_future_skew_ms: i64,
     /// Reject events older than this relative to `received_at` (stale replays/backfills).
+    /// Default 10 min. **Plugin authors:** the plugin spills telemetry to disk and replays it
+    /// after an outage, but the backend stores it all (72 h, `csl_telemetry::BatchLimits`)
+    /// while the highlight engine drops any event older than this at receive time. A
+    /// `MatchStarted` older than the window loses the match's highlights entirely (later
+    /// events fall to `OutsideMatch`); counted in `EngineStats::ignored_stale`. Raising it only
+    /// widens what the engine accepts; duplicate and late/seq replay protection are separate
+    /// (event-id dedupe, the processing frontier, `csl_telemetry::replay`).
     pub max_event_age_ms: i64,
     /// When `tick(now)` advances the frontier from the wall clock (server idle), it stays
     /// this far behind the estimated server clock in addition to the reorder window, so

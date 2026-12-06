@@ -791,3 +791,43 @@ fn a_new_match_start_abandons_the_previous_one() {
     assert_eq!(r.for_player(1)[0].match_key.as_deref(), Some("old"));
     assert_eq!(r.for_player(12)[0].match_key.as_deref(), Some("new"));
 }
+
+#[test]
+fn stale_events_are_counted_and_window_is_configurable() {
+    let mut s = match_5v5();
+    s.wait(5_000);
+    s.kill(Some(1), 11);
+    let ev = &s.events[0]; // MatchStarted
+    let late_rx = ev.occurred_at + 11 * 60_000; // backlog replay 11 min later
+
+    // Default 10 min window: the MatchStarted is dropped as stale and counted; a future-skew
+    // rejection is not counted as stale.
+    let mut e = engine();
+    let out = e.ingest(server(1), ev, IngestMeta::verified(late_rx));
+    assert!(matches!(
+        out[..],
+        [EngineOutput::Ignored {
+            reason: IgnoreReason::ClockOutOfRange,
+            ..
+        }]
+    ));
+    assert_eq!((e.stats().ignored_stale, e.stats().ignored_clock), (1, 1));
+    e.ingest(
+        server(1),
+        ev,
+        IngestMeta::verified(ev.occurred_at - 3_600_000),
+    );
+    assert_eq!((e.stats().ignored_stale, e.stats().ignored_clock), (1, 2));
+
+    // A 30 min window accepts the same event.
+    let mut cfg = EngineConfig::default();
+    cfg.ingest.max_event_age_ms = 30 * 60_000;
+    let mut e = HighlightEngine::new(cfg).unwrap();
+    e.ingest(server(1), ev, IngestMeta::verified(late_rx));
+    assert_eq!((e.stats().ignored_stale, e.stats().accepted), (0, 1));
+
+    // Nonsensical windows are rejected by config validation.
+    let mut cfg = EngineConfig::default();
+    cfg.ingest.max_event_age_ms = 1_000;
+    assert!(HighlightEngine::new(cfg).is_err());
+}

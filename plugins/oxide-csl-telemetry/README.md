@@ -181,4 +181,20 @@ spill, and unload. These are design properties, **not measured** on a loaded ser
 5. Block the backend, play, restore: events arrive in order, no duplicates are stored.
 6. F-19: on a procedural/stock map `match_started.map` equals `server.level`; on a custom map
    (`server.levelurl`) it is absent; the admin clip view shows the same name.
-6. Restart the server mid-match: seq continues above the previous maximum.
+   Also confirm in staging that `ConVar.Server.level` / `levelurl` compile and return what the
+   convars print, and that a map name the backend rejects (empty, blank, control or bidi
+   characters, over 64 characters) is never sent: `validate_batch` and the API reject the
+   whole batch with a 400 for an invalid `map` (F-29), which the plugin would retry forever.
+7. Restart the server mid-match: seq continues above the previous maximum.
+
+## Backlog replay limit (QA-E2E-03)
+
+The plugin spills telemetry to disk and replays it after a backend outage, and the backend
+stores everything up to 72 h old. The highlight engine is stricter: it drops any event whose
+`occurred_at` is more than 10 minutes older than the batch's receive time
+(`IngestConfig::max_event_age_ms`, default 10 min, operator-configurable). A `match_started`
+that is already older than that when the batch arrives is dropped, so every later event of that
+match is ignored as outside a match and the match yields no highlights, although the events are
+stored and acknowledged. Plugin authors should flush promptly, keep outages short, and not
+expect highlights for matches replayed after more than 10 minutes. The drops are counted in
+`EngineStats::ignored_stale`.
