@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "id": "01920000-0000-7000-8000-000000000070",
+      "name": "CSL Spring Cup",
+      "match_count": 1,
+      "created_at": 1796587744000
+    }
+  ],
+  "next_cursor": null
+}

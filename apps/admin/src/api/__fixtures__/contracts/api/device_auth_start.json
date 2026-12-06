@@ -1,0 +1,7 @@
+{
+  "device_code": "dc_5f3a9c1e7b2d4a60",
+  "expires_in_s": 600,
+  "poll_interval_s": 5,
+  "user_code": "WXYZ-1234",
+  "verification_url": "https://api.example.test/auth/steam/start?user_code=WXYZ-1234"
+}

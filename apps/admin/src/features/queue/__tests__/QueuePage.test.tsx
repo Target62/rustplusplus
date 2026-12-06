@@ -1,0 +1,218 @@
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { AdminClipItem } from '../../../api/contracts';
+import itemJson from '../../../api/__fixtures__/admin/admin_clip_item.json';
+import matches from '../../../api/__fixtures__/admin/page_matches.json';
+import tournaments from '../../../api/__fixtures__/admin/page_tournaments.json';
+import { jsonResponse, renderSignedIn, type Call } from '../../../test/harness';
+import { QueuePage } from '../QueuePage';
+
+function item(n: number, title: string): AdminClipItem {
+  const base = structuredClone(itemJson) as AdminClipItem;
+  base.clip.id = `01920000-0000-7000-8000-0000000000c${n}`;
+  if (base.clip.highlight) base.clip.highlight.title = title;
+  return base;
+}
+
+const ITEMS = [item(1, 'First clip'), item(2, 'Second clip')];
+
+function handler(extra?: (c: Call) => Response | undefined) {
+  return (c: Call) => {
+    const e = extra?.(c);
+    if (e) return e;
+    if (c.path === '/v1/admin/highlights')
+      return jsonResponse(200, { items: ITEMS, next_cursor: null });
+    if (c.path === '/v1/admin/tournaments') return jsonResponse(200, tournaments);
+    if (c.path === '/v1/admin/matches') return jsonResponse(200, matches);
+    const m = /^\/v1\/admin\/clips\/([^/]+)\/review$/.exec(c.path);
+    if (m && c.method === 'POST') {
+      const found = ITEMS.find((i) => i.clip.id === m[1]);
+      const body = c.body as { status: AdminClipItem['review_status'] };
+      return jsonResponse(200, { ...found, review_status: body.status });
+    }
+    return undefined;
+  };
+}
+
+const lastQueueCall = (calls: Call[]) =>
+  [...calls].reverse().find((c) => c.path === '/v1/admin/highlights');
+
+describe('QueuePage: filters <-> URL', () => {
+  it('reads filters from the URL and sends them to the API', async () => {
+    const { calls } = renderSignedIn(<QueuePage />, {
+      roles: ['player', 'editor'],
+      handler: handler(),
+      route: '/?status=pending&min_score=70&kind=clutch&sort=score&team=Alpha',
+    });
+    await screen.findByText('First clip');
+    const q = lastQueueCall(calls)?.query;
+    expect(q?.get('status')).toBe('pending');
+    expect(q?.get('min_score')).toBe('70');
+    expect(q?.get('kind')).toBe('clutch');
+    expect(q?.get('sort')).toBe('score');
+    expect(q?.get('team')).toBe('Alpha');
+    // reflected in the controls
+    expect(screen.getByRole('button', { name: 'Pending' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('Min score')).toHaveValue(70);
+    expect(screen.getByLabelText('Kind')).toHaveValue('clutch');
+    expect(screen.getByLabelText('Sort')).toHaveValue('score');
+  });
+
+  it('changing controls updates the URL (and refetches)', async () => {
+    const user = userEvent.setup();
+    const { calls } = renderSignedIn(<QueuePage />, {
+      roles: ['player', 'editor'],
+      handler: handler(),
+    });
+    await screen.findByText('First clip');
+    await user.click(screen.getByRole('button', { name: 'Approved' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/?status=approved');
+    });
+    await user.selectOptions(screen.getByLabelText('Kind'), 'headshot');
+    await user.selectOptions(screen.getByLabelText('Sort'), 'score');
+    await user.click(screen.getByRole('button', { name: 'Grid view' }));
+    await waitFor(() => {
+      const loc = screen.getByTestId('location').textContent;
+      expect(loc).toContain('status=approved');
+      expect(loc).toContain('kind=headshot');
+      expect(loc).toContain('sort=score');
+      expect(loc).toContain('view=grid');
+    });
+    await waitFor(() => {
+      expect(lastQueueCall(calls)?.query.get('kind')).toBe('headshot');
+    });
+  });
+
+  it('debounces text filters into the URL, and Clear resets them', async () => {
+    const user = userEvent.setup();
+    renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler(), route: '/?team=Old' });
+    await screen.findByText('First clip');
+    const team = screen.getByLabelText('Team');
+    expect(team).toHaveValue('Old');
+    await user.clear(team);
+    await user.type(team, 'Bravo');
+    expect(screen.getByTestId('location')).toHaveTextContent('/?team=Old'); // not yet committed
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/?team=Bravo');
+    });
+    await user.click(screen.getByRole('button', { name: /Clear/ }));
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent(/^\/$/);
+    });
+    expect(screen.getByLabelText('Team')).toHaveValue('');
+  });
+
+  it('shows an empty state with a clear action when filters match nothing', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      route: '/?min_score=99',
+      handler: handler((c) =>
+        c.path === '/v1/admin/highlights'
+          ? jsonResponse(200, { items: [], next_cursor: null })
+          : undefined,
+      ),
+    });
+    expect(await screen.findByText('No clips match these filters')).toBeInTheDocument();
+  });
+
+  it('shows an error state with retry when the API fails', async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: handler((c) =>
+        c.path === '/v1/admin/highlights' && fail
+          ? jsonResponse(500, { code: 'internal', message: 'boom' })
+          : undefined,
+      ),
+    });
+    expect(await screen.findByText('Could not load the highlight queue')).toBeInTheDocument();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('First clip')).toBeInTheDocument();
+  });
+});
+
+describe('QueuePage: keyboard review shortcuts', () => {
+  it('j/k move the selection; a/r/e review the active clip', async () => {
+    const user = userEvent.setup();
+    const { calls } = renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
+    await screen.findByText('First clip');
+    const rows = () => screen.getAllByRole('row').slice(1);
+    expect(rows()[0]).toHaveAttribute('aria-current', 'true');
+
+    await user.keyboard('a');
+    await waitFor(() => {
+      const c = calls.find((x) => x.path.endsWith('c1/review'));
+      expect(c?.body).toMatchObject({ status: 'approved' });
+    });
+
+    await user.keyboard('j');
+    expect(rows()[1]).toHaveAttribute('aria-current', 'true');
+    await user.keyboard('r');
+    await waitFor(() => {
+      const c = calls.find((x) => x.path.endsWith('c2/review'));
+      expect(c?.body).toMatchObject({ status: 'rejected' });
+    });
+
+    await user.keyboard('k');
+    expect(rows()[0]).toHaveAttribute('aria-current', 'true');
+    await user.keyboard('e');
+    await waitFor(() => {
+      const all = calls.filter((x) => x.path.endsWith('c1/review'));
+      expect(all.at(-1)?.body).toMatchObject({ status: 'needs_edit' });
+    });
+    // the table reflects the new status from the server response
+    await waitFor(() => {
+      expect(within(rows()[0] as HTMLElement).getByText('Needs edit')).toBeInTheDocument();
+    });
+  });
+
+  it('does not clamp past the ends of the list', async () => {
+    const user = userEvent.setup();
+    renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
+    await screen.findByText('First clip');
+    await user.keyboard('jjjj');
+    expect(screen.getAllByRole('row')[2]).toHaveAttribute('aria-current', 'true');
+    await user.keyboard('kkkk');
+    expect(screen.getAllByRole('row')[1]).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('ignores shortcuts while typing in a field or when a dialog is open', async () => {
+    const user = userEvent.setup();
+    const { calls } = renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
+    await screen.findByText('First clip');
+    await user.click(screen.getByLabelText('Team'));
+    await user.keyboard('arj');
+    expect(calls.some((c) => c.path.endsWith('/review'))).toBe(false);
+    expect(screen.getByLabelText('Team')).toHaveValue('arj');
+
+    await user.click(document.body);
+    await user.keyboard('?');
+    expect(await screen.findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument();
+    await user.keyboard('a');
+    expect(calls.some((c) => c.path.endsWith('/review'))).toBe(false);
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('reports review failures without changing the row', async () => {
+    const user = userEvent.setup();
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: handler((c) =>
+        c.path.endsWith('/review')
+          ? jsonResponse(403, { code: 'forbidden', message: 'no' })
+          : undefined,
+      ),
+    });
+    await screen.findByText('First clip');
+    await user.keyboard('a');
+    expect(await screen.findByText(/do not have permission/)).toBeInTheDocument();
+    expect(screen.getAllByText('Pending').length).toBeGreaterThan(0);
+  });
+});

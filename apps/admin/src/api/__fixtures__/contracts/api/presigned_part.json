@@ -1,0 +1,5 @@
+{
+  "expires_at": 1796516100000,
+  "part_number": 3,
+  "url": "https://r2.example.test/bucket/clips/c11?partNumber=3&uploadId=u&X-Amz-Signature=abc"
+}
