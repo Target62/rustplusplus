@@ -23,7 +23,17 @@ Owner: Agent 11. Status: initial threat model (P0); audits pending (P3).
 | Admin dashboard | Privilege escalation | RBAC enforced server-side on every route; audit log |
 | Local IPC | Other local users talking to recorder | Named pipe ACL to current user SID, request size limits |
 | Uploads | Storage abuse | Size caps, per-user quota, rate limits, content-type pinning |
+| Upload content | Client uploads bytes other than the ones it declared (`sha256`), e.g. a polyglot behind an MP4 header | At complete: part plan, size, MP4 header sniff (F-25). After: async verifier streams the object into SHA-256; mismatch → quarantine (object deleted, hidden from staff views and downloads, audit `clip.quarantine`, owner notified) (F-27). **`sha256` is client-declared until `sha256_verification = verified`**; do not rely on it before |
+| Revoked sessions | A stolen/revoked token keeps an open WebSocket | Logout, refresh reuse, role change and account deletion push `Goodbye{session_revoked}` to the session's sockets at once (in-process; other instances: periodic re-check, `CSL_WS_REVALIDATE_S`, default 60 s) (F-31) |
 | Privacy | Voice/mic recorded unintentionally | Voice/mic tracks opt-in visible toggles; never uploaded without user action or explicit auto-upload setting; local paths never sent |
 | Supply chain | Malicious deps | cargo-audit, cargo-deny, pnpm audit in CI; lockfiles committed |
+
+Clip `sha256` trust (T2.9): the backend never sees clip bytes (direct-to-R2 multipart
+uploads), so the `sha256` in `ClipMetadata` is **what the client declared** until the
+asynchronous verifier has hashed the stored object (`services/api/src/verifier.rs`). Duplicate
+detection uses declared hashes on purpose (per owner only; a disproven hash stops counting).
+Provider-side multipart checksums (`x-amz-checksum-sha256`) are not relied on: R2's support was
+not verifiable from official documentation in this environment, and S3-style multipart
+checksums are checksums of part checksums, not the plain SHA-256 of the file.
 
 Findings log: `docs/reviews/security-*.md`.

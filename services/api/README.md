@@ -130,6 +130,10 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 * Refresh-token reuse revokes the whole token family (no grace window): a client that loses
   the response to a successful refresh must sign in again.
 * Upload integrity (F-25, `src/integrity.rs`): complete checks part sizes/ETags, the `HEAD` size
-  and a ranged read of the first KiB (MP4 `ftyp` + next box). The client's `sha256` is **not**
-  verified server-side; the module docs describe the residual risk and the async verifier job
-  where full hashing belongs.
+  and a ranged read of the first KiB (MP4 `ftyp` + next box). The client's `sha256` is
+  client-declared until the asynchronous verifier (F-27, `src/verifier.rs`, `CSL_MAINT_SHA256_*`)
+  has streamed the stored object into SHA-256; a mismatch quarantines the clip (object deleted,
+  hidden from staff views and downloads, audit `clip.quarantine`, owner gets `clip_quarantined`).
+  Clips that exhaust `CSL_MAINT_SHA256_MAX_ATTEMPTS` end in `error`; to retry them run
+  `UPDATE clips SET sha256_verified='pending', sha256_attempts=0, sha256_next_attempt_at=0
+  WHERE sha256_verified='error'`.
