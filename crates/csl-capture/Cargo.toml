@@ -15,6 +15,7 @@ dev-synthetic = []
 
 [dependencies]
 csl-contracts.workspace = true
+csl-audio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -24,7 +25,7 @@ bytes = "1"
 anyhow = "1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
 
-# Pinned to the 0.62 line used by csl-audio (Agent 03) so the recorder links one copy.
+# Same exact version as csl-audio (F-03a): the recorder links one copy. Upgrade both together.
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [

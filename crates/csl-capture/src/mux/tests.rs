@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::testutil::{
-    AudioFixture, VideoFixture, aac_fixture, decode_errors, ffprobe, h264_fixture, hevc_fixture,
-    jf, require_ffmpeg,
+    AudioFixture, FFMPEG_AAC_PRIMING, VideoFixture, aac_fixture, aac_fixture_from,
+    decode_audio_mono, decode_errors, ffprobe, h264_fixture, hevc_fixture, jf, peak_index,
+    require_ffmpeg,
 };
 use csl_contracts::clip::AudioRole;
 use serde_json::Value;
@@ -220,19 +221,295 @@ fn edit_lists_align_audio_to_video_start() {
     let p = ffprobe(&out);
     let s = streams(&p);
     assert!(jf(&s[0]["start_time"]).abs() < 0.001);
-    // The early track is trimmed by its edit (ffmpeg reports the skipped priming as a tiny
-    // negative/zero start); the late track starts 250 ms in.
+    // The early track is trimmed by its edit (priming and lead-in skipped); the late track
+    // starts 250 ms in, after its own priming.
     assert!(
-        jf(&s[1]["start_time"]).abs() < 0.03,
+        jf(&s[1]["start_time"]).abs() < 0.001,
         "{}",
         s[1]["start_time"]
     );
     assert!(
-        (jf(&s[2]["start_time"]) - 0.25).abs() < 0.03,
+        (jf(&s[2]["start_time"]) - 0.25).abs() < 0.001,
         "{}",
         s[2]["start_time"]
     );
     assert_clean_decode(&out);
+}
+
+/// `elst` entries `(segment_duration, media_time)` of every track, in track order.
+fn edit_lists(bytes: &[u8]) -> Vec<Vec<(u64, i64)>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(i) = bytes[pos..].windows(4).position(|w| w == b"elst") {
+        let at = pos + i + 4;
+        let version = bytes[at];
+        let n = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let mut p = at + 8;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            if version == 1 {
+                let d = u64::from_be_bytes(bytes[p..p + 8].try_into().unwrap());
+                let m = i64::from_be_bytes(bytes[p + 8..p + 16].try_into().unwrap());
+                entries.push((d, m));
+                p += 20;
+            } else {
+                let d = u32::from_be_bytes(bytes[p..p + 4].try_into().unwrap());
+                let m = i32::from_be_bytes(bytes[p + 4..p + 8].try_into().unwrap());
+                entries.push((u64::from(d), i64::from(m)));
+                p += 12;
+            }
+        }
+        out.push(entries);
+        pos = p;
+    }
+    out
+}
+
+/// F-02a: AAC encoder delay compensation. FFmpeg's AAC encoder has 1024 samples of priming;
+/// the fixture is stamped like csl-audio (AU 0 one frame before the content start), the
+/// muxer's edit list must skip exactly the priming, and a click must decode at its true time.
+#[test]
+fn aac_priming_is_trimmed_by_the_edit_list() {
+    require_ffmpeg!();
+    let dir = tempfile::tempdir().unwrap();
+    let v = h264_fixture(dir.path(), 60, 120, 0, (160, 120), BASE_US);
+    // A single-sample click 0.5 s into the audio content.
+    let click = "aevalsrc='if(eq(n\\,24000)\\,0.9\\,0)':s=48000:d=2.4";
+    let rate = 48_000.0;
+    // (audio content start relative to the first video frame, expected click time in the file)
+    let cases: [(i64, f64); 3] = [
+        (0, 0.5),        // session start: audio and video start together
+        (250_000, 0.75), // audio starts after the video (empty edit)
+        (-300_000, 0.2), // mid-stream cut: audio buffered before the video start
+    ];
+    for (offset_us, expected_s) in cases {
+        let a = aac_fixture_from(
+            dir.path(),
+            AudioRole::Mix,
+            click,
+            48_000,
+            2,
+            2.4,
+            BASE_US + offset_us,
+        );
+        assert_eq!(a.config.priming_samples, FFMPEG_AAC_PRIMING);
+        let out = dir.path().join(format!("priming_{offset_us}.mp4"));
+        mux(&out, &v, &[&a], MuxOptions::default());
+        // Edit list of the audio track: media_time skips the priming (plus the lead-in).
+        let edits = edit_lists(&fs::read(&out).unwrap());
+        let audio_edit = edits[1].last().copied().unwrap();
+        let expected_media_time = i64::from(FFMPEG_AAC_PRIMING) + (-offset_us).max(0) * 48 / 1000;
+        assert_eq!(audio_edit.1, expected_media_time, "elst {edits:?}");
+        assert_eq!(edits[1].len(), if offset_us > 0 { 2 } else { 1 });
+
+        let p = ffprobe(&out);
+        let s = streams(&p);
+        let start = jf(&s[1]["start_time"]);
+        let expected_start = (offset_us.max(0) as f64) / 1e6;
+        assert!(
+            (start - expected_start).abs() < 0.001,
+            "offset {offset_us}: audio start_time {start} vs {expected_start}"
+        );
+        // Duration within one AAC frame of the presented content (all decoded samples minus
+        // the priming and the skipped lead-in; ffprobe reports the media duration when the
+        // edit list starts with an empty edit, hence the one-frame tolerance).
+        let decoded = (a.packets.len() * 1024) as f64 / rate;
+        let content = decoded - 1024.0 / rate - (-offset_us).max(0) as f64 / 1e6;
+        let dur = jf(&s[1]["duration"]);
+        assert!(
+            (dur - content).abs() <= 1024.0 / rate + 0.001,
+            "offset {offset_us}: audio duration {dur} vs {content}"
+        );
+        // The click decodes at its capture time relative to the first video frame (±0.5 ms);
+        // without the priming edit it would land 21.3 ms late.
+        let pcm = decode_audio_mono(&out, 0);
+        let at = start + peak_index(&pcm) as f64 / rate;
+        assert!(
+            (at - expected_s).abs() < 0.0005,
+            "offset {offset_us}: click at {at:.5} s, expected {expected_s} s"
+        );
+        assert_clean_decode(&out);
+    }
+}
+
+/// Per-packet hashes and timestamps of stream `spec` (e.g. `0:v:0`), via stream copy.
+fn packet_hashes(path: &Path, spec: &str) -> String {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", spec, "-c", "copy", "-f", "framemd5", "-"])
+        .output()
+        .expect("spawn ffmpeg");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Drop the comment header (it names the input).
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn handler_names(probe: &Value) -> Vec<String> {
+    streams(probe)
+        .iter()
+        .map(|s| s["tags"]["handler_name"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+/// ADR-0013 upload stripping: remove Voice/Microphone without touching the other tracks.
+#[test]
+fn remux_drops_voice_tracks_bit_exactly() {
+    require_ffmpeg!();
+    let dir = tempfile::tempdir().unwrap();
+    let v = h264_fixture(dir.path(), 60, 150, 2, (320, 180), BASE_US);
+    let a: Vec<AudioFixture> = [
+        AudioRole::Mix,
+        AudioRole::Game,
+        AudioRole::Voice,
+        AudioRole::Microphone,
+    ]
+    .into_iter()
+    .map(|r| aac_fixture(dir.path(), r, 48_000, 2, 2.7, BASE_US - 50_000))
+    .collect();
+    let refs: Vec<&AudioFixture> = a.iter().collect();
+    for force_co64 in [false, true] {
+        let src = dir.path().join(format!("src_{force_co64}.mp4"));
+        mux(
+            &src,
+            &v,
+            &refs,
+            MuxOptions {
+                force_co64,
+                ..MuxOptions::default()
+            },
+        );
+        let dst = dir
+            .path()
+            .join("upload")
+            .join(format!("dst_{force_co64}.mp4"));
+        let info =
+            remux_without_roles(&src, &dst, &[AudioRole::Voice, AudioRole::Microphone]).unwrap();
+        assert_eq!(info.audio_roles, [AudioRole::Mix, AudioRole::Game]);
+        assert_eq!(info.dropped, [AudioRole::Voice, AudioRole::Microphone]);
+        assert_eq!(info.size_bytes, fs::metadata(&dst).unwrap().len());
+        assert!(info.size_bytes < fs::metadata(&src).unwrap().len());
+        assert!(!part_path(&dst).exists());
+
+        let bytes = fs::read(&dst).unwrap();
+        let moov = bytes.windows(4).position(|w| w == b"moov").unwrap();
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        assert!(moov < mdat, "faststart");
+        assert_eq!(bytes.windows(4).any(|w| w == b"co64"), force_co64);
+        let p = ffprobe(&dst);
+        assert_eq!(handler_names(&p), ["Video", "Mix", "Game"]);
+        let s = streams(&p);
+        check_video_stream(&s[0], "h264", &v);
+        check_audio_stream(&s[1], &a[0], true);
+        check_audio_stream(&s[2], &a[1], false);
+        let ps = ffprobe(&src);
+        let ss = streams(&ps);
+        for i in 0..3 {
+            assert_eq!(s[i]["nb_read_packets"], ss[i]["nb_read_packets"]);
+            assert_eq!(s[i]["start_time"], ss[i]["start_time"], "stream {i}");
+            assert_eq!(s[i]["duration"], ss[i]["duration"], "stream {i}");
+        }
+        // Identical packets (payload hash, pts, dts, duration) for every kept stream.
+        for spec in ["0:v:0", "0:a:0", "0:a:1"] {
+            assert_eq!(
+                packet_hashes(&src, spec),
+                packet_hashes(&dst, spec),
+                "{spec}"
+            );
+        }
+        assert_clean_decode(&dst);
+    }
+
+    // Dropping the Mix makes the next audio track the default one; in-place rewrite.
+    let src = dir.path().join("src_false.mp4");
+    let game_hash = packet_hashes(&src, "0:a:1");
+    let info = remux_without_roles(&src, &src, &[AudioRole::Mix]).unwrap();
+    assert_eq!(
+        info.audio_roles,
+        [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
+    );
+    let p = ffprobe(&src);
+    let s = streams(&p);
+    assert_eq!(s.len(), 4);
+    assert_eq!(s[1]["tags"]["handler_name"], "Game");
+    assert_eq!(s[1]["disposition"]["default"].as_u64(), Some(1));
+    assert_eq!(s[2]["disposition"]["default"].as_u64(), Some(0));
+    assert_eq!(packet_hashes(&src, "0:a:0"), game_hash);
+    assert_clean_decode(&src);
+
+    // Nothing to drop: a faithful copy.
+    let copy = dir.path().join("copy.mp4");
+    let info = remux_without_roles(&src, &copy, &[AudioRole::Voice]).unwrap();
+    assert_eq!(info.dropped, [AudioRole::Voice]);
+    let again = remux_without_roles(&copy, &copy, &[AudioRole::Voice]).unwrap();
+    assert!(again.dropped.is_empty());
+    assert_eq!(again.audio_roles, [AudioRole::Game, AudioRole::Microphone]);
+    assert_clean_decode(&copy);
+}
+
+#[test]
+fn remux_rejects_invalid_input_without_leaving_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("garbage.mp4");
+    fs::write(&src, b"this is not an mp4 file at all").unwrap();
+    let dst = dir.path().join("out.mp4");
+    let err = remux_without_roles(&src, &dst, &[AudioRole::Voice]).unwrap_err();
+    assert!(matches!(err, MuxError::InvalidMp4(_)), "{err}");
+    assert!(!dst.exists() && !part_path(&dst).exists());
+    // Missing source.
+    let cfg_src = dir.path().join("missing.mp4");
+    let err = remux_without_roles(&cfg_src, &dst, &[]).unwrap_err();
+    assert!(matches!(err, MuxError::Io(_)), "{err}");
+    // A hand-made muxer output cut in half (mdat truncated).
+    let sps = baseline_sps(4, 3);
+    let pps = vec![0x68, 0xce, 0x3c, 0x80];
+    let cfg = VideoCodecConfig::from_parameter_sets(VideoCodec::H264, vec![sps, pps]).unwrap();
+    let packets: Vec<EncodedPacket> = (0..10i64)
+        .map(|i| EncodedPacket {
+            track: 0,
+            pts_us: i * 16_667,
+            dts_us: i * 16_667,
+            duration_us: 16_667,
+            keyframe: i == 0,
+            data: bytes::Bytes::from(vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 0x88, 1]),
+        })
+        .collect();
+    let mut buf = Vec::new();
+    write_mp4_to(
+        &mut buf,
+        MuxVideoTrack {
+            config: &cfg,
+            packets: &packets,
+        },
+        &[],
+        &MuxOptions::default(),
+    )
+    .unwrap();
+    let whole = dir.path().join("whole.mp4");
+    fs::write(&whole, &buf).unwrap();
+    let ok = remux_without_roles(&whole, &dst, &[AudioRole::Voice]).unwrap();
+    assert_eq!(
+        fs::read(&dst).unwrap(),
+        buf,
+        "no-op remux is byte-identical"
+    );
+    assert!(ok.audio_roles.is_empty());
+    fs::write(&whole, &buf[..buf.len() - 20]).unwrap();
+    let err = remux_without_roles(&whole, &dst, &[]).unwrap_err();
+    assert!(matches!(err, MuxError::InvalidMp4(_)), "{err}");
+    assert!(
+        dst.exists(),
+        "a failed remux leaves an existing dst untouched"
+    );
+    assert!(!part_path(&dst).exists());
 }
 
 #[test]
@@ -411,6 +688,7 @@ fn microbench() {
         channels: 2,
         bitrate_kbps: 192,
         audio_specific_config: aac::aac_lc_asc(48_000, 2),
+        priming_samples: 1024,
     };
 
     // Interleaved like the capture thread and the audio feed push them.

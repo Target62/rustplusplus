@@ -15,9 +15,9 @@ pub mod pipe;
 pub mod wgc;
 pub mod window;
 
-use crate::audio::AudioFeed;
+use crate::audio::{AudioFeed, CslAudioFeed};
 use crate::engine::{CaptureSource, MediaBackend, PipelineError};
-use csl_contracts::settings::VideoSettings;
+use csl_contracts::settings::{CaptureTarget, VideoSettings};
 use std::cell::Cell;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -53,8 +53,8 @@ fn ensure_winrt() -> Result<(), PipelineError> {
     Ok(())
 }
 
-/// The production backend: WGC capture + Media Foundation encoding. No audio until the
-/// `csl-audio` adapter is wired in (P2).
+/// The production backend: WGC capture + Media Foundation encoding, audio through
+/// `csl-audio` (WASAPI process loopback / microphone + Media Foundation AAC).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsBackend;
 
@@ -77,7 +77,13 @@ impl MediaBackend for WindowsBackend {
         mf::MfEncoder::open(&source.gpu, settings, (info.width, info.height))
     }
 
-    fn open_audio(&self) -> Option<Box<dyn AudioFeed>> {
-        None
+    fn open_audio(&self, video: &VideoSettings) -> Option<Box<dyn AudioFeed>> {
+        // Game audio follows the captured game; with monitor capture the default game
+        // executable is used.
+        let game = match &video.capture_target {
+            CaptureTarget::GameWindow { exe_name } => exe_name.clone(),
+            CaptureTarget::Monitor { .. } => csl_audio::EngineOptions::default().game_process,
+        };
+        Some(Box::new(CslAudioFeed::windows(game)))
     }
 }

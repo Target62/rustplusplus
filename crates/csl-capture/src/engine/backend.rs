@@ -143,9 +143,9 @@ pub trait MediaBackend: Send + Sync + 'static {
         settings: &VideoSettings,
         source: &Self::Source,
     ) -> Result<Self::Encoder, PipelineError>;
-    /// A new audio feed, or `None` when this backend has no audio support (until the
-    /// `csl-audio` adapter is wired in P2).
-    fn open_audio(&self) -> Option<Box<dyn AudioFeed>>;
+    /// A new audio feed, or `None` when this backend has no audio support. `video` tells the
+    /// feed which game process to capture (`CaptureTarget::GameWindow`).
+    fn open_audio(&self, video: &VideoSettings) -> Option<Box<dyn AudioFeed>>;
 }
 
 /// Backend for platforms without a capture implementation (Linux/macOS dev builds of
@@ -203,7 +203,7 @@ impl MediaBackend for UnsupportedBackend {
     fn open_encoder(&self, _: &VideoSettings, source: &Never) -> Result<Never, PipelineError> {
         match *source {}
     }
-    fn open_audio(&self) -> Option<Box<dyn AudioFeed>> {
+    fn open_audio(&self, _video: &VideoSettings) -> Option<Box<dyn AudioFeed>> {
         None
     }
 }

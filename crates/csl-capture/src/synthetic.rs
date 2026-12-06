@@ -207,6 +207,9 @@ impl VideoEncoder for SyntheticEncoder {
     }
 }
 
+/// Encoder delay of the FFmpeg-encoded ADTS streams the synthetic feed replays.
+const SYNTHETIC_AAC_PRIMING: u32 = 1024;
+
 struct SyntheticAudioFeed {
     audio: Arc<SyntheticAudio>,
     stop: Arc<AtomicBool>,
@@ -240,6 +243,7 @@ impl AudioFeed for SyntheticAudioFeed {
                 channels: a.channels,
                 bitrate_kbps: settings.bitrate_kbps,
                 audio_specific_config: aac::aac_lc_asc(a.sample_rate, a.channels),
+                priming_samples: SYNTHETIC_AAC_PRIMING,
             })
             .collect();
         let stop = self.stop.clone();
@@ -249,7 +253,10 @@ impl AudioFeed for SyntheticAudioFeed {
             .spawn(move || {
                 let rate = i64::from(a.sample_rate);
                 let start = clock::now_us();
-                let t = |k: i64| start + (k * 1024 * 1_000_000).div_euclid(rate);
+                // Same convention as csl-audio: AU k decodes to the samples starting at
+                // timeline sample k·1024 − priming (FFmpeg-encoded ADTS has 1024 priming).
+                let priming = i64::from(SYNTHETIC_AAC_PRIMING);
+                let t = |k: i64| start + ((k * 1024 - priming) * 1_000_000).div_euclid(rate);
                 let mut k = 0i64;
                 while !stop.load(Ordering::Acquire) {
                     while t(k) <= clock::now_us() {
@@ -322,7 +329,7 @@ impl MediaBackend for SyntheticBackend {
         })
     }
 
-    fn open_audio(&self) -> Option<Box<dyn AudioFeed>> {
+    fn open_audio(&self, _video: &VideoSettings) -> Option<Box<dyn AudioFeed>> {
         let audio = self.audio.clone()?;
         Some(Box::new(SyntheticAudioFeed {
             audio,

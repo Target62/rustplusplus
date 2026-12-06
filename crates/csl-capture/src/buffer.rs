@@ -264,6 +264,16 @@ impl ReplayBuffer {
         self.evict();
     }
 
+    /// Drop all buffered audio (keeps video and the track configurations). Used when the
+    /// audio pipeline restarts on a new timeline while video keeps running: the muxer needs
+    /// every audio track to be one gap-free run of access units.
+    pub fn clear_audio(&mut self) {
+        for t in &mut self.tracks[1..] {
+            t.packets.clear();
+            t.bytes = 0;
+        }
+    }
+
     /// Drop everything (e.g. after the codec configuration changed).
     pub fn clear(&mut self) {
         for t in &mut self.tracks {
@@ -486,7 +496,11 @@ impl ReplayBuffer {
         let mut audio = Vec::new();
         for (t, ring) in self.tracks.iter().enumerate().skip(1) {
             let p = &ring.packets;
-            let lo = p.partition_point(|a| a.end_us() <= actual_start);
+            // One extra AU of pre-roll before the first one covering the start: the first
+            // decoded AAC frame lacks its MDCT overlap; the muxer's edit list trims it.
+            let lo = p
+                .partition_point(|a| a.end_us() <= actual_start)
+                .saturating_sub(1);
             let hi = p.partition_point(|a| a.pts_us < actual_end);
             if hi > lo {
                 audio.push(AudioSnapshot {
@@ -724,8 +738,9 @@ mod tests {
         assert_eq!(s.audio[0].track, 1);
         assert_eq!(s.audio[1].track, 4);
         for a in s.audio.iter().map(|a| &a.packets) {
-            assert!(a.first().unwrap().pts_us <= s.start_us);
-            assert!(a.first().unwrap().end_us() > s.start_us);
+            // One AU of pre-roll before the AU that covers the start.
+            assert!(a[1].pts_us <= s.start_us && a[1].end_us() > s.start_us);
+            assert_eq!(a[0].end_us(), a[1].pts_us);
             assert!(a.last().unwrap().pts_us < s.end_us);
         }
         // Start before the buffer clamps to the first keyframe; end after clamps too.
@@ -815,6 +830,7 @@ mod tests {
             channels: 2,
             bitrate_kbps: 160,
             audio_specific_config: vec![0x11, 0x90],
+            priming_samples: 1024,
         };
         b.set_audio_config(1, acfg.clone());
         b.set_audio_config(9, acfg.clone()); // ignored

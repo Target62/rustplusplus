@@ -216,7 +216,12 @@ pub struct AudioFixture {
     pub packets: Vec<EncodedPacket>,
 }
 
-/// AAC-LC sine tone, ADTS headers stripped, timestamps from `base_us`.
+/// Encoder delay of FFmpeg's native AAC encoder (its `initial_padding`).
+pub const FFMPEG_AAC_PRIMING: u32 = 1024;
+
+/// AAC-LC sine tone, ADTS headers stripped, stamped like `csl-audio` does: the audio content
+/// starts at `base_us`, so AU `k` has `pts_us` = time of timeline sample `k·1024 − priming`
+/// (AU 0 begins one frame before `base_us`).
 pub fn aac_fixture(
     dir: &Path,
     role: AudioRole,
@@ -226,10 +231,34 @@ pub fn aac_fixture(
     base_us: i64,
 ) -> AudioFixture {
     let freq = 220 + 110 * track_id_for_role(role);
-    let out = dir.join(format!("a_{role:?}_{sample_rate}_{channels}.aac"));
+    aac_fixture_from(
+        dir,
+        role,
+        &format!("sine=frequency={freq}:sample_rate={sample_rate}"),
+        sample_rate,
+        channels,
+        seconds,
+        base_us,
+    )
+}
+
+/// Like [`aac_fixture`] with any lavfi audio source (e.g. an `aevalsrc` click).
+pub fn aac_fixture_from(
+    dir: &Path,
+    role: AudioRole,
+    lavfi: &str,
+    sample_rate: u32,
+    channels: u16,
+    seconds: f64,
+    base_us: i64,
+) -> AudioFixture {
+    let out = dir.join(format!(
+        "a_{role:?}_{sample_rate}_{channels}_{}.aac",
+        lavfi.len()
+    ));
     run(Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency={freq}:sample_rate={sample_rate}"))
+        .arg(lavfi)
         .args(["-t", &seconds.to_string(), "-ac", &channels.to_string()])
         .args(["-c:a", "aac", "-b:a", "96k", "-f", "adts"])
         .arg(&out));
@@ -239,7 +268,8 @@ pub fn aac_fixture(
     assert_eq!(frames[0].sample_rate, sample_rate);
     assert_eq!(frames[0].object_type, 2);
     let rate = i64::from(sample_rate);
-    let t = |k: i64| base_us + (k * 1024 * 1_000_000).div_euclid(rate);
+    let priming = i64::from(FFMPEG_AAC_PRIMING);
+    let t = |k: i64| base_us + ((k * 1024 - priming) * 1_000_000).div_euclid(rate);
     let packets = frames
         .iter()
         .enumerate()
@@ -262,6 +292,7 @@ pub fn aac_fixture(
             channels,
             bitrate_kbps: 96,
             audio_specific_config: aac::aac_lc_asc(sample_rate, channels),
+            priming_samples: FFMPEG_AAC_PRIMING,
         },
         packets,
     }
@@ -302,6 +333,44 @@ pub fn decode_errors(path: &Path) -> String {
         s.push_str(&format!("\nexit status {}", out.status));
     }
     s
+}
+
+/// Decode audio stream `index` of `path` to mono `f32` at its own sample rate.
+pub fn decode_audio_mono(path: &Path, index: usize) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:a:{index}"),
+            "-ac",
+            "1",
+            "-f",
+            "f32le",
+            "-",
+        ])
+        .output()
+        .expect("spawn ffmpeg");
+    assert!(
+        out.status.success(),
+        "decode failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// Index of the sample with the largest magnitude.
+pub fn peak_index(samples: &[f32]) -> usize {
+    samples
+        .iter()
+        .enumerate()
+        .fold((0, 0.0f32), |(bi, bv), (i, v)| {
+            if v.abs() > bv { (i, v.abs()) } else { (bi, bv) }
+        })
+        .0
 }
 
 /// Parse a JSON number that ffprobe emits as a string.
