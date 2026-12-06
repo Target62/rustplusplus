@@ -22,11 +22,14 @@ T0 = 1764000000000  # ms
 A1, A2, B1, B2 = "76561198000000001", "76561198000000002", "76561198000000003", "76561198000000004"
 
 
+MATCH_KEY = "0198a2b4-7c3d-7e11-8a52-3f1d9c0bc0de"  # UUID, ADR-0011 / C-11
+
+
 def eid(n):
     return f"0198a2b4-7c3d-7e11-8a52-3f1d9c0b{n:04x}"
 
 
-def ev(n, dt, kind, match_key="m-20251124-1", rnd=None):
+def ev(n, dt, kind, match_key=MATCH_KEY, rnd=None):
     e = {"event_id": eid(n), "seq": n, "occurred_at": T0 + dt}
     e["match_key"] = match_key
     e["round"] = rnd
