@@ -259,3 +259,34 @@ impl Drop for NotifierRegistration {
         };
     }
 }
+
+/// Windows-only: enumerates real endpoints. Hosted CI runners usually have none; the test
+/// then skips with a printed reason.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_endpoints_when_present() {
+        let devices = match list_devices() {
+            Ok(d) if !d.is_empty() => d,
+            Ok(_) => {
+                eprintln!("SKIPPED list_devices test: no active audio endpoints on this machine");
+                return;
+            }
+            Err(e) => {
+                eprintln!("SKIPPED list_devices test: audio enumeration unavailable ({e})");
+                return;
+            }
+        };
+        for kind in [DeviceKind::Input, DeviceKind::Output] {
+            let defaults = devices
+                .iter()
+                .filter(|d| d.kind == kind && d.is_default)
+                .count();
+            assert!(defaults <= 1, "{kind:?}: {defaults} defaults");
+        }
+        assert!(devices.iter().all(|d| !d.id.is_empty()));
+        assert_eq!(crate::list_devices().len(), devices.len());
+    }
+}

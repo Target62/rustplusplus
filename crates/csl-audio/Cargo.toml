@@ -12,8 +12,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Devices_FunctionDiscovery",

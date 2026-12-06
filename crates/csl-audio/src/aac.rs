@@ -171,6 +171,10 @@ pub struct AudioTrackConfig {
     pub bitrate_kbps: u32,
     /// AAC `AudioSpecificConfig` for the `esds` box.
     pub audio_specific_config: Vec<u8>,
+    /// Encoder delay in samples, as reported by the encoder ([`AacEncoderInfo`]). Already
+    /// folded into every frame's `pts_us`; the muxer uses it as the minimum edit-list
+    /// `media_time` at the start of a stream so the priming samples are never presented.
+    pub priming_samples: u32,
 }
 
 /// Wraps an [`AacEncoder`] and assigns capture-clock timestamps to its output.
@@ -218,6 +222,7 @@ impl TrackEncoder {
             channels: info.channels,
             bitrate_kbps: info.bitrate_kbps,
             audio_specific_config: info.audio_specific_config.clone(),
+            priming_samples: info.priming_samples,
         }
     }
 
@@ -449,5 +454,6 @@ mod tests {
         let total: i64 = out.iter().map(|f| f.duration_us).sum();
         assert_eq!(total, timeline_to_us(0, 100 * 1024, 48_000));
         assert_eq!(te.track_config().audio_specific_config, vec![0x11, 0x90]);
+        assert_eq!(te.track_config().priming_samples, 2112);
     }
 }
