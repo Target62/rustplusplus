@@ -1,1 +1,126 @@
-//! Windows backends (WASAPI capture, Media Foundation AAC).
+//! Windows backends: WASAPI capture (process loopback, system loopback, microphone), endpoint
+//! enumeration / hot-plug, process discovery and the Media Foundation AAC encoder.
+//!
+//! **Verification status:** this module is type-checked with
+//! `cargo check --target x86_64-pc-windows-msvc` in the Linux container but has not been run;
+//! see the hardware validation checklist in `docs/agents/AGENT-03-audio.md`.
+
+pub mod capture;
+pub mod devices;
+pub mod mf_aac;
+pub mod process;
+
+use crate::engine::{CaptureSource, EngineOptions};
+use crate::error::{AudioError, Result};
+use capture::{StreamTarget, WasapiSource};
+use csl_contracts::clip::AudioRole;
+use csl_contracts::settings::AudioSettings;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
+use windows::core::w;
+
+/// Build the capture sources for the enabled roles.
+pub fn create_sources(
+    settings: &AudioSettings,
+    roles: &[AudioRole],
+    options: &EngineOptions,
+) -> Result<Vec<Box<dyn CaptureSource>>> {
+    let mut out: Vec<Box<dyn CaptureSource>> = Vec::new();
+    for role in roles {
+        let target = match role {
+            AudioRole::Game => StreamTarget::ProcessLoopback {
+                names: vec![options.game_process.clone()],
+                fallback_to_system: true,
+            },
+            AudioRole::Voice => StreamTarget::ProcessLoopback {
+                names: settings.voice_process_names.clone(),
+                fallback_to_system: false,
+            },
+            AudioRole::Microphone => StreamTarget::Endpoint {
+                device_id: settings.microphone.device_id.clone(),
+            },
+            AudioRole::Mix => continue,
+        };
+        out.push(Box::new(WasapiSource::spawn(*role, target)?));
+    }
+    Ok(out)
+}
+
+/// Map a Windows error to an [`AudioError`] with context.
+pub(crate) fn win_err(context: &'static str) -> impl Fn(windows::core::Error) -> AudioError {
+    move |e| AudioError::Backend(format!("{context}: {e}"))
+}
+
+/// Per-thread COM initialisation (MTA). Uninitialises on drop only if this guard initialised.
+pub(crate) struct ComGuard {
+    owned: bool,
+}
+
+impl ComGuard {
+    pub(crate) fn init_mta() -> Self {
+        // SAFETY: plain COM initialisation of the current thread; reserved pointer is None.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            // The thread already is an STA (e.g. a UI thread): COM is usable, do not balance.
+            Self { owned: false }
+        } else {
+            Self { owned: hr.is_ok() }
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: balances the successful CoInitializeEx of this guard on the same thread
+            // (the guard is !Send because it is created and dropped by the owning thread).
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Registers the current thread with MMCSS ("Pro Audio", falling back to "Audio").
+pub(crate) struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    pub(crate) fn register() -> Self {
+        let mut index = 0u32;
+        // SAFETY: task names are static wide strings; `index` is a valid out-pointer.
+        let handle =
+            unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) }.or_else(|_| {
+                // SAFETY: as above.
+                unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }
+            });
+        match handle {
+            Ok(h) => Self(Some(h)),
+            Err(e) => {
+                tracing::warn!(error = %e, "MMCSS registration failed; capture thread runs at normal priority");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            // SAFETY: `h` was returned by AvSetMmThreadCharacteristicsW on this thread.
+            let _ = unsafe { AvRevertMmThreadCharacteristics(h) };
+        }
+    }
+}
+
+/// Owned Win32 handle closed on drop.
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: the handle is owned by this wrapper and closed exactly once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}

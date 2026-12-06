@@ -175,13 +175,13 @@ mod tests {
     fn capacity_is_bounded() {
         let mut f = TimelineFifo::new(0, 100);
         for k in 0..50 {
-            f.write(k * 10, &vec![0.5; 20]);
+            f.write(k * 10, &[0.5; 20]);
         }
         assert!(f.buffered_frames() <= 100);
         assert_eq!(f.max_buffered_frames, 100);
         assert_eq!(f.overflow_frames, 400);
         // A gap larger than the cap discards stale data instead of zero-filling forever.
-        f.write(1_000_000, &vec![0.5; 20]);
+        f.write(1_000_000, &[0.5; 20]);
         assert_eq!(f.buffered_frames(), 10);
         assert!(f.covers(1_000_000, 10));
     }

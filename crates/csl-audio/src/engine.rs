@@ -707,3 +707,213 @@ fn engine_thread(
         s.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aac::testing::{PcmTestEncoder, PcmTestEncoderFactory};
+
+    /// Real-time synthetic source: a 1 kHz tone at `amp`, 10 ms packets stamped with the
+    /// shared test clock.
+    struct ToneSource {
+        role: AudioRole,
+        clock: ClockFn,
+        next_frame: u64,
+        start_us: i64,
+        amp: f32,
+    }
+
+    impl CaptureSource for ToneSource {
+        fn role(&self) -> AudioRole {
+            self.role
+        }
+        fn poll(&mut self, out: &mut Vec<SourceEvent>) {
+            let now = (self.clock)();
+            loop {
+                let t0 = self.start_us + (self.next_frame as i64 * 1_000_000) / 48_000;
+                if t0 + 10_000 > now {
+                    return;
+                }
+                let samples = (0..480u64)
+                    .flat_map(|i| {
+                        let n = (self.next_frame + i) as f32;
+                        let v = self.amp * (std::f32::consts::TAU * 1_000.0 * n / 48_000.0).sin();
+                        [v, v]
+                    })
+                    .collect();
+                out.push(SourceEvent::Packet(SourcePacket {
+                    sample_rate: 48_000,
+                    samples,
+                    timestamp_us: t0,
+                    device_position: Some(self.next_frame),
+                    discontinuity: false,
+                }));
+                self.next_frame += 480;
+            }
+        }
+    }
+
+    fn settings() -> AudioSettings {
+        AudioSettings {
+            separate_tracks: true,
+            ..AudioSettings::default()
+        }
+    }
+
+    #[test]
+    fn config_validation() {
+        let mut s = settings();
+        assert!(CoreConfig::from_settings(&s).is_ok());
+        s.sample_rate = 32_000;
+        assert!(CoreConfig::from_settings(&s).is_err());
+        s.sample_rate = 48_000;
+        s.bitrate_kbps = 5;
+        assert!(CoreConfig::from_settings(&s).is_err());
+        let mut s = settings();
+        s.voice.enabled = false;
+        assert_eq!(
+            enabled_source_roles(&s),
+            vec![AudioRole::Game, AudioRole::Microphone]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn platform_start_is_unsupported_off_windows() {
+        assert!(matches!(
+            AudioEngine::start(&settings()),
+            Err(AudioError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn track_layout_mix_first() {
+        let s = settings();
+        let roles = enabled_source_roles(&s);
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let tracks: Vec<AudioRole> = core.track_configs().iter().map(|t| t.role).collect();
+        assert_eq!(
+            tracks,
+            vec![
+                AudioRole::Mix,
+                AudioRole::Game,
+                AudioRole::Voice,
+                AudioRole::Microphone
+            ]
+        );
+        let mut s2 = s.clone();
+        s2.separate_tracks = false;
+        let cfg = CoreConfig::from_settings(&s2).unwrap();
+        let core = EngineCore::new(cfg, &s2, &roles, &factory, 0).unwrap();
+        assert_eq!(core.track_configs().len(), 1);
+    }
+
+    #[test]
+    fn mix_applies_gain_and_silent_source_is_exact_zero() {
+        // Game at DC 0.25 with gain 2.0; the microphone never delivers.
+        let mut s = settings();
+        s.voice.enabled = false;
+        s.game.volume = 2.0;
+        let roles = enabled_source_roles(&s);
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let mut frames = Vec::new();
+        for k in 0..100i64 {
+            let pkt = SourcePacket {
+                sample_rate: 48_000,
+                samples: vec![0.25f32; 960],
+                timestamp_us: k * 10_000,
+                device_position: Some(k as u64 * 480),
+                discontinuity: false,
+            };
+            core.push(0, &pkt, k * 10_000 + 10_000);
+            core.process(k * 10_000 + 10_000, &mut frames).unwrap();
+        }
+        core.finish(1_000_000, &mut frames).unwrap();
+        let decode = |role: AudioRole| -> Vec<f32> {
+            frames
+                .iter()
+                .filter(|f| f.role == role)
+                .flat_map(|f| PcmTestEncoder::decode(&f.data))
+                .collect()
+        };
+        let mix = decode(AudioRole::Mix);
+        let mic = decode(AudioRole::Microphone);
+        // 0.25 × 2.0 = 0.5 in the steady state (after the sinc start-up transient).
+        assert!(mix[2_000..90_000].iter().all(|v| (v - 0.5).abs() < 1e-3));
+        assert!(mic.iter().all(|v| *v == 0.0));
+        let st = core.stats();
+        assert!((st.sources[0].peak_dbfs - (-6.02)).abs() < 0.1, "{st:?}");
+        assert_eq!(st.sources[1].peak_dbfs, -120.0);
+        assert_eq!(
+            st.sources[1].underruns, 0,
+            "never-delivering source is not underrunning"
+        );
+    }
+
+    #[test]
+    fn threaded_engine_runs_live_volume_and_stops() {
+        let base = std::time::Instant::now();
+        let clock: ClockFn = Arc::new(move || 5_000_000 + base.elapsed().as_micros() as i64);
+        let s = settings();
+        let start = clock();
+        let sources: Vec<Box<dyn CaptureSource>> =
+            [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
+                .into_iter()
+                .map(|role| {
+                    Box::new(ToneSource {
+                        role,
+                        clock: Arc::clone(&clock),
+                        next_frame: 0,
+                        start_us: start,
+                        amp: 0.2,
+                    }) as Box<dyn CaptureSource>
+                })
+                .collect();
+        let engine = AudioEngine::start_with(
+            &s,
+            sources,
+            Box::new(PcmTestEncoderFactory { priming: 0 }),
+            EngineOptions::default(),
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        assert_eq!(engine.track_configs().len(), 4);
+        std::thread::sleep(Duration::from_millis(500));
+        let mut silenced = settings();
+        silenced.game.volume = 0.0;
+        silenced.voice.enabled = false;
+        silenced.microphone.volume = 0.0;
+        engine.set_volumes(&silenced).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let live = engine.stats();
+        assert_eq!(live.sources.len(), 3);
+        assert!(
+            live.sources.iter().all(|s| s.active && s.packets > 0),
+            "{live:?}"
+        );
+        let mut frames: Vec<EncodedAudioFrame> = engine.frames().try_iter().collect();
+        let receiver_frames = engine.stop();
+        assert!(receiver_frames.frames_sent > 0, "{receiver_frames:?}");
+        assert_eq!(receiver_frames.frames_dropped, 0);
+        frames.sort_by_key(|f| f.pts_us);
+        let mix: Vec<&EncodedAudioFrame> =
+            frames.iter().filter(|f| f.role == AudioRole::Mix).collect();
+        assert!(mix.len() >= 20, "{} mix frames", mix.len());
+        for w in mix.windows(2) {
+            assert_eq!(w[0].pts_us + w[0].duration_us, w[1].pts_us);
+        }
+        let peak = |fs: &[&EncodedAudioFrame]| {
+            fs.iter()
+                .flat_map(|f| PcmTestEncoder::decode(&f.data))
+                .fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        // Three in-phase 0.2 tones → ≈0.6 early; silence after the live volume change.
+        assert!(peak(&mix[5..10]) > 0.5, "{}", peak(&mix[5..10]));
+        assert_eq!(peak(&mix[mix.len() - 3..]), 0.0);
+        assert!(live.latency_us < 500_000, "latency {}", live.latency_us);
+    }
+}
