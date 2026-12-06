@@ -8,6 +8,7 @@ use csl_contracts::clip::AudioRole;
 use csl_contracts::ids::ClipId;
 use csl_contracts::settings::{AudioSettings, VideoSettings};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
 struct Client {
@@ -340,6 +341,278 @@ fn end_to_end_buffer_and_save() {
         &dir.path().join("after_stop.mp4"),
     );
     assert!(matches!(ev, RecorderEvent::ClipSaved { .. }), "{ev:?}");
+    c.shutdown();
+}
+
+/// Video from the synthetic backend, audio through the **real** csl-audio pipeline (sync,
+/// resampling, mixing, limiting, timestamping) fed by synthetic sources on the capture clock
+/// and encoded by FFmpeg's AAC encoder (test-only stand-in for the Media Foundation MFT).
+struct AvBackend {
+    video: SyntheticBackend,
+    /// Simulates unplugging the Game endpoint.
+    game_lost: Arc<AtomicBool>,
+}
+
+/// Clicks every 250 ms on the capture clock (Game), a continuous tone (Voice).
+const CLICK_PERIOD_US: i64 = 250_000;
+
+impl MediaBackend for AvBackend {
+    type Source = crate::synthetic::SyntheticSource;
+    type Encoder = crate::synthetic::SyntheticEncoder;
+    fn open_source(&self, s: &VideoSettings) -> Result<Self::Source, PipelineError> {
+        self.video.open_source(s)
+    }
+    fn open_encoder(
+        &self,
+        s: &VideoSettings,
+        src: &Self::Source,
+    ) -> Result<Self::Encoder, PipelineError> {
+        self.video.open_encoder(s, src)
+    }
+    fn open_audio(&self, _video: &VideoSettings) -> Option<Box<dyn crate::audio::AudioFeed>> {
+        use crate::testutil::{FfmpegAacFactory, SynthAudioSource, SynthSignal};
+        let lost = self.game_lost.clone();
+        Some(Box::new(crate::audio::CslAudioFeed::new(Box::new(
+            move |settings: &AudioSettings| {
+                let start = clock::now_us();
+                let sources: Vec<Box<dyn csl_audio::CaptureSource>> =
+                    csl_audio::enabled_source_roles(settings)
+                        .into_iter()
+                        .map(|role| {
+                            let (signal, lost) = match role {
+                                AudioRole::Game => (
+                                    SynthSignal::Clicks {
+                                        period_us: CLICK_PERIOD_US,
+                                        amp: 0.8,
+                                    },
+                                    lost.clone(),
+                                ),
+                                _ => (
+                                    SynthSignal::Tone {
+                                        freq: 440.0,
+                                        amp: 0.2,
+                                    },
+                                    Arc::new(AtomicBool::new(false)),
+                                ),
+                            };
+                            Box::new(SynthAudioSource::new(role, signal, start, lost))
+                                as Box<dyn csl_audio::CaptureSource>
+                        })
+                        .collect();
+                csl_audio::AudioEngine::start_with(
+                    settings,
+                    sources,
+                    Box::new(FfmpegAacFactory),
+                    csl_audio::EngineOptions::default(),
+                    Arc::new(clock::now_us),
+                )
+            },
+        ))))
+    }
+}
+
+fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+}
+
+/// F-02a end to end: csl-audio → AudioFeed → replay buffer → muxer. Proves track layout
+/// (Mix, Game, Voice; ADR-0013: Voice not in the Mix), A/V alignment in the saved MP4
+/// (ffprobe start/duration per track, and capture-clock clicks decoding at their exact
+/// time), live volume updates without a restart, status meters, and a lost audio device
+/// reported as a recoverable error while video keeps buffering.
+#[test]
+fn audio_pipeline_end_to_end_alignment() {
+    require_ffmpeg!();
+    let dir = tempfile::tempdir().unwrap();
+    let game_lost = Arc::new(AtomicBool::new(false));
+    let mut c = Client::new(AvBackend {
+        video: synthetic_backend(dir.path()),
+        game_lost: game_lost.clone(),
+    });
+    let mut cfg = config(60);
+    cfg.audio.voice.enabled = true;
+    cfg.audio.microphone.enabled = false;
+    cfg.audio.include_voice_in_mix = false;
+    cfg.audio.bitrate_kbps = 128;
+    assert!(matches!(
+        c.request(RecorderCommand::Configure {
+            config: cfg.clone()
+        }),
+        RecorderEvent::Ack { .. }
+    ));
+    assert!(matches!(
+        c.request(RecorderCommand::StartBuffer),
+        RecorderEvent::Ack { .. }
+    ));
+    c.wait_state(RecorderState::Buffering);
+    std::thread::sleep(Duration::from_millis(3_500));
+
+    // Status meters (~4 Hz from csl-audio).
+    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+        panic!("status")
+    };
+    let roles: Vec<AudioRole> = status.audio.iter().map(|a| a.role).collect();
+    assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+    assert!(
+        status.audio.iter().all(|a| a.connected),
+        "{:?}",
+        status.audio
+    );
+    let voice = &status.audio[2];
+    assert!(
+        (-21.0..-13.0).contains(&voice.peak_db),
+        "voice peak {voice:?}"
+    );
+
+    // Live volume change: acknowledged without restarting video or audio.
+    let mut louder = cfg.clone();
+    louder.audio.game.volume = 0.5;
+    let buffered_before = status.buffered_ms;
+    assert!(matches!(
+        c.request(RecorderCommand::Configure { config: louder }),
+        RecorderEvent::Ack { .. }
+    ));
+    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+        panic!("status")
+    };
+    assert_eq!(status.state, RecorderState::Buffering);
+    assert!(status.buffered_ms >= buffered_before, "buffer kept");
+    let restarted = c.unsolicited.iter().any(|e| {
+        matches!(e, RecorderEvent::Status { request_id: None, status }
+            if status.state != RecorderState::Buffering)
+    });
+    assert!(!restarted, "no restart: {:?}", c.unsolicited);
+
+    // Save a clip from the past (the audio deadline is 150 ms; leave margin).
+    let RecorderEvent::Clock {
+        capture_us: now, ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
+    let out = dir.path().join("av.mp4");
+    let (_, ev) = save(&mut c, now - 2_600_000, now - 600_000, &out);
+    let RecorderEvent::ClipSaved {
+        start_us,
+        audio_tracks,
+        ..
+    } = ev
+    else {
+        panic!("expected ClipSaved, got {ev:?}")
+    };
+    let roles: Vec<AudioRole> = audio_tracks.iter().map(|t| t.role).collect();
+    assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+    let probe = ffprobe(&out);
+    let streams = probe["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 4);
+    let names: Vec<&str> = streams
+        .iter()
+        .map(|s| s["tags"]["handler_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Video", "Mix", "Game", "Voice"]);
+    let v_start = jf(&streams[0]["start_time"]);
+    let v_dur = jf(&streams[0]["duration"]);
+    let aac_frame = 1024.0 / 48_000.0;
+    let video_frame = 1.0 / 60.0;
+    assert!(v_start.abs() < 1e-3);
+    for s in &streams[1..] {
+        let name = &s["tags"]["handler_name"];
+        let a_start = jf(&s["start_time"]);
+        let a_dur = jf(&s["duration"]);
+        assert!(
+            (a_start - v_start).abs() <= aac_frame,
+            "{name}: start {a_start} vs video {v_start}"
+        );
+        assert!(
+            (a_start + a_dur - (v_start + v_dur)).abs() <= aac_frame + video_frame,
+            "{name}: end {} vs video {}",
+            a_start + a_dur,
+            v_start + v_dur
+        );
+        assert_eq!(s["codec_name"], "aac");
+    }
+    let errs = decode_errors(&out);
+    assert!(errs.trim().is_empty(), "{errs}");
+
+    // Sample-accurate alignment: every click (a multiple of 250 ms on the capture clock)
+    // decodes at (click time − first video frame time) in the file, ±1 ms.
+    let rate = 48_000.0;
+    for (track, name) in [(0usize, "Mix"), (1, "Game")] {
+        let pcm = crate::testutil::decode_audio_mono(&out, track);
+        let a_start = jf(&streams[1 + track]["start_time"]);
+        let first = (start_us + 50_000).div_euclid(CLICK_PERIOD_US) + 1;
+        let mut checked = 0;
+        for k in first.. {
+            let click_us = k * CLICK_PERIOD_US;
+            let expected_s = (click_us - start_us) as f64 / 1e6;
+            let centre = ((expected_s - a_start) * rate) as i64;
+            if centre + 1_000 >= pcm.len() as i64 {
+                break;
+            }
+            let lo = (centre - 480).max(0) as usize;
+            let window = &pcm[lo..centre as usize + 480];
+            let found_s = a_start + (lo + crate::testutil::peak_index(window)) as f64 / rate;
+            assert!(
+                (found_s - expected_s).abs() < 0.001,
+                "{name}: click {k} at {found_s:.5} s, expected {expected_s:.5} s"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 6, "{name}: only {checked} clicks checked");
+    }
+    // ADR-0013: the Voice tone is in its own track but not in the Mix.
+    let mix = crate::testutil::decode_audio_mono(&out, 0);
+    let voice = crate::testutil::decode_audio_mono(&out, 2);
+    let quiet: Vec<f32> = mix
+        .chunks(480)
+        .filter(|c| c.iter().all(|v| v.abs() < 0.05))
+        .flatten()
+        .copied()
+        .collect();
+    assert!(
+        quiet.len() > mix.len() / 2,
+        "mix is mostly silence between clicks"
+    );
+    assert!(
+        rms(&quiet) < 0.003,
+        "mix carries voice: rms {}",
+        rms(&quiet)
+    );
+    let r = rms(&voice[4_800..voice.len() - 4_800]);
+    // 0.2 sine on both channels; the mono downmix sums L+R at −3 dB each → RMS 0.2.
+    assert!((0.18..0.22).contains(&r), "voice tone rms {r}");
+
+    // Unplug the Game endpoint: recoverable AudioDeviceLost, video keeps buffering.
+    game_lost.store(true, Ordering::Release);
+    let ev = c.wait_for("AudioDeviceLost", |e| {
+        matches!(e, RecorderEvent::Error { error }
+            if error.code == RecorderErrorCode::AudioDeviceLost)
+    });
+    let RecorderEvent::Error { error } = ev else {
+        unreachable!()
+    };
+    assert!(error.recoverable, "{error:?}");
+    std::thread::sleep(Duration::from_millis(1_300));
+    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+        panic!("status")
+    };
+    assert_eq!(status.state, RecorderState::Buffering);
+    assert!(status.fps_actual > 30.0, "video continues: {status:?}");
+    let game = status
+        .audio
+        .iter()
+        .find(|a| a.role == AudioRole::Game)
+        .unwrap();
+    assert!(!game.connected, "{game:?}");
+
+    assert!(matches!(
+        c.request(RecorderCommand::StopBuffer),
+        RecorderEvent::Ack { .. }
+    ));
+    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+        panic!("status")
+    };
+    assert!(status.audio.is_empty(), "meters cleared when stopped");
     c.shutdown();
 }
 

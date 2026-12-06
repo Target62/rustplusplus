@@ -380,3 +380,262 @@ pub fn jf(v: &serde_json::Value) -> f64 {
         .or_else(|| v.as_f64())
         .unwrap_or(f64::NAN)
 }
+
+// ---------------------------------------------------------------------------------------
+// csl-audio test doubles: a streaming FFmpeg AAC encoder and synthetic capture sources.
+// ---------------------------------------------------------------------------------------
+
+/// **Test only.** `csl_audio::AacEncoder` backed by an `ffmpeg` child process (native AAC
+/// encoder, 1024 samples of priming), streaming f32 PCM in and ADTS out, so the real
+/// csl-audio DSP pipeline can produce real, decodable AAC on Linux.
+pub struct FfmpegAacEncoder {
+    info: csl_audio::aac::AacEncoderInfo,
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    aus: std::sync::mpsc::Receiver<Vec<u8>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    blocks_in: u64,
+    aus_out: u64,
+}
+
+impl FfmpegAacEncoder {
+    pub fn spawn(sample_rate: u32, channels: u16, bitrate_kbps: u32) -> csl_audio::Result<Self> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let err = |e: std::io::Error| csl_audio::AudioError::Encoder(format!("ffmpeg: {e}"));
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-probesize", "32", "-analyzeduration", "0"])
+            .args(["-f", "f32le", "-ar", &sample_rate.to_string()])
+            .args(["-ac", &channels.to_string(), "-i", "pipe:0"])
+            .args(["-c:a", "aac", "-b:a", &format!("{bitrate_kbps}k")])
+            .args(["-f", "adts", "-flush_packets", "1", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(err)?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let (tx, aus) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let n = match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                // Complete ADTS frames: 12-bit sync, 13-bit frame length.
+                while buf.len() >= 7 {
+                    assert!(buf[0] == 0xFF && buf[1] & 0xF0 == 0xF0, "ADTS sync");
+                    let header = if buf[1] & 1 == 1 { 7 } else { 9 };
+                    let len = (usize::from(buf[3] & 3) << 11)
+                        | (usize::from(buf[4]) << 3)
+                        | usize::from(buf[5] >> 5);
+                    if buf.len() < len {
+                        break;
+                    }
+                    let au = buf[header..len].to_vec();
+                    buf.drain(..len);
+                    if tx.send(au).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            info: csl_audio::aac::AacEncoderInfo {
+                sample_rate,
+                channels,
+                bitrate_kbps,
+                priming_samples: FFMPEG_AAC_PRIMING,
+                audio_specific_config: csl_audio::aac::audio_specific_config(
+                    sample_rate,
+                    channels,
+                )?,
+                name: "FFmpeg AAC (test only)".into(),
+            },
+            stdin: child.stdin.take(),
+            child,
+            aus,
+            reader: Some(reader),
+            blocks_in: 0,
+            aus_out: 0,
+        })
+    }
+
+    /// Take available AUs, never more than one per input block (FFmpeg emits one extra AU
+    /// at the end for its priming).
+    fn take(&mut self, out: &mut Vec<Vec<u8>>, wait: bool) {
+        loop {
+            if self.aus_out >= self.blocks_in {
+                return;
+            }
+            let au = if wait {
+                self.aus.recv().ok()
+            } else {
+                self.aus.try_recv().ok()
+            };
+            let Some(au) = au else { return };
+            out.push(au);
+            self.aus_out += 1;
+        }
+    }
+}
+
+impl csl_audio::AacEncoder for FfmpegAacEncoder {
+    fn info(&self) -> &csl_audio::aac::AacEncoderInfo {
+        &self.info
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<Vec<u8>>) -> csl_audio::Result<()> {
+        use std::io::Write;
+        let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| csl_audio::AudioError::Encoder("flushed".into()))?
+            .write_all(&bytes)
+            .map_err(|e| csl_audio::AudioError::Encoder(format!("ffmpeg stdin: {e}")))?;
+        self.blocks_in += 1;
+        self.take(out, false);
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<Vec<u8>>) -> csl_audio::Result<()> {
+        drop(self.stdin.take());
+        self.take(out, true);
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+impl Drop for FfmpegAacEncoder {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Factory for [`FfmpegAacEncoder`]s.
+pub struct FfmpegAacFactory;
+
+impl csl_audio::AacEncoderFactory for FfmpegAacFactory {
+    fn create(
+        &self,
+        _role: AudioRole,
+        sample_rate: u32,
+        channels: u16,
+        bitrate_kbps: u32,
+    ) -> csl_audio::Result<Box<dyn csl_audio::AacEncoder>> {
+        Ok(Box::new(FfmpegAacEncoder::spawn(
+            sample_rate,
+            channels,
+            bitrate_kbps,
+        )?))
+    }
+}
+
+/// Signal of a [`SynthAudioSource`].
+#[derive(Debug, Clone, Copy)]
+pub enum SynthSignal {
+    /// A one-sample impulse at every capture-clock multiple of `period_us`.
+    Clicks { period_us: i64, amp: f32 },
+    /// A continuous sine.
+    Tone { freq: f32, amp: f32 },
+}
+
+/// **Test only.** A real-time `csl_audio::CaptureSource` stamping 10 ms packets of 48 kHz
+/// stereo on the shared capture clock ([`crate::clock::now_us`]) with exact sample times.
+/// Setting `lost` simulates an unplugged endpoint: one `DeviceLost` error, then silence
+/// (no packets) — exactly what the WASAPI sources do while they retry.
+pub struct SynthAudioSource {
+    pub role: AudioRole,
+    pub signal: SynthSignal,
+    pub start_us: i64,
+    pub next_frame: i64,
+    pub lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reported_lost: bool,
+}
+
+impl SynthAudioSource {
+    pub const RATE: i64 = 48_000;
+
+    pub fn new(
+        role: AudioRole,
+        signal: SynthSignal,
+        start_us: i64,
+        lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            role,
+            signal,
+            start_us,
+            next_frame: 0,
+            lost,
+            reported_lost: false,
+        }
+    }
+
+    fn time_of(&self, frame: i64) -> i64 {
+        self.start_us + (frame * 1_000_000).div_euclid(Self::RATE)
+    }
+
+    fn sample(&self, frame: i64) -> f32 {
+        match self.signal {
+            SynthSignal::Clicks { period_us, amp } => {
+                // The first sample at or after each multiple of the period.
+                let t = self.time_of(frame);
+                let prev = self.time_of(frame - 1);
+                if t.div_euclid(period_us) != prev.div_euclid(period_us) {
+                    amp
+                } else {
+                    0.0
+                }
+            }
+            SynthSignal::Tone { freq, amp } => {
+                let n = frame as f64 / Self::RATE as f64;
+                amp * (std::f64::consts::TAU * f64::from(freq) * n).sin() as f32
+            }
+        }
+    }
+}
+
+impl csl_audio::CaptureSource for SynthAudioSource {
+    fn role(&self) -> AudioRole {
+        self.role
+    }
+
+    fn poll(&mut self, out: &mut Vec<csl_audio::SourceEvent>) {
+        use std::sync::atomic::Ordering;
+        if self.lost.load(Ordering::Acquire) {
+            if !self.reported_lost {
+                self.reported_lost = true;
+                out.push(csl_audio::SourceEvent::Error(
+                    csl_audio::AudioError::DeviceLost(format!("{:?} endpoint removed", self.role)),
+                ));
+            }
+            return;
+        }
+        let now = crate::clock::now_us();
+        while self.time_of(self.next_frame + 480) <= now {
+            let samples = (self.next_frame..self.next_frame + 480)
+                .flat_map(|f| {
+                    let v = self.sample(f);
+                    [v, v]
+                })
+                .collect();
+            out.push(csl_audio::SourceEvent::Packet(csl_audio::SourcePacket {
+                sample_rate: Self::RATE as u32,
+                samples,
+                timestamp_us: self.time_of(self.next_frame),
+                device_position: Some(self.next_frame as u64),
+                discontinuity: false,
+            }));
+            self.next_frame += 480;
+        }
+    }
+}
