@@ -38,11 +38,18 @@ impl AnyStore {
             Self::R2(s) => s.create_multipart(key, ct).await,
         }
     }
-    fn presign(&self, key: &str, id: &str, n: u32) -> Result<String, csl_storage::StorageError> {
+    /// `len` is the exact part length; it is signed into the URL (SEC-006), like the backend.
+    fn presign(
+        &self,
+        key: &str,
+        id: &str,
+        n: u32,
+        len: u64,
+    ) -> Result<String, csl_storage::StorageError> {
         let ttl = Duration::from_secs(600);
         match self {
-            Self::Mem(s) => s.presign_upload_part(key, id, n, ttl),
-            Self::R2(s) => s.presign_upload_part(key, id, n, ttl),
+            Self::Mem(s) => s.presign_upload_part(key, id, n, len, ttl),
+            Self::R2(s) => s.presign_upload_part(key, id, n, len, ttl),
         }
     }
     async fn list(&self, key: &str, id: &str) -> Result<Vec<PartEtag>, csl_storage::StorageError> {
@@ -76,6 +83,7 @@ struct Session {
     store_upload_id: String,
     part_size: u64,
     part_count: u32,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -275,6 +283,7 @@ async fn create_upload(
                     store_upload_id: sid.clone(),
                     part_size: f.part_size,
                     part_count,
+                    size: req.size_bytes,
                 },
             );
             f.clip_session.lock().unwrap().insert(id, u);
@@ -315,6 +324,17 @@ fn lookup(f: &Fake, id: UploadId) -> Option<(String, String, u32, ClipId)> {
     })
 }
 
+/// Exact length of part `n` (all parts but the last are `part_size`).
+fn part_len(f: &Fake, id: UploadId, n: u32) -> u64 {
+    f.sessions.lock().unwrap().get(&id).map_or(0, |s| {
+        if n < s.part_count {
+            s.part_size
+        } else {
+            s.size - u64::from(s.part_count - 1) * s.part_size
+        }
+    })
+}
+
 async fn presign(
     State(f): State<Arc<Fake>>,
     headers: HeaderMap,
@@ -336,7 +356,7 @@ async fn presign(
         if n == 0 || n > count {
             return err(400, "validation_failed", "part number out of range");
         }
-        match f.store.presign(&key, &sid, n) {
+        match f.store.presign(&key, &sid, n, part_len(&f, id, n)) {
             Ok(url) => parts.push(PresignedPart {
                 part_number: n,
                 url,

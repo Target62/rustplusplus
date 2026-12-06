@@ -12,6 +12,8 @@ use crate::StorageError;
 pub const CLIPS_PREFIX: &str = "clips/";
 /// Prefix of approved clips; never expired automatically.
 pub const APPROVED_PREFIX: &str = "approved/";
+/// Prefix of clip thumbnails (small JPEGs uploaded by the owner, <= 512 KiB).
+pub const THUMBS_PREFIX: &str = "thumbs/";
 /// Maximum S3 key length in bytes.
 pub const MAX_KEY_BYTES: usize = 1024;
 
@@ -23,6 +25,11 @@ pub fn clip_object_key(user: &UserId, clip: &ClipId) -> String {
 /// `approved/{user_id}/{clip_id}.mp4`
 pub fn approved_object_key(user: &UserId, clip: &ClipId) -> String {
     format!("{APPROVED_PREFIX}{user}/{clip}.mp4")
+}
+
+/// `thumbs/{user_id}/{clip_id}.jpg`
+pub fn thumbnail_object_key(user: &UserId, clip: &ClipId) -> String {
+    format!("{THUMBS_PREFIX}{user}/{clip}.jpg")
 }
 
 /// Inverse of [`clip_object_key`]; `None` if `key` does not follow the scheme.
