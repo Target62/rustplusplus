@@ -21,6 +21,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 sha2 = "0.10"
 fastrand = "2"
+httpdate = "1"
 
 [dev-dependencies]
 csl-storage = { workspace = true, features = ["test-util"] }

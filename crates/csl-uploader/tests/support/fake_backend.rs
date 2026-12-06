@@ -98,6 +98,14 @@ pub struct Counters {
     pub last_create_completed: AtomicU32,
 }
 
+/// An injected failure of one endpoint.
+struct Fault {
+    left: u32,
+    status: u16,
+    reason: Option<&'static str>,
+    retry_after: Option<&'static str>,
+}
+
 pub struct Fake {
     store: AnyStore,
     user: UserId,
@@ -107,7 +115,7 @@ pub struct Fake {
     sessions: Mutex<HashMap<UploadId, Session>>,
     clip_session: Mutex<HashMap<ClipId, UploadId>>,
     /// endpoint name -> (remaining failures, status)
-    faults: Mutex<HashMap<&'static str, (u32, u16)>>,
+    faults: Mutex<HashMap<&'static str, Fault>>,
     pub counters: Counters,
 }
 
@@ -129,20 +137,50 @@ impl Fake {
     /// Make the next `times` calls of `endpoint` ("register", "create", "presign", "complete")
     /// answer with `status`.
     pub fn inject(&self, endpoint: &'static str, status: u16, times: u32) {
-        self.faults
-            .lock()
-            .unwrap()
-            .insert(endpoint, (times, status));
+        self.inject_full(endpoint, status, times, None, None);
+    }
+
+    /// Like [`Self::inject`] with an error-body `reason` and a `Retry-After` header value.
+    pub fn inject_full(
+        &self,
+        endpoint: &'static str,
+        status: u16,
+        times: u32,
+        reason: Option<&'static str>,
+        retry_after: Option<&'static str>,
+    ) {
+        self.faults.lock().unwrap().insert(
+            endpoint,
+            Fault {
+                left: times,
+                status,
+                reason,
+                retry_after,
+            },
+        );
     }
 
     fn fault(&self, endpoint: &'static str) -> Option<Response> {
         let mut f = self.faults.lock().unwrap();
-        let (left, status) = f.get_mut(endpoint)?;
-        if *left == 0 {
+        let fault = f.get_mut(endpoint)?;
+        if fault.left == 0 {
             return None;
         }
-        *left -= 1;
-        Some(err(*status, "injected", "injected failure"))
+        fault.left -= 1;
+        let mut resp = (
+            StatusCode::from_u16(fault.status).unwrap(),
+            Json(serde_json::json!({
+                "code": "injected",
+                "message": "injected failure",
+                "reason": fault.reason,
+            })),
+        )
+            .into_response();
+        if let Some(ra) = fault.retry_after {
+            resp.headers_mut()
+                .insert("retry-after", ra.parse().unwrap());
+        }
+        Some(resp)
     }
 
     pub fn clip_session_exists(&self, clip: ClipId) -> bool {
