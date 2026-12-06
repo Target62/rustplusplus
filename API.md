@@ -138,8 +138,22 @@ Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `
 | `get_me` | — | `Option<Me>` |
 | `list_audio_devices` | — | `AudioDeviceInfo[]` `{id, name, kind: "input"\|"output", is_default}` |
 | `list_encoders` | — | `EncoderInfo[]` `{id, name, vendor: nvidia\|amd\|intel\|microsoft\|other, codecs: VideoCodec[], hardware}` |
+| `set_clip_thumbnail` | `{thumbnail: ClipThumbnail}` (640×360 JPEG ≤ 512 KiB, base64) | — (stored locally; uploaded via backend `ThumbnailUploadRequest`) |
+| `get_recorder_health` | — | `RecorderHealth` (connected, restarts, last exit class) |
+| `pause_upload` | `{id}` | — |
+| `export_account_data` | — | `ExportResult` (path of JSON written to Downloads; backend `GET /v1/me/export`) |
+| `delete_account` | — | — (backend `DELETE /v1/me`; UI confirm dialog required) |
+| `get_first_run` / `complete_first_run` | — | `FirstRunState` (ADR-0013 privacy choices) |
+| `get_app_info` | — | `AppInfo` (version, paths, build channel) |
+| `open_folder` | `{kind: FolderKind}` | opens Explorer |
+| `save_clip_from_shortcut` / `toggle_buffer_from_shortcut` | — | internal (global hotkeys / tray) |
+
+Desktop-local types `RecorderHealth`, `FirstRunState`, `ExportResult`, `ClipThumbnail` live in
+`apps/desktop/src-tauri/src/contracts_ext.rs` (promotion to csl-contracts: F-07a).
 
 Events: `app://status` (`AppStatus`), `app://clip-saved` (`ClipSavedNotice`),
 `app://upload-progress` (`UploadProgress`), `app://notification` (`Notice`),
-`app://highlight` (`Highlight`).
+`app://highlight` (`Highlight`), `app://clip-updated` (`ClipMetadata`), `app://recorder`
+(`RecorderHealth`), `app://auth` (sign-in completed/failed), `app://feed` (`FeedItem`: round results and
+the player's own highlights only — ADR-0012).
 Clip video playback in the UI uses Tauri's asset protocol restricted to the clips directory.
