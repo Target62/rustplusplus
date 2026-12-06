@@ -1,0 +1,4 @@
+{
+  "code": "slow_down",
+  "message": "polling too fast; increase the interval"
+}

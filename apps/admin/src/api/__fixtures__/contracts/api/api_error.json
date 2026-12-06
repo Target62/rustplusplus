@@ -1,0 +1,4 @@
+{
+  "code": "validation_failed",
+  "message": "sha256 must be 64 hex chars"
+}

@@ -1,0 +1,16 @@
+{
+  "clip_id": "01920000-0000-7000-8000-000000000c11",
+  "completed_parts": [
+    {
+      "etag": "\"d41d8cd98f00b204e9800998ecf8427e\"",
+      "part_number": 1
+    },
+    {
+      "etag": "\"0cc175b9c0f1b6a831c399e269772661\"",
+      "part_number": 2
+    }
+  ],
+  "part_count": 9,
+  "part_size": 8388608,
+  "upload_id": "01920000-0000-7000-8000-0000000000ad"
+}
