@@ -121,3 +121,117 @@ No production code modified.
 1. Fix the four High findings before any tournament pilot; re-test with the tests listed in the
    findings report. 2. Round 2 audit after the desktop/admin apps land and after the fixes.
 3. Start the CSL → Facepunch → EAC confirmation thread with the anti-cheat analysis.
+
+## 2026-12-06 — T3.1b Security audit (round 2)
+
+Code audited: `claude/csl-capture-multi-agent-9c4sq9` @ `cedd244` (includes T2.9: sha256
+verifier/quarantine, immediate session revocation, `CSL_WS_REVALIDATE_S`, `CSL_MAINT_SHA256_*`).
+Full report: `docs/reviews/security-2026-12-round2.md`.
+
+### Tasks completed
+1. **Round-1 regression check** (30 findings, file:line evidence, covering tests run): 20 fixed,
+   5 partly fixed (SEC-005, 017, 021, 022, 029), 5 open (SEC-011, 013, 019, 025, 027). All four
+   round-1 High findings are fixed and covered by tests. None is accepted by an ADR.
+2. **Desktop app review** (static; no Windows host): Tauri capabilities/explicit command list,
+   CSP, asset scope, opener, deep links/events, inert updater, keyring/DPAPI token storage, log
+   redaction, SQLite, crash reports, named-pipe DACL/remote-reject/first-instance/1 MiB frames,
+   ADR-0013 voice strip, thumbnail upload, export/delete UX.
+3. **Admin SPA review**: no XSS sinks (`dangerouslySetInnerHTML`/`innerHTML`/`eval` absent),
+   backend-served CSP with `frame-ancestors 'none'` + `X-Frame-Options: DENY`, bearer tokens (no
+   cookie CSRF surface), dev-fixture gate (`check-no-fixtures.mjs`), brand-asset copy (no path
+   injection; follows symlinks, Info).
+4. **Anti-cheat re-check**: still only WGC + WASAPI process loopback; no game memory access,
+   injection, hooks or overlay; desktop adds only `RegisterHotKey`, toasts, a normal window,
+   process spawn of the recorder and in-process remux. ADR-0012 fixed for players, **not for staff
+   sockets (SEC-202)**. `docs/security/anti-cheat-analysis.md` §2a/§5/§6a updated with the exact
+   list to confirm with Facepunch/EAC and CSL. **No EAC approval is claimed; nothing has been
+   confirmed yet.**
+5. **Supply chain**: root `cargo deny` all ok; root `cargo audit` 0 vulnerabilities (2 ignores);
+   **desktop lockfile: 4 vulnerabilities + 4 unmaintained (SEC-203)**; `pnpm audit` clean for
+   both apps.
+6. **Privacy inventory** rewritten (22 rows, implemented retention, "after DELETE /v1/me"
+   column): map name, highlights/match rows kept after deletion (F-32), crash reports, thumbnails,
+   export contents and gaps.
+7. **T2.9 in scope**: verifier (`FOR UPDATE SKIP LOCKED`, streamed hash, quarantine + audit) and
+   hub revocation verified OK; gap SEC-209 (thumbnail survives quarantine).
+
+New findings: 0 Critical, 0 High, **3 Medium** (SEC-201 voice in the Mix track reaches uploads;
+SEC-202 live enemy info to staff observer sockets; SEC-203 desktop lockfile advisories, CI
+root-only and non-blocking), 9 Low (SEC-204..212), 7 Info (SEC-213..219). Proposed release
+blockers: SEC-201 and SEC-202 before a tournament pilot, SEC-203 before the first public build.
+
+### Files created / modified
+* Created `docs/reviews/security-2026-12-round2.md`
+* Created `tests/integration/tests/security_round2.rs` (QA area, named for this review; 6 pinned
+  controls + 1 ignored failing reproduction of SEC-206)
+* Modified `docs/security/anti-cheat-analysis.md`, `docs/security/privacy-data-inventory.md`,
+  `SECURITY.md`, this report. No product code modified.
+
+### Tests performed + results
+```
+cargo fmt --all --check                                  -> ok
+cargo clippy --workspace --all-targets -- -D warnings     -> Finished ... (exit 0)
+cargo test --workspace --no-fail-fast                    -> exit 0; 53 result lines: 508 passed, 0 failed, 9 ignored
+cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -> Finished (ok)
+services/api/tests/security_round1.rs : ok. 16 passed; 0 failed; 0 ignored
+tests/integration/.../security_round1.rs: ok. 5 passed; 0 failed; 0 ignored (SEC-015/016 un-ignored)
+tests/integration/.../security_round2.rs: ok. 6 passed; 0 failed; 1 ignored
+  (--ignored: sec2_206_unc_or_device_clips_folder_is_rejected FAILS as expected:
+   "\\\\attacker.example\\share\\clips" accepted as a clips folder)
+services/api/tests/t29_backend.rs     : ok. 5 passed; 0 failed
+services/api/tests/t28_backend.rs     : ok. 6 passed; 0 failed
+services/api/tests/telemetry_realtime : ok. 17 passed; 0 failed
+cargo deny check advisories licenses bans sources (root): advisories ok, bans ok, licenses ok, sources ok
+cargo audit (root, 380 crates): 0 vulnerabilities (ignores RUSTSEC-2023-0071, RUSTSEC-2026-0459)
+cargo audit (apps/desktop/src-tauri/Cargo.lock): 4 vulnerabilities, 4 unmaintained warnings
+pnpm audit --prod / pnpm audit (desktop, admin): No known vulnerabilities found
+```
+Flaky test observed (not in my area): the first `cargo test --workspace` run failed
+`csl-audio engine::tests::threaded_engine_runs_live_volume_and_stops` ("17 mix frames", threshold
+20) while clippy/other suites loaded the machine; it passed alone (1.01 s) and in the full
+`--no-fail-fast` re-run. It is a wall-clock-dependent assertion (Agent 03).
+
+### Outstanding issues
+* All round-2 findings are open (only docs/tests were in my area). SEC-011/013/019/025/027 from
+  round 1 remain open; SEC-005/017/021/022/029 partly fixed.
+* Windows-only controls (pipe DACL, Credential Manager, WGC/WASAPI handles, NSIS hooks) were
+  reviewed statically only; a Windows run of the pipe/peer tests is still needed.
+* External: Facepunch/EAC and CSL confirmations (anti-cheat analysis §6a, items 1-8) not started.
+
+### Dependencies on other agents
+* **Agent 01 (contracts)**: SEC-201 (Mix source description in the clip/track metadata so the
+  uploader can fail closed), SEC-206 (`AppSettings::validate` rejects UNC/device/`\\?\` paths;
+  un-ignore `sec2_206_*`), SEC-208 (export fields).
+* **Agent 02 (capture)**: SEC-205 (check client PID / session), SEC-206 (recorder refuses paths
+  outside the configured clips root), SEC-212 (remux drops unknown-handler audio tracks).
+* **Agent 03 (audio)**: SEC-201 (with `include_voice_in_mix` the Mix track must be marked
+  voice-bearing); de-flake `threaded_engine_runs_live_volume_and_stops`.
+* **Agent 04 / 08**: SEC-218 (own-highlight timing residual; document or delay).
+* **Agent 06 (cloud/uploader)**: SEC-017 and SEC-211 (https + expected-host check on part and
+  thumbnail PUT URLs).
+* **Agent 07 (desktop)**: SEC-201 (fail closed in `prepare_for_upload`), SEC-203 (`cargo update`
+  rusqlite/libsqlite3-sys, time, quick-xml in the desktop lock), SEC-204 (step-up UI), SEC-205,
+  SEC-206 (`settings_store` stops accepting `\\`), SEC-207 (Settings.tsx deletion copy), SEC-210
+  (asset scope forbid old dirs), SEC-211 (`open_url` only `https:`), SEC-212, SEC-214
+  (restrict `CSL_LOG` to own crates), SEC-215.
+* **Agent 08 (backend)**: SEC-202 (staff get the player view until `RoundEnded`, or an explicit
+  delayed caster role), SEC-204 (`DELETE /v1/me` requires a recent login), SEC-207 (anonymise
+  `details.editor` in `clip.assign` audit rows; highlight/match row policy), SEC-208, SEC-209
+  (quarantine deletes thumbnail + clears `has_thumbnail`; JPEG magic check on thumbnail
+  complete), SEC-219; round-1 carry-over SEC-013, SEC-021.
+* **Agent 09 (admin)**: SEC-213 (ADR for refresh-token custody / staff sign-in), SEC-215.
+* **Agent 12 (QA)**: owns `tests/integration/tests/security_round2.rs` going forward; add the
+  tests listed in the review §7.
+* **Agent 13 (DevOps)**: SEC-203 (CI audits the desktop lock too, make the `security` job
+  blocking, `cargo deny` incl. licenses), SEC-216 (guard that the updater stays inert until a
+  pubkey and signing exist).
+* **Lead / CSL**: ADR-0012 staff/caster policy (SEC-202); roster/match retention after deletion
+  (SEC-207); correct the RUSTSEC-2026-0459 ignore rationale in `deny.toml`/`.cargo/audit.toml`;
+  start the Facepunch/EAC and CSL confirmations in anti-cheat analysis §6a.
+
+### Recommended next steps
+1. Fix SEC-201 and SEC-202 before any tournament pilot, SEC-203 before the first public build;
+   each owner adds the test listed in the review §7.
+2. Run the Windows-only checks on a Windows host (pipe ACL/peer, Credential Manager, WGC/WASAPI
+   handle rights).
+3. Round 3 after these fixes and after the updater/signing work lands.
