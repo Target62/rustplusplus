@@ -1,16 +1,38 @@
-//! Seam between telemetry ingest and the highlight engine.
+//! Highlights: the seam between telemetry ingest and the `csl-highlights` engine, plus
+//! persistence and push of the engine's final highlights.
 //!
-//! P2 plugs `csl-highlights` in by implementing [`HighlightSink`]: the backend hands it every
-//! batch of newly accepted events (ascending `seq`, already persisted) together with the
-//! backend `MatchId` of each plugin `match_key`; the sink returns the highlights that became
-//! final. The backend persists them, pushes `HighlightDetected` to the player's desktop and
-//! stores them for the admin queue. In P1 the default is [`NoHighlights`] (no engine yet).
+//! * [`HighlightSink`] is what ingest talks to. [`EngineSink`] is the production
+//!   implementation; [`NoHighlights`] is a null sink for builds/tests without an engine.
+//! * **Engine instances.** One [`csl_highlights::HighlightEngine`] per *game server* (created on
+//!   first telemetry). The engine keeps per-match state keyed by the plugin `match_key` inside
+//!   (so effectively `(server_id, match_key)`), but its reorder frontier, clock-offset estimate,
+//!   clip floors and "a new match closes the earlier ones" rule are server scoped, so a
+//!   per-match engine would change detection semantics. Engines of idle servers cost ~200 KB.
+//! * **Ticking.** [`spawn_background`] calls `tick(now)` every `CSL_HIGHLIGHT_TICK_MS`
+//!   (default 500 ms, AGENT-04: 250..=1000) so highlights finalize when the plugin goes quiet.
+//! * **Persistence.** Dirty engines are snapshotted into `highlight_engine_snapshots` every
+//!   `CSL_HIGHLIGHT_SNAPSHOT_S` (default 5 s) and on shutdown; [`EngineSink::restore`] loads the
+//!   snapshots at startup and replays `telemetry_events` received since the snapshot (minus a
+//!   safety margin; the engine de-duplicates by event id), so a crash loses nothing.
+//! * **Output.** Only `Finalized` highlights are stored (`highlights`, server-authored per
+//!   ADR-0014: kinds, score, window, event ids, player SteamID, match, round) and pushed as
+//!   `HighlightDetected` to the owning user (looked up by SteamID). A player without an account
+//!   keeps the row (`user_id` NULL) for admin use. `Provisional` updates are never pushed:
+//!   a "highlight incoming" hint reveals competitive information mid-round (ADR-0012).
 
+use crate::state::{AppState, now_ms};
 use async_trait::async_trait;
 use csl_contracts::highlight::Highlight;
-use csl_contracts::ids::{MatchId, ServerId};
+use csl_contracts::ids::{MatchId, ServerId, UserId};
+use csl_contracts::realtime::ServerMessage;
 use csl_contracts::telemetry::TelemetryEvent;
+use csl_highlights::{
+    EngineConfig, EngineOutput, EngineSnapshot, HighlightEngine, IngestMeta, SnapshotError,
+};
+use sqlx::{PgPool, Row};
 use std::collections::HashMap;
+use std::sync::Mutex;
+use uuid::Uuid;
 
 pub struct SinkBatch<'a> {
     pub server_id: ServerId,
@@ -24,10 +46,19 @@ pub struct SinkBatch<'a> {
 
 #[async_trait]
 pub trait HighlightSink: Send + Sync {
+    /// Newly accepted events (already persisted); returns highlights that became final.
     async fn process(&self, batch: SinkBatch<'_>) -> Vec<Highlight>;
+
+    /// Wall-clock tick: highlights that became final because time passed.
+    async fn tick(&self, _now_ms: i64) -> Vec<(ServerId, Highlight)> {
+        Vec::new()
+    }
+
+    /// Persist volatile state (called periodically and on shutdown).
+    async fn flush(&self) {}
 }
 
-/// P1 default: no highlight engine is attached, so nothing is detected.
+/// No highlight engine attached: nothing is detected (tests, tools).
 pub struct NoHighlights;
 
 #[async_trait]
@@ -35,4 +66,321 @@ impl HighlightSink for NoHighlights {
     async fn process(&self, _batch: SinkBatch<'_>) -> Vec<Highlight> {
         Vec::new()
     }
+}
+
+// ---------------------------------------------------------------------------- engine sink
+
+struct Slot {
+    engine: HighlightEngine,
+    dirty: bool,
+}
+
+/// Production sink backed by `csl-highlights`.
+pub struct EngineSink {
+    db: PgPool,
+    cfg: EngineConfig,
+    engines: Mutex<HashMap<ServerId, Slot>>,
+}
+
+/// Replay this much telemetry before a snapshot's `taken_at`: a batch is persisted (and gets its
+/// `received_at`) slightly before it reaches the engine, so a snapshot can be newer than events
+/// it does not contain yet. Replayed duplicates are dropped by the engine.
+const REPLAY_MARGIN_MS: i64 = 120_000;
+
+fn finalized(outputs: Vec<EngineOutput>, into: &mut Vec<Highlight>) {
+    for o in outputs {
+        match o {
+            EngineOutput::Finalized(d) => into.push(d.highlight),
+            // Provisional: never pushed (ADR-0012). Retracted: provisional-only, nothing stored.
+            // Ignored: diagnostics, counted in the engine stats.
+            EngineOutput::Provisional(_)
+            | EngineOutput::Retracted { .. }
+            | EngineOutput::Ignored { .. } => {}
+        }
+    }
+}
+
+impl EngineSink {
+    pub fn new(db: PgPool, cfg: EngineConfig) -> Result<Self, csl_highlights::ConfigError> {
+        // Fail at startup, not on the first batch, if the engine config is invalid.
+        HighlightEngine::new(cfg.clone())?;
+        Ok(Self {
+            db,
+            cfg,
+            engines: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ServerId, Slot>> {
+        self.engines.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn slot<'a>(&self, map: &'a mut HashMap<ServerId, Slot>, server: ServerId) -> &'a mut Slot {
+        map.entry(server).or_insert_with(|| Slot {
+            // INVARIANT: the config was validated in `new`.
+            engine: HighlightEngine::new(self.cfg.clone()).expect("validated engine config"),
+            dirty: false,
+        })
+    }
+
+    /// Number of servers with a live engine (metrics/tests).
+    pub fn engine_count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Open (not yet final) highlights across all engines (metrics/tests).
+    pub fn pending_count(&self) -> usize {
+        self.lock().values().map(|s| s.engine.pending_count()).sum()
+    }
+
+    /// Load persisted snapshots and replay telemetry received since. Returns the highlights that
+    /// finalized during the replay (the caller stores/pushes them; storage is idempotent).
+    pub async fn restore(&self) -> Result<Vec<(ServerId, Highlight)>, sqlx::Error> {
+        let rows =
+            sqlx::query("SELECT server_id, snapshot, taken_at FROM highlight_engine_snapshots")
+                .fetch_all(&self.db)
+                .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let server = ServerId(row.try_get("server_id")?);
+            let taken_at: i64 = row.try_get("taken_at")?;
+            let snap: serde_json::Value = row.try_get("snapshot")?;
+            let engine = match serde_json::from_value::<EngineSnapshot>(snap)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    HighlightEngine::from_snapshot(s).map_err(|e: SnapshotError| e.to_string())
+                }) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(server = %server.0, error = %e,
+                        "discarding unusable highlight engine snapshot");
+                    continue;
+                }
+            };
+            let mut slot = Slot {
+                engine,
+                dirty: false,
+            };
+            let events = sqlx::query(
+                "SELECT payload, received_at FROM telemetry_events
+                 WHERE server_id = $1 AND received_at >= $2 ORDER BY received_at, seq",
+            )
+            .bind(server.0)
+            .bind(taken_at - REPLAY_MARGIN_MS)
+            .fetch_all(&self.db)
+            .await?;
+            let mut found = Vec::new();
+            let mut replayed = 0usize;
+            for r in events {
+                let payload: serde_json::Value = r.try_get("payload")?;
+                let received: i64 = r.try_get("received_at")?;
+                let Ok(ev) = serde_json::from_value::<TelemetryEvent>(payload) else {
+                    continue;
+                };
+                finalized(
+                    slot.engine
+                        .ingest(server, &ev, IngestMeta::verified(received)),
+                    &mut found,
+                );
+                replayed += 1;
+            }
+            slot.dirty = replayed > 0;
+            tracing::info!(server = %server.0, replayed, pending = slot.engine.pending_count(),
+                "highlight engine restored");
+            out.extend(found.into_iter().map(|h| (server, h)));
+            self.lock().insert(server, slot);
+        }
+        Ok(out)
+    }
+
+    /// Persist the snapshot of every dirty engine.
+    pub async fn save_snapshots(&self) -> Result<usize, sqlx::Error> {
+        let dirty: Vec<(ServerId, EngineSnapshot)> = {
+            let mut g = self.lock();
+            g.iter_mut()
+                .filter(|(_, s)| s.dirty)
+                .map(|(id, s)| {
+                    s.dirty = false;
+                    (*id, s.engine.snapshot())
+                })
+                .collect()
+        };
+        let taken_at = now_ms();
+        let mut saved = 0;
+        for (server, snap) in dirty {
+            let json = match serde_json::to_value(&snap) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot serialize highlight engine snapshot");
+                    continue;
+                }
+            };
+            let res = sqlx::query(
+                "INSERT INTO highlight_engine_snapshots (server_id, snapshot, taken_at)
+                 VALUES ($1,$2,$3)
+                 ON CONFLICT (server_id) DO UPDATE SET snapshot = EXCLUDED.snapshot,
+                    taken_at = EXCLUDED.taken_at",
+            )
+            .bind(server.0)
+            .bind(json)
+            .bind(taken_at)
+            .execute(&self.db)
+            .await;
+            match res {
+                Ok(_) => saved += 1,
+                Err(e) => {
+                    // keep it dirty so the next round retries
+                    if let Some(s) = self.lock().get_mut(&server) {
+                        s.dirty = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(saved)
+    }
+}
+
+#[async_trait]
+impl HighlightSink for EngineSink {
+    async fn process(&self, batch: SinkBatch<'_>) -> Vec<Highlight> {
+        let mut found = Vec::new();
+        let mut g = self.lock();
+        let slot = self.slot(&mut g, batch.server_id);
+        for (key, id) in batch.match_ids {
+            slot.engine.bind_match_id(batch.server_id, key, *id);
+        }
+        let meta = IngestMeta::verified(batch.now_ms);
+        for ev in batch.events {
+            finalized(slot.engine.ingest(batch.server_id, ev, meta), &mut found);
+        }
+        slot.dirty = true;
+        found
+    }
+
+    async fn tick(&self, now_ms: i64) -> Vec<(ServerId, Highlight)> {
+        let mut out = Vec::new();
+        let mut g = self.lock();
+        for (server, slot) in g.iter_mut() {
+            let mut found = Vec::new();
+            finalized(slot.engine.tick(now_ms), &mut found);
+            if !found.is_empty() {
+                slot.dirty = true;
+            }
+            out.extend(found.into_iter().map(|h| (*server, h)));
+        }
+        out
+    }
+
+    async fn flush(&self) {
+        if let Err(e) = self.save_snapshots().await {
+            tracing::warn!(error = %e, "persisting highlight engine snapshots failed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- publish
+
+/// Store (idempotently) and push every highlight; failures are logged, never propagated: the
+/// telemetry is already durable and the engine will not re-emit a finalized highlight.
+pub async fn publish_all(state: &AppState, server_id: ServerId, highlights: &[Highlight]) {
+    for h in highlights {
+        if let Err(e) = store_and_push(state, server_id, h).await {
+            tracing::error!(error = %e, highlight = %h.id, "failed to persist highlight");
+        }
+    }
+}
+
+/// Insert the server-authored highlight (ADR-0014) and push `HighlightDetected` to the owning
+/// user if they have an account. Idempotent by highlight id.
+pub async fn store_and_push(
+    state: &AppState,
+    server_id: ServerId,
+    h: &Highlight,
+) -> Result<(), sqlx::Error> {
+    let steam = i64::try_from(h.player.0).unwrap_or(0);
+    let user: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE steam_id = $1")
+        .bind(steam)
+        .fetch_optional(&state.db)
+        .await?;
+    let match_id: Option<Uuid> = match h.match_id {
+        Some(m) => {
+            sqlx::query_scalar("SELECT id FROM matches WHERE id = $1")
+                .bind(m.0)
+                .fetch_optional(&state.db)
+                .await?
+        }
+        None => None,
+    };
+    let kinds: Vec<String> = h.kinds.iter().map(crate::clips::kind_tag).collect();
+    let events: Vec<Uuid> = h.event_ids.iter().map(|e| e.0).collect();
+    let inserted = sqlx::query(
+        "INSERT INTO highlights (id, user_id, player_steam_id, match_id, round, score, kinds, title,
+            window_start, window_end, peak_ms, event_ids, body, status, created_at, server_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'detected',$14,$15)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(h.id.0)
+    .bind(user)
+    .bind(steam)
+    .bind(match_id)
+    .bind(h.round.and_then(|r| i32::try_from(r).ok()))
+    .bind(h.score)
+    .bind(&kinds)
+    .bind(&h.title)
+    .bind(h.window.start_ms)
+    .bind(h.window.end_ms)
+    .bind(h.peak_ms)
+    .bind(&events)
+    .bind(serde_json::to_value(h).unwrap_or_default())
+    .bind(now_ms())
+    .bind(server_id.0)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(());
+    }
+    if let Some(user) = user {
+        let delivered = state.hub.send(
+            UserId(user),
+            &ServerMessage::HighlightDetected {
+                highlight: h.clone(),
+            },
+        );
+        if delivered > 0 {
+            sqlx::query(
+                "UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'",
+            )
+            .bind(h.id.0)
+            .execute(&state.db)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Background task: tick the sink, publish what finalized, persist snapshots periodically.
+pub fn spawn_background(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(state.cfg.highlight_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut snap = tokio::time::interval(
+            state
+                .cfg
+                .highlight_snapshot_every
+                .max(std::time::Duration::from_secs(1)),
+        );
+        snap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    for (server, h) in state.sink.tick(now_ms()).await {
+                        publish_all(&state, server, std::slice::from_ref(&h)).await;
+                    }
+                }
+                _ = snap.tick() => state.sink.flush().await,
+            }
+        }
+    })
 }

@@ -21,6 +21,7 @@ dev-memory-store = []
 [dependencies]
 csl-contracts.workspace = true
 csl-storage.workspace = true
+csl-highlights.workspace = true
 csl-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -42,7 +43,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "json", "derive"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors", "limit", "timeout", "set-header"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "timeout", "set-header", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 subtle = "2"

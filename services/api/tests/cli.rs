@@ -1,0 +1,152 @@
+//! The `csl-api` binary: `--version`, `migrate`, `CSL_AUTO_MIGRATE`, production-mode R2 checks.
+use sqlx::postgres::PgPoolOptions;
+use std::process::{Command, Output};
+
+const PG_ADMIN_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432";
+const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_csl-api"));
+    for k in [
+        "CSL_DATABASE_URL",
+        "CSL_PUBLIC_BASE_URL",
+        "CSL_SECRET_KEY",
+        "CSL_AUTO_MIGRATE",
+        "CSL_R2_ENDPOINT",
+        "CSL_R2_BUCKET",
+        "CSL_R2_ACCESS_KEY_ID",
+        "CSL_R2_SECRET_ACCESS_KEY",
+        "CSL_R2_ACCOUNT_ID",
+        "CSL_DEV_MEMORY_STORE",
+        "CSL_BIND_ADDR",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+async fn fresh_db() -> (String, String) {
+    let name = format!("csl_a08_{}", uuid::Uuid::new_v4().simple());
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{PG_ADMIN_URL}/postgres"))
+        .await
+        .expect("postgres reachable");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    (name.clone(), format!("{PG_ADMIN_URL}/{name}"))
+}
+
+async fn drop_db(name: &str) {
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{PG_ADMIN_URL}/postgres"))
+        .await
+        .unwrap();
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await;
+}
+
+#[test]
+fn version_and_help_need_no_environment() {
+    let o = bin().arg("--version").output().unwrap();
+    assert!(o.status.success());
+    assert!(text(&o).starts_with(&format!("csl-api {}", env!("CARGO_PKG_VERSION"))));
+    let o = bin().arg("--help").output().unwrap();
+    assert!(o.status.success());
+    assert!(text(&o).contains("migrate"));
+    let o = bin().arg("frobnicate").output().unwrap();
+    assert!(!o.status.success());
+}
+
+#[tokio::test]
+async fn migrate_subcommand_applies_migrations_and_exits() {
+    let (name, url) = fresh_db().await;
+    // needs only the database URL
+    let o = bin()
+        .arg("migrate")
+        .env("CSL_DATABASE_URL", &url)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    assert_eq!(csl_api::db::pending_migrations(&pool).await.unwrap(), 0);
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(applied >= 2, "{applied}");
+    // idempotent
+    let o = bin()
+        .arg("migrate")
+        .env("CSL_DATABASE_URL", &url)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("0 applied"), "{}", text(&o));
+    // without a database URL: clear failure
+    let o = bin().arg("migrate").output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("CSL_DATABASE_URL"));
+    pool.close().await;
+    drop_db(&name).await;
+}
+
+fn serve_env(c: &mut Command, url: &str) {
+    c.env("CSL_DATABASE_URL", url)
+        .env("CSL_PUBLIC_BASE_URL", "http://127.0.0.1:1")
+        .env("CSL_SECRET_KEY", KEY)
+        .env("CSL_BIND_ADDR", "127.0.0.1:0");
+}
+
+#[tokio::test]
+async fn serve_fails_fast_without_object_storage_and_with_pending_migrations() {
+    let (name, url) = fresh_db().await;
+
+    // production mode: no R2 configuration -> refuses to start, naming the variables
+    let mut c = bin();
+    serve_env(&mut c, &url);
+    let o = c.output().unwrap();
+    assert!(!o.status.success());
+    let t = text(&o);
+    assert!(
+        t.contains("CSL_R2_BUCKET") && t.contains("CSL_R2_SECRET_ACCESS_KEY"),
+        "{t}"
+    );
+
+    // half-configured R2 -> names what is missing
+    let mut c = bin();
+    serve_env(&mut c, &url);
+    c.env("CSL_R2_BUCKET", "b");
+    let o = c.output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("CSL_R2_ACCESS_KEY_ID"), "{}", text(&o));
+
+    // CSL_AUTO_MIGRATE=false with an unmigrated database -> refuses to start
+    let mut c = bin();
+    serve_env(&mut c, &url);
+    c.env("CSL_AUTO_MIGRATE", "false")
+        .env("CSL_R2_ENDPOINT", "http://127.0.0.1:1")
+        .env("CSL_R2_BUCKET", "b")
+        .env("CSL_R2_ACCESS_KEY_ID", "k")
+        .env("CSL_R2_SECRET_ACCESS_KEY", "s");
+    let o = c.output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("csl-api migrate"), "{}", text(&o));
+    drop_db(&name).await;
+}

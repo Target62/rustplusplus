@@ -120,6 +120,9 @@ impl HighlightSink for TestSink {
 
 // ---------------------------------------------------------------- app
 
+/// Builds a highlight sink from the freshly migrated test database.
+pub type SinkFactory = Box<dyn FnOnce(&PgPool) -> Arc<dyn HighlightSink>>;
+
 pub struct TestApp {
     pub base: String,
     pub ws_base: String,
@@ -180,6 +183,17 @@ impl TestApp {
     }
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
+        Self::spawn_full(customize, None, None).await
+    }
+
+    /// As [`Self::spawn_with`] with an explicit object store (e.g. `R2Store` against an S3
+    /// emulator) and/or highlight sink built from the test database (e.g. the real
+    /// `EngineSink`). `app.store` / `app.sink` keep pointing at the unused doubles then.
+    pub async fn spawn_full(
+        customize: impl FnOnce(&mut Config),
+        store_override: Option<csl_api::store::DynStore>,
+        sink_override: Option<SinkFactory>,
+    ) -> Self {
         let db_name = format!("csl_a08_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new()
             .max_connections(1)
@@ -214,8 +228,16 @@ impl TestApp {
         csl_api::db::migrate(&db).await.unwrap();
         let store = Arc::new(MemStore::new());
         let sink = Arc::new(TestSink::default());
-        let state = csl_api::build_state(cfg.clone(), db.clone(), store.clone(), sink.clone())
-            .expect("state");
+        let state = csl_api::build_state(
+            cfg.clone(),
+            db.clone(),
+            store_override.unwrap_or_else(|| store.clone()),
+            match sink_override {
+                Some(make) => make(&db),
+                None => sink.clone(),
+            },
+        )
+        .expect("state");
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let st = state.clone();
         tokio::spawn(async move {
