@@ -1,11 +1,31 @@
-import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, FileDown, FileJson, FileSpreadsheet, Link2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  FileDown,
+  FileJson,
+  FileSpreadsheet,
+  GripVertical,
+  Info,
+  Link2,
+  Pencil,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useApi } from '../../api/ApiContext';
-import type { CollectionDetail } from '../../api/contracts';
+import { useUnsupported } from '../../api/capabilities';
+import type { Collection, CollectionDetail } from '../../api/contracts';
 import { decodeDownloadUrl } from '../../api/decoders';
-import { describeError } from '../../api/errors';
-import { useCollection } from '../../api/queries';
+import { describeError, describeMutationError, NOT_SUPPORTED_MESSAGE } from '../../api/errors';
+import {
+  useCollection,
+  useDeleteCollection,
+  useRemoveFromCollection,
+  useReorderCollection,
+  useUpdateCollection,
+} from '../../api/queries';
 import { clipScore, clipTitle, matchLabel } from '../../components/clipParts';
 import { Modal } from '../../components/Modal';
 import { useToast } from '../../components/Toasts';
@@ -20,6 +40,7 @@ import {
 } from '../../components/ui';
 import { attachLinks, buildRows, saveFile, slug, toCsv, toJson } from '../../lib/export';
 import { formatDuration } from '../../lib/format';
+import { moveItem } from '../../lib/reorder';
 
 export function CollectionDetailPage() {
   const { id = '' } = useParams();
@@ -53,6 +74,62 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
   const api = useApi();
   const toast = useToast();
   const [exporting, setExporting] = useState<{ done: number; total: number } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const reorder = useReorderCollection();
+  const remove = useRemoveFromCollection();
+  const noReorder = useUnsupported('collection_reorder');
+  const noRemove = useUnsupported('collection_remove');
+  const noEdit = useUnsupported('collection_edit');
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [overId, setOverId] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState('');
+  const focusAfter = useRef<string | null>(null);
+
+  // Keep keyboard focus on the moved row's button after the optimistic re-render.
+  useEffect(() => {
+    if (!focusAfter.current) return;
+    document.querySelector<HTMLElement>(`[data-focus-key="${focusAfter.current}"]`)?.focus();
+    focusAfter.current = null;
+  }, [items]);
+
+  const ids = items.map((i) => i.clip.id);
+
+  function applyOrder(next: string[], movedId: string, focusKey?: string) {
+    const moved = items.find((i) => i.clip.id === movedId);
+    const pos = next.indexOf(movedId) + 1;
+    if (focusKey) focusAfter.current = focusKey;
+    reorder.mutate(
+      { id: collection.id, clipIds: next },
+      {
+        onSuccess: () => {
+          setAnnounce(
+            `Moved ${moved ? clipTitle(moved) : 'clip'} to position ${pos} of ${next.length}`,
+          );
+        },
+        onError: (e) => {
+          toast.push('error', describeMutationError(e));
+        },
+      },
+    );
+  }
+
+  function moveBy(idx: number, delta: number, dir: 'up' | 'down') {
+    const target = idx + delta;
+    const id = ids[idx];
+    if (id === undefined || target < 0 || target >= ids.length) return;
+    applyOrder(moveItem(ids, idx, target), id, `${id}:${dir}`);
+  }
+
+  function dropOn(targetId: string) {
+    const from = dragId ? ids.indexOf(dragId) : -1;
+    const to = ids.indexOf(targetId);
+    const moving = dragId;
+    setDragId(null);
+    setOverId(null);
+    if (from < 0 || to < 0 || from === to || !moving) return;
+    applyOrder(moveItem(ids, from, to), moving);
+  }
 
   async function run({ format, links }: ExportKind) {
     let rows = buildRows(items);
@@ -80,6 +157,8 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
     }
   }
 
+  const canReorder = !noReorder && items.length > 1;
+
   return (
     <>
       <PageHeader
@@ -87,6 +166,25 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
         subtitle={collection.description ?? `${collection.item_count} clips, in recap order`}
         actions={
           <div className="btn-row">
+            <Button
+              icon={<Pencil size={14} aria-hidden />}
+              disabled={noEdit}
+              onClick={() => {
+                setEditing(true);
+              }}
+            >
+              Rename
+            </Button>
+            <Button
+              variant="danger"
+              icon={<Trash2 size={14} aria-hidden />}
+              disabled={noEdit}
+              onClick={() => {
+                setDeleting(true);
+              }}
+            >
+              Delete
+            </Button>
             <Button
               icon={<FileSpreadsheet size={14} aria-hidden />}
               disabled={items.length === 0}
@@ -129,6 +227,11 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
           </div>
         }
       />
+      {noReorder || noRemove || noEdit ? (
+        <p className="notice" role="note">
+          <Info size={14} aria-hidden /> {NOT_SUPPORTED_MESSAGE}
+        </p>
+      ) : null}
       {items.length === 0 ? (
         <EmptyState
           title="This collection is empty"
@@ -141,12 +244,20 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
         />
       ) : (
         <div className="table-wrap">
-          <table className="data-table">
+          {canReorder ? (
+            <p className="table-hint muted small">
+              Drag the handle to reorder, or use the arrow buttons (keyboard friendly).
+            </p>
+          ) : null}
+          <table className="data-table" aria-busy={reorder.isPending || remove.isPending}>
             <caption className="sr-only">Clips in {collection.name}, in order</caption>
             <thead>
               <tr>
                 <th scope="col" className="num">
                   #
+                </th>
+                <th scope="col" className="col-order">
+                  <span className="sr-only">Order</span>
                 </th>
                 <th scope="col" className="col-score">
                   Score
@@ -155,20 +266,102 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
                 <th scope="col">Match</th>
                 <th scope="col">Length</th>
                 <th scope="col">Status</th>
+                <th scope="col" className="col-actions">
+                  <span className="sr-only">Remove</span>
+                </th>
               </tr>
             </thead>
             <tbody>
               {items.map((i, idx) => {
                 const m = matchLabel(i);
+                const id = i.clip.id;
+                const t = clipTitle(i);
+                const cls = [
+                  dragId === id ? 'dragging' : '',
+                  overId === id && dragId !== id ? 'drop-target' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
                 return (
-                  <tr key={i.clip.id}>
+                  <tr
+                    key={id}
+                    className={cls || undefined}
+                    data-clip-id={id}
+                    onDragOver={
+                      canReorder
+                        ? (e) => {
+                            if (!dragId) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (overId !== id) setOverId(id);
+                          }
+                        : undefined
+                    }
+                    onDrop={
+                      canReorder
+                        ? (e) => {
+                            e.preventDefault();
+                            dropOn(id);
+                          }
+                        : undefined
+                    }
+                  >
                     <td className="num">{idx + 1}</td>
+                    <td className="col-order">
+                      <span className="order-ctl">
+                        <button
+                          type="button"
+                          className="icon-btn drag-handle"
+                          aria-label={`Drag to reorder ${t}`}
+                          draggable={canReorder}
+                          disabled={!canReorder}
+                          title="Drag to reorder"
+                          onDragStart={(e) => {
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', id);
+                            setDragId(id);
+                          }}
+                          onDragEnd={() => {
+                            setDragId(null);
+                            setOverId(null);
+                          }}
+                        >
+                          <GripVertical size={15} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          data-focus-key={`${id}:up`}
+                          aria-label={`Move ${t} up`}
+                          title="Move up"
+                          disabled={!canReorder || idx === 0 || reorder.isPending}
+                          onClick={() => {
+                            moveBy(idx, -1, 'up');
+                          }}
+                        >
+                          <ArrowUp size={14} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          data-focus-key={`${id}:down`}
+                          aria-label={`Move ${t} down`}
+                          title="Move down"
+                          disabled={!canReorder || idx === items.length - 1 || reorder.isPending}
+                          onClick={() => {
+                            moveBy(idx, 1, 'down');
+                          }}
+                        >
+                          <ArrowDown size={14} aria-hidden />
+                        </button>
+                      </span>
+                    </td>
                     <td className="col-score">
                       <ScoreBadge score={clipScore(i.clip)} />
                     </td>
                     <td className="col-clip">
-                      <Link to={`/clips/${i.clip.id}`} className="clip-link">
-                        {clipTitle(i)}
+                      <Link to={`/clips/${id}`} className="clip-link">
+                        {t}
                       </Link>
                       <span className="sub">{i.owner_display_name}</span>
                     </td>
@@ -180,6 +373,30 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
                     <td>
                       <StatusBadge status={i.review_status} />
                     </td>
+                    <td className="col-actions">
+                      <button
+                        type="button"
+                        className="icon-btn bad"
+                        aria-label={`Remove ${t} from collection`}
+                        title="Remove from collection"
+                        disabled={noRemove || remove.isPending}
+                        onClick={() => {
+                          remove.mutate(
+                            { id: collection.id, clipId: id },
+                            {
+                              onSuccess: () => {
+                                toast.push('success', `Removed “${t}”`);
+                              },
+                              onError: (e) => {
+                                toast.push('error', describeMutationError(e));
+                              },
+                            },
+                          );
+                        }}
+                      >
+                        <X size={15} aria-hidden />
+                      </button>
+                    </td>
                   </tr>
                 );
               })}
@@ -187,6 +404,25 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
           </table>
         </div>
       )}
+      <p className="sr-only" role="status" aria-live="polite">
+        {announce}
+      </p>
+      {editing ? (
+        <EditDialog
+          collection={collection}
+          onClose={() => {
+            setEditing(false);
+          }}
+        />
+      ) : null}
+      {deleting ? (
+        <DeleteDialog
+          collection={collection}
+          onClose={() => {
+            setDeleting(false);
+          }}
+        />
+      ) : null}
       {exporting ? (
         <Modal title="Preparing export" onClose={() => undefined} dismissible={false}>
           <p>
@@ -196,5 +432,118 @@ function CollectionView({ detail }: { detail: CollectionDetail }) {
         </Modal>
       ) : null}
     </>
+  );
+}
+
+function EditDialog({ collection, onClose }: { collection: Collection; onClose: () => void }) {
+  const update = useUpdateCollection();
+  const toast = useToast();
+  const [name, setName] = useState(collection.name);
+  const [description, setDescription] = useState(collection.description ?? '');
+  const changed =
+    name.trim() !== collection.name || description.trim() !== (collection.description ?? '');
+  return (
+    <Modal title="Edit collection" onClose={onClose}>
+      <form
+        className="form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          update.mutate(
+            {
+              id: collection.id,
+              name: name.trim(),
+              description: description.trim() || null,
+            },
+            {
+              onSuccess: () => {
+                toast.push('success', 'Collection updated');
+                onClose();
+              },
+            },
+          );
+        }}
+      >
+        <label htmlFor="edit-col-name">Name</label>
+        <input
+          id="edit-col-name"
+          data-autofocus
+          required
+          maxLength={120}
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+          }}
+        />
+        <label htmlFor="edit-col-desc">Description (optional)</label>
+        <textarea
+          id="edit-col-desc"
+          rows={3}
+          maxLength={500}
+          value={description}
+          onChange={(e) => {
+            setDescription(e.target.value);
+          }}
+        />
+        {update.isError ? (
+          <p className="field-error" role="alert">
+            {describeMutationError(update.error)}
+          </p>
+        ) : null}
+        <div className="btn-row end">
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            loading={update.isPending}
+            disabled={!name.trim() || !changed}
+          >
+            Save
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function DeleteDialog({ collection, onClose }: { collection: Collection; onClose: () => void }) {
+  const del = useDeleteCollection();
+  const toast = useToast();
+  const navigate = useNavigate();
+  return (
+    <Modal title="Delete collection?" onClose={onClose}>
+      <p>
+        “{collection.name}” will be deleted. The {collection.item_count} clip
+        {collection.item_count === 1 ? '' : 's'} in it are not deleted.
+      </p>
+      {del.isError ? (
+        <p className="field-error" role="alert">
+          {describeMutationError(del.error)}
+        </p>
+      ) : null}
+      <div className="btn-row end">
+        <Button variant="ghost" data-autofocus onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="danger"
+          loading={del.isPending}
+          onClick={() => {
+            del.mutate(
+              { id: collection.id },
+              {
+                onSuccess: () => {
+                  toast.push('success', `Deleted “${collection.name}”`);
+                  void navigate('/collections', { replace: true });
+                },
+              },
+            );
+          }}
+        >
+          Delete collection
+        </Button>
+      </div>
+    </Modal>
   );
 }

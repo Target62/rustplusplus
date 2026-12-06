@@ -130,6 +130,11 @@ pub fn router(state: AppState) -> Router {
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(cfg.json_body_limit));
 
+    // Admin SPA (`CSL_ADMIN_DIR`) under /admin; outside the API body-limit/CORS layers.
+    if let Some(dir) = &cfg.admin_dir {
+        app = app.merge(crate::spa::router(dir));
+    }
+
     let origins: Vec<HeaderValue> = cfg
         .admin_origins
         .iter()

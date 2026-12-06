@@ -26,7 +26,20 @@ on CSL's servers requires CSL's authorization.**
    `oxide.reload CSLTelemetry` (Carbon: `c.reload CSLTelemetry`).
 4. Run `csl.selftest` (expects "HMAC-SHA256 self-test passed") and `csl.status`.
 
-Server clock must be NTP-synchronized: the backend rejects timestamps more than 300 s off.
+Server clock requirements (NTP-synchronized, mandatory):
+* The backend rejects requests whose signature timestamp is more than 300 s off.
+* `occurred_at` comes from the server clock. A backwards clock jump of more than 2 s (or a
+  server running behind) makes the highlight engine treat events as late and reject them, so
+  keep `chrony`/`ntpd` running and avoid manual clock changes during a match.
+
+Behaviour guaranteed for the backend (ADR-0011):
+* `match_key` is a fresh UUID (UUIDv7-style) per match, so `(server_id, match_key)` never collides.
+* `round_started` is emitted for every round (`csl.round start`); kills before the first
+  round_started carry `round: null` and are treated as warmup. Always start the round when
+  live play begins.
+* Batches are flushed immediately on match start and on round start/end and match end; otherwise
+  every `Batch interval` (default and maximum 2 s).
+* `seq` is monotonic and persisted in blocks of 100, so it is never reused after a restart or crash.
 
 ## Config
 
@@ -37,7 +50,7 @@ Server clock must be NTP-synchronized: the backend rejects timestamps more than 
 | Server secret | empty | HMAC key. Stored in the config file only; never logged, never sent |
 | Region | `na` | `na`, `eu`, `other` (used when a match is started with `-`) |
 | Default format | `5v5` | `1v1`, `2v2`, `5v5`, `8v8`, `other` (used when started with `-`) |
-| Batch interval (seconds) | 2 | Flush timer |
+| Batch interval (seconds) | 2 | Flush timer; 0.25-2 (values above 2 are clamped, highlight engine needs < 5 s) |
 | Max events per batch | 100 | 1-500 |
 | Max events kept in memory before spilling to disk | 2000 | Overflow goes to data-file chunks |
 | Events per spill file / Max spill files | 500 / 40 | Bounded ring; when full the oldest chunk is dropped (counted in `csl.status` `dropped`) |

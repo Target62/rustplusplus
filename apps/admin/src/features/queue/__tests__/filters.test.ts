@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { AdminClipItem } from '../../../api/contracts';
 import {
   DEFAULT_FILTERS,
   activeFilterCount,
   parseFilters,
   serializeFilters,
   toApiQuery,
-  withinDateRange,
+  dayEndExclusiveMs,
+  dayStartMs,
 } from '../filters';
 
 const MATCH = '01920000-0000-7000-8000-000000000a7c';
@@ -73,6 +73,7 @@ describe('filters <-> URL', () => {
       sort: 'oldest',
     });
     expect(q).not.toHaveProperty('from');
+    expect(q.created_from).toBe(Date.parse('2026-12-01T00:00:00Z'));
     expect(toApiQuery(DEFAULT_FILTERS).status).toBeUndefined();
     expect(toApiQuery(DEFAULT_FILTERS).verified).toBeUndefined();
   });
@@ -91,17 +92,24 @@ describe('filters <-> URL', () => {
   });
 });
 
-describe('date range (client side, UTC, inclusive)', () => {
-  const at = (iso: string) => ({ clip: { created_at: Date.parse(iso) } }) as AdminClipItem;
-  it('includes the whole `to` day', () => {
-    const r = { from: '2026-12-02', to: '2026-12-03' };
-    expect(withinDateRange(at('2026-12-01T23:59:59Z'), r)).toBe(false);
-    expect(withinDateRange(at('2026-12-02T00:00:00Z'), r)).toBe(true);
-    expect(withinDateRange(at('2026-12-03T23:59:59Z'), r)).toBe(true);
-    expect(withinDateRange(at('2026-12-04T00:00:00Z'), r)).toBe(false);
+describe('date range -> backend created_from / created_to (Unix ms, UTC)', () => {
+  it('sends the start of `from` and the exclusive end of the `to` day', () => {
+    const q = toApiQuery({ ...DEFAULT_FILTERS, from: '2026-12-02', to: '2026-12-03' });
+    expect(q.created_from).toBe(Date.parse('2026-12-02T00:00:00Z'));
+    expect(q.created_to).toBe(Date.parse('2026-12-04T00:00:00Z'));
+    expect(q).not.toHaveProperty('from');
+    expect(q).not.toHaveProperty('to');
   });
-  it('open ended ranges', () => {
-    expect(withinDateRange(at('2000-01-01T00:00:00Z'), { from: '', to: '' })).toBe(true);
-    expect(withinDateRange(at('2026-12-01T00:00:00Z'), { from: '2026-12-02', to: '' })).toBe(false);
+  it('open ended ranges omit the missing bound', () => {
+    expect(toApiQuery(DEFAULT_FILTERS).created_from).toBeUndefined();
+    expect(toApiQuery(DEFAULT_FILTERS).created_to).toBeUndefined();
+    const only = toApiQuery({ ...DEFAULT_FILTERS, from: '2026-12-02' });
+    expect(only.created_from).toBe(Date.parse('2026-12-02T00:00:00Z'));
+    expect(only.created_to).toBeUndefined();
+  });
+  it('ignores malformed dates', () => {
+    expect(dayStartMs('2026-13-45')).toBeUndefined();
+    expect(dayStartMs('tomorrow')).toBeUndefined();
+    expect(dayEndExclusiveMs('')).toBeUndefined();
   });
 });

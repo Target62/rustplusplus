@@ -11,6 +11,7 @@ import { buildStorage, buildWorld, uuid, type FixtureWorld } from './data';
 const world: FixtureWorld = buildWorld();
 let polls = 0;
 let secretCounter = 0;
+let collectionCounter = 0;
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(status === 204 ? null : JSON.stringify(body), {
@@ -90,6 +91,10 @@ function filterQueue(p: URLSearchParams): AdminClipItem[] {
   if (st) xs = xs.filter((i) => i.review_status === st);
   const v = p.get('verified');
   if (v) xs = xs.filter((i) => i.verified === (v === 'true'));
+  const from = num('created_from');
+  if (from !== null) xs = xs.filter((i) => i.clip.created_at >= from);
+  const to = num('created_to');
+  if (to !== null) xs = xs.filter((i) => i.clip.created_at < to);
   const sort = p.get('sort') ?? 'newest';
   xs.sort((a, b) =>
     sort === 'score'
@@ -137,7 +142,8 @@ async function route(req: Request): Promise<Response> {
   }
   if (path === '/v1/auth/device/token' && method === 'POST') {
     polls += 1;
-    if (polls === 3) return err(429, 'slow_down', 'polling too fast');
+    // ADR-0011: slow_down is a 200 body that carries the new interval.
+    if (polls === 3) return json(200, { status: 'slow_down', interval_s: 2 });
     if (polls < 5) return json(200, { status: 'pending' });
     return json(200, { status: 'complete', tokens: pair('admin') });
   }
@@ -162,6 +168,11 @@ async function route(req: Request): Promise<Response> {
   if (m?.[1] && method === 'GET') {
     const it = findItem(m[1]);
     return it ? json(200, it.clip) : err(404, 'not_found', 'clip not found');
+  }
+  m = /^\/v1\/admin\/clips\/([^/]+)$/.exec(path);
+  if (m?.[1] && method === 'GET') {
+    const it = findItem(m[1]);
+    return it ? json(200, it) : err(404, 'not_found', 'clip not found');
   }
   m = /^\/v1\/admin\/clips\/([^/]+)\/(download|review|assign)$/.exec(path);
   if (m?.[1]) {
@@ -191,7 +202,7 @@ async function route(req: Request): Promise<Response> {
   if (path === '/v1/admin/collections' && method === 'POST') {
     const b = await body();
     const c = {
-      id: uuid('c011', world.collections.length + 1),
+      id: uuid('c011', 100 + ++collectionCounter),
       name: String(b.name),
       description: (b.description as string | null) ?? null,
       created_by: meFor(role).user_id,
@@ -202,8 +213,46 @@ async function route(req: Request): Promise<Response> {
     world.collectionItems.set(c.id, []);
     return json(201, c);
   }
+  m = /^\/v1\/admin\/collections\/([^/]+)\/items\/([^/]+)$/.exec(path);
+  if (m?.[1] && m[2] && method === 'DELETE') {
+    const list = world.collectionItems.get(m[1]);
+    if (!list || !list.includes(m[2])) return err(404, 'not_found', 'item not in collection');
+    world.collectionItems.set(
+      m[1],
+      list.filter((x) => x !== m?.[2]),
+    );
+    return json(204, null);
+  }
   m = /^\/v1\/admin\/collections\/([^/]+)(\/items)?$/.exec(path);
   if (m?.[1]) {
+    const cid = m[1];
+    const col = world.collections.find((x) => x.id === cid);
+    if (!m[2] && method === 'PATCH') {
+      if (!col) return err(404, 'not_found', 'collection not found');
+      const b = await body();
+      if (typeof b.name === 'string') {
+        if (!b.name.trim()) return err(400, 'validation_failed', 'name must not be empty');
+        col.name = b.name.trim();
+      }
+      if ('description' in b) col.description = (b.description as string | null) ?? null;
+      return json(200, col);
+    }
+    if (!m[2] && method === 'DELETE') {
+      if (!col) return err(404, 'not_found', 'collection not found');
+      world.collections.splice(world.collections.indexOf(col), 1);
+      world.collectionItems.delete(cid);
+      return json(204, null);
+    }
+    if (m[2] && method === 'PUT') {
+      const list = world.collectionItems.get(cid);
+      if (!list || !col) return err(404, 'not_found', 'collection not found');
+      const ids = ((await body()).clip_ids as string[] | undefined) ?? [];
+      if (ids.length !== list.length || ids.some((x) => !list.includes(x))) {
+        return err(400, 'validation_failed', 'clip_ids must be a permutation of the items');
+      }
+      world.collectionItems.set(cid, ids);
+      return json(200, collectionDetail(cid));
+    }
     if (m[2] && method === 'POST') {
       const b = await body();
       const list = world.collectionItems.get(m[1]);

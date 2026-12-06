@@ -22,16 +22,23 @@ export CSL_DEV_MEMORY_STORE=1
 cargo run -p csl-api --features dev-memory-store
 ```
 
-> **R2 wiring is a P2 seam.** `build_store()` in `src/main.rs` is where
-> `csl_storage::R2Store` (Agent 06) gets constructed from `CSL_R2_*`; until it exists the
-> binary only starts with the dev-only in-memory store (feature `dev-memory-store`, never
-> enable it in release builds). The library (`csl_api::serve`) accepts any store that
-> implements `csl_api::store::Store` (use `csl_api::impl_dyn_store!(MyStore)` for an
-> `ObjectStore`).
+**Object storage** is `csl_storage::R2Store` (Cloudflare R2 over the S3 API) built from
+`CSL_R2_*` by `build_store()` in `src/main.rs`. Production mode (the default) refuses to start
+unless the configuration is complete and names every missing variable. The in-memory store
+exists only in `--features dev-memory-store` builds and only with `CSL_DEV_MEMORY_STORE=1`
+(never enable it in release builds). The library (`csl_api::serve`) accepts any store that
+implements `csl_api::store::Store` (`csl_api::impl_dyn_store!(MyStore)` for an `ObjectStore`).
 
-Migrations run automatically at start (`services/api/migrations`, `sqlx::migrate!`,
-forward-only; the migration set is embedded in the binary). `/health` is liveness,
-`/health/ready` checks the database.
+```bash
+csl-api              # = csl-api serve
+csl-api migrate      # apply embedded migrations and exit (needs only CSL_DATABASE_URL)
+csl-api --version
+```
+
+Migrations run automatically at start by default (`CSL_AUTO_MIGRATE=true`; forward-only,
+embedded in the binary). With `CSL_AUTO_MIGRATE=false` the server refuses to start while
+migrations are pending: run `csl-api migrate` as a separate job first (needed once there is more
+than one instance). `/health` is liveness, `/health/ready` checks the database.
 
 Sign in from a terminal: `POST /v1/auth/device`, open `verification_url` in a browser, confirm
 the code, sign in with Steam, then poll `POST /v1/auth/device/token`. The admin dashboard uses
@@ -51,7 +58,13 @@ the same device flow.
 | `CSL_STEAM_OPENID_ENDPOINT` | no | `https://steamcommunity.com/openid/login` | Override (tests / mock only) |
 | `CSL_STEAM_API_BASE_URL` | no | `https://api.steampowered.com` | Override (tests / mock only) |
 | `CSL_BOOTSTRAP_ADMIN_STEAM_IDS` | no | none | Comma separated SteamID64s granted `admin` on login |
-| `CSL_R2_ACCOUNT_ID`, `CSL_R2_ACCESS_KEY_ID`, `CSL_R2_SECRET_ACCESS_KEY`, `CSL_R2_BUCKET`, `CSL_R2_ENDPOINT` | all four first ones together | – | Passed through to `R2Store` (P2); endpoint optional (S3 emulator) |
+| `CSL_R2_ACCESS_KEY_ID`, `CSL_R2_SECRET_ACCESS_KEY`, `CSL_R2_BUCKET` | yes (production) | – | R2 API credentials and bucket |
+| `CSL_R2_ENDPOINT` or `CSL_R2_ACCOUNT_ID` | one of them | endpoint derived from the account id: `https://<id>.r2.cloudflarestorage.com` | S3 endpoint (`http://` only for localhost emulators) |
+| `CSL_R2_REGION` / `CSL_R2_PATH_STYLE` | no | `auto` / `true` | As emitted by `terraform output backend_env` |
+| `CSL_ADMIN_DIR` | no | unset (no SPA) | Built admin SPA (`apps/admin/dist`), served under `/admin` with CSP + `frame-ancestors 'none'`; ignored (with a warning) unless it contains `index.html` |
+| `CSL_AUTO_MIGRATE` | no | `true` | Apply migrations at start; `false` = fail while any are pending |
+| `CSL_HIGHLIGHT_TICK_MS` | no | 500 | Highlight engine `tick(now)` period (100..=5000; AGENT-04: 250..=1000) |
+| `CSL_HIGHLIGHT_SNAPSHOT_S` | no | 5 | Interval for persisting dirty highlight-engine snapshots |
 | `CSL_TRUST_PROXY` | no | false | Use the last `X-Forwarded-For` entry as client IP (only behind your own proxy) |
 | `CSL_ACCESS_TTL_S` / `CSL_REFRESH_TTL_S` | no | 900 / 5184000 | Token lifetimes (15 min / 60 days) |
 | `CSL_MAX_CLIP_BYTES` | no | 4 GiB | Max clip size |
@@ -70,7 +83,14 @@ string, no headers).
 
 Need PostgreSQL at `postgres://postgres:postgres@127.0.0.1:5432`; every test creates and drops
 its own `csl_a08_<uuid>` database. Steam is replaced by a local mock server and storage by an
-in-memory double, both test-only.
+in-memory double, both test-only. `tests/r2_storage.rs` exercises the real `R2Store` through
+the HTTP API against an S3 emulator and skips unless `CSL_S3_TEST_ENDPOINT` is set:
+
+```bash
+python3 -m venv /tmp/a08a-venv && /tmp/a08a-venv/bin/pip install 'moto[server]'
+/tmp/a08a-venv/bin/moto_server -H 127.0.0.1 -p 5121 &
+CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5121 cargo test -p csl-api --test r2_storage
+```
 
 ```bash
 CARGO_BUILD_JOBS=2 cargo test -p csl-api
@@ -79,8 +99,15 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 
 ## Operations notes
 
-* Single instance assumption: rate limiting and the realtime hub are in-process. Scaling out
-  needs a shared limiter (Redis) and a pub/sub fan-out for the hub (P3).
+* Single instance assumption: rate limiting, the realtime hub and the highlight engine are
+  in-process. Path to several instances (F-08d): see the module docs of `src/hub.rs`
+  (Postgres `LISTEN/NOTIFY` fan-out behind `Hub::send`/`send_staff`, shared rate limiter, one
+  highlight engine owner per game server via advisory lock, `CSL_AUTO_MIGRATE=false` + migrate job).
+* Telemetry replay protection is the Postgres `SeqGuard` (`src/seqguard.rs`, ADR-0011 window
+  1024) and runs inside the ingest transaction; highlight-engine snapshots live in
+  `highlight_engine_snapshots` and are restored (plus telemetry replay) at start.
+* ADR-0012: players never receive enemy alive counts or the live kill feed during a round
+  (`src/realtime.rs` module docs); staff observers not on the roster keep the live view.
 * `telemetry_events` is hash-partitioned by server (4 partitions); add partitions via a new
   migration if volume requires it.
 * Rotating `CSL_SECRET_KEY` requires re-registering (rotating) server secrets; the encrypted

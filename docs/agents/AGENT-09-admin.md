@@ -195,3 +195,25 @@ Exact requests so the UI can drop its workarounds; none were faked in the UI.
 Wire `admin_spa` into the backend and add the header CSP; resolve backend gaps 1–5; an end-to-end Playwright
 run against the real API + Postgres + MinIO/R2 (device flow with the Steam mock) in CI; unify tokens with
 `apps/desktop`; adopt TypeScript 7 when typescript-eslint supports it.
+
+## 2026-12-06 — T2.4b admin console round 2 (F-09a/b/c, ADR-0011 mirror)
+
+### Tasks completed
+1. **Contract mirror (ADR-0011)**: `auth/deviceFlow.ts` adopts `200 {status:"slow_down", interval_s}` (never shortens, legacy 429 kept); `region`/`teamFormat` decoders map unknown strings to `other`; `HighlightKind` `unknown` (unknown tags degrade to `{type:"unknown"}`, rendered "Highlight", not offered as a filter); `ApiErrorCode` union incl. `duplicate_clip` + `unknown` fallback (`apiErrorCode()`, `ApiRequestError.errorCode`), `ClipConflict`; `LiveTeam.alive?` mirrored + tolerant decoder; `AdminClipItem.thumbnail_url?` / `assigned_editor_name?`; `UpdateCollectionRequest`, `ReorderCollectionRequest`. Golden fixtures re-copied from `tests/integration/fixtures/contracts/{api,clip,highlight}` (excluded from prettier; they are generated).
+2. **F-09b brand unification**: `styles/tokens.css` now carries the desktop palette (bg-0/1, surface-1..4, line-1..3, text-1..3, CSL Volt `#CBF23D` + volt-text/ink, rec/success/warn/info), radii (4/6/10/14/18), shadows and font families (Inter Variable UI, Barlow Condensed display via copied woff2 + OFL licence in `src/assets/fonts`, desktop system mono stack; the JetBrains Mono dependency was removed). All CSS variables were renamed to the desktop names and hard-coded oranges removed. Logo mark/wordmark copied (`components/Logo.tsx`, `src/assets/brand/mark.svg`, favicon). Notch motif: volt corner on the sign-in card, notched score badges, volt rail on the active nav item. The console keeps its own denser type scale/layout (documented in tokens.css). Selected rows use `--volt-faint` so `text-3` keeps >= 4.5:1.
+3. **F-09c game-consistent fixtures**: `src/fixtures/rules.ts` (team size per format; no clutch / team wipe in 1v1; clutch opponents and multi-kill count <= team size; team wipe size == team size; titles derived from kinds; rounds <= rounds played). `fixtures/__tests__/consistency.test.ts` validates the whole generated world plus the validator itself.
+4. **New backend endpoints** (feature-detected via `api/capabilities.ts`; a 405 or an unrouted 404 without the API's `not_found` body means "backend older than the console", a real `not_found` stays an error): `GET /v1/admin/clips/{id}` for deep links (falls back to `/v1/clips/{id}` plus an explanatory note); `created_from`/`created_to` Unix ms on the queue (client-side date filtering removed; the `to` day is made inclusive by sending next-day 00:00Z as the exclusive bound); thumbnails (grid, `<video poster>`, table hover preview = thumbnail image only, glyph-tile fallback on error/expiry); `assigned_editor_name` preferred over the admin user list; collections rename (PATCH), delete (DELETE + confirm), remove clip, reorder (PUT items) with drag handle and up/down buttons (keyboard alternative) + live-region announcement, optimistic update with rollback.
+5. **ADR-0012**: Tournaments page carries a "Staff only" note for live scores/status.
+6. Fixture adapter implements all new routes (slow_down as 200, created_from/to, clip by id, collection PATCH/DELETE/PUT/item DELETE).
+
+### Files
+`apps/admin/src/{api/{contracts,decoders,errors,queries,capabilities(new)}.ts, auth/deviceFlow.ts, components/{Logo(new),Shell,clipParts}.tsx, features/{collections/CollectionDetailPage,queue/*,clip/ClipDetailPage,admin/TournamentsPage,useAssigneeNames}, fixtures/{data,adapter,rules(new)}.ts, lib/{format,reorder(new)}.ts, styles/*.css, assets/**}`. New tests: `collections/__tests__/CollectionDetailPage`, `clip/__tests__/ClipDeepLink`, `queue/__tests__/QueueThumbs`, `fixtures/__tests__/consistency`; extended `contracts`, `filters`, `QueuePage`, `deviceFlow` tests. `scripts/{a11y,screenshots}.mjs` gained collection detail, clip deep link and hover preview; `docs/screenshots/*` regenerated (new 16, 17).
+
+### Verification (apps/admin)
+`pnpm typecheck` clean; `pnpm lint` clean; `pnpm test` 13 files / 118 tests passed; `pnpm build` ok (fixture-leak check clean); `pnpm a11y` 12 screens, 0 violations; `pnpm screenshots` reviewed visually.
+
+### Outstanding / notes
+* Written against the agreed spec; not run against agent 08b's real endpoints. The `PATCH` response is not decoded and the `PUT` response is ignored (the collection is refetched), so either `Collection` or `CollectionDetail` works.
+* An older backend that ignores `created_from/created_to` would return unfiltered results silently (unknown query params are not an error); no client fallback by design.
+* Thumbnail URLs are presigned and expire; the UI falls back to the glyph tile on load error but does not refetch the page automatically.
+* The hover preview opens below the row; the last row near the viewport bottom may clip it.

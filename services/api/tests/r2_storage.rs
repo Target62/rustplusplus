@@ -1,0 +1,152 @@
+//! Register -> upload -> complete through the real HTTP API with the real `csl_storage::R2Store`
+//! against an S3-compatible emulator (moto). Skips unless `CSL_S3_TEST_ENDPOINT` is set, e.g.
+//!
+//! ```text
+//! python3 -m venv /tmp/a08a-venv && /tmp/a08a-venv/bin/pip install 'moto[server]'
+//! /tmp/a08a-venv/bin/moto_server -H 127.0.0.1 -p 5121 &
+//! CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5121 cargo test -p csl-api --test r2_storage
+//! ```
+mod common;
+
+use common::*;
+use csl_api::config::R2Config;
+use csl_contracts::api::{
+    CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse, DownloadUrl,
+    PresignPartsRequest, PresignPartsResponse, Role,
+};
+use csl_contracts::clip::{ClipMetadata, UploadStatus};
+use sha2::{Digest, Sha256};
+
+const MIB: u64 = 1024 * 1024;
+const P1: u64 = 76561198000000001;
+
+fn r2_config(endpoint: &str, bucket: &str) -> R2Config {
+    R2Config {
+        account_id: None,
+        access_key_id: "testing".into(),
+        secret_access_key: "testing".into(),
+        bucket: bucket.into(),
+        endpoint: endpoint.into(),
+        region: "us-east-1".into(),
+        path_style: true,
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect()
+}
+
+#[tokio::test]
+async fn register_upload_complete_against_s3_emulator() {
+    let Ok(endpoint) = std::env::var("CSL_S3_TEST_ENDPOINT") else {
+        eprintln!("SKIP: CSL_S3_TEST_ENDPOINT not set");
+        return;
+    };
+    let bucket = format!("csl-a08a-{}", uuid::Uuid::new_v4().simple());
+    let http = reqwest::Client::new();
+    let r = http
+        .put(format!("{endpoint}/{bucket}"))
+        .header("content-length", "0")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "create bucket: {}", r.status());
+
+    let store = csl_api::store::build_r2_store(&r2_config(&endpoint, &bucket)).unwrap();
+    let app = TestApp::spawn_full(|c| c.default_part_size = 5 * MIB, Some(store), None).await;
+    let user = app.login(P1).await;
+    let admin = app.login_as(76561198000000099, &[Role::Admin]).await;
+
+    // 11 MiB -> 3 parts (5 + 5 + 1)
+    let data = pattern(11 * MIB as usize);
+    let sha = hex::encode(Sha256::digest(&data));
+    let mut clip: ClipMetadata = sample_clip(1, data.len() as u64);
+    clip.sha256 = Some(sha.clone());
+    let stored = register_clip(&app, &user, &clip).await;
+    assert_eq!(stored.upload, UploadStatus::NotUploaded);
+
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/clips/{}/upload", clip.id),
+            &CreateUploadRequest {
+                size_bytes: clip.size_bytes,
+                sha256: sha,
+                content_type: "video/mp4".into(),
+            },
+        )
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let up: CreateUploadResponse = r.json().await.unwrap();
+    assert_eq!(up.part_count, 3);
+    assert_eq!(up.part_size, 5 * MIB);
+
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/parts", up.upload_id),
+            &PresignPartsRequest {
+                part_numbers: vec![1, 2, 3],
+            },
+        )
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let presigned: PresignPartsResponse = r.json().await.unwrap();
+    assert_eq!(presigned.parts.len(), 3);
+
+    let mut done = vec![];
+    for p in &presigned.parts {
+        let start = (u64::from(p.part_number) - 1) * up.part_size;
+        let end = (start + up.part_size).min(data.len() as u64);
+        let r = http
+            .put(&p.url)
+            .body(data[start as usize..end as usize].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status().is_success(),
+            "part {}: {}",
+            p.part_number,
+            r.status()
+        );
+        done.push(CompletedPart {
+            part_number: p.part_number,
+            etag: r.headers()["etag"].to_str().unwrap().to_owned(),
+        });
+    }
+
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/complete", up.upload_id),
+            &CompleteUploadRequest { parts: done },
+        )
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let finished: ClipMetadata = r.json().await.unwrap();
+    assert!(
+        matches!(finished.upload, UploadStatus::Uploaded { .. }),
+        "{:?}",
+        finished.upload
+    );
+
+    // The object really is in the bucket: staff download URL -> bytes identical.
+    let r = app
+        .get(&admin, &format!("/v1/admin/clips/{}/download", clip.id))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let dl: DownloadUrl = r.json().await.unwrap();
+    let bytes = http
+        .get(&dl.url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), data.len());
+    assert_eq!(Sha256::digest(&bytes), Sha256::digest(&data));
+}

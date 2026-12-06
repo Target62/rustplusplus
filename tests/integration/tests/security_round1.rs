@@ -192,7 +192,6 @@ fn sec_015_extreme_timestamp_is_rejected_without_panic() {
 /// SEC-016: `HttpCslDirectory` accepts a plain `http://` base URL for a non-local host, so
 /// the CSL directory bearer key would be sent in clear text. Expected after the fix: `Err`.
 #[test]
-#[ignore = "SEC-016: HttpCslDirectory must require https for non-loopback hosts (Agent 05)"]
 fn sec_016_directory_requires_https() {
     let cfg = HttpDirectoryConfig::new("http://directory.example.org/v1", "key");
     assert!(

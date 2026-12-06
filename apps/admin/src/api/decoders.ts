@@ -1,4 +1,17 @@
-import { arr, bool, literal, num, obj, opt, page, str, tagged, type Decoder } from './decode';
+import {
+  DecodeError,
+  arr,
+  bool,
+  literal,
+  num,
+  obj,
+  opt,
+  page,
+  str,
+  tagged,
+  type Decoder,
+} from './decode';
+import { HIGHLIGHT_KIND_TAGS } from './contracts';
 import type {
   AdminClipItem,
   AdminMatch,
@@ -17,6 +30,7 @@ import type {
   Highlight,
   HighlightKind,
   HighlightSource,
+  LiveTeam,
   Me,
   MatchContext,
   Region,
@@ -30,8 +44,22 @@ import type {
   VideoInfo,
 } from './contracts';
 
-const region: Decoder<Region> = literal('na', 'eu', 'other');
-const teamFormat: Decoder<TeamFormat> = literal('1v1', '2v2', '5v5', '8v8', 'other');
+/** Forward compatible: unknown strings map to `other` (ADR-0011). */
+function lenientLiteral<const T extends string>(fallback: T, ...known: readonly T[]): Decoder<T> {
+  return (v, p = '') => {
+    if (typeof v !== 'string') throw new DecodeError(p, 'string');
+    return (known as readonly string[]).includes(v) ? (v as T) : fallback;
+  };
+}
+const region: Decoder<Region> = lenientLiteral<Region>('other', 'na', 'eu', 'other');
+const teamFormat: Decoder<TeamFormat> = lenientLiteral<TeamFormat>(
+  'other',
+  '1v1',
+  '2v2',
+  '5v5',
+  '8v8',
+  'other',
+);
 const role: Decoder<Role> = literal('player', 'editor', 'admin');
 const reviewStatus: Decoder<ReviewStatus> = literal(
   'pending',
@@ -40,7 +68,7 @@ const reviewStatus: Decoder<ReviewStatus> = literal(
   'needs_edit',
 );
 
-export const decodeHighlightKind: Decoder<HighlightKind> = tagged<HighlightKind>('type', {
+const decodeKnownHighlightKind: Decoder<HighlightKind> = tagged<HighlightKind>('type', {
   kill: obj({ type: literal('kill') }),
   multi_kill: obj({ type: literal('multi_kill'), count: num }),
   kill_streak: obj({ type: literal('kill_streak'), count: num }),
@@ -51,7 +79,19 @@ export const decodeHighlightKind: Decoder<HighlightKind> = tagged<HighlightKind>
   headshot: obj({ type: literal('headshot') }),
   long_shot: obj({ type: literal('long_shot'), distance_m: num }),
   manual: obj({ type: literal('manual') }),
+  unknown: obj({ type: literal('unknown') }),
 });
+
+/** Unknown `type` tags (newer backend) degrade to `{type:'unknown'}`; known tags stay strict. */
+export const decodeHighlightKind: Decoder<HighlightKind> = (v, p = '') => {
+  if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+    const t = (v as { type?: unknown }).type;
+    if (typeof t === 'string' && !HIGHLIGHT_KIND_TAGS.includes(t as HighlightKind['type'])) {
+      return { type: 'unknown' };
+    }
+  }
+  return decodeKnownHighlightKind(v, p);
+};
 
 export const decodeHighlightSource: Decoder<HighlightSource> = tagged<HighlightSource>('type', {
   telemetry: obj({ type: literal('telemetry'), verified: bool }),
@@ -141,6 +181,8 @@ export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   review_note: opt(str),
   assigned_editor: opt(str),
   tournament_name: opt(str),
+  thumbnail_url: opt(str),
+  assigned_editor_name: opt(str),
 });
 
 export const decodeQueuePage = page(decodeAdminClipItem);
@@ -198,6 +240,14 @@ export const decodeAdminUser: Decoder<AdminUser> = obj<AdminUser>({
 });
 export const decodeUserPage = page(decodeAdminUser);
 
+export const decodeLiveTeam: Decoder<LiveTeam> = obj<LiveTeam>({
+  team_key: str,
+  name: str,
+  score: num,
+  alive: opt(num) as Decoder<number | undefined>,
+  size: num,
+});
+
 export const decodeTournamentPage = page(
   obj<AdminTournament>({ id: str, name: str, match_count: num, created_at: num }),
 );
@@ -239,6 +289,7 @@ export const decodeDeviceToken: Decoder<DeviceTokenResponse> = tagged<DeviceToke
     pending: obj({ status: literal('pending') }),
     expired: obj({ status: literal('expired') }),
     denied: obj({ status: literal('denied') }),
+    slow_down: obj({ status: literal('slow_down'), interval_s: num }),
     complete: obj({ status: literal('complete'), tokens: decodeTokenPair }),
   },
 );

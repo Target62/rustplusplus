@@ -1,3 +1,5 @@
+import { apiErrorCode, type ApiErrorCode } from './contracts';
+
 export type ApiErrorKind = 'http' | 'network' | 'decode' | 'aborted';
 
 /** Every failure of the API client surfaces as this error (never a raw fetch/Decode error). */
@@ -23,6 +25,17 @@ export class ApiRequestError extends Error {
   get isForbidden(): boolean {
     return this.status === 403;
   }
+  /** Typed view of `code` (unknown codes collapse to `unknown`, ADR-0011). */
+  get errorCode(): ApiErrorCode {
+    return apiErrorCode(this.code);
+  }
+  /**
+   * 405, or a 404 without the API's own `not_found` body (an unrouted path on an older backend).
+   * A real "no such resource" answer carries `code: not_found` and is NOT unsupported.
+   */
+  get isUnsupported(): boolean {
+    return this.status === 405 || (this.status === 404 && this.code !== 'not_found');
+  }
   get isRateLimited(): boolean {
     return this.status === 429;
   }
@@ -44,6 +57,8 @@ export function describeError(e: unknown): string {
         return 'Your session has expired. Please sign in again.';
       case 'rate_limited':
         return `Too many requests${e.retryAfterS ? `, retry in ${e.retryAfterS}s` : ''}.`;
+      case 'duplicate_clip':
+        return 'A clip with the same content is already registered.';
       case 'decode_error':
         return 'The server sent an unexpected response (API/contract mismatch).';
       default:
@@ -51,4 +66,15 @@ export function describeError(e: unknown): string {
     }
   }
   return e instanceof Error ? e.message : 'Unexpected error';
+}
+
+export const NOT_SUPPORTED_MESSAGE =
+  'This backend is older than the console and does not support this action yet. Update the CSL Capture API.';
+
+/** Like {@link describeError}, but explains 404/405 from new endpoints (older backend). */
+export function describeMutationError(e: unknown): string {
+  if (e instanceof ApiRequestError && e.isUnsupported) {
+    return NOT_SUPPORTED_MESSAGE;
+  }
+  return describeError(e);
 }

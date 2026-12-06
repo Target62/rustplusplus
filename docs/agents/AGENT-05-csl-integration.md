@@ -72,3 +72,18 @@ additive: heartbeat/`server_clock_ms` in the response of `/v1/telemetry/batch` f
 ### Recommended next steps
 Backend wiring (Agent 08); staging install with CSL; decide match-control method; if CSL has
 accounts, agree OAuth/OIDC shape for linking.
+
+## 2026-12-06 (T2.7 small integration fixes)
+
+* **SEC-016 fixed** (`directory.rs`): `HttpCslDirectory::new`/`with_client` require https
+  (loopback `localhost`/127.0.0.0/8/`::1` allowed); `new_insecure_for_tests` allows any http;
+  redirects disabled; JSON bodies capped at 1 MiB (Content-Length and streamed). Tests added; the
+  `sec_016` integration test is un-ignored and passes.
+* **SEC-020 fixed** (plugin): `IsAdmin` now requires `authLevel >= 2` (owner), moderators need `csl.admin`.
+  Secret-in-config risk stays documented.
+* **Plugin per AGENT-04/ADR-0011**: batch interval clamped to <= 2 s (default 2); immediate flush on
+  match start, round start/end, match end; `match_key` is a UUID (C-11); `round_started` emitted for
+  every round (warmup kills carry `round: null`); `seq` persistence verified (reservation blocks of
+  100). Clock requirements documented in README and spec. Samples + signatures regenerated
+  (`gen_samples.py`), contract tests green. C# still not compiled (no .NET available).
+* Tests: `cargo test -p csl-telemetry -p csl-integration-tests` pass; clippy `-D warnings` and fmt clean.

@@ -344,6 +344,20 @@ impl fmt::Debug for HttpDirectoryConfig {
     }
 }
 
+/// Maximum accepted size of a directory response body.
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Client for the **proposed** CSL directory API (see `docs/csl-integration-spec.md` §5).
 pub struct HttpCslDirectory {
     cfg: HttpDirectoryConfig,
@@ -364,24 +378,52 @@ impl fmt::Debug for HttpCslDirectory {
 }
 
 impl HttpCslDirectory {
+    /// Production constructor. `base_url` must be `https`, except for loopback hosts
+    /// (`localhost`, `127.0.0.0/8`, `::1`) which are allowed for local mocks and dev.
     pub fn new(cfg: HttpDirectoryConfig) -> Result<Self, DirectoryError> {
+        Self::build(cfg, false)
+    }
+
+    /// Dev/test constructor: additionally allows plain `http` to any host. Never use in
+    /// production: the bearer API key would be sent in clear text.
+    pub fn new_insecure_for_tests(cfg: HttpDirectoryConfig) -> Result<Self, DirectoryError> {
+        Self::build(cfg, true)
+    }
+
+    fn build(cfg: HttpDirectoryConfig, allow_insecure: bool) -> Result<Self, DirectoryError> {
         let client = reqwest::Client::builder()
             .timeout(cfg.request_timeout)
+            // The API key must only ever go to the configured host.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("csl-capture-directory/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| DirectoryError::Config(e.to_string()))?;
-        Self::with_client(cfg, client)
+        Self::with_client_inner(cfg, client, allow_insecure)
     }
 
     /// Use a caller-configured client (proxy, extra root CAs, tests).
+    /// The same https-or-loopback rule as [`HttpCslDirectory::new`] applies.
     pub fn with_client(
         cfg: HttpDirectoryConfig,
         client: reqwest::Client,
+    ) -> Result<Self, DirectoryError> {
+        Self::with_client_inner(cfg, client, false)
+    }
+
+    fn with_client_inner(
+        cfg: HttpDirectoryConfig,
+        client: reqwest::Client,
+        allow_insecure: bool,
     ) -> Result<Self, DirectoryError> {
         let base = reqwest::Url::parse(&cfg.base_url)
             .map_err(|e| DirectoryError::Config(format!("base_url: {e}")))?;
         if base.cannot_be_a_base() || !matches!(base.scheme(), "http" | "https") {
             return Err(DirectoryError::Config("base_url must be http(s)".into()));
+        }
+        if base.scheme() == "http" && !allow_insecure && !is_loopback(&base) {
+            return Err(DirectoryError::Config(
+                "base_url must use https (plain http is only allowed for loopback hosts)".into(),
+            ));
         }
         let mk = |_: ()| (cfg.cache_ttl, cfg.negative_cache_ttl, cfg.cache_capacity);
         let (t, n, c) = mk(());
@@ -402,6 +444,30 @@ impl HttpCslDirectory {
             s.pop_if_empty().extend(segments);
         }
         u
+    }
+
+    /// Reads a JSON body with a hard size cap (also checked against `Content-Length`).
+    async fn read_json<T: serde::de::DeserializeOwned>(
+        mut resp: reqwest::Response,
+    ) -> Result<T, DirectoryError> {
+        if resp
+            .content_length()
+            .is_some_and(|l| l > MAX_RESPONSE_BYTES)
+        {
+            return Err(DirectoryError::Decode("response too large".into()));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| DirectoryError::Transport(e.without_url().to_string()))?
+        {
+            if buf.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(DirectoryError::Decode("response too large".into()));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&buf).map_err(|e| DirectoryError::Decode(e.to_string()))
     }
 
     async fn send_once(
@@ -434,11 +500,7 @@ impl HttpCslDirectory {
                     let st = resp.status().as_u16();
                     match st {
                         200..=299 => {
-                            return resp
-                                .json::<T>()
-                                .await
-                                .map(Some)
-                                .map_err(|e| DirectoryError::Decode(e.to_string()));
+                            return Self::read_json::<T>(resp).await.map(Some);
                         }
                         404 => return Ok(None),
                         401 | 403 => return Err(DirectoryError::Unauthorized(st)),
@@ -473,10 +535,7 @@ impl HttpCslDirectory {
             .await?;
         let st = resp.status().as_u16();
         match st {
-            200..=299 => resp
-                .json::<T>()
-                .await
-                .map_err(|e| DirectoryError::Decode(e.to_string())),
+            200..=299 => Self::read_json::<T>(resp).await,
             401 | 403 => Err(DirectoryError::Unauthorized(st)),
             _ => Err(DirectoryError::Status(st)),
         }
@@ -697,6 +756,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_response_is_rejected() {
+        let h: Handler = Arc::new(|_, _| {
+            let pad = "x".repeat(MAX_RESPONSE_BYTES as usize + 10);
+            Resp(200, format!(r#"{{"display_name":"{pad}"}}"#))
+        });
+        let (addr, _log) = spawn(h).await;
+        let d = dir(addr, |c| c.max_retries = 0);
+        let e = d.player_by_steam(SteamId(76561198000000001)).await;
+        assert!(matches!(e, Err(DirectoryError::Decode(_))), "{e:?}");
+    }
+
+    #[tokio::test]
     async fn retries_5xx_then_succeeds_and_gives_up_after_max() {
         let h: Handler = Arc::new(|_, i| {
             if i < 2 {
@@ -862,6 +933,28 @@ mod tests {
             HttpDirectoryConfig::new("https://x/v1", "topsecret")
         );
         assert!(!dbg.contains("topsecret"));
+    }
+
+    #[test]
+    fn plain_http_only_for_loopback_or_insecure_ctor() {
+        let mk = |u: &str| HttpDirectoryConfig::new(u, "k");
+        assert!(HttpCslDirectory::new(mk("https://dir.example.org/v1")).is_ok());
+        for ok in [
+            "http://127.0.0.1:9/v1",
+            "http://localhost/v1",
+            "http://[::1]:9/v1",
+        ] {
+            assert!(HttpCslDirectory::new(mk(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://dir.example.org/v1",
+            "http://10.0.0.5/v1",
+            "http://127.0.0.1.evil.org/",
+        ] {
+            assert!(HttpCslDirectory::new(mk(bad)).is_err(), "{bad}");
+            assert!(HttpCslDirectory::with_client(mk(bad), reqwest::Client::new()).is_err());
+            assert!(HttpCslDirectory::new_insecure_for_tests(mk(bad)).is_ok());
+        }
     }
 
     #[test]

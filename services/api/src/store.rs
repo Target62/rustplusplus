@@ -218,3 +218,12 @@ macro_rules! impl_dyn_store {
         }
     };
 }
+
+impl_dyn_store!(csl_storage::R2Store);
+
+/// Production object store: Cloudflare R2 (or any S3-compatible endpoint) from `CSL_R2_*`.
+pub fn build_r2_store(cfg: &crate::config::R2Config) -> Result<DynStore, StorageError> {
+    let store = csl_storage::R2Store::new(&cfg.storage_config())?;
+    tracing::info!(bucket = %cfg.bucket, endpoint = %cfg.endpoint, "object storage: R2/S3");
+    Ok(Arc::new(store))
+}

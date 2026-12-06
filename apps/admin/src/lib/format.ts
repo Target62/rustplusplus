@@ -75,6 +75,8 @@ export function kindLabel(k: HighlightKind): string {
       return `Long shot ${Math.round(k.distance_m)} m`;
     case 'manual':
       return 'Manual';
+    case 'unknown':
+      return 'Highlight';
   }
 }
 
@@ -89,6 +91,7 @@ export const KIND_TAG_LABEL: Record<HighlightKind['type'], string> = {
   headshot: 'Headshot',
   long_shot: 'Long shot',
   manual: 'Manual',
+  unknown: 'Highlight',
 };
 
 export const STATUS_LABEL: Record<ReviewStatus, string> = {

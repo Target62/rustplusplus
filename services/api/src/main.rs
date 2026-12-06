@@ -1,11 +1,19 @@
 //! `csl-api` binary: configuration from the environment, migrations, graceful shutdown.
+//!
+//! ```text
+//! csl-api [serve]     run the API (default)
+//! csl-api migrate     apply embedded migrations and exit (needs only CSL_DATABASE_URL)
+//! csl-api --version   print the version and exit
+//! ```
 
 use anyhow::Context;
 use csl_api::config::Config;
-use csl_api::highlights::NoHighlights;
+use csl_api::highlights::{EngineSink, HighlightSink};
 use csl_api::store::DynStore;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn init_tracing() {
     tracing_subscriber::fmt()
@@ -17,25 +25,25 @@ fn init_tracing() {
         .init();
 }
 
-/// Object storage for clips.
+/// Object storage for clips: Cloudflare R2 (S3 API) from `CSL_R2_*`.
 ///
-/// P2 SEAM (Agent 06): construct `csl_storage::R2Store` from `cfg.r2`, add
-/// `csl_api::impl_dyn_store!(csl_storage::R2Store);` and return `Arc::new(store)`.
-/// `R2Store` is not part of the frozen P1 `csl-storage` surface, so until it lands the only
-/// supported store is the dev-only in-memory double (`--features dev-memory-store`).
+/// Production mode (default) **requires** complete R2 configuration and fails fast with the list
+/// of missing variables. The in-memory store exists only in `--features dev-memory-store` builds
+/// and only with `CSL_DEV_MEMORY_STORE=1`; it is compiled out of release images.
 fn build_store(cfg: &Config) -> anyhow::Result<DynStore> {
     #[cfg(feature = "dev-memory-store")]
     if std::env::var("CSL_DEV_MEMORY_STORE").as_deref() == Ok("1") {
         tracing::warn!("DEV ONLY: using the in-memory object store; uploads are not persisted");
         return Ok(Arc::new(csl_api::dev_store::MemStore::new()));
     }
-    if cfg.r2.is_none() {
-        anyhow::bail!("CSL_R2_* is not configured (see services/api/README.md)");
-    }
-    anyhow::bail!(
-        "R2 object storage is not wired yet: csl_storage::R2Store (Agent 06) lands in P2; \
-         see build_store() in services/api/src/main.rs"
-    )
+    let Some(r2) = &cfg.r2 else {
+        anyhow::bail!(
+            "object storage is not configured: set CSL_R2_ENDPOINT (or CSL_R2_ACCOUNT_ID), \
+             CSL_R2_BUCKET, CSL_R2_ACCESS_KEY_ID and CSL_R2_SECRET_ACCESS_KEY \
+             (see services/api/README.md)"
+        );
+    };
+    csl_api::store::build_r2_store(r2).context("cannot initialise object storage")
 }
 
 async fn shutdown_signal() {
@@ -58,26 +66,112 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    init_tracing();
+/// `csl-api migrate`: forward-only migrations, then exit. Reads only `CSL_DATABASE_URL`.
+async fn migrate_job() -> anyhow::Result<()> {
+    let url = std::env::var("CSL_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .context("missing required environment variable CSL_DATABASE_URL")?;
+    let pool = csl_api::db::connect_url(&url, 2)
+        .await
+        .context("database connection failed")?;
+    let pending = csl_api::db::pending_migrations(&pool).await?;
+    csl_api::db::migrate(&pool)
+        .await
+        .context("database migration failed")?;
+    tracing::info!(applied = pending, "migrations up to date");
+    println!("migrations up to date ({pending} applied)");
+    Ok(())
+}
+
+async fn serve_api() -> anyhow::Result<()> {
     let cfg = Config::from_env().context("invalid configuration")?;
     let store = build_store(&cfg)?;
     let pool = csl_api::db::connect(&cfg)
         .await
         .context("database connection failed")?;
-    csl_api::db::migrate(&pool)
-        .await
-        .context("database migration failed")?;
+    if cfg.auto_migrate {
+        csl_api::db::migrate(&pool)
+            .await
+            .context("database migration failed")?;
+    } else {
+        let pending = csl_api::db::pending_migrations(&pool).await?;
+        if pending > 0 {
+            anyhow::bail!(
+                "{pending} database migration(s) pending and CSL_AUTO_MIGRATE is off: \
+                 run `csl-api migrate` first"
+            );
+        }
+    }
 
+    let sink = Arc::new(
+        EngineSink::new(pool.clone(), csl_highlights::EngineConfig::default())
+            .context("invalid highlight engine configuration")?,
+    );
     let bind = cfg.bind_addr;
-    let state = csl_api::build_state(cfg, pool, store, Arc::new(NoHighlights))?;
+    let state = csl_api::build_state(cfg, pool, store, sink.clone())?;
+    // Finalized-while-down highlights are stored (idempotently) and pushed like any other.
+    for (server, h) in sink
+        .restore()
+        .await
+        .context("highlight engine restore failed")?
+    {
+        csl_api::highlights::publish_all(&state, server, std::slice::from_ref(&h)).await;
+    }
     let _maintenance = csl_api::maintenance::spawn(state.clone());
+    let _highlights = csl_api::highlights::spawn_background(state.clone());
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
-    tracing::info!(addr = %bind, "csl-api listening");
+    tracing::info!(addr = %bind, version = VERSION, "csl-api listening");
     csl_api::serve(state, listener, shutdown_signal()).await?;
+    sink.flush().await;
     tracing::info!("csl-api stopped");
     Ok(())
+}
+
+fn usage() {
+    println!(
+        "csl-api {VERSION}\n\nUSAGE:\n    csl-api [serve]      run the API server (default)\n    \
+         csl-api migrate      apply database migrations and exit (needs CSL_DATABASE_URL)\n    \
+         csl-api --version    print version\n\nConfiguration is read from CSL_* environment \
+         variables; see services/api/README.md."
+    );
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["--version" | "-V" | "version"] => {
+            println!(
+                "csl-api {VERSION}{}",
+                option_env!("CSL_GIT_SHA")
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default()
+            );
+            Ok(())
+        }
+        ["--help" | "-h" | "help"] => {
+            usage();
+            Ok(())
+        }
+        ["migrate"] => {
+            init_tracing();
+            migrate_job().await
+        }
+        [] | ["serve"] => {
+            init_tracing();
+            serve_api().await
+        }
+        other => {
+            usage();
+            anyhow::bail!("unknown arguments: {}", other.join(" "))
+        }
+    }
 }

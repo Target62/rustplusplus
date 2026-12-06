@@ -53,7 +53,7 @@ Telemetry is meaningful without any CSL API: rosters come in the `match_started`
 | # | Need | Why | Required? |
 |---|---|---|---|
 | 1 | Authorization to install the plugin on tournament servers; file access to `oxide/plugins` or `carbon/plugins` and `oxide/config`, plus RCON or console for reload | Telemetry source | **Yes** |
-| 2 | Server outbound HTTPS to our backend host; NTP-synced server clocks | Delivery and signature timestamp (±300 s) | **Yes** |
+| 2 | Server outbound HTTPS to our backend host; NTP-synced server clocks | Delivery and signature timestamp (±300 s); event time: backwards jumps > 2 s cause late rejection | **Yes** |
 | 3 | A way to start/stop match + round state on the server (section 2) and the SteamID roster for each match | Highlight context | **Yes** |
 | 4 | Stable match id per match (becomes `external_ref`) and tournament name | Link clips to CSL matches | Strongly preferred |
 | 5 | Directory API (section 5) or a periodic export of players/teams/tournaments | Show team/tournament names, restrict access by team | Optional (admin-entered fallback exists) |
@@ -86,7 +86,7 @@ Telemetry is meaningful without any CSL API: rosters come in the `match_started`
 
 Optional. CSL Capture's `HttpCslDirectory` (crate `csl-telemetry`, module `directory`) implements
 this exact contract and is tested against a mock server. All endpoints are `GET` unless stated,
-JSON, UTF-8, under a versioned base URL chosen by CSL (e.g. `https://api.example/csl-directory/v1`).
+JSON, UTF-8, under a versioned **https** base URL chosen by CSL (plain http is refused except for loopback; responses are capped at 1 MiB; redirects are not followed; SEC-016) (e.g. `https://api.example/csl-directory/v1`).
 Auth: `Authorization: Bearer <api key issued by CSL>`. `404` means "unknown" and is cached
 briefly; `401/403` is a configuration error; `429/5xx` are retried with backoff (GET only).
 Clients time out after 5 s. SteamIDs are **strings** (SteamID64).

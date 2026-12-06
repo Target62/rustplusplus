@@ -179,7 +179,8 @@ async fn replays_duplicates_and_late_events() {
     // same event id under a new seq -> duplicate by event_id
     let mut same_id = kill(500, None, P1, P2);
     same_id.event_id = late.event_id;
-    let mixed = batch(sid, vec![clash, same_id, kill(12, None, P1, P2)]);
+    // (a batch must have strictly increasing seq: csl_telemetry::batch::validate_batch)
+    let mixed = batch(sid, vec![clash, kill(12, None, P1, P2), same_id]);
     assert_eq!(
         ack(app.send_batch(sid, &secret, &mixed).await).await,
         TelemetryAck {
@@ -616,8 +617,10 @@ async fn ws_connect(app: &TestApp, s: &Session) -> Ws {
 }
 
 async fn next_msg(ws: &mut Ws) -> ServerMessage {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let m = tokio::time::timeout(left, ws.next())
             .await
             .expect("timed out waiting for a message")
             .expect("socket closed")
@@ -796,6 +799,200 @@ async fn highlight_is_pushed_to_the_right_user_and_ack_is_recorded() {
     panic!("ack not recorded");
 }
 
+fn ev_round(
+    seq: u64,
+    key: &str,
+    round: u32,
+    kind: TelemetryEventKind,
+) -> csl_contracts::telemetry::TelemetryEvent {
+    let mut e = ev(seq, Some(key), kind);
+    e.round = Some(round);
+    e
+}
+
+fn kill_round(seq: u64, key: &str, round: u32, a: u64, v: u64) -> TelemetryEvent {
+    let mut e = kill(seq, Some(key), a, v);
+    e.round = Some(round);
+    e
+}
+
+/// Collect everything the socket delivers within `ms` (pings ignored).
+async fn drain(ws: &mut Ws, ms: u64) -> Vec<ServerMessage> {
+    let mut out = vec![];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => return out,
+            Ok(Some(Ok(Message::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+            Ok(Some(Ok(_))) => continue,
+            Ok(_) => return out,
+        }
+    }
+}
+
+/// ADR-0012 (SEC-003): while a round is live a player receives no enemy alive counts, no live
+/// kill feed and no per-kill update (its timing would reveal kills). The round's feed and
+/// `RoundEnded` arrive after the round ended. Staff observers keep the live view.
+#[tokio::test]
+async fn no_enemy_information_reaches_players_during_a_live_round() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let p1 = app.login(P1).await; // team a
+    let p3 = app.login(P3).await; // team b (the enemy)
+    let outsider = app.login(P4 + 100).await;
+    let editor = app.login_as(P4 + 200, &[Role::Editor]).await; // staff observer, not on roster
+    // a staff member who also plays must NOT get the observer view
+    let playing_staff = app.login_as(P2, &[Role::Admin]).await;
+    let mut ws1 = ws_connect(&app, &p1).await;
+    let mut ws3 = ws_connect(&app, &p3).await;
+    let mut ws_out = ws_connect(&app, &outsider).await;
+    let mut ws_ed = ws_connect(&app, &editor).await;
+    let mut ws_ps = ws_connect(&app, &playing_staff).await;
+    for ws in [&mut ws1, &mut ws3, &mut ws_out, &mut ws_ed, &mut ws_ps] {
+        assert!(matches!(next_msg(ws).await, ServerMessage::Hello { .. }));
+    }
+
+    // match + round start: boundary updates are fine, and alive stays hidden for players
+    let start = vec![
+        match_started(
+            1,
+            "m1",
+            &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
+        ),
+        ev_round(2, "m1", 1, TelemetryEventKind::RoundStarted { round: 1 }),
+    ];
+    ack(app.send_batch(sid, &secret, &batch(sid, start)).await).await;
+    let m1 = drain(&mut ws1, 400).await;
+    assert!(
+        m1.iter()
+            .all(|m| matches!(m, ServerMessage::MatchUpdate { .. }))
+            && !m1.is_empty(),
+        "{m1:?}"
+    );
+    for m in &m1 {
+        if let ServerMessage::MatchUpdate { live } = m {
+            assert!(live.teams.iter().all(|t| t.alive.is_none()));
+        }
+    }
+    let ed = drain(&mut ws_ed, 100).await;
+    let ed_live = ed
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::MatchUpdate { live } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("staff observer gets match updates");
+    assert!(
+        ed_live.teams.iter().all(|t| t.alive == Some(2)),
+        "staff observers see alive counts: {ed_live:?}"
+    );
+    let ps = drain(&mut ws_ps, 100).await;
+    assert!(ps.iter().all(|m| match m {
+        ServerMessage::MatchUpdate { live } => live.teams.iter().all(|t| t.alive.is_none()),
+        _ => true,
+    }));
+    drain(&mut ws3, 100).await;
+
+    // kills during the round
+    let k1 = kill_round(3, "m1", 1, P1, P3);
+    let k2 = kill_round(4, "m1", 1, P1, P4);
+    let (k1_id, k2_id) = (k1.event_id, k2.event_id);
+    ack(app
+        .send_batch(sid, &secret, &batch(sid, vec![k1, k2]))
+        .await)
+    .await;
+    for (name, ws) in [
+        ("attacker", &mut ws1),
+        ("victim/enemy", &mut ws3),
+        ("outsider", &mut ws_out),
+        ("playing staff", &mut ws_ps),
+    ] {
+        let got = drain(ws, 400).await;
+        assert!(got.is_empty(), "{name} received mid-round: {got:?}");
+    }
+    // staff observer sees the live feed and the updated alive counts
+    let ed = drain(&mut ws_ed, 400).await;
+    assert_eq!(
+        ed.iter()
+            .filter(|m| matches!(m, ServerMessage::FeedEvent { .. }))
+            .count(),
+        2,
+        "{ed:?}"
+    );
+    assert!(ed.iter().any(|m| matches!(m,
+        ServerMessage::MatchUpdate { live }
+            if live.teams.iter().find(|t| t.team_key == "b").and_then(|t| t.alive) == Some(0))));
+
+    // round end: feed first, then RoundEnded, then the score update
+    let end = ev_round(
+        5,
+        "m1",
+        1,
+        TelemetryEventKind::RoundEnded {
+            round: 1,
+            winner_team_key: Some("a".into()),
+        },
+    );
+    ack(app.send_batch(sid, &secret, &batch(sid, vec![end])).await).await;
+    let got = drain(&mut ws3, 500).await;
+    let kinds: Vec<&str> = got
+        .iter()
+        .map(|m| match m {
+            ServerMessage::FeedEvent { .. } => "feed",
+            ServerMessage::RoundEnded { .. } => "round_ended",
+            ServerMessage::MatchUpdate { .. } => "update",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["feed", "feed", "round_ended", "update"], "{got:?}");
+    let ids: Vec<_> = got
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::FeedEvent { event_id, .. } => Some(event_id.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [k1_id.0, k2_id.0]);
+    match &got[2] {
+        ServerMessage::RoundEnded {
+            round,
+            winner_team_key,
+            ..
+        } => {
+            assert_eq!(*round, 1);
+            assert_eq!(winner_team_key.as_deref(), Some("a"));
+        }
+        other => panic!("{other:?}"),
+    }
+    expect_no_msg(&mut ws_out, 200).await;
+
+    // a kill of an already finished round that arrives late is delivered at once
+    let late = kill_round(6, "m1", 1, P1, P3);
+    let late_id = late.event_id;
+    ack(app.send_batch(sid, &secret, &batch(sid, vec![late])).await).await;
+    let got = drain(&mut ws1, 400).await;
+    assert!(
+        got.iter().any(
+            |m| matches!(m, ServerMessage::FeedEvent { event_id, .. } if event_id.0 == late_id.0)
+        ),
+        "{got:?}"
+    );
+
+    // the next round is dark again
+    let r2 = vec![
+        ev_round(7, "m1", 2, TelemetryEventKind::RoundStarted { round: 2 }),
+        kill_round(8, "m1", 2, P3, P1),
+    ];
+    ack(app.send_batch(sid, &secret, &batch(sid, r2)).await).await;
+    let got = drain(&mut ws1, 400).await;
+    assert!(
+        got.iter()
+            .all(|m| matches!(m, ServerMessage::MatchUpdate { .. })),
+        "round 2 leaked: {got:?}"
+    );
+}
+
 #[tokio::test]
 async fn match_updates_and_feed_events_reach_rostered_players() {
     let app = TestApp::spawn().await;
@@ -819,30 +1016,48 @@ async fn match_updates_and_feed_events_reach_rostered_players() {
             "m1",
             &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
         ),
-        ev(2, Some("m1"), TelemetryEventKind::RoundStarted { round: 1 }),
-        kill(3, Some("m1"), P1, P3),
+        ev_round(2, "m1", 1, TelemetryEventKind::RoundStarted { round: 1 }),
+        kill_round(3, "m1", 1, P1, P3),
+        ev_round(
+            4,
+            "m1",
+            1,
+            TelemetryEventKind::RoundEnded {
+                round: 1,
+                winner_team_key: Some("a".into()),
+            },
+        ),
     ];
     let kill_event_id = events[2].event_id;
     ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
 
-    let mut feed = None;
-    let mut update = None;
-    for _ in 0..2 {
-        match next_msg(&mut ws).await {
-            ServerMessage::FeedEvent { event_id, text, .. } => feed = Some((event_id, text)),
-            ServerMessage::MatchUpdate { live } => update = Some(live),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    let (event_id, text) = feed.expect("feed event");
-    assert_eq!(event_id, kill_event_id);
+    // start + round start + (round over) feed + round_ended + score update
+    let got = drain(&mut ws, 500).await;
+    let feed = got
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::FeedEvent { event_id, text, .. } => Some((*event_id, text.clone())),
+            _ => None,
+        })
+        .expect("feed event after the round ended");
+    assert_eq!(feed.0.0, kill_event_id.0);
     assert!(
-        text.contains(&P1.to_string()) && text.contains("rifle.ak"),
-        "{text}"
+        feed.1.contains(&P1.to_string()) && feed.1.contains("rifle.ak"),
+        "{}",
+        feed.1
     );
-    let live = update.expect("match update");
+    let live = got
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ServerMessage::MatchUpdate { live } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("match update");
     assert_eq!(live.own_team_key.as_deref(), Some("a"));
     assert_eq!(live.round, Some(1));
+    let a = live.teams.iter().find(|t| t.team_key == "a").unwrap();
+    assert_eq!(a.score, 1);
     let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
     assert_eq!(b.alive, None, "ADR-0012: alive withheld from players");
     expect_no_msg(&mut ws_out, 300).await;
@@ -853,14 +1068,16 @@ async fn match_updates_and_feed_events_reach_rostered_players() {
         next_msg(&mut late).await,
         ServerMessage::Hello { .. }
     ));
-    assert!(matches!(
-        next_msg(&mut late).await,
-        ServerMessage::MatchUpdate { .. }
-    ));
+    match next_msg(&mut late).await {
+        ServerMessage::MatchUpdate { live } => {
+            assert!(live.teams.iter().all(|t| t.alive.is_none()));
+        }
+        other => panic!("expected MatchUpdate, got {other:?}"),
+    }
 
     // match end
     let end = ev(
-        4,
+        5,
         Some("m1"),
         TelemetryEventKind::MatchEnded {
             winner_team_key: Some("a".into()),
@@ -868,19 +1085,23 @@ async fn match_updates_and_feed_events_reach_rostered_players() {
         },
     );
     ack(app.send_batch(sid, &secret, &batch(sid, vec![end])).await).await;
-    match next_msg(&mut ws).await {
-        ServerMessage::MatchEnded {
+    let got = drain(&mut ws, 500).await;
+    match got
+        .iter()
+        .find(|m| matches!(m, ServerMessage::MatchEnded { .. }))
+    {
+        Some(ServerMessage::MatchEnded {
             winner_team_key,
             match_id,
-        } => {
+        }) => {
             assert_eq!(winner_team_key.as_deref(), Some("a"));
             let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM matches")
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-            assert_eq!(match_id, MatchId(id));
+            assert_eq!(*match_id, MatchId(id));
         }
-        other => panic!("expected MatchEnded, got {other:?}"),
+        other => panic!("expected MatchEnded, got {other:?} in {got:?}"),
     }
 }
 
@@ -1005,3 +1226,95 @@ async fn heartbeats_keep_active_clients_connected() {
 
 #[allow(dead_code)]
 fn _types(_: HighlightId, _: TelemetryEvent) {}
+
+/// ADR-0011 replay window: an unseen `seq` more than `REPLAY_WINDOW` below the high-water mark
+/// cannot be told apart from a replay: not stored, counted as `ignored`.
+#[tokio::test]
+async fn seq_older_than_the_replay_window_is_ignored() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let first = batch(sid, vec![kill(5_000, None, P1, P2)]);
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &first).await)
+            .await
+            .accepted,
+        1
+    );
+    let old = batch(sid, vec![kill(5_000 - 1024, None, P1, P2)]);
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &old).await).await,
+        TelemetryAck {
+            accepted: 0,
+            duplicates: 0,
+            ignored: 1
+        }
+    );
+    let inside = batch(sid, vec![kill(5_000 - 1023, None, P1, P2)]);
+    assert_eq!(
+        ack(app.send_batch(sid, &secret, &inside).await)
+            .await
+            .accepted,
+        1
+    );
+    assert_eq!(count(&app, "telemetry_events").await, 2);
+}
+
+/// The previous secret stays valid until its grace expires (`verify_request_with` secret list).
+#[tokio::test]
+async fn previous_secret_is_accepted_during_rotation_grace() {
+    let app = TestApp::spawn().await;
+    let (admin, sid, secret) = admin_and_server(&app).await;
+    let r = app
+        .post_json(
+            &admin,
+            &format!("/v1/admin/servers/{sid}/rotate"),
+            &serde_json::json!({}),
+        )
+        .await;
+    let rotated: csl_contracts::api::ServerSecret = r.json().await.unwrap();
+    // grant the old secret a grace period (what a grace-aware rotate endpoint stores)
+    let old_enc =
+        csl_api::crypto::SecretBox::new(&[7u8; 32]).seal(sid.0.as_bytes(), secret.as_bytes());
+    let set_grace = |until: i64| {
+        let (db, old_enc) = (app.db.clone(), old_enc.clone());
+        async move {
+            sqlx::query(
+                "UPDATE game_servers SET prev_secret_enc = $2, prev_secret_expires_at = $3 WHERE id = $1",
+            )
+            .bind(sid.0)
+            .bind(old_enc)
+            .bind(until)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    set_grace(now_ms() + 60_000).await;
+    assert_eq!(
+        ack(app
+            .send_batch(sid, &secret, &batch(sid, vec![kill(1, None, P1, P2)]))
+            .await)
+        .await
+        .accepted,
+        1
+    );
+    assert_eq!(
+        ack(app
+            .send_batch(
+                sid,
+                &rotated.secret,
+                &batch(sid, vec![kill(2, None, P1, P2)])
+            )
+            .await)
+        .await
+        .accepted,
+        1
+    );
+    set_grace(now_ms() - 1).await;
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, vec![kill(3, None, P1, P2)]))
+            .await
+            .status(),
+        401
+    );
+}

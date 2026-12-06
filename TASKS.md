@@ -18,9 +18,12 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 ## P2 Integration (queued)
 - ✅ T2.0 Contracts hardening v2 (Agent 01) — 403 workspace tests green, ADR-0011: resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
-- ☐ T2.1 Recorder ← csl-audio AudioFeed + AAC priming (Agent 02, after T2.0); desktop core ↔ recorder supervisor + IPC client (Agent 07, after T1.07)
-- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)
-- ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
+- ▶ T2.1a Recorder ← csl-audio AudioFeed, AAC priming, ADR-0013 mix, remux_without_roles, crash handler (Agent 02)
+- ▶ T2.1b/T2.3 Desktop integration: recorder supervisor, localdb, uploader, auth, realtime + time sync, ADR-0012/13 UX, packaging (Agent 07)
+- ▶ T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
+- ▶ T2.2b Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
+- ✅ T2.4b Admin round 2 (Agent 09) — 118 tests, a11y 0 violations, brand unified (CSL Volt); new endpoint calls await T2.2b for live verification
+- ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
@@ -52,8 +55,8 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-07a Desktop integration (T2.1b/T2.3): recorder supervisor + IPC client, csl-localdb ClipRepository, csl-uploader, backend device auth + realtime WS + time sync, audio device/encoder lists; promote contracts_ext.rs types to csl-contracts
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
 - ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
-- ☐ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
-- ☐ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
+- ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
+- ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)
 - ☐ SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
@@ -63,6 +66,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
 - ☐ SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
 - ☐ SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
-- ☐ SEC-015/016 (L) timestamp overflow in skew check; directory client allows http:// — Agent 05 (tests in tests/integration/tests/security_round1.rs)
+- ✅ SEC-015/016 (L) fixed (T2.0, T2.7); regression tests un-ignored
 - ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
+- ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
