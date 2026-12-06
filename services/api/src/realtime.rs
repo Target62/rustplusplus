@@ -237,7 +237,7 @@ pub async fn live_match(
     include_alive: bool,
 ) -> Result<Option<LiveMatch>, sqlx::Error> {
     let Some(m) = sqlx::query(
-        "SELECT format, region, tournament_name, current_round, started_at
+        "SELECT format, region, tournament_name, current_round, started_at, map
          FROM matches WHERE id = $1",
     )
     .bind(match_id)
@@ -284,6 +284,7 @@ pub async fn live_match(
         round: round.and_then(|r| u32::try_from(r).ok()),
         started_at: m.try_get("started_at")?,
         own_team_key,
+        map: m.try_get("map")?,
     }))
 }
 

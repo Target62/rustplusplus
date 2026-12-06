@@ -213,6 +213,7 @@ async fn seed(app: &TestApp) -> Seed {
                 region: csl_contracts::telemetry::Region::Eu,
                 round: Some(1),
                 teams: vec![],
+                map: None,
             });
         }
         c

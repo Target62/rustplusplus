@@ -799,6 +799,9 @@ pub fn kill(seq: u64, match_key: Option<&str>, attacker: u64, victim: u64) -> Te
     )
 }
 
+/// Map name every [`match_started`] test match reports (F-19).
+pub const TEST_MAP: &str = "Procedural Map";
+
 pub fn match_started(seq: u64, key: &str, teams: &[(&str, &str, &[u64])]) -> TelemetryEvent {
     ev(
         seq,
@@ -816,6 +819,7 @@ pub fn match_started(seq: u64, key: &str, teams: &[(&str, &str, &[u64])]) -> Tel
                 .collect(),
             external_ref: Some("8v8gg-1234".into()),
             tournament_name: Some("CSL Spring Cup".into()),
+            map: Some(TEST_MAP.into()),
         },
     )
 }

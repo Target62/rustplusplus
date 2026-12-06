@@ -123,17 +123,21 @@ fn event_kind() -> impl Strategy<Value = TelemetryEventKind> {
             region(),
             proptest::collection::vec(roster(), 0..3),
             opt(text()),
+            opt(text()),
             opt(text())
         )
-            .prop_map(|(format, region, teams, external_ref, tournament_name)| {
-                TelemetryEventKind::MatchStarted {
-                    format,
-                    region,
-                    teams,
-                    external_ref,
-                    tournament_name,
+            .prop_map(
+                |(format, region, teams, external_ref, tournament_name, map)| {
+                    TelemetryEventKind::MatchStarted {
+                        format,
+                        region,
+                        teams,
+                        external_ref,
+                        tournament_name,
+                        map,
+                    }
                 }
-            }),
+            ),
         (opt(text()), opt(text())).prop_map(|(winner_team_key, reason)| {
             TelemetryEventKind::MatchEnded {
                 winner_team_key,
@@ -331,9 +335,10 @@ fn match_context() -> impl Strategy<Value = MatchContext> {
         region(),
         opt(any::<u32>()),
         proptest::collection::vec(text(), 0..3),
+        opt(text()),
     )
         .prop_map(
-            |(m, t, tournament_name, format, region, round, teams)| MatchContext {
+            |(m, t, tournament_name, format, region, round, teams, map)| MatchContext {
                 match_id: MatchId(m),
                 tournament_id: t.map(TournamentId),
                 tournament_name,
@@ -341,6 +346,7 @@ fn match_context() -> impl Strategy<Value = MatchContext> {
                 region,
                 round,
                 teams,
+                map,
             },
         )
 }
@@ -631,9 +637,10 @@ fn live_match() -> impl Strategy<Value = LiveMatch> {
         opt(any::<u32>()),
         unix_ms(),
         opt(text()),
+        opt(text()),
     )
         .prop_map(
-            |(m, format, region, tournament_name, teams, round, started_at, own_team_key)| {
+            |(m, format, region, tournament_name, teams, round, started_at, own_team_key, map)| {
                 LiveMatch {
                     match_id: MatchId(m),
                     format,
@@ -643,6 +650,7 @@ fn live_match() -> impl Strategy<Value = LiveMatch> {
                     round,
                     started_at,
                     own_team_key,
+                    map,
                 }
             },
         )

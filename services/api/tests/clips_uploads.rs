@@ -877,6 +877,7 @@ async fn match_context_is_kept_only_for_rostered_players() {
         region: csl_contracts::telemetry::Region::Na,
         round,
         teams: vec!["Forged".into()],
+        map: Some("Forged Map".into()),
     };
 
     let on_roster = app.login(P1).await;
@@ -894,6 +895,11 @@ async fn match_context_is_kept_only_for_rostered_players() {
     assert_eq!(m.teams, vec!["Alpha".to_owned(), "Bravo".to_owned()]);
     assert_eq!(m.round, Some(3));
     assert_eq!(m.format, csl_contracts::telemetry::TeamFormat::TwoVTwo);
+    assert_eq!(
+        m.map.as_deref(),
+        Some(TEST_MAP),
+        "F-19: the map comes from the server's telemetry, never from the client"
+    );
 
     let stranger = app.login(76561198000000077).await;
     let mut clip = sample_clip(2, MIB);

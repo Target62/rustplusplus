@@ -418,6 +418,7 @@ mod tests {
                     teams,
                     external_ref: None,
                     tournament_name: None,
+                    map: None,
                 },
             )
         };

@@ -3,6 +3,7 @@
   "kind": {
     "external_ref": "csl-1234",
     "format": "5v5",
+    "map": "HapisIsland",
     "region": "other",
     "teams": [
       {

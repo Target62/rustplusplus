@@ -166,6 +166,7 @@ impl Script {
             teams,
             external_ref: Some(format!("8v8gg-{key}")),
             tournament_name: Some("CSL Synthetic Cup".to_owned()),
+            map: None,
         })
     }
 

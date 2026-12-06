@@ -602,6 +602,7 @@ async fn live_match_endpoint_tracks_state() {
     assert_eq!(live.round, Some(1));
     assert_eq!(live.own_team_key.as_deref(), Some("a"));
     assert_eq!(live.tournament_name.as_deref(), Some("CSL Spring Cup"));
+    assert_eq!(live.map.as_deref(), Some(TEST_MAP), "F-19");
     let a = live.teams.iter().find(|t| t.team_key == "a").unwrap();
     let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
     // ADR-0012 (SEC-003): the live alive count is withheld from players.
@@ -642,6 +643,82 @@ async fn live_match_endpoint_tracks_state() {
             .unwrap()
             .is_none()
     );
+}
+
+/// F-19: the map name is optional (null when the plugin does not know it), validated as a short
+/// printable string, persisted on the match and never overwritten by a later start without one.
+#[tokio::test]
+async fn match_map_is_optional_validated_and_persisted() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let p1 = app.login(P1).await;
+    let with_map = |seq, key: &str, map: Option<&str>| {
+        let mut e = match_started(seq, key, &[("a", "Alpha", &[P1]), ("b", "Bravo", &[P2])]);
+        if let TelemetryEventKind::MatchStarted { map: m, .. } = &mut e.kind {
+            *m = map.map(str::to_owned);
+        }
+        e
+    };
+    let map_of = |key: &'static str| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT map FROM matches WHERE match_key = $1")
+                .bind(key)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Invalid names reject the batch (400) without side effects.
+    for bad in ["", "   ", "line\nbreak", "\u{202E}gnirts", &"m".repeat(65)] {
+        let r = app
+            .send_batch(
+                sid,
+                &secret,
+                &batch(sid, vec![with_map(1, "bad", Some(bad))]),
+            )
+            .await;
+        assert_eq!(r.status(), 400, "{bad:?}");
+    }
+    assert_eq!(count(&app, "matches").await, 0);
+
+    // Unknown map: stored as NULL, omitted from the live view.
+    ack(app
+        .send_batch(sid, &secret, &batch(sid, vec![with_map(1, "m-none", None)]))
+        .await)
+    .await;
+    assert_eq!(map_of("m-none").await, None);
+    let live: LiveMatch = app
+        .get(&p1, "/v1/matches/live")
+        .await
+        .json::<Option<LiveMatch>>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.map, None);
+    let raw: serde_json::Value = app.get(&p1, "/v1/matches/live").await.json().await.unwrap();
+    assert!(
+        raw.get("map").is_none(),
+        "None is omitted on the wire: {raw}"
+    );
+
+    // 64 characters is the maximum; a re-sent start without a map keeps the stored one.
+    let long = "M".repeat(64);
+    ack(app
+        .send_batch(
+            sid,
+            &secret,
+            &batch(sid, vec![with_map(2, "m-long", Some(&long))]),
+        )
+        .await)
+    .await;
+    assert_eq!(map_of("m-long").await.as_deref(), Some(long.as_str()));
+    ack(app
+        .send_batch(sid, &secret, &batch(sid, vec![with_map(3, "m-long", None)]))
+        .await)
+    .await;
+    assert_eq!(map_of("m-long").await.as_deref(), Some(long.as_str()));
 }
 
 // ------------------------------------------------------------------ realtime

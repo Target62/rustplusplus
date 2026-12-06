@@ -197,6 +197,7 @@ pub fn sample_match_context() -> MatchContext {
         region: Region::Eu,
         round: Some(3),
         teams: vec!["Alpha Wolves".into(), "Bravo Squad".into()],
+        map: Some("Procedural Map".into()),
     }
 }
 
@@ -248,6 +249,7 @@ pub fn sample_live_match() -> LiveMatch {
         round: Some(4),
         started_at: T0,
         own_team_key: Some("t-alpha".into()),
+        map: Some("Procedural Map".into()),
     }
 }
 
@@ -412,6 +414,7 @@ pub fn all_cases() -> Vec<Case> {
                         teams: sample_roster(),
                         external_ref: Some("8v8gg-match-991".into()),
                         tournament_name: Some("CSL Winter Cup".into()),
+                        map: Some("Procedural Map".into()),
                     },
                 ),
                 ev(2, TelemetryEventKind::RoundStarted { round: 1 }),
@@ -449,6 +452,7 @@ pub fn all_cases() -> Vec<Case> {
                 teams: sample_roster(),
                 external_ref: None,
                 tournament_name: None,
+                map: None,
             },
         ),
     ));
@@ -462,6 +466,7 @@ pub fn all_cases() -> Vec<Case> {
                 teams: sample_roster(),
                 external_ref: Some("csl-1234".into()),
                 tournament_name: Some("CSL \"Spring\" Open".into()),
+                map: Some("HapisIsland".into()),
             },
         ),
     ));
@@ -932,6 +937,7 @@ pub fn all_cases() -> Vec<Case> {
             round: None,
             started_at: T0,
             own_team_key: None,
+            map: None,
         },
     ));
 
@@ -967,6 +973,7 @@ pub fn all_cases() -> Vec<Case> {
             region: Region::Na,
             round: None,
             teams: vec![],
+            map: None,
         },
     ));
     let uploads: Vec<(&str, UploadStatus)> = vec![
@@ -1194,6 +1201,7 @@ pub fn all_cases() -> Vec<Case> {
         ApiErrorCode::ValidationFailed,
         ApiErrorCode::Unauthorized,
         ApiErrorCode::Forbidden,
+        ApiErrorCode::ReauthRequired,
         ApiErrorCode::NotFound,
         ApiErrorCode::Conflict,
         ApiErrorCode::DuplicateClip,

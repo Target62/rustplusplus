@@ -49,6 +49,28 @@ pub const MAX_BATCH_EVENTS: usize = 500;
 /// bounded-memory replay guards (`csl_telemetry::replay::WINDOW` uses the same value).
 /// Unseen values inside the window must be accepted.
 pub const REPLAY_WINDOW: u64 = 1024;
+/// Maximum length (Unicode scalar values) of a map name ([`is_valid_map_name`], F-19).
+pub const MAX_MAP_NAME_CHARS: usize = 64;
+
+/// Map names (`MatchStarted.map`, `MatchContext.map`, `LiveMatch.map`) are short, printable
+/// strings: 1..=[`MAX_MAP_NAME_CHARS`] characters, not blank, no control characters and no
+/// invisible formatting/bidi characters (which could spoof text in the admin UI). Producers
+/// that cannot satisfy this send `None` instead of guessing.
+pub fn is_valid_map_name(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=MAX_MAP_NAME_CHARS).contains(&n)
+        && !s.trim().is_empty()
+        && s.chars().all(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryBatch {
@@ -161,6 +183,11 @@ pub enum TelemetryEventKind {
         external_ref: Option<String>,
         #[serde(default)]
         tournament_name: Option<String>,
+        /// Map / level name as the game server reports it (F-19), e.g. `"Procedural Map"`.
+        /// `None` (field omitted) when the server does not know it; never inferred. When
+        /// present it must satisfy [`is_valid_map_name`] (backend rejects the batch otherwise).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<String>,
     },
     MatchEnded {
         #[serde(default)]
@@ -254,6 +281,47 @@ mod tests {
         );
         assert_eq!(b.events[1].kind, TelemetryEventKind::Unknown);
         assert!(!b.events[1].kind.is_known());
+    }
+
+    #[test]
+    fn map_name_is_optional_additive_and_validated() {
+        // F-19: old producers (no `map`) still parse; `None` is omitted on the wire.
+        let old = serde_json::json!({"type": "match_started", "format": "2v2", "region": "eu",
+            "teams": []});
+        let k: TelemetryEventKind = serde_json::from_value(old.clone()).unwrap();
+        let TelemetryEventKind::MatchStarted { map, .. } = &k else {
+            panic!("wrong kind")
+        };
+        assert!(map.is_none());
+        assert!(serde_json::to_value(&k).unwrap().get("map").is_none());
+        let mut new = old;
+        new["map"] = "Procedural Map".into();
+        let k: TelemetryEventKind = serde_json::from_value(new).unwrap();
+        assert!(
+            matches!(k, TelemetryEventKind::MatchStarted { map: Some(ref m), .. }
+            if m == "Procedural Map")
+        );
+
+        for ok in [
+            "Procedural Map",
+            "HapisIsland",
+            "Ŝtrandkarte 3",
+            &"x".repeat(64),
+        ] {
+            assert!(is_valid_map_name(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            &"x".repeat(65),
+            "map\nname",
+            "tab\there",
+            "\u{202E}paM",
+            "zero\u{200B}width",
+            "\u{0007}",
+        ] {
+            assert!(!is_valid_map_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub enum ApiErrorCode {
     Unauthorized,
     /// 403 — authenticated but not allowed.
     Forbidden,
+    /// 403 — a sensitive staff action (role change, server secret operation) needs a session
+    /// that started recently; sign in again and retry. The body also carries
+    /// `reauth_window_s`. Added in T2.8 (F-25); older clients decode it as `Unknown` (403).
+    ReauthRequired,
     /// 404 — unknown resource, or one the caller may not see (no existence oracle).
     NotFound,
     /// 409 — state conflict (e.g. clip id owned by someone else).
@@ -70,6 +74,7 @@ impl ApiErrorCode {
             Self::ValidationFailed => "validation_failed",
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
+            Self::ReauthRequired => "reauth_required",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::DuplicateClip => "duplicate_clip",
@@ -889,6 +894,7 @@ mod tests {
             ApiErrorCode::ValidationFailed,
             ApiErrorCode::Unauthorized,
             ApiErrorCode::Forbidden,
+            ApiErrorCode::ReauthRequired,
             ApiErrorCode::NotFound,
             ApiErrorCode::Conflict,
             ApiErrorCode::DuplicateClip,
