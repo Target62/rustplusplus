@@ -6,3 +6,5 @@ coverage/
 src-tauri/target/
 src-tauri/gen/schemas/
 test-results/
+# copied from assets/brand/csl by vite.config.ts (cslBrandAssets)
+public/brand/

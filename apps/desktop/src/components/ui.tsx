@@ -7,13 +7,14 @@ import {
   type SelectHTMLAttributes,
 } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import { OperatorArt } from './brand/OperatorArt';
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 export { cx };
 
 // ---------------------------------------------------------------- buttons
 
-type Variant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'rec';
+type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 type Size = 'sm' | 'md' | 'lg';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -312,18 +313,19 @@ export function Card({
   className,
   children,
   as: As = 'section',
-  notch,
+  accent,
   ...rest
 }: {
   className?: string;
   children: ReactNode;
   as?: 'section' | 'div' | 'article' | 'aside';
-  notch?: boolean;
+  /** CSL-red top rail for the one hero card of a view (brand motif). */
+  accent?: boolean;
   'aria-label'?: string;
   'aria-labelledby'?: string;
 }) {
   return (
-    <As className={cx('card', notch && 'card--notch', className)} {...rest}>
+    <As className={cx('card', accent && 'card--accent', className)} {...rest}>
       {children}
     </As>
   );
@@ -353,7 +355,7 @@ export function CardHeader({
   );
 }
 
-export type Tone = 'neutral' | 'volt' | 'success' | 'warn' | 'danger' | 'info';
+export type Tone = 'neutral' | 'accent' | 'success' | 'warn' | 'danger' | 'info';
 
 export function Badge({
   tone = 'neutral',
@@ -391,18 +393,25 @@ export function EmptyState({
   children,
   actions,
   compact,
+  art,
 }: {
   icon: LucideIcon;
   title: string;
   children?: ReactNode;
   actions?: ReactNode;
   compact?: boolean;
+  /** Show the CSL operator art (over a static ember glow) instead of the icon. */
+  art?: 'operator';
 }) {
   return (
-    <div className={cx('empty', compact && 'empty--compact')}>
-      <div className="empty__icon" aria-hidden>
-        <Icon size={compact ? 20 : 26} />
-      </div>
+    <div className={cx('empty', compact && 'empty--compact', art && 'empty--art')}>
+      {art ? (
+        <OperatorArt compact={compact} />
+      ) : (
+        <div className="empty__icon" aria-hidden>
+          <Icon size={compact ? 20 : 26} />
+        </div>
+      )}
       <h3 className="empty__title">{title}</h3>
       {children && <div className="empty__body">{children}</div>}
       {actions && <div className="empty__actions">{actions}</div>}
@@ -414,13 +423,13 @@ export function EmptyState({
 export function SegmentMeter({
   value,
   segments = 48,
-  tone = 'volt',
+  tone = 'accent',
   label,
   valueText,
 }: {
   value: number;
   segments?: number;
-  tone?: 'volt' | 'rec' | 'muted';
+  tone?: 'accent' | 'live' | 'muted';
   label: string;
   valueText?: string;
 }) {
@@ -446,11 +455,11 @@ export function SegmentMeter({
 export function ProgressBar({
   value,
   label,
-  tone = 'volt',
+  tone = 'accent',
 }: {
   value: number;
   label: string;
-  tone?: 'volt' | 'success' | 'warn' | 'danger' | 'muted';
+  tone?: 'accent' | 'success' | 'warn' | 'danger' | 'muted';
 }) {
   const v = Math.max(0, Math.min(1, value));
   return (

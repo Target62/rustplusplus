@@ -18,12 +18,13 @@
   overflow: auto;
   padding: var(--s-7) var(--s-8) var(--s-10);
   background:
-    radial-gradient(900px 360px at 78% -140px, rgb(203 242 61 / 5%), transparent 70%), var(--bg-1);
+    radial-gradient(900px 360px at 78% -140px, rgb(224 30 43 / 5%), transparent 70%), var(--bg-1);
   scrollbar-gutter: stable;
 }
 
 .main:focus-visible {
   outline: none;
+  box-shadow: none;
 }
 
 .page {
@@ -105,18 +106,41 @@
 }
 
 .wordmark__csl {
-  font-weight: 700;
+  position: relative;
+  font-weight: var(--display-weight-heavy);
   font-size: 17px;
   letter-spacing: 0.04em;
   color: var(--text-1);
 }
 
+/* The crown sits above the CSL wordmark (brief §3). */
+.wordmark__crown {
+  position: absolute;
+  left: 50%;
+  top: -0.6em;
+  transform: translateX(-50%);
+  width: 0.74em;
+  height: auto;
+}
+
 .wordmark__capture {
-  font-weight: 600;
+  font-weight: var(--display-weight);
   font-size: 15px;
   letter-spacing: 0.16em;
   color: var(--text-2);
   margin-left: -2px;
+}
+
+.wordmark--lg {
+  gap: 12px;
+}
+
+.wordmark--lg .wordmark__csl {
+  font-size: 30px;
+}
+
+.wordmark--lg .wordmark__capture {
+  font-size: 22px;
 }
 
 .dev-badge {
@@ -144,13 +168,14 @@
 }
 
 .rec-pill--buffering {
-  background: var(--rec-soft);
-  border-color: rgb(255 71 87 / 28%);
-  color: var(--rec-text);
+  background: var(--live-soft);
+  border-color: rgb(255 43 58 / 32%);
+  color: var(--live-text);
 }
 
 .rec-pill--buffering .rec-pill__label {
   font-family: var(--font-display);
+  font-weight: var(--display-weight-heavy);
   font-size: 14px;
   letter-spacing: 0.12em;
 }
@@ -179,8 +204,8 @@
 }
 
 .winctl--close:hover {
-  background: #e5303f;
-  color: #fff;
+  background: var(--accent);
+  color: var(--accent-ink);
 }
 
 .winctl:focus-visible {
@@ -244,12 +269,12 @@
   bottom: 10px;
   width: 3px;
   border-radius: 0 3px 3px 0;
-  background: var(--volt);
-  box-shadow: 0 0 12px rgb(203 242 61 / 60%);
+  background: var(--accent);
+  box-shadow: 0 0 12px rgb(224 30 43 / 60%);
 }
 
 .nav__item.is-active .nav__icon {
-  color: var(--volt);
+  color: var(--accent);
 }
 
 .nav__label {
@@ -265,18 +290,19 @@
   place-items: center;
   font-size: 11px;
   font-weight: 700;
-  color: var(--volt-ink);
-  background: var(--volt);
+  color: var(--accent-ink);
+  background: var(--accent);
 }
 
 .nav__live {
   padding: 2px 7px;
   border-radius: var(--r-xs);
-  background: var(--rec);
-  color: #fff;
+  background: var(--danger);
+  color: var(--accent-ink);
+  box-shadow: 0 0 12px -2px var(--accent-glow);
   font-family: var(--font-display);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -338,10 +364,10 @@
   width: 34px;
   height: 34px;
   border-radius: var(--r-sm);
-  background: linear-gradient(135deg, #2c3442, #191d25);
+  background: linear-gradient(135deg, var(--surface-4), var(--surface-2));
   box-shadow: inset 0 0 0 1px var(--line-2);
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   font-size: 15px;
   letter-spacing: 0.04em;
   color: var(--text-1);

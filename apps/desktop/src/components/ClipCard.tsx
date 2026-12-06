@@ -55,19 +55,23 @@ export const ClipCard = memo(function ClipCard({
         selectionMode && 'is-selecting',
       )}
     >
-      <a
-        className="clip-card__media"
-        href={`#/clips/${clip.id}`}
-        aria-label={`Open ${clip.title}`}
-        onClick={(e) => {
-          if (selectionMode || e.ctrlKey || e.metaKey || e.shiftKey) {
-            e.preventDefault();
-            onToggleSelect(clip.id, e.shiftKey);
-          }
-        }}
-      >
-        <ClipThumb clip={clip} />
-        <span className="clip-card__scrim" aria-hidden />
+      {/* Overlays sit beside the link, not in it, so its accessible name ("Open <title>")
+          contains all of its visible text (WCAG 2.5.3); they ignore the pointer. */}
+      <div className="clip-card__frame">
+        <a
+          className="clip-card__media"
+          href={`#/clips/${clip.id}`}
+          aria-label={`Open ${clip.title}`}
+          onClick={(e) => {
+            if (selectionMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+              e.preventDefault();
+              onToggleSelect(clip.id, e.shiftKey);
+            }
+          }}
+        >
+          <ClipThumb clip={clip} />
+          <span className="clip-card__scrim" aria-hidden />
+        </a>
         {!manual && score > 0 && (
           <span className="clip-card__score">
             <ScoreBadge score={score} />
@@ -82,7 +86,7 @@ export const ClipCard = memo(function ClipCard({
             <Star size={14} fill="currentColor" aria-hidden />
           </span>
         )}
-      </a>
+      </div>
       {!compact && (
         <label className={cx('clip-card__check', selected && 'is-checked')}>
           <input

@@ -415,6 +415,8 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
       minimize: () => Promise.resolve(),
       toggleMaximize: () => Promise.resolve(),
       hide: () => Promise.resolve(),
+      // A browser tab has no native window state; document visibility covers it (motion.ts).
+      watchShown: () => Promise.resolve(() => undefined),
     },
   };
 }

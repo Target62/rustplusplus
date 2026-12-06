@@ -41,21 +41,55 @@ describe('Tournament (ADR-0012: no enemy information during live rounds)', () =>
   });
 });
 
-describe('Tournament sign-in', () => {
+describe('Tournament login', () => {
   it('closes the device-code dialog when the core reports the outcome', async () => {
     teardown = await setupApp('signed_out');
     const user = userEvent.setup();
     render(<Tournament />);
-    await user.click(await screen.findByRole('button', { name: /Sign in with Steam/ }));
-    expect(await screen.findByRole('dialog', { name: 'Finish signing in' })).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: /Login with Steam/ }));
+    expect(await screen.findByRole('dialog', { name: 'Finish logging in' })).toBeInTheDocument();
     await waitFor(() => expect(authEventStore.get()?.state).toBe('pending'));
 
     act(() => {
       authEventStore.set({ state: 'denied' });
     });
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Finish signing in' })).not.toBeInTheDocument(),
+      expect(screen.queryByRole('dialog', { name: 'Finish logging in' })).not.toBeInTheDocument(),
     );
-    expect(toastStore.get().some((t) => t.title === 'Sign-in cancelled')).toBe(true);
+    expect(toastStore.get().some((t) => t.title === 'Login cancelled')).toBe(true);
+  });
+
+  it('shows the league art and the partner descriptor on the login screen', async () => {
+    teardown = await setupApp('signed_out');
+    const { container } = render(<Tournament />);
+    expect(await screen.findByRole('heading', { name: 'Login with Steam' })).toBeInTheDocument();
+    const art = container.querySelector('.login-hero__art');
+    expect(art).toHaveAttribute('src', '/brand/league-background.webp');
+    expect(art).toHaveAttribute('alt', '');
+    expect(screen.getByText('Official CSL partner')).toBeInTheDocument();
+    // No Medal wording or League Highlights/XP claims (ADR-0015).
+    expect(container.textContent).not.toMatch(/medal|moments|xp\b|clipper/i);
+  });
+});
+
+describe('Tournament format banner', () => {
+  it('shows the format banner for the live match and never map art', async () => {
+    teardown = await setupApp('live');
+    const { container } = render(<Tournament />);
+    await screen.findByText('Round 9');
+    const live = statusStore.get()?.live_match;
+    expect(live?.format).toBe('5v5');
+    expect(screen.getByText('5v5 Quintet')).toBeInTheDocument();
+    const img = container.querySelector('.format-banner img');
+    expect(img).toHaveAttribute('src', '/brand/banner-5v5-quintet-deadmans.webp');
+    expect(img).toHaveAttribute('loading', 'lazy');
+    expect(container.querySelector('img[src*="/maps/"], img[src*="map-"]')).toBeNull();
+  });
+
+  it('shows no banner when no match is live', async () => {
+    teardown = await setupApp('disconnected');
+    const { container } = render(<Tournament />);
+    await screen.findByText('No match in progress');
+    expect(container.querySelector('.format-banner')).toBeNull();
   });
 });

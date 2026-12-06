@@ -30,6 +30,28 @@ export function createTauriTransport(): Transport {
       minimize: () => win.minimize(),
       toggleMaximize: () => win.toggleMaximize(),
       hide: () => win.hide(),
+      watchShown: async (onChange) => {
+        let settle: ReturnType<typeof setTimeout> | undefined;
+        const check = () =>
+          Promise.all([win.isVisible(), win.isMinimized()]).then(
+            ([visible, minimized]) => onChange(visible && !minimized),
+            () => undefined,
+          );
+        // Event driven, never polled: resize covers minimise/restore; focus covers show from the
+        // tray and hide (re-checked once shortly after a blur, when a hide may still be pending).
+        const offResize = await win.onResized(() => void check());
+        const offFocus = await win.onFocusChanged(({ payload: focused }) => {
+          void check();
+          clearTimeout(settle);
+          if (!focused) settle = setTimeout(() => void check(), 300);
+        });
+        void check();
+        return () => {
+          clearTimeout(settle);
+          offResize();
+          offFocus();
+        };
+      },
     },
   };
 }
@@ -55,6 +77,7 @@ export function createUnavailableTransport(): Transport {
       minimize: () => Promise.resolve(),
       toggleMaximize: () => Promise.resolve(),
       hide: () => Promise.resolve(),
+      watchShown: () => Promise.resolve(() => undefined),
     },
   };
 }

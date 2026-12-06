@@ -16,6 +16,12 @@ describe('First-run privacy step (ADR-0013)', () => {
     render(<FirstRun />);
     const dialog = await screen.findByRole('dialog', { name: 'Your voice stays private' });
     expect(dialog).toBeInTheDocument();
+    // Branded first run: league art behind the dialog, partner descriptor in the footer.
+    expect(document.querySelector('img.dialog-backdrop__art')).toHaveAttribute(
+      'src',
+      `${import.meta.env.BASE_URL}brand/league-background.webp`,
+    );
+    expect(dialog).toHaveTextContent('Official CSL partner');
     for (const name of ['Record voice chat', 'Record microphone', 'Upload voice tracks']) {
       expect(screen.getByRole('switch', { name })).toHaveAttribute('aria-checked', 'false');
     }

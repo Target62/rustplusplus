@@ -130,8 +130,8 @@ export function Sidebar({ route }: { route: Route }) {
             <>
               <span className="avatar avatar--empty" aria-hidden />
               <span className="account-chip__text">
-                <span className="account-chip__name">Not signed in</span>
-                <span className="account-chip__sub">Sign in for auto-clips</span>
+                <span className="account-chip__name">Not logged in</span>
+                <span className="account-chip__sub">Login with Steam for auto-clips</span>
               </span>
             </>
           )}

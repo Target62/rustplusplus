@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { LEAGUE_BACKGROUND, brandAsset } from './brand/assets';
 import { IconButton, cx } from './ui';
 
 const FOCUSABLE =
@@ -17,6 +18,10 @@ export interface DialogProps {
   tone?: 'default' | 'danger';
   /** Element to focus first; defaults to the first focusable control. */
   initialFocus?: React.RefObject<HTMLElement | null>;
+  /** Full-screen CSL league art behind the dialog (first-run). Decorative, low fetch priority. */
+  brand?: boolean;
+  /** Small print on the left of the footer (e.g. the partner descriptor). */
+  footerNote?: ReactNode;
 }
 
 /**
@@ -33,6 +38,8 @@ export function Dialog({
   size = 'sm',
   tone = 'default',
   initialFocus,
+  brand = false,
+  footerNote,
 }: DialogProps) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -77,14 +84,34 @@ export function Dialog({
 
   if (!open) return null;
   return createPortal(
-    <div className="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className={cx('dialog-backdrop', brand && 'dialog-backdrop--brand')}
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
+      {brand && (
+        <img
+          className="dialog-backdrop__art"
+          src={brandAsset(LEAGUE_BACKGROUND)}
+          alt=""
+          width={1672}
+          height={941}
+          decoding="async"
+          fetchPriority="low"
+          draggable={false}
+        />
+      )}
       <div
         ref={panel}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
-        className={cx('dialog', `dialog--${size}`, tone === 'danger' && 'dialog--danger')}
+        className={cx(
+          'dialog',
+          `dialog--${size}`,
+          tone === 'danger' && 'dialog--danger',
+          brand && 'dialog--brand',
+        )}
         tabIndex={-1}
       >
         <header className="dialog__header">
@@ -99,7 +126,12 @@ export function Dialog({
           </div>
         )}
         {children && <div className="dialog__body">{children}</div>}
-        {footer && <footer className="dialog__footer">{footer}</footer>}
+        {(footer || footerNote) && (
+          <footer className="dialog__footer">
+            {footerNote && <p className="dialog__note">{footerNote}</p>}
+            {footer}
+          </footer>
+        )}
       </div>
     </div>,
     document.body,

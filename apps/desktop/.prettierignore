@@ -6,3 +6,4 @@ src/lib/__fixtures__
 docs/screenshots
 pnpm-lock.yaml
 *.md
+public/brand

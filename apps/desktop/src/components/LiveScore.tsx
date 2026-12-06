@@ -1,5 +1,5 @@
 import type { LiveMatch, LiveTeam } from '../lib/contracts';
-import { formatLabel, formatTime, regionLabel } from '../lib/format';
+import { formatLabel, formatTime, hubLabel } from '../lib/format';
 import { cx } from './ui';
 
 /**
@@ -11,11 +11,14 @@ import { cx } from './ui';
 export function LiveScore({ match, size = 'md' }: { match: LiveMatch; size?: 'md' | 'lg' }) {
   const [a, b] = match.teams;
   const extra = match.teams.slice(2);
+  // Red vs blue (brief §1): your clan is red and the opponent blue; with no own clan known, the
+  // first listed side is the red team.
+  const bIsOwn = b !== undefined && b.team_key === match.own_team_key;
   return (
     <div className={cx('livescore', `livescore--${size}`)}>
       <div className="livescore__meta">
         <span className="livescore__chip">{formatLabel(match.format)}</span>
-        <span className="livescore__chip">{regionLabel(match.region)}</span>
+        <span className="livescore__chip">{hubLabel(match.region)}</span>
         {match.round !== null && (
           <span className="livescore__chip livescore__chip--round">Round {match.round}</span>
         )}
@@ -28,6 +31,7 @@ export function LiveScore({ match, size = 'md' }: { match: LiveMatch; size?: 'md
             own={a.team_key === match.own_team_key}
             align="left"
             lead={a.score > b.score}
+            side={bIsOwn ? 'blue' : 'red'}
           />
           <div
             className="livescore__score display tabular"
@@ -42,6 +46,7 @@ export function LiveScore({ match, size = 'md' }: { match: LiveMatch; size?: 'md
             own={b.team_key === match.own_team_key}
             align="right"
             lead={b.score > a.score}
+            side={bIsOwn ? 'red' : 'blue'}
           />
         </div>
       )}
@@ -63,14 +68,25 @@ function TeamSide({
   own,
   align,
   lead,
+  side,
 }: {
   team: LiveTeam;
   own: boolean;
   align: 'left' | 'right';
   lead: boolean;
+  side: 'red' | 'blue';
 }) {
   return (
-    <div className={cx('team', `team--${align}`, own && 'team--own', lead && 'team--lead')}>
+    <div
+      className={cx(
+        'team',
+        `team--${align}`,
+        `team--${side}`,
+        own && 'team--own',
+        lead && 'team--lead',
+      )}
+    >
+      <span className="team__side" aria-hidden />
       <span className="team__name" title={team.name}>
         <span className="team__label">{team.name}</span>
       </span>

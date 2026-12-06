@@ -13,6 +13,11 @@ import {
   Unplug,
 } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
+import { FormatBanner } from '../components/brand/FormatBanner';
+import { LEAGUE_BACKGROUND, brandAsset } from '../components/brand/assets';
+import { Crown } from '../components/brand/Crown';
+import { PARTNER_DESCRIPTOR } from '../components/brand/partner';
+import { Wordmark } from '../components/Logo';
 import { Dialog } from '../components/Dialog';
 import { LiveScore } from '../components/LiveScore';
 import { FeedList } from '../components/FeedList';
@@ -51,25 +56,25 @@ function AccountCard() {
       setAuth(null);
       switch (ev.state) {
         case 'complete':
-          pushToast({ level: 'success', title: 'Signed in', body: 'This PC is linked to Steam.' });
+          pushToast({ level: 'success', title: 'Logged in', body: 'This PC is linked to Steam.' });
           void refreshMe();
           break;
         case 'denied':
           pushToast({
             level: 'warning',
-            title: 'Sign-in cancelled',
+            title: 'Login cancelled',
             body: 'The request was denied.',
           });
           break;
         case 'expired':
           pushToast({
             level: 'warning',
-            title: 'Sign-in expired',
+            title: 'Login expired',
             body: 'The code expired before it was approved. Try again.',
           });
           break;
         case 'failed':
-          pushToast({ level: 'error', title: 'Sign-in failed', body: ev.message });
+          pushToast({ level: 'error', title: 'Login failed', body: ev.message });
           break;
       }
     });
@@ -83,7 +88,7 @@ function AccountCard() {
       setAuth(await api.signIn());
     } catch (err) {
       if (isCommandError(err, 'not_integrated')) setUnavailable(err.message);
-      else toastError('Sign-in failed', err);
+      else toastError('Login failed', err);
     } finally {
       setBusy(false);
     }
@@ -95,65 +100,89 @@ function AccountCard() {
       await api.signOut();
       await refreshMe();
     } catch (err) {
-      toastError('Sign-out failed', err);
+      toastError('Logout failed', err);
     } finally {
       setBusy(false);
     }
   };
 
-  return (
-    <Card className="account" aria-labelledby="account-title" notch>
-      <CardHeader
-        id="account-title"
-        eyebrow="Account"
-        title={me ? 'Signed in with Steam' : 'Sign in with Steam'}
-      />
-      {me ? (
-        <div className="account__body">
-          <div className="account__id">
-            <span className="avatar avatar--lg" aria-hidden>
-              {me.display_name.slice(0, 2).toUpperCase()}
+  const dialog = (
+    <Dialog
+      open={auth !== null}
+      title="Finish logging in"
+      onClose={() => setAuth(null)}
+      description="We opened Steam login in your browser. Check that it shows this code, then approve."
+      footer={
+        <Button variant="ghost" onClick={() => setAuth(null)}>
+          Cancel
+        </Button>
+      }
+    >
+      {auth && (
+        <div className="device-code">
+          <p
+            className="device-code__code display tabular"
+            aria-label={`Code ${auth.user_code.split('').join(' ')}`}
+          >
+            {auth.user_code}
+          </p>
+          <p className="subtle">
+            Expires in {Math.round(auth.expires_in_s / 60)} minutes. This window updates when you
+            approve.
+          </p>
+          <div className="device-code__url">
+            <ExternalLink size={14} aria-hidden />
+            <span className="path" title={auth.verification_url}>
+              {auth.verification_url}
             </span>
-            <div>
-              <p className="account__name">{me.display_name}</p>
-              <p className="subtle tabular">SteamID {me.steam_id}</p>
-              <div className="chips-row">
-                {me.roles.map((r) => (
-                  <Badge key={r} tone={r === 'player' ? 'neutral' : 'info'}>
-                    {r}
-                  </Badge>
-                ))}
-              </div>
-            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={Copy}
+              onClick={() =>
+                void navigator.clipboard.writeText(auth.verification_url).then(
+                  () => setCopied(true),
+                  () => setCopied(false),
+                )
+              }
+            >
+              {copied ? 'Copied' : 'Copy link'}
+            </Button>
           </div>
-          <div className={cx('csl-link', me.csl_account ? 'is-linked' : 'is-unlinked')}>
-            {me.csl_account ? <Link2 size={16} aria-hidden /> : <Link2Off size={16} aria-hidden />}
-            <div>
-              <p className="csl-link__title">
-                {me.csl_account ? 'CSL account linked' : 'No CSL account linked'}
-              </p>
-              <p className="csl-link__sub">
-                {me.csl_account
-                  ? `${me.csl_account.display_name}${me.csl_account.team_name ? ` · ${me.csl_account.team_name}` : ''} · since ${formatDate(me.csl_account.linked_at)}`
-                  : 'Your Steam account is not on a CSL roster yet, so matches cannot be matched to you.'}
-              </p>
-            </div>
-          </div>
-          <Button variant="ghost" icon={LogOut} busy={busy} onClick={signOut}>
-            Sign out
-          </Button>
         </div>
-      ) : (
-        <div className="account__body">
-          <p className="muted">
-            Link this PC to your Steam account so CSL tournament servers can send your highlights
-            here. You sign in on Steam's own website — CSL Capture never sees your password.
+      )}
+    </Dialog>
+  );
+
+  if (!me) {
+    // Login screen: CSL league art behind a dark scrim, the call to action on top.
+    return (
+      <section className="login-hero" aria-labelledby="account-title">
+        <img
+          className="login-hero__art"
+          src={brandAsset(LEAGUE_BACKGROUND)}
+          alt=""
+          width={1672}
+          height={941}
+          decoding="async"
+          fetchPriority="low"
+          draggable={false}
+        />
+        <div className="login-hero__content">
+          <Wordmark large />
+          <h2 className="login-hero__title display" id="account-title">
+            Login with Steam
+          </h2>
+          <p className="login-hero__lede">
+            Link this PC to your Steam account so CSL tournament servers can send your{' '}
+            <span className="accent-script">Highlights</span> here. You log in on Steam&apos;s own
+            website: CSL Capture never sees your password.
           </p>
           {unavailable && (
             <div className="inline-note inline-note--warn" role="status">
               <Unplug size={16} aria-hidden />
               <div>
-                <p className="inline-note__title">Sign-in service not connected</p>
+                <p className="inline-note__title">Login service not connected</p>
                 <p>{unavailable} Auto-clipping and uploads unlock once it is available.</p>
               </div>
             </div>
@@ -166,56 +195,55 @@ function AccountCard() {
             onClick={signIn}
             disabled={Boolean(status?.signed_in)}
           >
-            Sign in with Steam
+            Login with Steam
           </Button>
+          <p className="login-hero__foot">
+            <Crown size={12} /> {PARTNER_DESCRIPTOR}
+          </p>
         </div>
-      )}
+        {dialog}
+      </section>
+    );
+  }
 
-      <Dialog
-        open={auth !== null}
-        title="Finish signing in"
-        onClose={() => setAuth(null)}
-        description="We opened Steam sign-in in your browser. Check that it shows this code, then approve."
-        footer={
-          <Button variant="ghost" onClick={() => setAuth(null)}>
-            Cancel
-          </Button>
-        }
-      >
-        {auth && (
-          <div className="device-code">
-            <p
-              className="device-code__code display tabular"
-              aria-label={`Code ${auth.user_code.split('').join(' ')}`}
-            >
-              {auth.user_code}
-            </p>
-            <p className="subtle">
-              Expires in {Math.round(auth.expires_in_s / 60)} minutes. This window updates when you
-              approve.
-            </p>
-            <div className="device-code__url">
-              <ExternalLink size={14} aria-hidden />
-              <span className="path" title={auth.verification_url}>
-                {auth.verification_url}
-              </span>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={Copy}
-                onClick={() =>
-                  void navigator.clipboard.writeText(auth.verification_url).then(
-                    () => setCopied(true),
-                    () => setCopied(false),
-                  )
-                }
-              >
-                {copied ? 'Copied' : 'Copy link'}
-              </Button>
+  return (
+    <Card className="account" aria-labelledby="account-title">
+      <CardHeader id="account-title" eyebrow="Account" title="Logged in with Steam" />
+      <div className="account__body">
+        <div className="account__id">
+          <span className="avatar avatar--lg" aria-hidden>
+            {me.display_name.slice(0, 2).toUpperCase()}
+          </span>
+          <div>
+            <p className="account__name">{me.display_name}</p>
+            <p className="subtle tabular">SteamID {me.steam_id}</p>
+            <div className="chips-row">
+              {me.roles.map((r) => (
+                <Badge key={r} tone={r === 'player' ? 'neutral' : 'info'}>
+                  {r}
+                </Badge>
+              ))}
             </div>
           </div>
-        )}
-      </Dialog>
+        </div>
+        <div className={cx('csl-link', me.csl_account ? 'is-linked' : 'is-unlinked')}>
+          {me.csl_account ? <Link2 size={16} aria-hidden /> : <Link2Off size={16} aria-hidden />}
+          <div>
+            <p className="csl-link__title">
+              {me.csl_account ? 'CSL account linked' : 'No CSL account linked'}
+            </p>
+            <p className="csl-link__sub">
+              {me.csl_account
+                ? `${me.csl_account.display_name}${me.csl_account.team_name ? ` · ${me.csl_account.team_name}` : ''} · since ${formatDate(me.csl_account.linked_at)}`
+                : 'Your Steam account is not on a CSL clan roster yet, so matches cannot be matched to you.'}
+            </p>
+          </div>
+        </div>
+        <Button variant="ghost" icon={LogOut} busy={busy} onClick={signOut}>
+          Log out
+        </Button>
+      </div>
+      {dialog}
     </Card>
   );
 }
@@ -259,15 +287,15 @@ function Readiness() {
   const items = [
     {
       ok: Boolean(status?.signed_in),
-      title: 'Signed in',
-      detail: status?.signed_in ? 'Steam account linked to this PC.' : 'Sign in with Steam above.',
+      title: 'Logged in with Steam',
+      detail: status?.signed_in ? 'Steam account linked to this PC.' : 'Login with Steam above.',
     },
     {
       ok: Boolean(status?.realtime_connected),
       title: 'Connected to CSL Capture cloud',
       detail: status?.realtime_connected
         ? 'Receiving live match events.'
-        : 'Connects automatically after sign-in.',
+        : 'Connects automatically after login.',
     },
     {
       ok: buffering,
@@ -338,7 +366,8 @@ function Scoreboard() {
   const status = useStore(statusStore);
   const live = status?.live_match ?? null;
   return (
-    <Card className="scoreboard" aria-labelledby="score-title">
+    <Card className="scoreboard" accent aria-labelledby="score-title">
+      {live && <FormatBanner format={live.format} region={live.region} map={live.map} />}
       <CardHeader
         id="score-title"
         eyebrow="Live match"
@@ -356,8 +385,8 @@ function Scoreboard() {
       ) : (
         <EmptyState icon={Swords} title="Nothing live right now" compact>
           {status?.realtime_connected
-            ? 'When a CSL server starts a match with you on a roster, the scoreboard appears here.'
-            : 'Live scores need a signed-in connection to CSL Capture cloud.'}
+            ? 'When a CSL server starts a match with you on a clan roster, the scoreboard appears here.'
+            : 'Live scores need a logged-in connection to CSL Capture cloud.'}
         </EmptyState>
       )}
     </Card>

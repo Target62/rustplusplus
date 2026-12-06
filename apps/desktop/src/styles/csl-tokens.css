@@ -1,0 +1,144 @@
+/*
+ * CSL Capture: shared CSL / 8v8.gg design tokens (docs/brand/CSL-BRAND.md v2, adopted 2026-12-06).
+ *
+ * PORTABLE FILE. This file is identical in every CSL Capture app: copy it verbatim
+ * (apps/admin/src/styles/csl-tokens.css -> apps/desktop/src/styles/csl-tokens.css). To keep it
+ * portable it contains only `:root` custom properties: no url(), no @font-face, no selectors,
+ * no app layout or type scale. Fonts live in each app's fonts.css (@fontsource packages); density,
+ * spacing and app-only aliases live in each app's tokens.css, layered on top of this file.
+ *
+ * Two layers:
+ *   1. `--csl-*`  raw brand palette, values exactly as in the brief.
+ *   2. semantic   what components use (`--bg-*`, `--surface-*`, `--text-*`, `--accent-*`, ...).
+ *      Where a raw value fails WCAG AA in a role, the semantic token uses an AA-safe derivative
+ *      (marked "derived"). Ratios are asserted by apps/admin/src/styles/__tests__/tokens.test.ts.
+ */
+:root {
+  color-scheme: dark;
+
+  /* ---- 1. Brand palette (brief §1) ---- */
+  --csl-bg-0: #07080b;
+  --csl-bg-1: #0a0d13;
+  --csl-surface-1: #0f1218;
+  --csl-surface-2: #12151c;
+  --csl-border: #232a34;
+  --csl-red: #e01e2b;
+  --csl-red-hot: #ff2b3a;
+  --csl-red-deep: #c01820;
+  --csl-red-deeper: #8e1218;
+  --csl-blue: #2058e0;
+  --csl-gold: #f5c832;
+  --csl-gold-light: #fcd34d;
+  --csl-success: #37d05a;
+  --csl-warn: #e8b23c;
+  --csl-text: #f3f4f6;
+  --csl-text-2: #9ca3af;
+  --csl-text-3: #6b7280; /* < 4.5:1 on every surface: disabled/decorative only, never text */
+
+  /* ---- 2. Surfaces: near-black, layered by elevation ---- */
+  --bg-0: var(--csl-bg-0); /* deepest: sidebar, title bar */
+  --bg-1: var(--csl-bg-1); /* main canvas */
+  --surface-1: var(--csl-surface-1); /* cards, panels */
+  --surface-2: var(--csl-surface-2); /* raised cards, inputs, popovers */
+  --surface-3: #181c24; /* derived: hover */
+  --surface-4: #1f242d; /* derived: pressed, menus */
+  --overlay: rgb(4 5 8 / 74%); /* modal scrim */
+  --scrim-art: rgb(7 8 11 / 82%); /* dark overlay on hero art so text keeps contrast */
+
+  --line-1: rgb(255 255 255 / 5%); /* faint separators */
+  --line-2: var(--csl-border); /* hairlines, card borders */
+  --line-3: #343c49; /* derived: strong: inputs, controls */
+
+  /* ---- Text ---- */
+  --text-1: var(--csl-text);
+  --text-2: var(--csl-text-2);
+  --text-3: #8b93a1; /* derived: >= 4.5:1 on bg-0 .. surface-4 (brief's #6b7280 is not) */
+  --text-disabled: var(--csl-text-3); /* WCAG-exempt (disabled controls) */
+
+  /* ---- Primary accent: CSL red (primary action, live/REC, focus, active state) ---- */
+  --accent: var(--csl-red);
+  --accent-hover: var(--csl-red-deep); /* darker on hover: keeps white ink >= 4.5:1 */
+  --accent-press: var(--csl-red-deeper);
+  --accent-ink: #ffffff; /* text on --accent (4.78:1); #f3f4f6 would be 4.35:1 */
+  --accent-text: #ff5964; /* derived: red used as text on dark surfaces */
+  --accent-glow: rgb(255 43 58 / 45%); /* red-hot glow (hover, live) */
+  --accent-ring: rgb(224 30 43 / 35%); /* card hover ring (brief §3) */
+  --accent-soft: rgb(224 30 43 / 14%);
+  --accent-faint: rgb(224 30 43 / 8%); /* selected rows */
+  --accent-line: rgb(224 30 43 / 40%);
+
+  /* ---- Secondary accent: CSL blue (opposing side in versus layouts, info) ---- */
+  --secondary: var(--csl-blue);
+  --secondary-ink: #ffffff; /* 5.94:1 on --secondary */
+  --secondary-text: #6f9bff; /* derived: blue used as text on dark surfaces */
+  --secondary-soft: rgb(32 88 224 / 16%);
+
+  /* ---- Crown: top placement, "top clip", MVP. Never body text. ---- */
+  --crown: var(--csl-gold);
+  --crown-light: var(--csl-gold-light);
+  --crown-ink: var(--csl-bg-0);
+
+  /* ---- States (never colour alone: always pair with an icon or label) ---- */
+  --danger: var(--csl-red);
+  --danger-text: var(--accent-text);
+  --danger-soft: rgb(224 30 43 / 16%);
+  --live: var(--csl-red-hot);
+  --live-text: var(--accent-text);
+  --live-soft: var(--accent-soft);
+  --success: var(--csl-success);
+  --success-text: var(--csl-success);
+  --success-soft: rgb(55 208 90 / 13%);
+  --warn: var(--csl-warn);
+  --warn-text: var(--csl-warn);
+  --warn-soft: rgb(232 178 60 / 13%);
+  --info: var(--csl-blue);
+  --info-text: var(--secondary-text);
+  --info-soft: var(--secondary-soft);
+
+  /* Focus: solid red-hot ring (>= 3:1 on every surface, WCAG 1.4.11) plus the brief's 45 % halo. */
+  --focus: var(--csl-red-hot);
+  --focus-halo: rgb(224 30 43 / 45%);
+
+  /* ---- Type families and display style (brief §2) ---- */
+  --font-ui: 'Inter Variable', 'Inter', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Roboto Condensed', 'Arial Narrow', 'Bahnschrift', sans-serif;
+  --font-accent: 'Kaushan Script', 'Brush Script MT', cursive;
+  --font-mono: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+  --display-weight: 700;
+  --display-weight-heavy: 800;
+  --display-tracking: 0.02em;
+
+  /* ---- Shape: hard-edged cards, 6-8 px (brief §3) ---- */
+  --r-xs: 3px; /* chips, keycaps */
+  --r-sm: 4px; /* buttons, inputs */
+  --r-md: 6px; /* thumbnails, menus */
+  --r-lg: 8px; /* cards, panels */
+  --r-xl: 8px; /* dialogs */
+  --r-pill: 999px; /* status pills */
+
+  /* ---- Elevation and glow ---- */
+  --shadow-1: inset 0 1px 0 rgb(255 255 255 / 3%), 0 1px 2px rgb(0 0 0 / 45%);
+  --shadow-2: inset 0 1px 0 rgb(255 255 255 / 4%), 0 10px 30px -10px rgb(0 0 0 / 65%);
+  --shadow-3: 0 0 0 1px var(--line-2), 0 28px 80px -12px rgb(0 0 0 / 80%);
+  /* Ember: soft red radial glow behind hero art (brief §3). Static: no particles, no animation. */
+  --ember: radial-gradient(
+    closest-side,
+    rgb(224 30 43 / 42%),
+    rgb(142 18 24 / 18%) 55%,
+    transparent 100%
+  );
+
+  /* ---- Motion ---- */
+  --dur-1: 90ms;
+  --dur-2: 160ms;
+  --dur-3: 240ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+  }
+}

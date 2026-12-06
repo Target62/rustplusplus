@@ -1,6 +1,7 @@
 import { AlertTriangle, Check, Cloud, CloudOff, Hand, Loader, Pause } from 'lucide-react';
 import type { ClipMetadata, HighlightKind, UploadStatus } from '../lib/contracts';
 import { kindLabel, kindTone, scoreTier, uploadLabel } from '../lib/format';
+import { Crown } from './brand/Crown';
 import { cx } from './ui';
 
 export function KindChip({ kind }: { kind: HighlightKind }) {
@@ -20,13 +21,21 @@ export function KindChips({ kinds, max = 3 }: { kinds: HighlightKind[]; max?: nu
   );
 }
 
-/** Angular score badge (the CSL notch motif). */
+/**
+ * Highlight score badge. Elite scores (top clips) carry the crown motif. This is a clip score,
+ * never a CSL ladder tier (TierBadge is for those).
+ */
 export function ScoreBadge({ score, size = 'md' }: { score: number; size?: 'sm' | 'md' | 'lg' }) {
+  const tier = scoreTier(score);
+  const top = tier === 'elite';
   return (
     <span
-      className={cx('score', `score--${scoreTier(score)}`, `score--${size}`)}
-      aria-label={`Highlight score ${Math.round(score)} of 100`}
+      className={cx('score', `score--${tier}`, `score--${size}`)}
+      role="img"
+      aria-label={`Highlight score ${Math.round(score)} of 100${top ? ', top clip' : ''}`}
+      title={top ? 'Top clip' : undefined}
     >
+      {top && size !== 'sm' && <Crown className="score__crown" size={size === 'lg' ? 16 : 11} />}
       <span className="score__value tabular">{Math.round(score)}</span>
     </span>
   );

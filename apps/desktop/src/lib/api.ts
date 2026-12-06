@@ -93,6 +93,11 @@ export interface WindowControls {
   toggleMaximize(): Promise<void>;
   /** Close button: hides to the tray (the buffer keeps running). */
   hide(): Promise<void>;
+  /**
+   * Reports whether the native window is on screen (shown and not minimised) whenever that may
+   * have changed. Drives the motion gate (src/lib/motion.ts). Resolves to an unsubscribe function.
+   */
+  watchShown(onChange: (shown: boolean) => void): Promise<Unlisten>;
 }
 
 export type TransportKind = 'tauri' | 'fixtures' | 'unavailable';

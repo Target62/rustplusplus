@@ -155,8 +155,13 @@ export function formatLabel(f: TeamFormat): string {
   return f === 'other' ? 'Custom' : f;
 }
 
-export function regionLabel(r: Region): string {
-  return r === 'other' ? 'Global' : r.toUpperCase();
+/** League hubs (8v8.gg terminology): `NA` / `EU`; anything else is shown as `Other`. */
+export function hubCode(region: Region): string {
+  return region === 'other' ? 'Other' : region.toUpperCase();
+}
+
+export function hubLabel(region: Region): string {
+  return `${hubCode(region)} hub`;
 }
 
 export function uploadLabel(u: UploadStatus): string {
