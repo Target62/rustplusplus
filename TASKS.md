@@ -78,7 +78,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-36 Benchmarks: idle CPU/GPU of desktop UI with motion paused (hidden/minimised) on Windows (Agent 10)
 - ⛔ F-37 Brand assets: smaller crops of format banners for the clip-viewer side card (CSL art owner)
 - ☐ F-38 Flaky: desktop Tournament "closes the device-code dialog…" test under heavy load (1/9) (Agent 07)
-- ☐ F-39 QA e2e: assert sha256 mismatch → quarantine (CSL_MAINT_SHA256_INTERVAL_S=1), honest clip → verified, `clip_quarantined` pushed; drop QA-E2E-01; Goodbye wait ≈1 s; refresh-reuse + role-change revocation (Agent 12)
+- ▶ F-39 QA e2e: assert sha256 mismatch → quarantine (CSL_MAINT_SHA256_INTERVAL_S=1), honest clip → verified, `clip_quarantined` pushed; drop QA-E2E-01; Goodbye wait ≈1 s; refresh-reuse + role-change revocation (Agent 12)
 - ☐ F-40 Admin: `Sha256Verification` type, `sha256_verification`/`quarantined_at` on AdminClipItem, badge/filter, 409 `quarantined` on download (Agent 09)
 - ☐ F-41 Desktop: handle realtime `clip_quarantined` (mark not uploaded, inform, no retry) (Agent 07)
 - ⛔ F-42 Verify R2 `x-amz-checksum-sha256` support on multipart (needs developers.cloudflare.com allowed in network policy, or a live R2 test) (Agent 06)
