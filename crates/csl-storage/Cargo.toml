@@ -6,10 +6,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# In-memory ObjectStore for unit tests of dependants. NOT for production use.
+test-util = []
+
 [dependencies]
 csl-contracts.workspace = true
 
 thiserror.workspace = true
+tracing.workspace = true
+rusty-s3 = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+url = "2"
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+sha2 = "0.10"
+csl-storage = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true

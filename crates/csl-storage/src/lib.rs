@@ -6,6 +6,26 @@
 
 use std::time::Duration;
 
+mod config;
+mod keys;
+#[cfg(feature = "test-util")]
+mod memory;
+mod plan;
+mod r2;
+
+pub use config::{R2Config, Secret, env};
+pub use keys::{
+    APPROVED_PREFIX, CLIPS_PREFIX, approved_object_key, clip_object_key, parse_clip_key,
+    validate_object_key,
+};
+#[cfg(feature = "test-util")]
+pub use memory::{InMemoryStore, ParsedUrl};
+pub use plan::{
+    DEFAULT_PART_SIZE, MAX_GET_URL_TTL, MAX_PART_SIZE, MAX_PART_URL_TTL, MAX_PARTS, MIN_PART_SIZE,
+    PartPlan, clamp_get_ttl, clamp_part_ttl, plan_parts, plan_parts_with,
+};
+pub use r2::R2Store;
+
 /// Result of a single uploaded part, as reported back by the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartEtag {
