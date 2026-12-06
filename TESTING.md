@@ -40,3 +40,9 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 
 ### 2026-12-06 — lead re-verification after T2.8 merge (F-19 map, F-25)
 * fmt OK; clippy `-D warnings` clean; `cargo test --workspace` (PG 16 + moto): **485 passed, 0 failed, 10 ignored**; both S3-emulator tests ran (not skipped).
+
+### 2026-12-06 — lead re-run of T2.6 e2e on HEAD (after T2.8)
+* First run on HEAD failed as expected: T2.8's MP4 sniff rejected the e2e's random payload (`not_mp4`).
+  Fixed test-side: `e2e_support::clip_bytes` now emits a valid `ftyp`+`mdat` prefix.
+* `CSL_QA_VENV=~/.moto-venv tools/qa/e2e.sh`: **1 passed (60.5 s)**; precision/recall 1.0000 for clutch,
+  match_win, multi_kill, round_win, team_wipe (9 matches, 100 highlights); findings reproduced: 1 (QA-E2E-01 → F-27).

@@ -60,11 +60,18 @@ impl E2eEnv {
     }
 }
 
-/// Deterministic pseudo-random bytes (SplitMix64) standing in for an MP4 file. The backend only
-/// sees sizes, hashes and the declared content type; media validity is the desktop's concern.
+/// Deterministic pseudo-random bytes (SplitMix64) standing in for an MP4 file, behind a
+/// minimal valid ISO-BMFF prefix: a 24-byte `ftyp` box (major `isom`, compatible `isom`/`mp42`)
+/// and an `mdat` header of size 0 ("extends to end of file"). The backend sniffs only this
+/// prefix on complete (T2.8 `integrity::sniff_mp4`); the payload itself is not decoded.
 pub fn clip_bytes(seed: u64, len: usize) -> Vec<u8> {
+    const PREFIX: [u8; 32] = [
+        0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 2, 0, b'i', b's', b'o',
+        b'm', b'm', b'p', b'4', b'2', 0, 0, 0, 0, b'm', b'd', b'a', b't',
+    ];
     let mut rng = csl_integration_tests::sim::Rng::new(seed);
     let mut v = Vec::with_capacity(len + 8);
+    v.extend_from_slice(&PREFIX[..PREFIX.len().min(len)]);
     while v.len() < len {
         v.extend_from_slice(&rng.next_u64().to_le_bytes());
     }
