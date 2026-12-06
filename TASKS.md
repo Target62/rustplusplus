@@ -12,7 +12,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
 - ✅ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
 - ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
-- ▶ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
+- ✅ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
 - ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
 
 ## P2 Integration (queued)
@@ -32,3 +32,8 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
 - ☐ F-06b Re-verify R2 cost model against live Cloudflare pricing page; `terraform init/validate` with registry access (blocked in sandbox)
 - ⛔ F-06c Live R2 validation — needs Cloudflare account/bucket/token (human)
+- ☐ F-08a Wire `csl_storage::R2Store` into `services/api` `build_store` (removes dev-memory-store requirement) — T2.2
+- ☐ F-08b Swap backend batch validation for `csl_telemetry::ingest::verify_request` + Postgres `SeqGuard`; plug `csl-highlights` into `HighlightSink` — T2.2
+- ☐ F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
+- ☐ F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
+- ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
