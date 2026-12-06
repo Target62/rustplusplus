@@ -33,6 +33,7 @@ pub mod state;
 pub mod store;
 pub mod telemetry;
 pub mod uploads;
+pub mod verifier;
 
 /// Re-exports used by [`impl_dyn_store!`] so downstream crates need no extra dependencies.
 #[doc(hidden)]

@@ -379,8 +379,11 @@ async fn fetch_clip_by_sha(
     owner: Uuid,
     sha: &str,
 ) -> ApiResult<Option<ClipMetadata>> {
+    // F-27: a hash the verifier proved wrong (quarantined clip) is not trusted for dedupe;
+    // pending ones are (see `crate::verifier`, "Duplicate detection").
     let row = sqlx::query(&format!(
-        "SELECT {CLIP_COLS} FROM clips c WHERE c.owner_id = $1 AND c.sha256 = $2"
+        "SELECT {CLIP_COLS} FROM clips c
+         WHERE c.owner_id = $1 AND c.sha256 = $2 AND c.sha256_verified <> 'mismatch'"
     ))
     .bind(owner)
     .bind(sha)

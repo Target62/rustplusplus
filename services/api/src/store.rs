@@ -85,6 +85,108 @@ pub trait Store: Send + Sync {
             ranged_get(&url, len).await
         })
     }
+
+    /// F-27: stream the object once through SHA-256 (constant memory: one network chunk at a
+    /// time, never the whole object). `None` when it does not exist. At most `max_bytes + 1`
+    /// bytes are read: a longer object reports `bytes > max_bytes` (the caller compares with
+    /// the declared size) without being read to the end.
+    ///
+    /// Default: a plain `GET` of a presigned URL from [`Store::presign_get`] (the signature
+    /// is checked when the request starts, so a long transfer is not cut off by the URL's
+    /// expiry). No overall timeout here: the caller bounds the whole call (see
+    /// [`crate::verifier`]); a stalled connection fails after 60 s without data. A `403` on
+    /// the `GET` is disambiguated with a `HEAD` (S3-compatible stores may answer 403 instead of
+    /// 404 for a missing key).
+    fn hash_object<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: u64,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectDigest>>> {
+        Box::pin(async move {
+            let url = self.presign_get(key, Duration::from_secs(900))?;
+            match streaming_sha256(&url, max_bytes).await {
+                Err(
+                    e @ StorageError::Backend {
+                        status: Some(403), ..
+                    },
+                ) => match self.head(key).await? {
+                    None => Ok(None),
+                    Some(_) => Err(e),
+                },
+                other => other,
+            }
+        })
+    }
+}
+
+/// SHA-256 of an object as streamed by [`Store::hash_object`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectDigest {
+    pub sha256: [u8; 32],
+    /// Bytes hashed (`max_bytes + 1` when the object was longer than allowed).
+    pub bytes: u64,
+}
+
+impl ObjectDigest {
+    pub fn sha256_hex(&self) -> String {
+        hex::encode(self.sha256)
+    }
+}
+
+/// HTTP client for [`Store::hash_object`]'s default implementation (no total timeout: objects
+/// are multi-GB; inactivity is bounded by `read_timeout`).
+static STREAM_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("csl-api/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+
+/// `GET url`, hashing the body chunk by chunk; stops after `max_bytes + 1` bytes.
+async fn streaming_sha256(url: &str, max_bytes: u64) -> StoreResult<Option<ObjectDigest>> {
+    use sha2::Digest;
+    let http = STREAM_HTTP
+        .as_ref()
+        .map_err(|e| StorageError::Transport(e.clone()))?;
+    let mut resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| StorageError::Transport(e.without_url().to_string()))?;
+    match resp.status().as_u16() {
+        200 => {}
+        404 => return Ok(None),
+        s => {
+            return Err(StorageError::Backend {
+                status: Some(s),
+                message: "GET failed".into(),
+            });
+        }
+    }
+    let limit = max_bytes.saturating_add(1);
+    let mut hasher = sha2::Sha256::new();
+    let mut bytes: u64 = 0;
+    while bytes < limit {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| StorageError::Transport(e.without_url().to_string()))?
+        else {
+            break;
+        };
+        let room = usize::try_from(limit - bytes).unwrap_or(usize::MAX);
+        let take = &chunk[..chunk.len().min(room)];
+        hasher.update(take);
+        bytes += u64::try_from(take.len()).unwrap_or(u64::MAX);
+    }
+    Ok(Some(ObjectDigest {
+        sha256: hasher.finalize().into(),
+        bytes,
+    }))
 }
 
 /// HTTP client for [`Store::read_prefix`]'s default implementation.

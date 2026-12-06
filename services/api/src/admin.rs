@@ -18,8 +18,8 @@ use csl_contracts::api::{
     AddCollectionItemRequest, AdminClipItem, AdminMatch, AdminMatchTeam, AdminTournament,
     AdminUser, AssignRequest, Collection, CollectionDetail, CreateCollectionRequest, DownloadUrl,
     GameServerInfo, Page, RegisterServerRequest, ReorderCollectionRequest, ReviewRequest,
-    ReviewStatus, Role, ServerSecret, SetRolesRequest, StorageAnalytics, StorageByDay,
-    StorageByStatus, StorageByUser, UpdateCollectionRequest,
+    ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification, StorageAnalytics,
+    StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
 };
 use csl_contracts::ids::{ClipId, MatchId, ServerId, SteamId, TournamentId, UserId};
 use serde::Deserialize;
@@ -64,9 +64,20 @@ fn parse_review(s: &str) -> ReviewStatus {
     }
 }
 
+/// `clips.sha256_verified` (F-27).
+fn parse_sha256_state(s: &str) -> Sha256Verification {
+    match s {
+        "pending" => Sha256Verification::Pending,
+        "verified" => Sha256Verification::Verified,
+        "mismatch" => Sha256Verification::Mismatch,
+        "error" => Sha256Verification::Error,
+        _ => Sha256Verification::Unknown,
+    }
+}
+
 const ITEM_COLS: &str = "c.created_at, c.highlight_score, c.review_status, c.review_note, \
     c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, \
-    c.has_thumbnail, ae.display_name AS assigned_editor_name";
+    c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at";
 
 /// Joins required by [`ITEM_COLS`] (clips aliased `c`).
 const ITEM_JOINS: &str =
@@ -108,6 +119,8 @@ fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
             .try_get::<Option<Uuid>, _>("assigned_editor")?
             .map(UserId),
         tournament_name: row.try_get("tournament_name")?,
+        sha256_verification: parse_sha256_state(&row.try_get::<String, _>("sha256_verified")?),
+        quarantined_at: row.try_get("quarantined_at")?,
     })
 }
 
@@ -300,12 +313,19 @@ pub async fn download(
     RequireEditor(user): RequireEditor,
     Path(id): Path<ClipId>,
 ) -> ApiResult<Json<DownloadUrl>> {
-    let row = sqlx::query("SELECT object_key, upload_status FROM clips WHERE id = $1")
-        .bind(id.0)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiErr::not_found("clip not found"))?;
+    let row =
+        sqlx::query("SELECT object_key, upload_status, quarantined_at FROM clips WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| ApiErr::not_found("clip not found"))?;
     let status: String = row.try_get("upload_status")?;
+    if row.try_get::<Option<i64>, _>("quarantined_at")?.is_some() {
+        // F-27: the uploaded bytes did not match the declared sha256; the object is gone.
+        return Err(
+            ApiErr::conflict("clip is quarantined").with_extra("reason", json!("quarantined"))
+        );
+    }
     if status != "uploaded" {
         return Err(ApiErr::conflict("clip has not been uploaded"));
     }
@@ -533,7 +553,8 @@ async fn collection_detail(state: &AppState, id: Uuid) -> ApiResult<CollectionDe
     let rows = sqlx::query(&format!(
         "SELECT {CLIP_COLS}, {ITEM_COLS} FROM collection_items ci
          JOIN clips c ON c.id = ci.clip_id {ITEM_JOINS}
-         WHERE ci.collection_id = $1 ORDER BY ci.position, ci.added_at"
+         WHERE ci.collection_id = $1 AND c.quarantined_at IS NULL
+         ORDER BY ci.position, ci.added_at"
     ))
     .bind(id)
     .fetch_all(&state.db)
@@ -579,7 +600,10 @@ async fn lock_collection(tx: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()>
 }
 
 /// Renumber positions to `0..n` keeping the current order.
-async fn compact_positions(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+pub(crate) async fn compact_positions(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE collection_items ci SET position = r.rn - 1
          FROM (SELECT clip_id, row_number() OVER (ORDER BY position, added_at, clip_id) AS rn
@@ -764,10 +788,13 @@ pub async fn collection_add_item(
     if !exists {
         return Err(ApiErr::not_found("collection not found"));
     }
-    let clip_ok: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM clips WHERE id = $1)")
-        .bind(req.clip_id.0)
-        .fetch_one(&state.db)
-        .await?;
+    // F-27: a quarantined clip (object deleted) cannot be curated.
+    let clip_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM clips WHERE id = $1 AND quarantined_at IS NULL)",
+    )
+    .bind(req.clip_id.0)
+    .fetch_one(&state.db)
+    .await?;
     if !clip_ok {
         return Err(ApiErr::not_found("clip not found"));
     }

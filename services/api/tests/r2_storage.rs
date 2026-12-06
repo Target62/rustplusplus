@@ -152,6 +152,114 @@ async fn register_upload_complete_against_s3_emulator() {
     assert_eq!(bytes.len(), data.len());
     assert_eq!(Sha256::digest(&bytes), Sha256::digest(&data));
 
+    // F-27 against the real S3 API: the default streaming `hash_object` (presigned GET).
+    let digest = app
+        .state
+        .store
+        .hash_object(
+            &format!("clips/{}/{}.mp4", user.user_id, clip.id),
+            clip.size_bytes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(digest.bytes, clip.size_bytes);
+    assert_eq!(Some(digest.sha256_hex()), clip.sha256);
+    // Capped read: an object longer than allowed reports `max + 1` bytes.
+    let capped = app
+        .state
+        .store
+        .hash_object(&format!("clips/{}/{}.mp4", user.user_id, clip.id), 1000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capped.bytes, 1001);
+    assert!(
+        app.state
+            .store
+            .hash_object("clips/none/missing.mp4", 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rep = csl_api::verifier::run_once(&app.state).await.unwrap();
+    assert_eq!((rep.claimed, rep.verified), (1, 1), "{rep:?}");
+
+    // An MP4-looking upload whose declared sha256 is wrong: quarantined, object deleted.
+    let mut lie = pattern(6 * MIB as usize);
+    lie[..mem_store::SYNTHETIC_MP4_HEAD.len()].copy_from_slice(mem_store::SYNTHETIC_MP4_HEAD);
+    let mut liar: ClipMetadata = sample_clip(3, lie.len() as u64);
+    liar.sha256 = Some(hex::encode(Sha256::digest(b"something else")));
+    register_clip(&app, &user, &liar).await;
+    let up: CreateUploadResponse = app
+        .post_json(
+            &user,
+            &format!("/v1/clips/{}/upload", liar.id),
+            &CreateUploadRequest {
+                size_bytes: liar.size_bytes,
+                sha256: liar.sha256.clone().unwrap(),
+                content_type: "video/mp4".into(),
+            },
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let presigned: PresignPartsResponse = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/parts", up.upload_id),
+            &PresignPartsRequest {
+                part_numbers: (1..=up.part_count).collect(),
+            },
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut done = vec![];
+    for p in &presigned.parts {
+        let start = (u64::from(p.part_number) - 1) * up.part_size;
+        let end = (start + up.part_size).min(lie.len() as u64);
+        let r = http
+            .put(&p.url)
+            .body(lie[start as usize..end as usize].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        done.push(CompletedPart {
+            part_number: p.part_number,
+            etag: r.headers()["etag"].to_str().unwrap().to_owned(),
+        });
+    }
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/complete", up.upload_id),
+            &CompleteUploadRequest { parts: done },
+        )
+        .await;
+    assert_eq!(
+        r.status(),
+        200,
+        "accepted at complete: the hash is checked later"
+    );
+    let rep = csl_api::verifier::run_once(&app.state).await.unwrap();
+    assert_eq!((rep.claimed, rep.mismatched), (1, 1), "{rep:?}");
+    let liar_key = format!("clips/{}/{}.mp4", user.user_id, liar.id);
+    assert!(app.state.store.head(&liar_key).await.unwrap().is_none());
+    let item: csl_contracts::api::AdminClipItem = app
+        .get(&admin, &format!("/v1/admin/clips/{}", liar.id))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        item.sha256_verification,
+        csl_contracts::api::Sha256Verification::Mismatch
+    );
+
     // F-25 against the real S3 API: a non-MP4 object (6 MiB, 2 parts) is detected by the
     // ranged read of its first KiB, deleted, and the upload refused.
     let junk = pattern(6 * MIB as usize);

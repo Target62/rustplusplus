@@ -5,11 +5,14 @@
 //! | prune | 600 s | `CSL_MAINT_PRUNE_INTERVAL_S` | expired credentials and replay-protection state ([`prune`]) |
 //! | pending deletions | 300 s | `CSL_MAINT_DELETIONS_INTERVAL_S`, batch `CSL_MAINT_DELETIONS_BATCH` (100) | retry queued object deletions ([`crate::account::process_pending_deletions`], SEC-009) |
 //! | retention | 3600 s | `CSL_MAINT_RETENTION_INTERVAL_S`, batch `CSL_MAINT_RETENTION_BATCH` (1000) | retention periods of `CSL_RETENTION_*` ([`crate::account::retention_tick`], SEC-009) |
+//! | sha256 verifier | 60 s | `CSL_MAINT_SHA256_INTERVAL_S`, `CSL_MAINT_SHA256_BATCH` (20), `CSL_MAINT_SHA256_MAX_BYTES` (20 GiB), `CSL_MAINT_SHA256_CONCURRENCY` (2), `CSL_MAINT_SHA256_MAX_ATTEMPTS` (5) | hash uploaded objects, quarantine mismatches ([`crate::verifier`], F-27) |
 //!
 //! An interval of `0` disables that job. Each job first runs one interval after start, so a
 //! crash-looping process does not hammer the database or the object store. Jobs run one at a
 //! time in a single task; every job is idempotent and bounded by its batch size, so running
-//! them on several API instances at once is safe (just redundant).
+//! them on several API instances at once is safe (just redundant). The sha256 verifier runs in
+//! its own task (a run can take minutes on multi-GB clips and must not delay the other jobs);
+//! it claims work with `FOR UPDATE SKIP LOCKED` + a lease, so instances share the queue.
 
 use crate::state::{AppState, now_ms};
 use anyhow::bail;
@@ -26,6 +29,8 @@ pub struct MaintenanceConfig {
     pub retention_every: Option<Duration>,
     /// Rows (and clip `HEAD`s) per retention rule per run.
     pub retention_batch: i64,
+    /// F-27 sha256 verifier.
+    pub sha256: crate::verifier::VerifierConfig,
 }
 
 impl Default for MaintenanceConfig {
@@ -36,6 +41,7 @@ impl Default for MaintenanceConfig {
             deletions_batch: 100,
             retention_every: Some(Duration::from_secs(3600)),
             retention_batch: 1000,
+            sha256: crate::verifier::VerifierConfig::default(),
         }
     }
 }
@@ -63,7 +69,34 @@ impl MaintenanceConfig {
                 },
             }
         };
+        let v = crate::verifier::VerifierConfig::default();
+        let sha256 = crate::verifier::VerifierConfig {
+            every: every("CSL_MAINT_SHA256_INTERVAL_S", v.every)?,
+            batch: batch("CSL_MAINT_SHA256_BATCH", v.batch)?,
+            max_bytes: match opt("CSL_MAINT_SHA256_MAX_BYTES") {
+                None => v.max_bytes,
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) if n >= 1024 * 1024 => n,
+                    _ => bail!("CSL_MAINT_SHA256_MAX_BYTES must be a number of bytes >= 1048576"),
+                },
+            },
+            concurrency: match opt("CSL_MAINT_SHA256_CONCURRENCY") {
+                None => v.concurrency,
+                Some(s) => match s.parse::<usize>() {
+                    Ok(n) if (1..=16).contains(&n) => n,
+                    _ => bail!("CSL_MAINT_SHA256_CONCURRENCY must be 1..=16"),
+                },
+            },
+            max_attempts: match opt("CSL_MAINT_SHA256_MAX_ATTEMPTS") {
+                None => v.max_attempts,
+                Some(s) => match s.parse::<i32>() {
+                    Ok(n) if (1..=100).contains(&n) => n,
+                    _ => bail!("CSL_MAINT_SHA256_MAX_ATTEMPTS must be 1..=100"),
+                },
+            },
+        };
         Ok(Self {
+            sha256,
             prune_every: every("CSL_MAINT_PRUNE_INTERVAL_S", d.prune_every)?,
             deletions_every: every("CSL_MAINT_DELETIONS_INTERVAL_S", d.deletions_every)?,
             deletions_batch: batch("CSL_MAINT_DELETIONS_BATCH", d.deletions_batch)?,
@@ -138,14 +171,46 @@ async fn tick(i: &mut Option<Interval>) {
     }
 }
 
-/// Start the maintenance task (runs until the process exits).
+/// One run of the sha256 verifier (F-27).
+pub async fn run_sha256_verifier(
+    state: &AppState,
+) -> Result<crate::verifier::VerifyReport, sqlx::Error> {
+    crate::verifier::run_once(state).await
+}
+
+/// The sha256 verifier's own loop (see the module docs).
+fn spawn_verifier(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let mut t = ticker(state.cfg.maintenance.sha256.every)?;
+    Some(tokio::spawn(async move {
+        loop {
+            t.tick().await;
+            match run_sha256_verifier(&state).await {
+                Ok(r) if r.claimed > 0 => tracing::info!(
+                    claimed = r.claimed,
+                    verified = r.verified,
+                    mismatched = r.mismatched,
+                    retried = r.retried,
+                    failed = r.failed,
+                    "sha256 verification run"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "sha256 verification run failed"),
+            }
+        }
+    }))
+}
+
+/// Start the maintenance tasks (they run until the process exits). The handle is the main
+/// job loop; the sha256 verifier loop is detached.
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
+    let _verifier = spawn_verifier(state.clone());
     tokio::spawn(async move {
         let m = state.cfg.maintenance.clone();
         tracing::info!(
             prune_s = m.prune_every.map(|d| d.as_secs()),
             deletions_s = m.deletions_every.map(|d| d.as_secs()),
             retention_s = m.retention_every.map(|d| d.as_secs()),
+            sha256_s = m.sha256.every.map(|d| d.as_secs()),
             "maintenance scheduled"
         );
         let (mut prune_t, mut del_t, mut ret_t) = (

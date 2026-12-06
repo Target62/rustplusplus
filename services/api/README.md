@@ -79,6 +79,10 @@ the same device flow.
 | `CSL_MAINT_PRUNE_INTERVAL_S` | no | 600 | Expired-credential pruning (`0` disables) |
 | `CSL_MAINT_DELETIONS_INTERVAL_S` / `CSL_MAINT_DELETIONS_BATCH` | no | 300 / 100 | Retry queued object deletions (SEC-009) |
 | `CSL_MAINT_RETENTION_INTERVAL_S` / `CSL_MAINT_RETENTION_BATCH` | no | 3600 / 1000 | Apply `CSL_RETENTION_*` periods (SEC-009, `src/account.rs`) |
+| `CSL_MAINT_SHA256_INTERVAL_S` / `CSL_MAINT_SHA256_BATCH` | no | 60 / 20 | F-27 sha256 verifier: run interval (`0` disables) and clips per run (`src/verifier.rs`) |
+| `CSL_MAINT_SHA256_MAX_BYTES` | no | 21474836480 (20 GiB) | Object bytes hashed per run (≥ 1 MiB; the first clip is always taken) |
+| `CSL_MAINT_SHA256_CONCURRENCY` / `CSL_MAINT_SHA256_MAX_ATTEMPTS` | no | 2 / 5 | Objects streamed at once (1..=16); claims before a failing clip becomes `error` (1..=100) |
+| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600); revocations on the same instance are pushed at once (F-31) |
 | `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER` | no | none | Trusted proxy CIDRs / edge client-IP header (`src/ratelimit.rs`) |
 | `CSL_QUOTA_*`, `CSL_DAILY_UPLOAD_*`, `CSL_RL_UPLOAD_*` | no | see `src/quota.rs` | Upload quota tiers and per-user upload limits |
 | `CSL_RETENTION_*`, `CSL_CLIP_OBJECT_LIFETIME_DAYS` | no | see `src/account.rs` | Retention periods in days (`0` disables a rule) |
