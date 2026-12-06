@@ -1,0 +1,85 @@
+{
+  "description": "HMAC-SHA256 signature vectors. signature = 'v1=' + lowercase hex(HMAC-SHA256(utf8(secret), utf8(timestamp + '.' + body))). Generated independently with Python hmac/hashlib (crates/csl-telemetry/testdata/gen_signature_vectors.py). Rust asserts these in csl-telemetry; the C# plugin self-test (csl.selftest) asserts the same.",
+  "vectors": [
+    {
+      "name": "minimal-object",
+      "secret": "test-secret",
+      "secret_hex": "746573742d736563726574",
+      "timestamp": "1700000000",
+      "body": "{\"a\":1}",
+      "signature": "v1=8cb2c3355fca388e9ac2caec004f4d5d7045d74937ab5faad61dc11682247a9f"
+    },
+    {
+      "name": "empty-object",
+      "secret": "k",
+      "secret_hex": "6b",
+      "timestamp": "1700000000",
+      "body": "{}",
+      "signature": "v1=c6ef4734033cee2367414a0939385eca0397754aa7a59716da7463a9298b5146"
+    },
+    {
+      "name": "empty-body",
+      "secret": "test-secret",
+      "secret_hex": "746573742d736563726574",
+      "timestamp": "1700000123",
+      "body": "",
+      "signature": "v1=2681869607d95fcdccb31ac5bf28473b6aa069442d07c65804ac616e120d9901"
+    },
+    {
+      "name": "unicode-body",
+      "secret": "sécret-κλειδί-🔑",
+      "secret_hex": "73c3a9637265742dcebacebbceb5ceb9ceb4ceaf2df09f9491",
+      "timestamp": "1735689600",
+      "body": "{\"protocol\":1,\"display_name\":\"Zoë — 日本語 🎯\",\"note\":\"café\"}",
+      "signature": "v1=dd0043ee379275b5efdc9a49c21d27e079903ffcd119595e81b4d35bbec4257a"
+    },
+    {
+      "name": "unicode-body-literal-utf8",
+      "secret": "k9Zq2vX7pLm4Rt8YwB3nHc6JfD1sGa0E5uVoKiTy",
+      "secret_hex": "6b395a7132765837704c6d34527438597742336e4863364a66443173476130453575566f4b695479",
+      "timestamp": "1735689601",
+      "body": "{\"name\":\"Ünïcödé 🎯 日本語\",\"escaped\":\"\\u00e9\\n\\t\\\"q\\\"\"}",
+      "signature": "v1=1e3c407ae8efd2acce8f3e7cd41af27fb3ce96a2e4d800cb4f8eb2b1df47a729"
+    },
+    {
+      "name": "whitespace-and-newlines",
+      "secret": "k9Zq2vX7pLm4Rt8YwB3nHc6JfD1sGa0E5uVoKiTy",
+      "secret_hex": "6b395a7132765837704c6d34527438597742336e4863364a66443173476130453575566f4b695479",
+      "timestamp": "1700000999",
+      "body": "{\n  \"protocol\": 1,\n  \"events\": [ ]\n}\n",
+      "signature": "v1=9c33d8fa2704b3b5988eeb38be8573d0e87a0262f4ce97ea0c5a2d6aa818cf89"
+    },
+    {
+      "name": "telemetry-like",
+      "secret": "k9Zq2vX7pLm4Rt8YwB3nHc6JfD1sGa0E5uVoKiTy",
+      "secret_hex": "6b395a7132765837704c6d34527438597742336e4863364a66443173476130453575566f4b695479",
+      "timestamp": "1764000000",
+      "body": "{\"protocol\":1,\"server_id\":\"0198a2b4-7c3d-7e11-8a52-3f1d9c0b7a10\",\"plugin_version\":\"csl-telemetry/1.0.0 (Oxide)\",\"events\":[{\"event_id\":\"0198a2b4-7c3d-7e11-8a52-3f1d9c0b7a11\",\"seq\":1,\"occurred_at\":1764000000000,\"kind\":{\"type\":\"round_started\",\"round\":1}}]}",
+      "signature": "v1=770304a444ea6801ce00d41ff8afb48d194fa8552a723b2fbc7a3daa8f065cb9"
+    },
+    {
+      "name": "large-timestamp",
+      "secret": "test-secret",
+      "secret_hex": "746573742d736563726574",
+      "timestamp": "4102444800",
+      "body": "{\"x\":\"y\"}",
+      "signature": "v1=9e2f507835ecaf60fc06bd069dc4e92569fdbbbee91e2701b096cf493b5d4ed8"
+    },
+    {
+      "name": "zero-timestamp",
+      "secret": "test-secret",
+      "secret_hex": "746573742d736563726574",
+      "timestamp": "0",
+      "body": "{\"x\":\"y\"}",
+      "signature": "v1=9d6c05cf0d8318bba71efd709bb6f0d28e4687296590b87c740a61349ea0c35d"
+    },
+    {
+      "name": "large-body",
+      "secret": "k9Zq2vX7pLm4Rt8YwB3nHc6JfD1sGa0E5uVoKiTy",
+      "secret_hex": "6b395a7132765837704c6d34527438597742336e4863364a66443173476130453575566f4b695479",
+      "timestamp": "1700000000",
+      "body": "{\"pad\":\"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\"}",
+      "signature": "v1=87af188a68079298e497e6621f6f0ebb1675c5cf2edbc48207f0c9447ae465df"
+    }
+  ]
+}
