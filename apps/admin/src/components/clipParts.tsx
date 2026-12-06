@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { AdminClipItem, ClipMetadata, HighlightKind } from '../api/contracts';
-import { formatDuration } from '../lib/format';
+import { formatDuration, scoreTier } from '../lib/format';
+import { TopClipMark } from './brand/Crown';
 import { KindChip, ScoreBadge } from './ui';
 
 const ICONS: Record<HighlightKind['type'], typeof Crosshair> = {
@@ -79,6 +80,7 @@ export function ClipThumb({ item, children }: { item: AdminClipItem; children?: 
       <span className="thumb-score">
         <ScoreBadge score={clipScore(item.clip)} />
       </span>
+      {isTopClip(item.clip) ? <TopClipMark className="thumb-top" /> : null}
       <span className="thumb-dur">{formatDuration(item.clip.duration_ms)}</span>
       {children}
     </div>
@@ -101,6 +103,15 @@ export function clipScore(clip: ClipMetadata): number | null {
   const h = clip.highlight;
   if (!h || h.source.type === 'manual') return null;
   return h.score;
+}
+
+/**
+ * "Top clip": a telemetry highlight in the top score band. Marked with the crown motif. This is a
+ * clip marker only; it never implies a ladder tier.
+ */
+export function isTopClip(clip: ClipMetadata): boolean {
+  const s = clipScore(clip);
+  return s !== null && scoreTier(s) === 'high';
 }
 
 /**

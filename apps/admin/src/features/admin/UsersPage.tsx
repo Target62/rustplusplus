@@ -60,7 +60,10 @@ function UsersInner() {
           }}
         />
       ) : q.data.items.length === 0 ? (
-        <EmptyState title="No users found" hint="Users appear after their first Steam sign-in." />
+        <EmptyState
+          title="No users found"
+          hint="Users appear after their first Login with Steam."
+        />
       ) : (
         <div className="table-wrap">
           <table className="data-table">
@@ -69,7 +72,7 @@ function UsersInner() {
               <tr>
                 <th scope="col">User</th>
                 <th scope="col">SteamID64</th>
-                <th scope="col">Last sign-in (UTC)</th>
+                <th scope="col">Last login (UTC)</th>
                 <th scope="col">Editor</th>
                 <th scope="col">Admin</th>
                 <th scope="col">

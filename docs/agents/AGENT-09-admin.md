@@ -217,3 +217,201 @@ run against the real API + Postgres + MinIO/R2 (device flow with the Steam mock)
 * An older backend that ignores `created_from/created_to` would return unfiltered results silently (unknown query params are not an error); no client fallback by design.
 * Thumbnail URLs are presigned and expire; the UI falls back to the glyph tile on load error but does not refetch the page automatically.
 * The hover preview opens below the row; the last row near the viewport bottom may clip it.
+
+## 2026-12-06 — T2.7a admin rebrand to CSL / 8v8.gg (docs/brand/CSL-BRAND.md)
+
+Note: this worktree started at `82658e4`, before the brand import. I fast-forwarded it to
+`claude/csl-capture-multi-agent-9c4sq9` (`b7f9914`) before starting, so the work sits on top of admin
+round 2 and the brand commit.
+
+### Tasks completed
+1. **Shared token file: `apps/admin/src/styles/csl-tokens.css`.** Copy this file verbatim into
+   `apps/desktop/src/styles/csl-tokens.css`. It holds only `:root` custom properties: no `url()`,
+   no `@font-face`, no selectors, no layout. A test asserts this.
+   * Layer 1 is the brief palette as `--csl-*`, with the brief's exact values (`#e01e2b` red,
+     `#2058e0` blue, `#f5c832`/`#fcd34d` gold, surfaces `#07080b/#0a0d13/#0f1218/#12151c`, border
+     `#232a34`, and the rest).
+   * Layer 2 is semantic names: `--bg-0/1`, `--surface-1..4`, `--line-1..3`, `--text-1..3`,
+     `--text-disabled`, `--accent*`, `--secondary*`, `--crown*`, `--danger/live/success/warn/info`
+     (each with `-text`/`-soft`), `--focus`/`--focus-halo`, font families,
+     `--display-weight(-heavy)`, radii (cards 8 px), shadows, `--ember`, motion (zeroed under
+     `prefers-reduced-motion`).
+   * Where a raw brand colour fails AA in a role, the semantic token uses a derived value, marked
+     "derived" in the file.
+   * The console-only layer is `tokens.css`: status aliases `--st-*`, a violet `--edit` for
+     "needs edit", the denser type scale, spacing, sidebar width and banner height.
+   * Every lime/Volt token, the notch motif, the Barlow font files and the lime fixture thumbnail
+     colour are gone.
+2. **Typography.** Inter Variable (`@fontsource-variable/inter`, already a dependency), Roboto
+   Condensed 700/800 (`@fontsource/roboto-condensed`) and Kaushan Script
+   (`@fontsource/kaushan-script`) are bundled. `src/styles/fonts.css` declares explicit woff2
+   `@font-face` rules (latin + latin-ext, Kaushan latin only), so there are no network font
+   requests and the CSP (`font-src 'self'`) is unchanged.
+   * h1, `.display`, tile values and format names use Roboto Condensed 800, uppercase, 0.02em
+     tracking.
+   * Kaushan is used once, on the login screen ("Highlights").
+   * Press Start 2P is not used. A test checks this.
+3. **CSL art, copied by a build step (not committed twice).** `cslBrandAssets()` in
+   `apps/admin/vite.config.ts` copies an allowlist (`BRAND_ASSETS`) from `assets/brand/csl/` into
+   `apps/admin/public/brand/` (git-ignored) on every Vite dev start and build. That covers
+   `pnpm dev`, `pnpm build`, `pnpm a11y` and `pnpm screenshots`. The files are served at
+   `/admin/brand/…`. The step fails the build if a file is missing or over 400 KB.
+   * Login: `league-background.webp` behind a two-way dark scrim (`--scrim-art`).
+   * Format banners (`FormatBanner`): on the clip view, from the clip's own `match_context.format`;
+     and on the queue when it is filtered to one match, if every loaded clip has the same known
+     format. Each format has its own focal point so the painted title stays inside the strip. The
+     format name ("2v2 Duos" plus "EU hub") is real text and the art is decorative (`alt=""`).
+     `other` or mixed formats show no banner.
+   * Operator art (`csl-operator.webp`) appears in every `EmptyState` without an explicit icon,
+     over a static ember glow. The art is mostly dark semi-transparent pixels, so it needs the
+     glow to stay visible.
+   * Map art is not used. The contracts have no map field (F-19). A test asserts that no `maps/`
+     file is in the copy list.
+   * All `<img>` elements are `loading="lazy" decoding="async"` with intrinsic sizes. The login
+     backdrop is eager because it is the hero, but uses `fetchpriority="low"`.
+4. **TierBadge** (`src/components/brand/TierBadge.tsx`).
+   * `LADDER_TIERS` covers Wood, Bronze, Silver, Gold, Diamond, Godly and Demonic.
+   * The badge uses the CSL 128 px art. Diamond and Godly render as a text chip (F-20).
+   * It renders nothing when the tier is null or undefined.
+   * `parseLadderTier()` is lenient and never guesses (a number such as a score gives `null`).
+   * **It is not used in production.** No admin endpoint or contract carries a tier, so no
+     production path renders it and there is no fake data. The rank webps are still copied so the
+     component works once data exists. Scores are never mapped to tiers.
+5. **Terminology.**
+   * "Login with Steam", "Open Steam login", "Login was denied…", "Log out".
+   * Users page: "Last login".
+   * Queue filter "Team" is now "Clan". Clip context "Teams" is now "Clans".
+   * Region is now **hub** (`hubCode`/`hubLabel`: `NA`, `EU`, `Other`) on servers, tournaments,
+     clip context and banners.
+   * Empty-state copy is more confident ("Nothing to review. Yet.").
+6. **Crown motif.** `Crown` is an original outlined crown SVG drawn here, not traced from
+   8v8.gg. It sits above "CSL" in the wordmark and on the format banner label. `TopClipMark`
+   (gold, `role="img"`, named "Top clip") marks top-band clips (score ≥ 80) in the queue table and
+   on grid thumbnails.
+7. **Look and feel.**
+   * Red primary buttons use white ink. Hover is the darker `#c01820` with a red-hot glow, which
+     keeps ≥ 4.5:1 contrast; pressed is `#8e1218`.
+   * Cards have 8 px radii and a 1 px border, with a 35 % red ring on hover.
+   * The active nav item has a red rail. Live status is red. The storage chart accent is red.
+   * Clutch chips use blue.
+   * Focus is a solid red-hot 2 px ring (≥ 3:1 on every surface) plus the brief's 45 % red halo.
+   * The mark and favicon are a red hard-edged badge with a white "C" and dot.
+
+### Files
+* New: `apps/admin/src/styles/{csl-tokens.css,fonts.css,__tests__/tokens.test.ts}`,
+  `apps/admin/src/components/brand/{assets.ts,Crown.tsx,FormatBanner.tsx,TierBadge.tsx,__tests__/brand.test.tsx}`,
+  `apps/admin/docs/screenshots/18-queue-match-banner.png`.
+* Modified: `apps/admin/{vite.config.ts,package.json,pnpm-lock.yaml,index.html,.gitignore,.prettierignore,public/favicon.svg}`,
+  `src/{main.tsx,styles/{tokens,base,components,pages}.css,assets/brand/mark.svg,components/{Logo,Shell,ui,clipParts}.tsx,lib/format.ts,fixtures/data.ts}`,
+  `src/auth/{SignInPage,RoleGate}.tsx`,
+  `src/features/{queue/{QueuePage,FilterBar}.tsx,clip/ClipDetailPage.tsx,admin/{TournamentsPage,ServersPage,UsersPage}.tsx}`,
+  tests (`signIn`, `roleGate`, `QueuePage`), `scripts/{a11y,screenshots}.mjs`, and all of
+  `docs/screenshots/*`.
+* Deleted: `src/assets/fonts/` (Barlow Condensed woff2 files and their licence).
+* Commits: `26a1aa6` tokens/fonts/theme, `4b51327` art copy step and brand components, `e52a6f7`
+  views and terminology, `e8290ff` screenshots.
+
+### WCAG AA contrast (computed from the token files; also asserted in `tokens.test.ts`)
+Text tokens against every surface. `sel-row` is `--accent-faint` over surface-1 and `accent-soft`
+is `--accent-soft` over surface-1, the tinted backgrounds that text sits on.
+
+| Token | Value | bg-0 | bg-1 | surface-1 | surface-2 | surface-3 | surface-4 | sel-row | accent-soft | min |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `--text-1` | #f3f4f6 | 18.20 | 17.67 | 17.04 | 16.60 | 15.51 | 14.15 | 16.34 | 15.62 | 14.15 |
+| `--text-2` | #9ca3af | 7.89 | 7.66 | 7.39 | 7.19 | 6.72 | 6.13 | 7.08 | 6.77 | 6.13 |
+| `--text-3` | #8b93a1 | 6.47 | 6.28 | 6.06 | 5.90 | 5.52 | 5.03 | 5.81 | 5.56 | 5.03 |
+| `--accent-text` | #ff5964 | 6.55 | 6.36 | 6.13 | 5.97 | 5.58 | 5.09 | 5.88 | 5.62 | 5.09 |
+| `--secondary-text` / `--info-text` | #6f9bff | 7.45 | 7.23 | 6.97 | 6.79 | 6.35 | 5.79 | 6.69 | 6.39 | 5.79 |
+| `--success-text` | #37d05a | 9.85 | 9.57 | 9.23 | 8.99 | 8.40 | 7.66 | 8.85 | 8.46 | 7.66 |
+| `--warn-text` | #e8b23c | 10.36 | 10.06 | 9.70 | 9.45 | 8.83 | 8.06 | 9.30 | 8.89 | 8.06 |
+| `--edit` (needs edit) | #b79cff | 8.79 | 8.53 | 8.23 | 8.01 | 7.49 | 6.83 | 7.89 | 7.54 | 6.83 |
+| `--focus` (non-text, needs 3:1) | #ff2b3a | 5.40 | 5.24 | 5.05 | 4.92 | 4.60 | 4.20 | 4.85 | 4.63 | 4.20 |
+| `--csl-text-3` (brief value; used only as `--text-disabled`) | #6b7280 | 4.14 | 4.02 | 3.88 | 3.78 | 3.53 | 3.22 | 3.72 | 3.56 | 3.22 |
+
+Ink on filled colours:
+
+| Pair | Ratio |
+|---|---|
+| white `--accent-ink` on `--accent` #e01e2b | 4.78 |
+| white on hover #c01820 | 6.19 |
+| white on pressed #8e1218 | 9.33 |
+| white `--secondary-ink` on #2058e0 | 5.94 |
+| `--crown-ink` on gold | 12.58 |
+
+The brand values that fail AA in some roles:
+* The brief's text-3 `#6b7280` fails everywhere, including bg-0/bg-1 (4.14 / 4.02), despite §1's
+  note.
+* Raw red `#e01e2b` used as text is 3.92 on surface-1.
+* Raw blue used as text is 3.15.
+* `#f3f4f6` on red is 4.35.
+* White on `--csl-red-hot` is 3.71, so red-hot is used only for glow and focus, never behind
+  text.
+
+### Verification (apps/admin)
+```
+pnpm install    Done in 630ms using pnpm v10.28.0
+pnpm typecheck  tsc -b --noEmit (clean)
+pnpm lint       eslint . && prettier --check . -> All matched files use Prettier code style!
+pnpm test       Test Files  15 passed (15) / Tests  181 passed (181)   (was 13 / 118)
+pnpm build      ✓ built; check-no-fixtures: dist/ is clean (9 markers checked)
+pnpm a11y       13 screens, 0 violations each:
+                signin, denied, queue-table, queue-grid, queue-empty, queue-match-banner (new),
+                collections, collection-detail, clip-deep-link, storage, users, servers, tournaments
+pnpm screenshots 18 captured into apps/admin/docs/screenshots/ (reviewed visually)
+```
+* New tests:
+  * `styles/__tests__/tokens.test.ts` (39): brief palette values, semantic mapping, type roles,
+    file portability, card radius, AA for 16 text tokens on 8 backgrounds, ink on accents, focus
+    ≥ 3:1, every `var(--x)` in `src` defined, no Volt/lime/notch/Barlow/Press Start, fonts only
+    from `@fontsource`.
+  * `components/brand/__tests__/brand.test.tsx` (20): tiers, Diamond/Godly chips, null renders
+    nothing, `parseLadderTier`, the four banners, `other` renders nothing, `commonFormat`, crown
+    accessibility, the asset allowlist covers every referenced image, each source exists and is
+    ≤ 400 KB, no map art.
+  * `QueuePage.test.tsx` (+4): banner only when scoped to a match, no banner when unscoped, crown
+    "Top clip" with no tier, operator art in the empty state.
+* Dist output: CSS 32.4 kB (7.8 kB gzip). JS 409.9 kB (125.3 kB gzip). Font woff2 files are
+  14–85 kB each and load per unicode-range. Brand art is copied to `dist/brand/` (1.6 MB
+  across 11 files, each ≤ 367 KB, loaded only when shown).
+
+### Outstanding issues / notes
+* **Copy step depends on the repo layout.** The build reads `../../assets/brand/csl`. CI builds
+  `apps/admin` inside the full checkout, so this works. A build from an isolated `apps/admin`
+  copy now fails with a clear error instead of shipping broken images.
+* The banner art has the format title painted in. Our text label repeats the format so it is
+  accessible; the banner is decorative. On very wide viewports (> 1700 px) the strip crops more of
+  the art.
+* "Team wipe" is still the label for the `team_wipe` highlight kind (contract name and gameplay
+  term). The brief allows "team" only in "red/blue team". The lead should decide whether to rename
+  it (for example "Clan wipe"). I did not change it on my own.
+* "Game servers" and "Tournaments" nav labels are unchanged. They are infrastructure and backend
+  entity names, not match synonyms.
+* `TierBadge` has no production consumer (no data source). The five rank webps (about 41 KB) are
+  shipped so it works once data lands.
+* Focus ring: the brief asks for red "at 45 %". On its own that ring is only about 1.8:1, which
+  fails WCAG 1.4.11. I kept the 45 % as an outer halo and made the 2 px inner ring solid red-hot.
+
+### Dependencies on other agents
+* **Agent 07 (desktop, T2.7b):**
+  * Copy `apps/admin/src/styles/csl-tokens.css` verbatim into the desktop.
+  * Rename the desktop's `--volt*` to `--accent*` and `--rec*` to `--danger*`/`--live*`.
+  * Map the desktop radii: the shared file uses `--r-xs..xl` = 3/4/6/8/8.
+  * Add your own `fonts.css` with the same three `@fontsource` packages.
+  * The TierBadge, FormatBanner and Crown components can be copied as they are; only the
+    `brandAsset()` base path needs adjusting.
+  * Desktop `tokens.test.ts` should adopt the derived `--text-3 #8b93a1` rule.
+* **Agent 01 (contracts):** F-19 `map: Option<String>` on MatchStarted / MatchContext / LiveMatch.
+  The admin will then show map art only when `map` is present.
+* **CSL / Agent 08:** a ladder tier source (the `CslDirectory` adapter, surfaced on `Me` /
+  `AdminUser` / `AdminClipItem` owner as an optional `tier`) before TierBadge can be used.
+  F-20: Diamond and Godly badge art.
+* **Lead:** correct brief §1 (text-3 `#6b7280` is not ≥ 4.5:1 on bg-0/bg-1), decide on "Team
+  wipe", and record the shared-token path in DESIGN docs/TASKS.
+
+### Recommended next steps
+1. T2.7b: the desktop adopts `csl-tokens.css`.
+2. Add a token-file equality check in CI (admin vs desktop `csl-tokens.css`) once both copies
+   exist.
+3. Wire TierBadge once a tier field lands, and map art after F-19.
+4. Optionally add a dev-only (fixture-gated) brand gallery screen so TierBadge can be
+   screenshotted without real data.

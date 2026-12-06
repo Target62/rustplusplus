@@ -10,8 +10,11 @@ import {
   HoverPreview,
   KindChips,
   clipTitle,
+  isTopClip,
   matchLabel,
 } from '../../components/clipParts';
+import { TopClipMark } from '../../components/brand/Crown';
+import { FormatBanner, commonFormat } from '../../components/brand/FormatBanner';
 import { Modal } from '../../components/Modal';
 import { useToast } from '../../components/Toasts';
 import {
@@ -131,9 +134,16 @@ export function QueuePage() {
   }, [clampedActive]);
 
   const filtered = activeFilterCount(filters) > 0;
+  // A queue filtered to one match is scoped to that match's format: show its banner. The format
+  // comes from the clips' own match context (never guessed); mixed/unknown -> no banner.
+  const scopedFormat = filters.match
+    ? commonFormat(items.map((i) => i.clip.match_context?.format))
+    : null;
+  const scopedRegion = scopedFormat ? items[0]?.clip.match_context?.region : undefined;
 
   return (
     <div className="page">
+      {scopedFormat ? <FormatBanner format={scopedFormat} region={scopedRegion} /> : null}
       <PageHeader
         title="Highlights"
         subtitle="Uploaded clips awaiting editorial review"
@@ -175,11 +185,11 @@ export function QueuePage() {
         />
       ) : items.length === 0 && !hasNextPage ? (
         <EmptyState
-          title={filtered ? 'No clips match these filters' : 'The queue is empty'}
+          title={filtered ? 'No clips match these filters' : 'Nothing to review. Yet.'}
           hint={
             filtered
               ? 'Try widening the score, date range or status.'
-              : 'Clips appear here once players upload them from the CSL Capture desktop app.'
+              : 'Clips land here once players upload them from the CSL Capture desktop app.'
           }
           action={
             filtered ? (
@@ -338,6 +348,7 @@ function ClipTable({
               >
                 <td className="col-score">
                   <ScoreBadge score={clipScore(item.clip)} />
+                  {isTopClip(item.clip) ? <TopClipMark /> : null}
                 </td>
                 <td className="col-clip">
                   <Link to={`/clips/${item.clip.id}`} className="clip-link">

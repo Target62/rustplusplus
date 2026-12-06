@@ -85,8 +85,8 @@ export function Shell() {
               onClick={() => {
                 void signOut();
               }}
-              aria-label="Sign out"
-              title="Sign out"
+              aria-label="Log out"
+              title="Log out"
             >
               <LogOut size={16} aria-hidden />
             </button>

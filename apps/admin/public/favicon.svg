@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="CSL Capture">
-  <!-- CSL Capture mark: notched badge ("the CSL notch") holding a capture "C" with a record dot. Original artwork. -->
-  <path fill="#CBF23D" d="M12 4h35l13 13v35a8 8 0 0 1-8 8H12a8 8 0 0 1-8-8V12a8 8 0 0 1 8-8Z"/>
-  <path fill="none" stroke="#0A0B0D" stroke-width="7" d="M42.7 23A14 14 0 1 0 42.7 41"/>
-  <circle cx="32" cy="32" r="4.5" fill="#0A0B0D"/>
+  <!-- CSL Capture mark: CSL-red hard-edged badge holding a capture "C" with a record dot. Original artwork. -->
+  <rect x="4" y="4" width="56" height="56" rx="8" fill="#E01E2B"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="7" d="M42.7 23A14 14 0 1 0 42.7 41"/>
+  <circle cx="32" cy="32" r="4.5" fill="#FFFFFF"/>
 </svg>

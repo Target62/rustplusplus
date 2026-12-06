@@ -104,7 +104,7 @@ describe('QueuePage: filters <-> URL', () => {
     const user = userEvent.setup();
     renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler(), route: '/?team=Old' });
     await screen.findByText('First clip');
-    const team = screen.getByLabelText('Team');
+    const team = screen.getByLabelText('Clan');
     expect(team).toHaveValue('Old');
     await user.clear(team);
     await user.type(team, 'Bravo');
@@ -116,7 +116,7 @@ describe('QueuePage: filters <-> URL', () => {
     await waitFor(() => {
       expect(screen.getByTestId('location')).toHaveTextContent(/^\/$/);
     });
-    expect(screen.getByLabelText('Team')).toHaveValue('');
+    expect(screen.getByLabelText('Clan')).toHaveValue('');
   });
 
   it('shows an empty state with a clear action when filters match nothing', async () => {
@@ -199,10 +199,10 @@ describe('QueuePage: keyboard review shortcuts', () => {
     const user = userEvent.setup();
     const { calls } = renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
     await screen.findByText('First clip');
-    await user.click(screen.getByLabelText('Team'));
+    await user.click(screen.getByLabelText('Clan'));
     await user.keyboard('arj');
     expect(calls.some((c) => c.path.endsWith('/review'))).toBe(false);
-    expect(screen.getByLabelText('Team')).toHaveValue('arj');
+    expect(screen.getByLabelText('Clan')).toHaveValue('arj');
 
     await user.click(document.body);
     await user.keyboard('?');
@@ -229,5 +229,53 @@ describe('QueuePage: keyboard review shortcuts', () => {
     await user.keyboard('a');
     expect(await screen.findByText(/do not have permission/)).toBeInTheDocument();
     expect(screen.getAllByText('Pending').length).toBeGreaterThan(0);
+  });
+});
+
+describe('QueuePage: CSL brand', () => {
+  it('shows the format banner only when the queue is scoped to one match', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: handler(),
+      route: '/?match=01920000-0000-7000-8000-000000000a7c',
+    });
+    await screen.findByText('First clip');
+    // the fixture clips are a 2v2 EU match: banner text comes from the data, art is decorative
+    expect(screen.getByText('2v2 Duos')).toBeInTheDocument();
+    expect(screen.getByText('EU hub')).toBeInTheDocument();
+    const banner = document.querySelector('.format-banner img');
+    expect(banner).toHaveAttribute('src', `${import.meta.env.BASE_URL}brand/banner-2v2-duos.webp`);
+    expect(banner).toHaveAttribute('loading', 'lazy');
+    expect(banner).toHaveAttribute('alt', '');
+  });
+
+  it('has no format banner for an unscoped queue', async () => {
+    renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
+    await screen.findByText('First clip');
+    expect(document.querySelector('.format-banner')).toBeNull();
+  });
+
+  it('marks top clips with the crown, not with a ladder tier', async () => {
+    renderSignedIn(<QueuePage />, { roles: ['editor'], handler: handler() });
+    await screen.findByText('First clip');
+    // fixture score is 95 (telemetry): top score band -> crown marker
+    expect(screen.getAllByRole('img', { name: 'Top clip' })).toHaveLength(2);
+    expect(document.querySelector('.tier')).toBeNull();
+  });
+
+  it('uses the operator art and confident copy for an empty queue', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: handler((c) =>
+        c.path === '/v1/admin/highlights'
+          ? jsonResponse(200, { items: [], next_cursor: null })
+          : undefined,
+      ),
+    });
+    expect(await screen.findByText('Nothing to review. Yet.')).toBeInTheDocument();
+    expect(document.querySelector('.state-art img')).toHaveAttribute(
+      'src',
+      `${import.meta.env.BASE_URL}brand/csl-operator.webp`,
+    );
   });
 });

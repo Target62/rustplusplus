@@ -1,144 +1,40 @@
 /*
- * CSL Capture staff console: design tokens.
+ * CSL Capture staff console: app-only tokens.
  *
- * One CSL Capture brand (F-09b). The palette, accent (CSL Volt), type families, radii and
- * elevation are the same as apps/desktop (see apps/desktop/DESIGN.md, src/styles/tokens.css; the
- * values are copied, nothing is imported across apps). The console keeps its own denser type
- * scale and layout. Every text/background pair is checked by `pnpm a11y` (axe, 0 violations).
+ * The brand (palette, semantic colours, type families, radii, elevation, motion) comes from
+ * csl-tokens.css, which is shared verbatim with apps/desktop. This file only adds what is specific
+ * to the console: its denser type scale, spacing, layout sizes and review-status aliases.
+ * Every text/background pair is checked by src/styles/__tests__/tokens.test.ts and by `pnpm a11y`.
  */
-
-/* Bundled OFL fonts: Inter (npm @fontsource-variable/inter) and Barlow Condensed (copied from the
-   desktop app, license in src/assets/fonts). No CDN. The mono stack is the desktop's system stack. */
-@font-face {
-  font-family: 'Inter Variable';
-  font-style: normal;
-  font-display: swap;
-  font-weight: 100 900;
-  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')
-    format('woff2-variations');
-  unicode-range:
-    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
-    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-@font-face {
-  font-family: 'Inter Variable';
-  font-style: normal;
-  font-display: swap;
-  font-weight: 100 900;
-  src: url('@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2')
-    format('woff2-variations');
-  unicode-range:
-    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
-    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
-    U+A720-A7FF;
-}
-@font-face {
-  font-family: 'Barlow Condensed';
-  font-style: normal;
-  font-display: swap;
-  font-weight: 600;
-  src: url('../assets/fonts/barlow-condensed-latin-600-normal.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Barlow Condensed';
-  font-style: normal;
-  font-display: swap;
-  font-weight: 700;
-  src: url('../assets/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');
-}
-
 :root {
-  color-scheme: dark;
-
-  /* ---- Surfaces: near-black, faintly cool, layered by elevation ---- */
-  --bg-0: #07080a; /* sidebar, deepest */
-  --bg-1: #0b0d10; /* app canvas */
-  --surface-1: #111318; /* panels, cards */
-  --surface-2: #171a20; /* raised: inputs, nested panels */
-  --surface-3: #1e222a; /* hover */
-  --surface-4: #262b34; /* pressed, popovers */
-  --overlay: rgb(4 5 7 / 72%);
-
-  --line-1: rgb(255 255 255 / 6%);
-  --line-2: rgb(255 255 255 / 10%);
-  --line-3: rgb(255 255 255 / 16%);
-
-  /* ---- Text ---- */
-  --text-1: #f3f5f8;
-  --text-2: #aab1bc;
-  --text-3: #858d99; /* >= 4.5:1 on surface-3 and darker */
-  --text-disabled: #5b626d;
-
-  /* ---- Brand accent: CSL Volt (one primary action / active state per view) ---- */
-  --volt: #cbf23d;
-  --volt-hover: #d9ff5e;
-  --volt-press: #b4d92b;
-  --volt-ink: #0a0b0d; /* text/icons placed on volt */
-  --volt-text: #d6f76a; /* volt used as text on dark */
-  --volt-soft: rgb(203 242 61 / 12%);
-  --volt-faint: rgb(203 242 61 / 7%); /* selected table rows: keeps text-3 >= 4.5:1 */
-  --volt-line: rgb(203 242 61 / 38%);
-
-  /* ---- Semantic ---- */
-  --rec: #ff4757; /* destructive */
-  --rec-text: #ff7a85;
-  --rec-soft: rgb(255 71 87 / 14%);
-  --success: #3ddc97;
-  --success-text: #5fe7ac;
-  --success-soft: rgb(61 220 151 / 13%);
-  --warn: #ffb547;
-  --warn-text: #ffc46e;
-  --warn-soft: rgb(255 181 71 / 13%);
-  --info: #5cc8ff;
-  --info-text: #7fd4ff;
-  --info-soft: rgb(92 200 255 / 13%);
-  /* console-only: "needs edit" has no desktop equivalent */
+  /* ---- Review / status colours used by console components (aliases of the shared states) ---- */
+  /* console-only: "needs edit" has no brand equivalent; violet keeps it distinct from the reds */
   --edit: #b79cff;
   --edit-soft: rgb(183 156 255 / 14%);
 
-  /* Review/status colours used by the console components (aliases of the brand semantics). */
-  --st-pending: var(--warn);
-  --st-approved: var(--success);
-  --st-rejected: var(--rec-text);
+  --st-pending: var(--warn-text);
+  --st-approved: var(--success-text);
+  --st-rejected: var(--danger-text);
   --st-edit: var(--edit);
-  --st-live: var(--info);
-  --st-info: var(--info);
+  --st-live: var(--live-text);
+  --st-info: var(--info-text);
   --st-pending-bg: var(--warn-soft);
   --st-approved-bg: var(--success-soft);
-  --st-rejected-bg: var(--rec-soft);
+  --st-rejected-bg: var(--danger-soft);
   --st-edit-bg: var(--edit-soft);
-  --st-live-bg: var(--info-soft);
+  --st-live-bg: var(--live-soft);
 
-  --focus: var(--volt);
-
-  /* ---- Type ---- */
-  --font-ui: 'Inter Variable', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
-  --font-display: 'Barlow Condensed', 'Bahnschrift', 'Arial Narrow', sans-serif;
-  --font-mono: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
-
-  /* denser than the desktop scale (11/12/13/14/16/20/26) on purpose: this is a data console */
+  /* ---- Type scale: denser than the desktop on purpose, this is a data console ---- */
   --fs-2xs: 11px;
   --fs-xs: 11.5px;
   --fs-sm: 12.5px;
   --fs-md: 13.5px;
   --fs-lg: 15px;
   --fs-xl: 20px;
-  --fs-2xl: 26px;
+  --fs-2xl: 28px;
   --tracking-caps: 0.08em;
-  --tracking-display: 0.01em;
 
-  /* ---- Radii (desktop): 4 chips, 6 controls, 10 thumbnails, 14 cards, 18 dialogs ---- */
-  --r-xs: 4px;
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-lg: 14px;
-  --r-xl: 18px;
-  --r-pill: 999px;
-  /* The CSL notch: 45deg cut on the top-right corner of brand surfaces (use at most once per card). */
-  --notch: 14px;
-  --notch-sm: 8px;
-
-  /* ---- Spacing: 4 px grid (legacy --sp-* names kept) ---- */
+  /* ---- Spacing: 4 px grid ---- */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -146,10 +42,7 @@
   --sp-5: 24px;
   --sp-6: 32px;
 
-  /* ---- Elevation ---- */
-  --shadow-1: inset 0 1px 0 rgb(255 255 255 / 4%), 0 1px 2px rgb(0 0 0 / 40%);
-  --shadow-2: inset 0 1px 0 rgb(255 255 255 / 5%), 0 10px 30px -10px rgb(0 0 0 / 60%);
-  --shadow-3: 0 0 0 1px var(--line-2), 0 28px 80px -12px rgb(0 0 0 / 75%);
-
+  /* ---- Layout ---- */
   --sidebar-w: 232px;
+  --banner-h: 160px;
 }

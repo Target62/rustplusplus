@@ -19,7 +19,7 @@ import {
   PageHeader,
   SkeletonRows,
 } from '../../components/ui';
-import { formatRelative, formatWhen } from '../../lib/format';
+import { formatRelative, formatWhen, hubCode } from '../../lib/format';
 
 export function ServersPage() {
   return (
@@ -80,7 +80,7 @@ function ServersInner() {
             <thead>
               <tr>
                 <th scope="col">Name</th>
-                <th scope="col">Region</th>
+                <th scope="col">Hub</th>
                 <th scope="col">Status</th>
                 <th scope="col">Registered (UTC)</th>
                 <th scope="col">Secret rotated</th>
@@ -97,7 +97,7 @@ function ServersInner() {
                     <span className="cell-main">{s.name}</span>
                     <span className="sub steamid">{s.server_id}</span>
                   </td>
-                  <td>{s.region.toUpperCase()}</td>
+                  <td>{hubCode(s.region)}</td>
                   <td>
                     <span className={`status ${s.active ? 'status-approved' : 'status-rejected'}`}>
                       {s.active ? 'Active' : 'Deactivated'}
@@ -213,7 +213,7 @@ function RegisterDialog({
             setName(e.target.value);
           }}
         />
-        <label htmlFor="srv-region">Region</label>
+        <label htmlFor="srv-region">Hub</label>
         <select
           id="srv-region"
           value={region}
@@ -223,7 +223,7 @@ function RegisterDialog({
         >
           {REGIONS.map((r) => (
             <option key={r} value={r}>
-              {r.toUpperCase()}
+              {hubCode(r)}
             </option>
           ))}
         </select>

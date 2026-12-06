@@ -29,13 +29,25 @@ h3 {
   font-weight: 600;
   letter-spacing: -0.01em;
 }
-h1 {
+/* Display: Roboto Condensed 800, uppercase (brief §2) for page titles, format names, big stats. */
+h1,
+.display {
   font-family: var(--font-display);
-  font-size: 26px;
-  font-weight: 700;
+  font-weight: var(--display-weight-heavy);
   text-transform: uppercase;
-  letter-spacing: var(--tracking-display);
-  line-height: var(--lh-tight, 1.1);
+  letter-spacing: var(--display-tracking);
+  line-height: 1.05;
+}
+h1 {
+  font-size: var(--fs-2xl);
+}
+/* Accent: Kaushan Script, at most one word per screen (brief §2). */
+.accent-script {
+  font-family: var(--font-accent);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--accent-text);
 }
 h2 {
   font-size: var(--fs-lg);
@@ -47,11 +59,11 @@ p {
   margin: 0 0 var(--sp-3);
 }
 a {
-  color: var(--volt-text);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover {
-  color: var(--volt-hover);
+  color: var(--text-1);
   text-decoration: underline;
 }
 code,
@@ -62,13 +74,15 @@ kbd,
   font-size: 0.92em;
 }
 ::selection {
-  background: var(--volt-soft);
+  background: rgb(224 30 43 / 35%);
+  color: var(--text-1);
 }
 
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
   border-radius: 3px;
+  box-shadow: 0 0 0 5px var(--focus-halo);
 }
 
 .sr-only {
@@ -98,10 +112,10 @@ kbd,
   left: 8px;
   top: -48px;
   z-index: 100;
-  background: var(--volt);
-  color: var(--volt-ink);
+  background: var(--accent);
+  color: var(--accent-ink);
   padding: 8px 12px;
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   font-weight: 600;
 }
 .skip-link:focus {
@@ -161,19 +175,20 @@ textarea::placeholder {
 input:hover,
 select:hover,
 textarea:hover {
-  border-color: rgb(255 255 255 / 26%);
+  border-color: #485162;
 }
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 0;
-  border-color: var(--volt);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--focus-halo);
 }
 select {
   appearance: none;
   padding-right: 28px;
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%238a92a6' stroke-width='1.5'/></svg>");
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%238b93a1' stroke-width='1.5'/></svg>");
   background-repeat: no-repeat;
   background-position: right 10px center;
 }
@@ -192,9 +207,9 @@ input[type='checkbox'] {
   height: 16px;
   min-height: 0;
   padding: 0;
-  accent-color: var(--volt);
+  accent-color: var(--accent);
 }
 progress {
   width: 100%;
-  accent-color: var(--volt);
+  accent-color: var(--accent);
 }

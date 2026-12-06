@@ -1,3 +1,5 @@
 node_modules
 dist
 *.tsbuildinfo
+# copied from assets/brand/csl by vite.config.ts (cslBrandAssets)
+public/brand

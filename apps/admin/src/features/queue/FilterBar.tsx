@@ -212,9 +212,9 @@ export function FilterBar({
           ))}
         </SelectField>
         <DebouncedInput
-          label="Team"
+          label="Clan"
           value={filters.team}
-          placeholder="Team name"
+          placeholder="Clan name"
           onCommit={(v) => {
             onChange({ team: v.trim() });
           }}

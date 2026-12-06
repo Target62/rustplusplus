@@ -1,4 +1,4 @@
-import type { HighlightKind, ReviewStatus } from '../api/contracts';
+import type { HighlightKind, Region, ReviewStatus } from '../api/contracts';
 
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -105,8 +105,20 @@ export function shortId(id: string): string {
   return id.slice(0, 8);
 }
 
+/**
+ * Highlight score band, used only for the score badge and the crown "top clip" marker.
+ * Unrelated to CSL ladder tiers (TierBadge): scores never map to a tier.
+ */
 export function scoreTier(score: number): 'high' | 'mid' | 'low' {
   if (score >= 80) return 'high';
   if (score >= 50) return 'mid';
   return 'low';
+}
+
+/** League hubs (8v8.gg terminology): `NA` / `EU`; anything else is shown as `Other`. */
+export function hubCode(region: Region): string {
+  return region === 'other' ? 'Other' : region.toUpperCase();
+}
+export function hubLabel(region: Region): string {
+  return `${hubCode(region)} hub`;
 }
