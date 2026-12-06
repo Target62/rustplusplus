@@ -19,10 +19,14 @@ Auth: `Authorization: Bearer <access_token>` unless **public**. Errors: `ApiErro
 `ApiErrorCode::Unknown`, treat by HTTP status): 400 `validation_failed`, 401 `unauthorized`,
 403 `forbidden`, 404 `not_found`, 409 `conflict` / `duplicate_clip`, 413 `too_large`,
 429 `rate_limited` (`Retry-After`), 502 `storage_error`, 5xx `internal`. Error bodies may carry
-extra fields (e.g. `ClipConflict`). T2.2b: 403 `reauth_required` (+`reauth_window_s`; decodes
-as `Unknown` → treat as 403, sign in again and retry) for role changes and server secret
-operations from a session older than 10 min; quota errors carry `reason`
+extra fields (e.g. `ClipConflict`). T2.2b: 403 `reauth_required` (+`reauth_window_s`; since
+T2.8 the typed `ApiErrorCode::ReauthRequired`, older clients decode it as `Unknown` → treat as
+403, sign in again and retry) for role changes and server secret operations from a session older
+than 10 min; quota errors carry `reason`
 (`quota_exceeded` → 413, `daily_upload_cap` → 429), `tier`, `limit_bytes`, `used_bytes`.
+T2.8 (F-25) `reason` values: `upload_capacity` (429 + `Retry-After: 60`, global in-flight upload
+cap), `not_mp4` (400 on upload complete). With `CSL_TLS_TERMINATED_UPSTREAM=true` every response
+carries `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
@@ -40,19 +44,19 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `GET /v1/me` | user | → `Me` |
 | `GET /v1/me/export` | user, 2/min | → `AccountExport` (profile, clips, sessions, highlights; `Content-Disposition: attachment`) |
 | `DELETE /v1/me` | user | 204: revokes sessions, deletes clips/objects/rows, anonymises audit (SEC-009); 409 for the last admin |
-| `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds) |
+| `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds). `match_context` is rebuilt from the server's match row (roster members only), incl. `map` (F-19; absent when the server did not report one; a client-sent `map` is discarded) |
 | `GET /v1/clips?cursor=&limit=` | user | → `Page<ClipMetadata>` (own clips) |
 | `GET /v1/clips/{id}` | owner/editor | → `ClipMetadata` |
 | `DELETE /v1/clips/{id}` | owner/admin | 204 (object + thumbnail + row) |
 | `POST /v1/clips/{id}/thumbnail` | owner | `ThumbnailUploadRequest {content_type:"image/jpeg", size_bytes ≤ 524288}` → `DownloadUrl` (presigned PUT of `thumbs/{user}/{clip}.jpg`, type and length signed, ≤ 15 min) |
 | `POST /v1/clips/{id}/thumbnail/complete` | owner | 204 (HEAD: present, `image/jpeg`, ≤ 512 KiB → `has_thumbnail`); 409 not uploaded; 400 wrong object (deleted) |
-| `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429 |
+| `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429. Global cap on the declared bytes of all active uploads (`CSL_UPLOAD_INFLIGHT_MAX_BYTES`, F-25) → 429 `rate_limited`, `reason: upload_capacity`, `Retry-After: 60` (a resume is never refused) |
 | `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` (each URL signs `content-length` = planned part size: all parts `part_size` ≥ 5 MiB, the last the remainder) |
-| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`) |
+| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`). F-25: `HEAD` size must equal `size_bytes`, then a ranged read of the first KiB must be an MP4 (`ftyp` with an MP4 brand + a plausible next box); otherwise the object is deleted, the upload aborted and 400 `validation_failed` `reason: not_mp4`. `sha256` is not verified server-side (see `services/api/src/integrity.rs`) |
 | `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent) |
 | `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime]; subprotocol `csl.v1, bearer.<token>` or `?access_token=` |
-| `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when none; `LiveTeam.alive` omitted, ADR-0012) |
-| `POST /v1/telemetry/batch` | HMAC (server) | `TelemetryBatch` [telemetry] → `TelemetryAck {accepted, duplicates, ignored}` (≤ 1 MiB) |
+| `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when none; `LiveTeam.alive` omitted, ADR-0012; `map` when the server reported one, F-19) |
+| `POST /v1/telemetry/batch` | HMAC (server) | `TelemetryBatch` [telemetry] → `TelemetryAck {accepted, duplicates, ignored}` (≤ 1 MiB). `match_started.map` (F-19) optional; when present it must satisfy `is_valid_map_name` (1–64 printable chars) else 400; stored on the match, a later start without `map` keeps it |
 
 `POST /v1/clips` trust model (ADR-0011 C-5, ADR-0014): the owner comes from the token;
 `RegisterClipRequest` has no `owner`/`local_path`/`upload`/`favorite`. A highlight is sent as

@@ -141,6 +141,11 @@ Consequences: golden fixtures regenerated (tests/integration/fixtures/contracts)
 known-issue tests C-1/2/4/5/7/8/14 and SEC-015 are now regression tests. Behavioural follow-ups
 outside T2.0: ADR-0012 feed-after-round-end enforcement and `round_ended` emission (T2.2),
 ADR-0013 recorder mix exclusion and uploader track stripping (audio/uploader owners).
+**Additive under this ADR (T2.8, lead-approved, no new ADR):** F-19 `map: Option<String>`
+(`#[serde(default, skip_serializing_if = "Option::is_none")]`) on `MatchStarted`,
+`MatchContext`, `LiveMatch`; rule `telemetry::is_valid_map_name` (1–64 printable chars), null
+when unknown, never inferred. F-25 `ApiErrorCode::ReauthRequired` (`"reauth_required"`; older
+readers decode `Unknown`). Fixtures regenerated (+`api/error_code_reauth_required.json`).
 
 ## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
 Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round
