@@ -123,7 +123,9 @@ proptest! {
         ops in prop::collection::vec((0i64..6_000, 0u8..12, 0usize..8, 0usize..8, any::<bool>(), 0u8..4), 1..250),
         shuffle in prop::collection::vec(0usize..4, 0..250),
     ) {
-        let players: [u64; 8] = [1, 2, 3, 11, 12, 13, 99, 1];
+        // Valid individual SteamID64s: engine snapshots round-trip through serde (ADR-0011).
+        const B: u64 = 76_561_198_000_000_000;
+        let players: [u64; 8] = [B + 1, B + 2, B + 3, B + 11, B + 12, B + 13, B + 99, B + 1];
         let mut s = Script::new(77, 1_800_000_000_000);
         let mut key = 0u32;
         let mut round = 0u32;
@@ -134,7 +136,7 @@ proptest! {
             match op {
                 0 => {
                     key += u32::from(*flag);
-                    s.match_started(&format!("k{key}"), TeamFormat::Other, &[("a", &[1, 2, 3]), ("b", &[11, 12, 13])]);
+                    s.match_started(&format!("k{key}"), TeamFormat::Other, &[("a", &[B + 1, B + 2, B + 3]), ("b", &[B + 11, B + 12, B + 13])]);
                 }
                 1 => { round += 1; s.round_started(round); }
                 2 => { s.round_ended(round, Some(if *flag { "a" } else { "b" })); }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use csl_contracts::api::{CompletedPart, CreateUploadRequest, PresignedPart};
+use csl_contracts::api::{CompletedPart, CreateUploadRequest, PresignedPart, RegisterClipRequest};
 use csl_contracts::clip::{ClipMetadata, UploadStatus};
 use csl_contracts::desktop::UploadProgress;
 use csl_contracts::ids::ClipId;
@@ -522,10 +522,10 @@ impl Inner {
 
     /// Forget an item: best-effort abort of its multipart session, drop persisted state.
     async fn discard(&self, item: UploadItem) {
-        if let Some(session) = &item.session {
-            if let Err(e) = self.backend.abort_upload(session.upload_id).await {
-                warn!(error = %e, "could not abort multipart upload (lifecycle rule will clean up)");
-            }
+        if let Some(session) = &item.session
+            && let Err(e) = self.backend.abort_upload(session.upload_id).await
+        {
+            warn!(error = %e, "could not abort multipart upload (lifecycle rule will clean up)");
         }
         if let Err(e) = self.store.remove(item.clip.id).await {
             warn!(error = %e, "failed to remove upload state");
@@ -845,9 +845,9 @@ impl Inner {
 
         // 2. register (idempotent) / dedupe
         if !item.registered {
-            let mut wire = item.clip.clone();
-            wire.sha256 = Some(sha.clone());
-            wire.local_path = None;
+            // ADR-0011 C-5 / ADR-0014: dedicated DTO (no owner/local path; a telemetry highlight
+            // travels as a `highlight_id` reference only).
+            let wire = RegisterClipRequest::from_clip(&item.clip, sha.clone());
             let backend = Arc::clone(&self.backend);
             match self
                 .retrying(token, || {

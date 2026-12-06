@@ -192,6 +192,7 @@ mod tests {
             max_upload_kbps: 8_000,
             throttle_during_match: true,
             in_match_max_upload_kbps: 2_000,
+            upload_voice_tracks: false,
         };
         lim.apply_settings(&s, false);
         assert_eq!(lim.rate_bytes_per_sec(), 1_000_000);

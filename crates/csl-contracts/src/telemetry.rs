@@ -116,6 +116,23 @@ pub enum Region {
     Other,
 }
 
+impl Region {
+    pub const NAMES: [&'static str; 3] = ["na", "eu", "other"];
+
+    /// Strict variant for *input* DTOs where the value is chosen by a person (e.g.
+    /// `RegisterServerRequest`): unknown strings are an error instead of falling back to
+    /// [`Region::Other`]. Use with `#[serde(deserialize_with = "Region::deserialize_strict")]`.
+    pub fn deserialize_strict<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        match s.as_str() {
+            "na" => Ok(Region::Na),
+            "eu" => Ok(Region::Eu),
+            "other" => Ok(Region::Other),
+            _ => Err(serde::de::Error::unknown_variant(&s, &Self::NAMES)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamRoster {
     /// Plugin-local team key (stable within a match).

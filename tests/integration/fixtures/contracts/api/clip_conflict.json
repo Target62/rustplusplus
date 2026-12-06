@@ -1,0 +1,5 @@
+{
+  "code": "duplicate_clip",
+  "existing_clip_id": "01920000-0000-7000-8000-000000000c11",
+  "message": "a clip with the same content is already registered"
+}

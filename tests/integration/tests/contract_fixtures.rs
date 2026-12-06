@@ -341,6 +341,7 @@ fn every_realtime_message_has_a_fixture() {
             ServerMessage::Pong { .. } => "pong",
             ServerMessage::MatchUpdate { .. } => "match_update",
             ServerMessage::MatchEnded { .. } => "match_ended",
+            ServerMessage::RoundEnded { .. } => "round_ended",
             ServerMessage::HighlightDetected { .. } => "highlight_detected",
             ServerMessage::FeedEvent { .. } => "feed_event",
             ServerMessage::Error { .. } => "error",
@@ -355,6 +356,7 @@ fn every_realtime_message_has_a_fixture() {
             "pong",
             "match_update",
             "match_ended",
+            "round_ended",
             "highlight_detected",
             "feed_event",
             "error",
@@ -611,11 +613,19 @@ fn steam_id_position_matrix_serializes_as_strings() {
         serde_json::to_string(&vec![id, id]).unwrap(),
         "[\"76561198012345678\",\"76561198012345678\"]"
     );
-    // u64::MAX must survive (JS cannot represent it as a number).
+    // The individual-account bounds survive (beyond 2^53: JS cannot hold them as numbers).
+    for v in [SteamId::MIN_INDIVIDUAL, SteamId::MAX_INDIVIDUAL] {
+        let id = SteamId(v);
+        let j = serde_json::to_string(&id).unwrap();
+        assert_eq!(j, format!("\"{v}\""));
+        assert_eq!(serde_json::from_str::<SteamId>(&j).unwrap(), id);
+    }
+    // ADR-0011 (C-7/C-8): values outside the individual range serialize (writers never fail)
+    // but are rejected by every reader.
     let max = SteamId(u64::MAX);
     let j = serde_json::to_string(&max).unwrap();
     assert_eq!(j, "\"18446744073709551615\"");
-    assert_eq!(serde_json::from_str::<SteamId>(&j).unwrap(), max);
+    assert!(serde_json::from_str::<SteamId>(&j).is_err());
 }
 
 // ------------------------------------------------------------------ wire constants
@@ -719,17 +729,44 @@ fn steam_id_accepts_numbers_but_not_floats_or_garbage() {
     }
 }
 
+/// ADR-0011 (C-4): event/message/kind enums fall back to their catch-all instead of failing the
+/// whole message; enums that carry authority or commands (roles, recorder commands, device-flow
+/// states) stay strict. Wire names are snake_case everywhere.
 #[test]
-fn unknown_enum_variants_are_rejected() {
-    for bad in [
-        r#"{"type":"teleported","player":"1"}"#,
-        r#"{"type":"PlayerKilled","victim":"1"}"#, // wrong case: wire names are snake_case
-    ] {
-        assert!(
-            serde_json::from_str::<TelemetryEventKind>(bad).is_err(),
-            "{bad}"
-        );
-    }
-    assert!(serde_json::from_str::<TeamFormat>("\"3v3\"").is_err());
-    assert!(serde_json::from_str::<TeamFormat>("\"OneVOne\"").is_err());
+fn unknown_enum_variants_fall_back_or_are_rejected() {
+    assert_eq!(
+        serde_json::from_str::<TelemetryEventKind>(r#"{"type":"teleported","player":"1"}"#)
+            .unwrap(),
+        TelemetryEventKind::Unknown
+    );
+    // Wrong case is "unknown", not a match: wire names are snake_case.
+    assert_eq!(
+        serde_json::from_str::<TelemetryEventKind>(r#"{"type":"PlayerKilled","victim":"1"}"#)
+            .unwrap(),
+        TelemetryEventKind::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<TeamFormat>("\"3v3\"").unwrap(),
+        TeamFormat::Other
+    );
+    assert_eq!(
+        serde_json::from_str::<Region>("\"apac\"").unwrap(),
+        Region::Other
+    );
+    assert_eq!(
+        serde_json::from_str::<HighlightKind>(r#"{"type":"ninja_defuse"}"#).unwrap(),
+        HighlightKind::Unknown
+    );
+    // Strict enums.
+    assert!(serde_json::from_str::<Role>("\"superadmin\"").is_err());
+    assert!(serde_json::from_str::<Role>("\"Admin\"").is_err());
+    assert!(serde_json::from_str::<RecorderCommand>(r#"{"type":"format_disk"}"#).is_err());
+    assert!(serde_json::from_str::<DeviceTokenResponse>(r#"{"status":"maybe"}"#).is_err());
+    // Strict input: a person-chosen region must be known.
+    assert!(
+        serde_json::from_str::<csl_contracts::api::RegisterServerRequest>(
+            r#"{"name":"x","region":"mars"}"#
+        )
+        .is_err()
+    );
 }

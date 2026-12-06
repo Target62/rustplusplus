@@ -254,6 +254,12 @@ async fn seed(app: &TestApp) -> Seed {
         (c4, &p2, true),
         (c5, &p1, false),
     ] {
+        // ADR-0014: verified highlights are server-authored; seed them like the engine does.
+        if let Some(h) = &c.highlight
+            && h.source != HighlightSource::Manual
+        {
+            store_server_highlight(app, h).await;
+        }
         let stored = register_clip(app, s, &c).await;
         clips.push(if upload {
             upload_clip(app, s, &c).await

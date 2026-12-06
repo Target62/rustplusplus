@@ -1,0 +1,5 @@
+{
+  "code": "validation_failed",
+  "message": "invalid message",
+  "type": "error"
+}

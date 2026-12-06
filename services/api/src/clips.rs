@@ -1,9 +1,10 @@
 //! Clip metadata endpoints: register, list, get, delete.
 //!
-//! Trust model: the client may claim anything in `ClipMetadata`; the server stores what it can
-//! verify. `owner`, `local_path`, `upload` are always overwritten; a telemetry highlight is
-//! marked `verified` only when every referenced `event_id` exists in `telemetry_events` for
-//! the clip owner's SteamID (see [`verify_highlight`]); `match_context` is kept only when the
+//! Trust model (ADR-0011 C-5, ADR-0014): the request has no owner/local_path/upload; the owner
+//! comes from the token. Clients never author verified highlights: a clip references a
+//! server-authored highlight by `highlight_id` and the backend copies it from its own row
+//! ([`server_highlight`]), verified only if it belongs to the caller's SteamID; a client
+//! `manual_highlight` is stored as `source: manual`. `match_context` is kept only when the
 //! owner is on that match's roster.
 
 use crate::audit;
@@ -131,32 +132,32 @@ fn validate(state: &AppState, c: &mut ClipMetadata) -> ApiResult<()> {
     Ok(())
 }
 
-/// True when every event id of the highlight exists in server telemetry and involves `steam_id`
-/// (directly, or — for team/round level events — because the player is on that match roster).
-pub async fn verify_highlight(
+/// ADR-0014 (SEC-002): the server-authored highlight `id`, if it exists **and** belongs to
+/// `steam_id`. Returned exactly as the backend highlight engine stored it, with
+/// `source = telemetry { verified: true }`; clients never supply highlight content.
+pub async fn server_highlight(
     state: &AppState,
+    id: Uuid,
     steam_id: u64,
-    h: &Highlight,
-) -> Result<bool, sqlx::Error> {
-    if h.player.0 != steam_id || h.event_ids.is_empty() {
-        return Ok(false);
+) -> Result<Option<Highlight>, sqlx::Error> {
+    let body: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT body FROM highlights WHERE id = $1 AND player_steam_id = $2")
+            .bind(id)
+            .bind(i64::try_from(steam_id).unwrap_or(0))
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(body) = body else { return Ok(None) };
+    match serde_json::from_value::<Highlight>(body) {
+        Ok(mut h) if h.id.0 == id && h.player.0 == steam_id => {
+            h.source = HighlightSource::Telemetry { verified: true };
+            Ok(Some(h))
+        }
+        Ok(_) => Ok(None),
+        Err(e) => {
+            tracing::error!(error = %e, highlight = %id, "stored highlight body is corrupt");
+            Ok(None)
+        }
     }
-    let mut ids: Vec<Uuid> = h.event_ids.iter().map(|e| e.0).collect();
-    ids.sort();
-    ids.dedup();
-    let steam = i64::try_from(steam_id).unwrap_or(0);
-    let found: i64 = sqlx::query_scalar(
-        "SELECT count(DISTINCT e.event_id) FROM telemetry_events e
-         WHERE e.event_id = ANY($1)
-           AND ($2 = ANY(e.involved)
-                OR EXISTS (SELECT 1 FROM match_players mp
-                           WHERE mp.match_id = e.match_id AND mp.steam_id = $2))",
-    )
-    .bind(&ids)
-    .bind(steam)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(usize::try_from(found).unwrap_or(0) == ids.len())
 }
 
 struct MatchLink {
@@ -203,6 +204,9 @@ pub async fn register(
     crate::state::AppJson(req): crate::state::AppJson<RegisterClipRequest>,
 ) -> ApiResult<(StatusCode, Json<ClipMetadata>)> {
     // Owner comes from the token; the DTO has no owner/local_path/upload (ADR-0011, C-5).
+    // ADR-0014: clients only author manual highlights; telemetry ones are references.
+    req.validate_highlight().map_err(ApiErr::validation)?;
+    let highlight_ref = req.effective_highlight_id();
     let mut clip = req.into_clip_metadata(user.user_id);
     validate(&state, &mut clip)?;
     let owner = user.user_id.0;
@@ -223,13 +227,19 @@ pub async fn register(
         return Err(dup_error(&dup));
     }
 
-    // Server-side truth for the highlight and match linkage.
+    // Server-side truth for the highlight (ADR-0014) and match linkage. A manual highlight is
+    // always the caller's and never verified; a referenced server highlight replaces it
+    // wholesale (kinds, score, window, match) and is the only way to get `verified`.
     let mut verified = false;
     if let Some(h) = clip.highlight.as_mut() {
-        if let HighlightSource::Telemetry { .. } = h.source {
-            verified = verify_highlight(&state, user.steam_id.0, h).await?;
-            h.source = HighlightSource::Telemetry { verified };
-        }
+        h.source = HighlightSource::Manual;
+        h.player = user.steam_id;
+    }
+    if let Some(hid) = highlight_ref
+        && let Some(h) = server_highlight(&state, hid.0, user.steam_id.0).await?
+    {
+        clip.highlight = Some(h);
+        verified = true;
     }
     let claimed_match: Option<Uuid> =
         clip.match_context
@@ -296,7 +306,9 @@ pub async fn register(
     .bind(&clip.sha256)
     .bind(metadata)
     .bind(object_key(owner, clip_id))
-    .bind(clip.highlight.as_ref().map(|h| h.id.0))
+    // A pending (unresolved) server-highlight reference is kept for re-resolution at upload
+    // completion (`uploads::complete`).
+    .bind(highlight_ref.map(|h| h.0).or(clip.highlight.as_ref().map(|h| h.id.0)))
     .bind(score)
     .bind(&kinds)
     .bind(clip.highlight.as_ref().map(|h| i64::try_from(h.player.0).unwrap_or(0)))

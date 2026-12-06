@@ -3,7 +3,7 @@
 //! finally asks us to complete (we verify the part set and the final object size).
 
 use crate::auth::AuthUser;
-use crate::clips::{fetch_clip, verify_highlight};
+use crate::clips::{fetch_clip, kind_tag, server_highlight};
 use crate::config::{MAX_PARTS, MIB, MIN_PART_SIZE};
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::state::{AppJson, AppState, now_ms};
@@ -15,7 +15,6 @@ use csl_contracts::api::{
     PresignPartsRequest, PresignPartsResponse, PresignedPart,
 };
 use csl_contracts::clip::ClipMetadata;
-use csl_contracts::highlight::HighlightSource;
 use csl_contracts::ids::{ClipId, UploadId};
 use csl_storage::{PartEtag, StorageError};
 use sqlx::Row;
@@ -389,15 +388,26 @@ pub async fn complete(
         ));
     }
 
-    // Re-verify the highlight now (telemetry may have arrived after registration).
-    let clip_now = fetch_clip(&state, u.clip_id)
-        .await?
-        .ok_or_else(ApiErr::internal)?;
-    let mut verified = None;
-    if let Some(h) = &clip_now.highlight
-        && matches!(h.source, HighlightSource::Telemetry { .. })
+    // ADR-0014: a server-highlight reference that did not resolve at registration (the
+    // highlight engine had not produced it yet) is resolved again now. Only the backend's own
+    // row is ever copied into the clip.
+    let pending: Option<(bool, Option<Uuid>)> =
+        sqlx::query_as("SELECT verified, highlight_id FROM clips WHERE id = $1")
+            .bind(u.clip_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let mut resolved = None;
+    if let Some((false, Some(hid))) = pending
+        && let Some(h) = server_highlight(&state, hid, user.steam_id.0).await?
     {
-        verified = Some(verify_highlight(&state, user.steam_id.0, h).await?);
+        let mut clip_now = fetch_clip(&state, u.clip_id)
+            .await?
+            .ok_or_else(ApiErr::internal)?;
+        let kinds: Vec<String> = h.kinds.iter().map(kind_tag).collect();
+        let (score, player) = (h.score, i64::try_from(h.player.0).unwrap_or(0));
+        clip_now.highlight = Some(h);
+        let metadata = serde_json::to_value(&clip_now).map_err(|_| ApiErr::internal())?;
+        resolved = Some((metadata, score, kinds, player));
     }
     let now = now_ms();
     let mut tx = state.db.begin().await?;
@@ -408,16 +418,25 @@ pub async fn complete(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "UPDATE clips SET upload_status = 'uploaded', uploaded_at = $2,
-                verified = COALESCE($3, verified)
-         WHERE id = $1",
-    )
-    .bind(u.clip_id)
-    .bind(now)
-    .bind(verified)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE clips SET upload_status = 'uploaded', uploaded_at = $2 WHERE id = $1")
+        .bind(u.clip_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    if let Some((metadata, score, kinds, player)) = resolved {
+        sqlx::query(
+            "UPDATE clips SET metadata = $2, highlight_score = $3, highlight_kinds = $4,
+                    player_steam_id = $5, verified = true
+             WHERE id = $1",
+        )
+        .bind(u.clip_id)
+        .bind(metadata)
+        .bind(score)
+        .bind(&kinds)
+        .bind(player)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     let _ = u.sha256;
     let clip = fetch_clip(&state, u.clip_id)

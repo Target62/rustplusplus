@@ -234,14 +234,14 @@ pub fn sample_live_match() -> LiveMatch {
                 team_key: "t-alpha".into(),
                 name: "Alpha Wolves".into(),
                 score: 2,
-                alive: 1,
+                alive: None,
                 size: 2,
             },
             LiveTeam {
                 team_key: "t-bravo".into(),
                 name: "Bravo Squad".into(),
                 score: 1,
-                alive: 2,
+                alive: Some(2),
                 size: 2,
             },
         ],
@@ -351,6 +351,7 @@ pub fn sample_app_settings_custom() -> AppSettings {
             voice_process_names: vec!["Discord.exe".into(), "TeamSpeak.exe".into()],
             microphone: AudioSourceSettings::on(),
             separate_tracks: false,
+            include_voice_in_mix: true,
             sample_rate: 44_100,
             bitrate_kbps: 192,
         },
@@ -372,6 +373,7 @@ pub fn sample_app_settings_custom() -> AppSettings {
             max_upload_kbps: 8_000,
             throttle_during_match: false,
             in_match_max_upload_kbps: 500,
+            upload_voice_tracks: true,
         },
         hotkeys: HotkeySettings {
             save_clip: "Ctrl+Shift+F10".into(),
@@ -875,6 +877,14 @@ pub fn all_cases() -> Vec<Case> {
         },
     ));
     c.push(case(
+        "realtime/server_round_ended",
+        ServerMessage::RoundEnded {
+            match_id: match_id(),
+            round: 4,
+            winner_team_key: Some("t-bravo".into()),
+        },
+    ));
+    c.push(case(
         "realtime/server_highlight_detected",
         ServerMessage::HighlightDetected {
             highlight: sample_highlight(),
@@ -1027,7 +1037,29 @@ pub fn all_cases() -> Vec<Case> {
     let sha = meta.sha256.clone().expect("sample has a sha256");
     c.push(case(
         "api/register_clip_request",
-        RegisterClipRequest::from_clip(&meta, sha),
+        RegisterClipRequest::from_clip(&meta, sha.clone()),
+    ));
+    // ADR-0014: a hotkey clip carries a client-authored manual highlight instead of a reference.
+    let mut manual = meta.clone();
+    manual.highlight = Some(Highlight {
+        id: highlight_id(),
+        player: STEAM_A,
+        kinds: vec![HighlightKind::Manual],
+        score: 0.0,
+        window: TimeWindow {
+            start_ms: T0,
+            end_ms: T0 + 30_000,
+        },
+        peak_ms: T0 + 30_000,
+        event_ids: vec![],
+        match_id: None,
+        round: None,
+        source: HighlightSource::Manual,
+        title: "Manual clip".into(),
+    });
+    c.push(case(
+        "api/register_clip_request_manual",
+        RegisterClipRequest::from_clip(&manual, sha),
     ));
     c.push(case(
         "api/clip_conflict",

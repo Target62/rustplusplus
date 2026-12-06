@@ -528,8 +528,9 @@ async fn backend_client_refreshes_token_once_on_401() {
     let path = write_file(dir.path(), "l.mp4", b"x");
     let mut clip = clip_for(&path, 1);
     clip.local_path = Some("C:/secret/path.mp4".into());
-    let out = client.register_clip(&clip).await.unwrap();
-    assert_eq!(out, RegisterOutcome::Registered); // fake asserts local_path was stripped
+    let req = csl_contracts::api::RegisterClipRequest::from_clip(&clip, "ab".repeat(32));
+    let out = client.register_clip(&req).await.unwrap();
+    assert_eq!(out, RegisterOutcome::Registered); // fake asserts no local/owner state is sent
 
     // A permanently bad token surfaces as Unauthorized.
     let bad = csl_uploader::ReqwestBackend::new(
@@ -538,7 +539,7 @@ async fn backend_client_refreshes_token_once_on_401() {
     )
     .unwrap();
     assert!(matches!(
-        bad.register_clip(&clip).await,
+        bad.register_clip(&req).await,
         Err(BackendError::Unauthorized)
     ));
 }

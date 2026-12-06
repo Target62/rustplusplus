@@ -6,6 +6,7 @@
       "enabled": true,
       "volume": 0.8
     },
+    "include_voice_in_mix": true,
     "microphone": {
       "device_id": null,
       "enabled": true,
@@ -46,7 +47,8 @@
     "auto_upload": true,
     "in_match_max_upload_kbps": 500,
     "max_upload_kbps": 8000,
-    "throttle_during_match": false
+    "throttle_during_match": false,
+    "upload_voice_tracks": true
   },
   "video": {
     "capture_cursor": true,

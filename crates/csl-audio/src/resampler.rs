@@ -137,7 +137,7 @@ impl Resampler {
     /// Resample `input` (interleaved stereo) and append the result to `out`.
     /// Returns the number of output frames produced.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> usize {
-        debug_assert!(input.len() % 2 == 0);
+        debug_assert!(input.len().is_multiple_of(2));
         self.buf.extend_from_slice(input);
         self.run(out)
     }

@@ -544,8 +544,9 @@ async fn live_match_endpoint_tracks_state() {
     assert_eq!(live.tournament_name.as_deref(), Some("CSL Spring Cup"));
     let a = live.teams.iter().find(|t| t.team_key == "a").unwrap();
     let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
-    assert_eq!((a.score, a.alive, a.size), (1, 2, 2));
-    assert_eq!((b.score, b.alive, b.size), (0, 1, 2));
+    // ADR-0012 (SEC-003): the live alive count is withheld from players.
+    assert_eq!((a.score, a.alive, a.size), (1, None, 2));
+    assert_eq!((b.score, b.alive, b.size), (0, None, 2));
     assert!(
         app.get(&outsider, "/v1/matches/live")
             .await
@@ -843,7 +844,7 @@ async fn match_updates_and_feed_events_reach_rostered_players() {
     assert_eq!(live.own_team_key.as_deref(), Some("a"));
     assert_eq!(live.round, Some(1));
     let b = live.teams.iter().find(|t| t.team_key == "b").unwrap();
-    assert_eq!(b.alive, 1);
+    assert_eq!(b.alive, None, "ADR-0012: alive withheld from players");
     expect_no_msg(&mut ws_out, 300).await;
 
     // a client connecting mid-match is caught up right after Hello

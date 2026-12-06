@@ -3,8 +3,8 @@
 //! Errors use [`ApiError`].
 
 use crate::clip::{AudioTrackInfo, ClipMetadata, MatchContext, UploadStatus, VideoInfo};
-use crate::highlight::Highlight;
-use crate::ids::{ClipId, SteamId, UploadId, UserId};
+use crate::highlight::{Highlight, HighlightKind, HighlightSource};
+use crate::ids::{ClipId, HighlightId, SteamId, UploadId, UserId};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
 
@@ -199,9 +199,22 @@ pub struct RegisterClipRequest {
     pub size_bytes: u64,
     /// Lowercase hex SHA-256 of the file (64 chars).
     pub sha256: String,
-    /// Claimed highlight; the backend re-derives `verified` from its own telemetry.
-    #[serde(default)]
-    pub highlight: Option<Highlight>,
+    /// ADR-0014 (SEC-002): the server-authored highlight this clip was saved for — the `id` of
+    /// the highlight received in `ServerMessage::HighlightDetected`. The backend copies kinds,
+    /// score, window and match context from **its own** row and marks the clip verified only if
+    /// that highlight belongs to the caller's SteamID. Nothing the client says about the
+    /// highlight's content is trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_id: Option<HighlightId>,
+    /// Hotkey ("clip that") clips: a client-authored highlight. `source` must be `manual` and
+    /// every kind `manual` ([`RegisterClipRequest::validate_highlight`]); it is never verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_highlight: Option<Highlight>,
+    /// **Deprecated** pre-ADR-0014 field (`"highlight"`, a full client highlight). Accepted for
+    /// one release, never serialized: a telemetry-sourced one only contributes its `id` (as
+    /// [`RegisterClipRequest::highlight_id`]), a manual one is treated as `manual_highlight`.
+    #[serde(default, rename = "highlight", skip_serializing)]
+    pub legacy_highlight: Option<Highlight>,
     /// Claimed match; kept only if the owner is on that match's roster.
     #[serde(default)]
     pub match_context: Option<MatchContext>,
@@ -211,8 +224,14 @@ pub struct RegisterClipRequest {
 
 impl RegisterClipRequest {
     /// Build the wire request from a local library entry (drops `owner`, `local_path`,
-    /// `upload`, `favorite`).
+    /// `upload`, `favorite`). A telemetry highlight becomes a `highlight_id` reference, a manual
+    /// one is sent as `manual_highlight`.
     pub fn from_clip(clip: &ClipMetadata, sha256: impl Into<String>) -> Self {
+        let (highlight_id, manual_highlight) = match &clip.highlight {
+            Some(h) if h.source == HighlightSource::Manual => (None, Some(h.clone())),
+            Some(h) => (Some(h.id), None),
+            None => (None, None),
+        };
         Self {
             id: clip.id,
             created_at: clip.created_at,
@@ -222,14 +241,55 @@ impl RegisterClipRequest {
             audio_tracks: clip.audio_tracks.clone(),
             size_bytes: clip.size_bytes,
             sha256: sha256.into(),
-            highlight: clip.highlight.clone(),
+            highlight_id,
+            manual_highlight,
+            legacy_highlight: None,
             match_context: clip.match_context.clone(),
             tags: clip.tags.clone(),
         }
     }
 
-    /// Server side: the metadata to store for `owner` (not uploaded yet, no local path).
+    /// The server highlight this clip references: `highlight_id`, else the `id` of a deprecated
+    /// telemetry-sourced `highlight`.
+    pub fn effective_highlight_id(&self) -> Option<HighlightId> {
+        self.highlight_id.or_else(|| {
+            self.legacy_highlight
+                .as_ref()
+                .filter(|h| h.source != HighlightSource::Manual)
+                .map(|h| h.id)
+        })
+    }
+
+    /// The client-authored manual highlight: `manual_highlight`, else a deprecated manual
+    /// `highlight`.
+    pub fn effective_manual_highlight(&self) -> Option<&Highlight> {
+        self.manual_highlight.as_ref().or_else(|| {
+            self.legacy_highlight
+                .as_ref()
+                .filter(|h| h.source == HighlightSource::Manual)
+        })
+    }
+
+    /// ADR-0014: a client may only author `manual` highlights (source and every kind).
+    pub fn validate_highlight(&self) -> Result<(), &'static str> {
+        if let Some(h) = &self.manual_highlight
+            && h.source != HighlightSource::Manual
+        {
+            return Err("manual_highlight.source must be manual");
+        }
+        if let Some(h) = self.effective_manual_highlight()
+            && (h.kinds.is_empty() || h.kinds.iter().any(|k| *k != HighlightKind::Manual))
+        {
+            return Err("manual_highlight.kinds must all be manual");
+        }
+        Ok(())
+    }
+
+    /// Server side: the metadata to store for `owner` (not uploaded yet, no local path). The
+    /// highlight is the (unverified) manual one; the backend replaces it with its own row when
+    /// [`RegisterClipRequest::effective_highlight_id`] resolves.
     pub fn into_clip_metadata(self, owner: UserId) -> ClipMetadata {
+        let highlight = self.effective_manual_highlight().cloned();
         ClipMetadata {
             id: self.id,
             owner: Some(owner),
@@ -240,7 +300,7 @@ impl RegisterClipRequest {
             audio_tracks: self.audio_tracks,
             size_bytes: self.size_bytes,
             sha256: Some(self.sha256),
-            highlight: self.highlight,
+            highlight,
             match_context: self.match_context,
             local_path: None,
             upload: UploadStatus::NotUploaded,
@@ -500,6 +560,8 @@ pub struct StorageAnalytics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterServerRequest {
     pub name: String,
+    /// Strict: an unknown region is a `400`, not a silent `other` (ADR-0011).
+    #[serde(deserialize_with = "Region::deserialize_strict")]
     pub region: Region,
 }
 
@@ -653,6 +715,80 @@ mod tests {
         let mut no_sha = serde_json::to_value(&req).unwrap();
         no_sha.as_object_mut().unwrap().remove("sha256");
         assert!(serde_json::from_value::<RegisterClipRequest>(no_sha).is_err());
+    }
+
+    fn highlight(source: HighlightSource, kinds: Vec<HighlightKind>) -> Highlight {
+        Highlight {
+            id: HighlightId::new(),
+            player: SteamId(76_561_198_000_000_001),
+            kinds,
+            score: 99.0,
+            window: crate::highlight::TimeWindow::new(1_000, 2_000).unwrap(),
+            peak_ms: 1_500,
+            event_ids: vec![],
+            match_id: None,
+            round: None,
+            source,
+            title: "x".into(),
+        }
+    }
+
+    /// ADR-0014: telemetry highlights travel as a reference only; clients author only manual
+    /// highlights; the deprecated `highlight` field is mapped, never trusted.
+    #[test]
+    fn register_request_highlight_is_a_reference_or_manual() {
+        let mut c = clip();
+        let tele = highlight(
+            HighlightSource::Telemetry { verified: true },
+            vec![HighlightKind::TeamWipe { team_size: 4 }],
+        );
+        c.highlight = Some(tele.clone());
+        let req = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        assert_eq!(req.highlight_id, Some(tele.id));
+        assert!(req.manual_highlight.is_none());
+        let v = serde_json::to_value(&req).unwrap();
+        assert!(v.get("highlight").is_none() && v.get("manual_highlight").is_none());
+        assert!(req.validate_highlight().is_ok());
+        assert!(
+            req.clone()
+                .into_clip_metadata(UserId::new())
+                .highlight
+                .is_none()
+        );
+
+        // Legacy body: only the id of a telemetry highlight is used.
+        let mut legacy = serde_json::to_value(&c).unwrap();
+        legacy["sha256"] = serde_json::json!("ab".repeat(32));
+        let parsed: RegisterClipRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.effective_highlight_id(), Some(tele.id));
+        assert!(parsed.effective_manual_highlight().is_none());
+        assert!(parsed.into_clip_metadata(UserId::new()).highlight.is_none());
+
+        // Manual highlight: allowed with manual kinds only.
+        let manual = highlight(HighlightSource::Manual, vec![HighlightKind::Manual]);
+        c.highlight = Some(manual.clone());
+        let req = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        assert_eq!(req.highlight_id, None);
+        assert_eq!(req.manual_highlight.as_ref(), Some(&manual));
+        assert!(req.validate_highlight().is_ok());
+        assert_eq!(
+            req.into_clip_metadata(UserId::new()).highlight,
+            Some(manual)
+        );
+
+        let mut forged = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        forged.manual_highlight = Some(highlight(
+            HighlightSource::Manual,
+            vec![HighlightKind::Manual, HighlightKind::Headshot],
+        ));
+        assert!(forged.validate_highlight().is_err());
+        forged.manual_highlight = Some(highlight(
+            HighlightSource::Telemetry { verified: true },
+            vec![HighlightKind::Manual],
+        ));
+        assert!(forged.validate_highlight().is_err());
+        forged.manual_highlight = Some(highlight(HighlightSource::Manual, vec![]));
+        assert!(forged.validate_highlight().is_err());
     }
 
     #[test]

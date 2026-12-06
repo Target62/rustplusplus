@@ -290,7 +290,10 @@ pub(crate) struct SimParams {
 
 pub(crate) fn run(p: &SimParams) -> SimResult {
     let epoch_us = 1_000_000_000i64;
-    let settings = AudioSettings::default();
+    // ADR-0013 made voice/mic opt-in; the simulation exercises all three sources.
+    let mut settings = AudioSettings::default();
+    settings.voice.enabled = true;
+    settings.microphone.enabled = true;
     let cfg = CoreConfig {
         sample_rate: p.out_rate,
         bitrate_kbps: 160,

@@ -587,14 +587,50 @@ pub async fn provider_id(app: &TestApp, upload: Uuid) -> String {
         .unwrap()
 }
 
+/// Register `clip` through the ADR-0011/0014 DTO: a telemetry highlight is sent as a
+/// `highlight_id` reference, a manual one as `manual_highlight`.
 pub async fn register_clip(app: &TestApp, s: &Session, clip: &ClipMetadata) -> ClipMetadata {
-    let r = app.post_json(s, "/v1/clips", clip).await;
+    let req = csl_contracts::api::RegisterClipRequest::from_clip(
+        clip,
+        clip.sha256.clone().expect("test clips carry a sha256"),
+    );
+    let r = app.post_json(s, "/v1/clips", &req).await;
     assert!(
         r.status() == 201 || r.status() == 200,
         "{}",
         r.text().await.unwrap()
     );
     r.json().await.unwrap()
+}
+
+/// Store `h` as a server-authored highlight, exactly like the backend highlight engine does
+/// after ingest (`telemetry::store_and_push_highlight`). ADR-0014: only such rows can make a
+/// clip verified.
+pub async fn store_server_highlight(app: &TestApp, h: &Highlight) {
+    let kinds: Vec<String> = h.kinds.iter().map(csl_api::clips::kind_tag).collect();
+    let events: Vec<Uuid> = h.event_ids.iter().map(|e| e.0).collect();
+    sqlx::query(
+        "INSERT INTO highlights (id, user_id, player_steam_id, match_id, round, score, kinds, title,
+            window_start, window_end, peak_ms, event_ids, body, status, created_at)
+         VALUES ($1, (SELECT id FROM users WHERE steam_id = $2), $2, $3, $4, $5, $6, $7,
+                 $8, $9, $10, $11, $12, 'detected', $13)",
+    )
+    .bind(h.id.0)
+    .bind(h.player.0 as i64)
+    .bind(h.match_id.map(|m| m.0))
+    .bind(h.round.map(|r| r as i32))
+    .bind(h.score)
+    .bind(&kinds)
+    .bind(&h.title)
+    .bind(h.window.start_ms)
+    .bind(h.window.end_ms)
+    .bind(h.peak_ms)
+    .bind(&events)
+    .bind(serde_json::to_value(h).unwrap())
+    .bind(now_ms())
+    .execute(&app.db)
+    .await
+    .unwrap();
 }
 
 // ---------------------------------------------------------------- telemetry builders

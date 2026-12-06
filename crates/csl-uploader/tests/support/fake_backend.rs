@@ -14,8 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use axum::{Json, Router};
 use csl_contracts::api::{
-    ApiError, CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
-    PresignPartsRequest, PresignPartsResponse, PresignedPart,
+    ApiError, ApiErrorCode, ClipConflict, CompleteUploadRequest, CompletedPart,
+    CreateUploadRequest, CreateUploadResponse, PresignPartsRequest, PresignPartsResponse,
+    PresignedPart, RegisterClipRequest,
 };
 use csl_contracts::clip::{ClipMetadata, UploadStatus};
 use csl_contracts::ids::{ClipId, UploadId, UserId};
@@ -192,7 +193,7 @@ fn storage_err(e: csl_storage::StorageError) -> Response {
 async fn register(
     State(f): State<Arc<Fake>>,
     headers: HeaderMap,
-    Json(mut clip): Json<ClipMetadata>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
     if let Some(r) = authed(&headers) {
         return r;
@@ -201,21 +202,29 @@ async fn register(
     if let Some(r) = f.fault("register") {
         return r;
     }
-    assert!(clip.local_path.is_none(), "local path must never be sent");
-    if let Some(sha) = &clip.sha256 {
-        let existing = f.by_sha.lock().unwrap().get(sha).copied();
-        if let Some(existing) = existing
-            && existing != clip.id
-        {
-            return err(
-                409,
-                "duplicate_clip",
-                &format!("duplicate of clip {existing}"),
-            );
-        }
-        f.by_sha.lock().unwrap().insert(sha.clone(), clip.id);
+    // ADR-0011 C-5: the dedicated DTO never carries local/server-owned state.
+    for k in ["local_path", "owner", "upload", "favorite"] {
+        assert!(body.get(k).is_none(), "`{k}` must never be sent: {body}");
     }
-    clip.owner = Some(f.user);
+    let req: RegisterClipRequest = serde_json::from_value(body).expect("RegisterClipRequest");
+    let sha = req.sha256.clone();
+    let existing = f.by_sha.lock().unwrap().get(&sha).copied();
+    if let Some(existing) = existing
+        && existing != req.id
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(ClipConflict {
+                code: ApiErrorCode::DuplicateClip.as_str().into(),
+                message: format!("duplicate of clip {existing}"),
+                existing_clip_id: existing,
+                existing: f.clips.lock().unwrap().get(&existing).cloned(),
+            }),
+        )
+            .into_response();
+    }
+    f.by_sha.lock().unwrap().insert(sha, req.id);
+    let clip = req.into_clip_metadata(f.user);
     f.clips.lock().unwrap().insert(clip.id, clip.clone());
     Json(clip).into_response()
 }

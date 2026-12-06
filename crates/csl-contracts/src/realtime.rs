@@ -50,7 +50,12 @@ pub struct LiveTeam {
     pub team_key: String,
     pub name: String,
     pub score: u32,
-    pub alive: u32,
+    /// Players currently alive. **Withheld (`None`, field omitted) from players while a round is
+    /// live** (ADR-0012 / SEC-003: the alive count of the opposing team is a ghosting oracle).
+    /// Only privileged/delayed views (admin, spectator feed with delay) may carry `Some`.
+    /// Before ADR-0011 this was a required `u32`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alive: Option<u32>,
     pub size: u32,
 }
 
@@ -94,7 +99,17 @@ pub enum ServerMessage {
     },
     /// A highlight for the connected user. The desktop should save the window from its buffer.
     HighlightDetected { highlight: Highlight },
+    /// A round of the user's current match finished (ADR-0012). Clients use it to reveal the
+    /// round's feed/kill information that was withheld while the round was live.
+    RoundEnded {
+        match_id: MatchId,
+        round: u32,
+        #[serde(default)]
+        winner_team_key: Option<String>,
+    },
     /// Lightweight per-event notification for UI feeds (kill feed in the tournament view).
+    /// ADR-0012: for players this is only sent for rounds that have ended (no live kill feed
+    /// during a round); enforcement in the backend is tracked by T2.2.
     FeedEvent {
         event_id: EventId,
         text: String,

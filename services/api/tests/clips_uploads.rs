@@ -7,7 +7,8 @@ use csl_contracts::api::{
     RegisterClipRequest, Role,
 };
 use csl_contracts::clip::{ClipMetadata, MatchContext, UploadStatus};
-use csl_contracts::highlight::HighlightSource;
+use csl_contracts::highlight::{HighlightKind, HighlightSource};
+use csl_contracts::ids::ClipId;
 use std::sync::atomic::Ordering;
 
 const MIB: u64 = 1024 * 1024;
@@ -713,74 +714,125 @@ async fn highlight_is_verified_only_from_server_telemetry() {
     let (_admin, sid, secret) = setup_telemetry(&app).await;
     let s = app.login(P1).await;
 
-    // events: P1 kills P2 twice; P3 kills P2 once (not involving P1)
     let k1 = kill(1, None, P1, P2);
     let k2 = kill(2, None, P1, P2);
-    let k3 = kill(3, None, P3, P2);
     let r = app
-        .send_batch(
-            sid,
-            &secret,
-            &batch(sid, vec![k1.clone(), k2.clone(), k3.clone()]),
-        )
+        .send_batch(sid, &secret, &batch(sid, vec![k1.clone(), k2.clone()]))
         .await;
     assert_eq!(r.status(), 200);
 
-    // genuine
+    // ADR-0014: the server-authored highlight (as the highlight engine stored it).
+    let server_h = highlight_for(P1, &[&k1, &k2], None);
+    store_server_highlight(&app, &server_h).await;
+
+    // genuine reference -> verified, content copied from the server row
     let mut clip = sample_clip(1, MIB);
-    clip.highlight = Some(highlight_for(P1, &[&k1, &k2], None));
+    clip.highlight = Some(server_h.clone());
     let stored = register_clip(&app, &s, &clip).await;
+    let h = stored.highlight.unwrap();
+    assert_eq!(h.source, HighlightSource::Telemetry { verified: true });
     assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: true }
+        (h.id, h.score, &h.kinds),
+        (server_h.id, server_h.score, &server_h.kinds)
     );
 
-    // event the player was not part of
+    // a server highlight of another player is not the caller's
+    let other_h = highlight_for(P2, &[&k1], None);
+    store_server_highlight(&app, &other_h).await;
     let mut clip = sample_clip(2, MIB);
-    clip.highlight = Some(highlight_for(P1, &[&k1, &k3], None));
+    clip.highlight = Some(other_h);
     let stored = register_clip(&app, &s, &clip).await;
-    assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: false }
-    );
+    assert_eq!(stored.highlight, None);
 
-    // unknown event ids
-    let fake = kill(50, None, P1, P2);
+    // unknown highlight id -> no highlight, not verified
     let mut clip = sample_clip(3, MIB);
-    clip.highlight = Some(highlight_for(P1, &[&fake], None));
+    clip.highlight = Some(highlight_for(P1, &[&k1], None));
     let stored = register_clip(&app, &s, &clip).await;
-    assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: false }
-    );
+    assert_eq!(stored.highlight, None);
 
-    // highlight claims to be someone else's
+    // manual highlights stay manual and are attributed to the caller
     let mut clip = sample_clip(4, MIB);
-    clip.highlight = Some(highlight_for(P2, &[&k1, &k2], None));
-    let stored = register_clip(&app, &s, &clip).await;
-    assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: false }
-    );
-
-    // no events at all
-    let mut clip = sample_clip(5, MIB);
-    let mut h = highlight_for(P1, &[&k1], None);
-    h.event_ids.clear();
-    clip.highlight = Some(h);
-    let stored = register_clip(&app, &s, &clip).await;
-    assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: false }
-    );
-
-    // manual highlights stay manual
-    let mut clip = sample_clip(6, MIB);
-    let mut h = highlight_for(P1, &[&k1], None);
+    let mut h = highlight_for(P2, &[&k1], None);
     h.source = HighlightSource::Manual;
+    h.kinds = vec![HighlightKind::Manual];
     clip.highlight = Some(h);
     let stored = register_clip(&app, &s, &clip).await;
+    let h = stored.highlight.unwrap();
+    assert_eq!(h.source, HighlightSource::Manual);
+    assert_eq!(h.player.0, P1);
+}
+
+/// ADR-0014 / SEC-002: a client cannot obtain `verified = true` with forged kinds or score,
+/// neither through the deprecated full `highlight` body nor through `manual_highlight`.
+#[tokio::test]
+async fn forged_highlight_kinds_or_score_never_verify() {
+    let app = TestApp::spawn().await;
+    let (_admin, sid, secret) = setup_telemetry(&app).await;
+    let s = app.login(P1).await;
+    let k1 = kill(1, None, P1, P2);
+    let k2 = kill(2, None, P1, P2);
+    app.send_batch(sid, &secret, &batch(sid, vec![k1.clone(), k2.clone()]))
+        .await;
+    let server_h = highlight_for(P1, &[&k1, &k2], None);
+    store_server_highlight(&app, &server_h).await;
+    let verified_of = |id: ClipId| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT verified FROM clips WHERE id = $1")
+                .bind(id.0)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Legacy body citing real events with forged kinds/score and a fresh id: not verified.
+    let mut forged = highlight_for(P1, &[&k1, &k2], None);
+    forged.kinds = vec![HighlightKind::TeamWipe { team_size: 5 }];
+    forged.score = 100.0;
+    let mut clip = sample_clip(1, MIB);
+    clip.highlight = Some(forged.clone());
+    let r = app.post_json(&s, "/v1/clips", &clip).await;
+    assert_eq!(r.status(), 201);
+    let stored: ClipMetadata = r.json().await.unwrap();
+    assert_eq!(stored.highlight, None, "forged content must not be stored");
+    assert!(!verified_of(clip.id).await);
+
+    // 2. Legacy body re-using the real highlight id but forged content: the server row wins.
+    forged.id = server_h.id;
+    let mut clip = sample_clip(2, MIB);
+    clip.highlight = Some(forged.clone());
+    let r = app.post_json(&s, "/v1/clips", &clip).await;
+    assert_eq!(r.status(), 201);
+    let stored: ClipMetadata = r.json().await.unwrap();
+    let h = stored.highlight.unwrap();
+    assert_eq!((h.score, &h.kinds), (server_h.score, &server_h.kinds));
+    assert!(verified_of(clip.id).await);
+
+    // 3. manual_highlight claiming non-manual kinds or a telemetry source: rejected.
+    let mut clip = sample_clip(3, MIB);
+    clip.highlight = None;
+    let mut req = RegisterClipRequest::from_clip(&clip, clip.sha256.clone().unwrap());
+    let mut m = forged.clone();
+    m.id = csl_contracts::ids::HighlightId::new();
+    m.source = HighlightSource::Manual;
+    req.manual_highlight = Some(m.clone());
+    let r = app.post_json(&s, "/v1/clips", &req).await;
+    assert_eq!(r.status(), 400);
+    m.kinds = vec![HighlightKind::Manual];
+    m.source = HighlightSource::Telemetry { verified: true };
+    req.manual_highlight = Some(m.clone());
+    let r = app.post_json(&s, "/v1/clips", &req).await;
+    assert_eq!(r.status(), 400);
+
+    // 4. A valid manual highlight with a high score is stored, but stays manual / unverified.
+    m.source = HighlightSource::Manual;
+    req.manual_highlight = Some(m);
+    let r = app.post_json(&s, "/v1/clips", &req).await;
+    assert_eq!(r.status(), 201);
+    let stored: ClipMetadata = r.json().await.unwrap();
     assert_eq!(stored.highlight.unwrap().source, HighlightSource::Manual);
+    assert!(!verified_of(clip.id).await);
 }
 
 #[tokio::test]
@@ -788,21 +840,19 @@ async fn verification_is_rechecked_when_upload_completes() {
     let app = TestApp::spawn().await;
     let (_admin, sid, secret) = setup_telemetry(&app).await;
     let s = app.login(P1).await;
-    // clip registered before its events reach the backend
+    // clip registered before the backend produced its highlight
     let k1 = kill(1, None, P1, P2);
+    let server_h = highlight_for(P1, &[&k1], None);
     let mut clip = sample_clip(1, 6 * MIB);
-    clip.highlight = Some(highlight_for(P1, &[&k1], None));
+    clip.highlight = Some(server_h.clone());
     let stored = register_clip(&app, &s, &clip).await;
-    assert_eq!(
-        stored.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: false }
-    );
+    assert_eq!(stored.highlight, None);
     app.send_batch(sid, &secret, &batch(sid, vec![k1])).await;
+    store_server_highlight(&app, &server_h).await;
     let done = upload_clip(&app, &s, &clip).await;
-    assert_eq!(
-        done.highlight.unwrap().source,
-        HighlightSource::Telemetry { verified: true }
-    );
+    let h = done.highlight.unwrap();
+    assert_eq!(h.source, HighlightSource::Telemetry { verified: true });
+    assert_eq!(h.id, server_h.id);
 }
 
 #[tokio::test]

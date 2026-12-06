@@ -105,18 +105,33 @@ impl AudioSourceSettings {
             device_id: None,
         }
     }
+    /// Disabled source at unity gain (opt-in sources, ADR-0013).
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            ..Self::on()
+        }
+    }
 }
 
+/// Audio capture. Privacy defaults (ADR-0013, SEC-004): game on; voice chat and microphone
+/// **off** (opt-in). When enabled, voice/mic are written only to their own tracks and are kept
+/// out of the Mix track unless `include_voice_in_mix` is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioSettings {
     /// Game audio: per-process loopback of the game executable.
     pub game: AudioSourceSettings,
-    /// Voice chat: per-process loopback of the voice app.
+    /// Voice chat: per-process loopback of the voice app. Default off.
     pub voice: AudioSourceSettings,
     pub voice_process_names: Vec<String>,
+    /// Default off.
     pub microphone: AudioSourceSettings,
     /// Write Game/Voice/Mic as separate tracks in addition to the Mix track.
     pub separate_tracks: bool,
+    /// Also mix enabled voice/mic sources into the Mix track (track 0). Default false: the
+    /// Mix track then contains game audio only.
+    #[serde(default)]
+    pub include_voice_in_mix: bool,
     pub sample_rate: u32,
     pub bitrate_kbps: u32,
 }
@@ -125,10 +140,11 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             game: AudioSourceSettings::on(),
-            voice: AudioSourceSettings::on(),
+            voice: AudioSourceSettings::off(),
             voice_process_names: vec!["Discord.exe".into()],
-            microphone: AudioSourceSettings::on(),
+            microphone: AudioSourceSettings::off(),
             separate_tracks: true,
+            include_voice_in_mix: false,
             sample_rate: 48_000,
             bitrate_kbps: 160,
         }
@@ -154,8 +170,8 @@ pub struct ReplaySettings {
 pub const DEFAULT_REPLAY_BUFFER_SECONDS: u32 = 150;
 
 /// Default replay memory cap. Sized for the default 1080p60 VBR profile at its 45 Mbit/s peak:
-/// 45 Mbit/s × 150 s = 844 MB (805 MiB) video + 4 AAC tracks × 160 kbit/s × 150 s = 12 MB
-/// + one extra 1 s GOP kept for keyframe snapping (≈ 6 MB) ≈ 823 MiB, so 1024 MiB leaves
+/// 45 Mbit/s × 150 s = 844 MB (805 MiB) video, 4 AAC tracks × 160 kbit/s × 150 s = 12 MB,
+/// and one extra 1 s GOP kept for keyframe snapping (≈ 6 MB) ≈ 823 MiB, so 1024 MiB leaves
 /// ~20 % headroom for packet bookkeeping. The average case (30 Mbit/s target) uses ≈ 550 MiB.
 pub const DEFAULT_REPLAY_MEMORY_MB: u32 = 1024;
 
@@ -204,6 +220,10 @@ pub struct UploadSettings {
     /// Throttle hard while a match is live to avoid network interference.
     pub throttle_during_match: bool,
     pub in_match_max_upload_kbps: u32,
+    /// Upload Voice/Microphone tracks (ADR-0013). Default false: the uploader strips them
+    /// (and the Mix only carries voice when `audio.include_voice_in_mix` was on at recording).
+    #[serde(default)]
+    pub upload_voice_tracks: bool,
 }
 
 impl Default for UploadSettings {
@@ -213,6 +233,7 @@ impl Default for UploadSettings {
             max_upload_kbps: 0,
             throttle_during_match: true,
             in_match_max_upload_kbps: 2_000,
+            upload_voice_tracks: false,
         }
     }
 }

@@ -1,0 +1,10 @@
+{
+  "codecs": [
+    "h264",
+    "hevc"
+  ],
+  "hardware": false,
+  "id": "{60f44560-5a20-4857-bfef-d29773cb8040}",
+  "name": "Hardware H.264 Encoder MFT",
+  "vendor": "other"
+}

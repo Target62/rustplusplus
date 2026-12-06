@@ -176,8 +176,8 @@ fn sec_ok_ingest_order_and_server_binding() {
 /// timestamp of `now - 2^63` overflows: debug builds panic inside the request handler,
 /// release builds wrap to `i64::MIN` whose `abs()` is negative, so the skew check passes.
 /// Expected after the fix: a clean `Err(Skew)` (use `checked_sub` / `abs_diff`).
+/// Fixed in T2.0 (Agent 01): `abs_diff`.
 #[test]
-#[ignore = "SEC-015: unchecked skew arithmetic in csl_telemetry::signing::verify (Agent 05)"]
 fn sec_015_extreme_timestamp_is_rejected_without_panic() {
     let ts = (NOW_S - i64::MAX - 1).to_string(); // now - 2^63, still a valid i64
     let body = b"{}";

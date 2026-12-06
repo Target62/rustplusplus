@@ -754,10 +754,15 @@ mod tests {
     }
 
     fn settings() -> AudioSettings {
-        AudioSettings {
+        // ADR-0013 made voice/mic opt-in; these tests exercise all three sources.
+        let mut s = AudioSettings {
             separate_tracks: true,
+            include_voice_in_mix: true,
             ..AudioSettings::default()
-        }
+        };
+        s.voice.enabled = true;
+        s.microphone.enabled = true;
+        s
     }
 
     #[test]

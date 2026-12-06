@@ -245,8 +245,7 @@ pub async fn live_match(
     };
     let teams = sqlx::query(
         "SELECT t.team_key, t.name, t.score,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key AND p.alive) AS alive
+                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size
          FROM match_teams t WHERE t.match_id = $1 ORDER BY t.team_key",
     )
     .bind(match_id)
@@ -256,12 +255,12 @@ pub async fn live_match(
     for t in teams {
         let score: i32 = t.try_get("score")?;
         let size: i64 = t.try_get("size")?;
-        let alive: i64 = t.try_get("alive")?;
         live_teams.push(LiveTeam {
             team_key: t.try_get("team_key")?,
             name: t.try_get("name")?,
             score: u32::try_from(score).unwrap_or(0),
-            alive: u32::try_from(alive).unwrap_or(0),
+            // ADR-0012 (SEC-003): players never get the live alive count.
+            alive: None,
             size: u32::try_from(size).unwrap_or(0),
         });
     }
