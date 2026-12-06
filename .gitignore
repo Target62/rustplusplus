@@ -1,0 +1,17 @@
+/target
+**/target
+node_modules/
+dist/
+.vite/
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/tools/.venv
+/tools/.cache
+.DS_Store
+coverage/
+playwright-report/
+test-results/

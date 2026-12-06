@@ -1,0 +1,13 @@
+[package]
+name = "csl-highlights"
+description = "Highlight detection: telemetry-driven match state, multi-kill/clutch/team-wipe detection, scoring, window merging. Owner: Agent 04 (Highlight Detection)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

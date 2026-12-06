@@ -1,0 +1,15 @@
+[package]
+name = "csl-contracts"
+description = "Shared data contracts (wire types) for CSL Capture. Owned by Agent 01 (Systems Architecture). Breaking changes require an ADR in DECISIONS.md."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

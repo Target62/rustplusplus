@@ -1,0 +1,13 @@
+[package]
+name = "csl-capture"
+description = "Recording engine: Windows Graphics Capture, hardware encoding, replay buffer, MP4 muxing, recorder process. Owner: Agent 02 (Recording Engine)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

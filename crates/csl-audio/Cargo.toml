@@ -1,0 +1,13 @@
+[package]
+name = "csl-audio"
+description = "Audio engine: WASAPI process loopback and microphone capture, resampling, drift correction, mixing, AAC encoding. Owner: Agent 03 (Audio Engineering)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

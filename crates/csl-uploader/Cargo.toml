@@ -1,0 +1,13 @@
+[package]
+name = "csl-uploader"
+description = "Desktop upload client: resumable multipart uploads via presigned URLs, queue, bandwidth limiting, dedupe. Owner: Agent 06 (Cloud & R2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

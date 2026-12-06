@@ -1,0 +1,13 @@
+[package]
+name = "csl-api"
+description = "CSL Capture backend API (axum + PostgreSQL). Owner: Agent 08 (Backend & Database)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

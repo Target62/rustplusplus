@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/csl-contracts",
+    "crates/csl-capture",
+    "crates/csl-audio",
+    "crates/csl-highlights",
+    "crates/csl-telemetry",
+    "crates/csl-uploader",
+    "crates/csl-storage",
+    "crates/csl-localdb",
+    "services/api",
+]
+# apps/desktop/src-tauri is its own package (heavy GUI deps); it is added to the
+# workspace by the Desktop agent once it exists. See ARCHITECTURE.md §9.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "LicenseRef-CSL-Proprietary"
+repository = "https://github.com/Target62/rustplusplus"
+
+[workspace.dependencies]
+csl-contracts = { path = "crates/csl-contracts" }
+csl-capture = { path = "crates/csl-capture" }
+csl-audio = { path = "crates/csl-audio" }
+csl-highlights = { path = "crates/csl-highlights" }
+csl-telemetry = { path = "crates/csl-telemetry" }
+csl-uploader = { path = "crates/csl-uploader" }
+csl-storage = { path = "crates/csl-storage" }
+csl-localdb = { path = "crates/csl-localdb" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+panic = "unwind"

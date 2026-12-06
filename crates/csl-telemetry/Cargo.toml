@@ -1,0 +1,13 @@
+[package]
+name = "csl-telemetry"
+description = "CSL tournament integration: telemetry signing/verification, match state ingestion, CSL directory adapters. Owner: Agent 05 (CSL Integration)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+# Tasks
+
+Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by lead/QA) · 🔍 in review
+
+## P0 Foundation
+- ✅ T0.1 Workspace, contracts crate, architecture docs, ADRs (Lead/01)
+
+## P1 Parallel build (launched 2026-12-06, isolated worktrees)
+- ▶ T1.02 Recording engine core: ring buffer, pacer, MP4 muxer, IPC framing, Windows WGC+D3D11+MF encoder, `csl-recorder` binary (Agent 02)
+- ▶ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
+- ▶ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
+- ▶ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
+- ▶ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
+- ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
+- ▶ T1.08 Backend: axum API, Postgres schema, auth, clips/uploads, telemetry ingest, WS; local SQLite (Agent 08)
+- ▶ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
+
+## P2 Integration (queued)
+- ☐ T2.1 Desktop core ↔ recorder supervisor + IPC client
+- ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage
+- ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
+- ☐ T2.4 Admin dashboard (Agent 09)
+- ☐ T2.5 CI/CD: Linux + Windows workflows, installer, updater (Agent 13)
+- ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
+
+## P3 Hardening (queued)
+- ☐ T3.1 Security audit (Agent 11) · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
