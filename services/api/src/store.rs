@@ -12,7 +12,7 @@
 //! The macro expands to a concrete (non-generic) impl, which lets the compiler see that the
 //! implementor's futures are `Send`.
 
-use csl_storage::{ObjectHead, PartEtag, StorageError};
+use csl_storage::{ObjectHead, PartEtag, PartInfo, StorageError};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +25,13 @@ pub trait Store: Send + Sync {
         key: &'a str,
         content_type: &'a str,
     ) -> BoxFuture<'a, StoreResult<String>>;
+    /// `content_length` is signed into the URL (SEC-006).
     fn presign_upload_part(
         &self,
         key: &str,
         upload_id: &str,
         part_number: u32,
+        content_length: u64,
         ttl: Duration,
     ) -> StoreResult<String>;
     fn list_parts<'a>(
@@ -37,6 +39,11 @@ pub trait Store: Send + Sync {
         key: &'a str,
         upload_id: &'a str,
     ) -> BoxFuture<'a, StoreResult<Vec<PartEtag>>>;
+    fn list_parts_detailed<'a>(
+        &'a self,
+        key: &'a str,
+        upload_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Vec<PartInfo>>>;
     fn complete_multipart<'a>(
         &'a self,
         key: &'a str,
@@ -49,6 +56,14 @@ pub trait Store: Send + Sync {
         upload_id: &'a str,
     ) -> BoxFuture<'a, StoreResult<()>>;
     fn presign_get(&self, key: &str, ttl: Duration) -> StoreResult<String>;
+    /// Single-object PUT with signed content type and length (thumbnails).
+    fn presign_put(
+        &self,
+        key: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl: Duration,
+    ) -> StoreResult<String>;
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>>;
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>>;
 }
@@ -81,6 +96,7 @@ macro_rules! impl_dyn_store {
                 key: &str,
                 upload_id: &str,
                 part_number: u32,
+                content_length: u64,
                 ttl: ::std::time::Duration,
             ) -> $crate::store::StoreResult<String> {
                 <$ty as $crate::__private::csl_storage::ObjectStore>::presign_upload_part(
@@ -88,6 +104,38 @@ macro_rules! impl_dyn_store {
                     key,
                     upload_id,
                     part_number,
+                    content_length,
+                    ttl,
+                )
+            }
+            fn list_parts_detailed<'a>(
+                &'a self,
+                key: &'a str,
+                upload_id: &'a str,
+            ) -> $crate::__private::futures_util::future::BoxFuture<
+                'a,
+                $crate::store::StoreResult<
+                    ::std::vec::Vec<$crate::__private::csl_storage::PartInfo>,
+                >,
+            > {
+                ::std::boxed::Box::pin(
+                    <$ty as $crate::__private::csl_storage::ObjectStore>::list_parts_detailed(
+                        self, key, upload_id,
+                    ),
+                )
+            }
+            fn presign_put(
+                &self,
+                key: &str,
+                content_type: &str,
+                content_length: u64,
+                ttl: ::std::time::Duration,
+            ) -> $crate::store::StoreResult<String> {
+                <$ty as $crate::__private::csl_storage::ObjectStore>::presign_put(
+                    self,
+                    key,
+                    content_type,
+                    content_length,
                     ttl,
                 )
             }

@@ -2,7 +2,9 @@
 //! `RequireAdmin` extractors on every handler; every state-changing action is audited.
 
 use crate::audit;
-use crate::auth::{RequireAdmin, RequireEditor, parse_roles, role_str};
+use crate::auth::{
+    RequireAdmin, RequireEditor, parse_roles, require_recent_login, revoke_user_families, role_str,
+};
 use crate::clips::{CLIP_COLS, clip_from_row};
 use crate::crypto::random_token;
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
@@ -15,8 +17,9 @@ use axum::http::StatusCode;
 use csl_contracts::api::{
     AddCollectionItemRequest, AdminClipItem, AdminMatch, AdminMatchTeam, AdminTournament,
     AdminUser, AssignRequest, Collection, CollectionDetail, CreateCollectionRequest, DownloadUrl,
-    GameServerInfo, Page, RegisterServerRequest, ReviewRequest, ReviewStatus, Role, ServerSecret,
-    SetRolesRequest, StorageAnalytics, StorageByDay, StorageByStatus, StorageByUser,
+    GameServerInfo, Page, RegisterServerRequest, ReorderCollectionRequest, ReviewRequest,
+    ReviewStatus, Role, ServerSecret, SetRolesRequest, StorageAnalytics, StorageByDay,
+    StorageByStatus, StorageByUser, UpdateCollectionRequest,
 };
 use csl_contracts::ids::{ClipId, MatchId, ServerId, SteamId, TournamentId, UserId};
 use serde::Deserialize;
@@ -62,12 +65,39 @@ fn parse_review(s: &str) -> ReviewStatus {
 }
 
 const ITEM_COLS: &str = "c.created_at, c.highlight_score, c.review_status, c.review_note, \
-    c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name";
+    c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, \
+    c.has_thumbnail, ae.display_name AS assigned_editor_name";
 
-fn item_from_row(row: &PgRow) -> ApiResult<AdminClipItem> {
+/// Joins required by [`ITEM_COLS`] (clips aliased `c`).
+const ITEM_JOINS: &str =
+    "JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor";
+
+/// Thumbnail links are short-lived (≤ 10 min) presigned GETs.
+const THUMBNAIL_URL_TTL_S: u64 = 600;
+
+fn thumbnail_url(state: &AppState, row: &PgRow) -> ApiResult<Option<String>> {
+    if !row.try_get::<bool, _>("has_thumbnail")? {
+        return Ok(None);
+    }
+    let owner: Uuid = row.try_get("owner_id")?;
+    let clip: Uuid = row.try_get("id")?;
+    let key = csl_storage::thumbnail_object_key(&UserId(owner), &ClipId(clip));
+    let ttl = Duration::from_secs(state.cfg.download_ttl_s.clamp(1, THUMBNAIL_URL_TTL_S));
+    match state.store.presign_get(&key, ttl) {
+        Ok(url) => Ok(Some(url)),
+        Err(e) => {
+            tracing::warn!(error = %e, "thumbnail presign failed");
+            Ok(None)
+        }
+    }
+}
+
+fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
     let clip = clip_from_row(row)?;
     let steam: i64 = row.try_get("owner_steam")?;
     Ok(AdminClipItem {
+        thumbnail_url: thumbnail_url(state, row)?,
+        assigned_editor_name: row.try_get("assigned_editor_name")?,
         verified: row.try_get("verified")?,
         clip,
         owner_steam_id: SteamId(u64::try_from(steam).unwrap_or(0)),
@@ -83,12 +113,24 @@ fn item_from_row(row: &PgRow) -> ApiResult<AdminClipItem> {
 
 async fn fetch_item(state: &AppState, id: Uuid) -> ApiResult<Option<AdminClipItem>> {
     let row = sqlx::query(&format!(
-        "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c JOIN users u ON u.id = c.owner_id WHERE c.id = $1"
+        "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c {ITEM_JOINS} WHERE c.id = $1"
     ))
     .bind(id)
     .fetch_optional(&state.db)
     .await?;
-    row.as_ref().map(item_from_row).transpose()
+    row.as_ref().map(|r| item_from_row(state, r)).transpose()
+}
+
+/// `GET /v1/admin/clips/{id}` (editor+): one queue item, whatever its upload/review state.
+pub async fn clip_get(
+    State(state): State<AppState>,
+    RequireEditor(_): RequireEditor,
+    Path(id): Path<ClipId>,
+) -> ApiResult<Json<AdminClipItem>> {
+    fetch_item(&state, id.0)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiErr::not_found("clip not found"))
 }
 
 // ------------------------------------------------------------------ highlight queue
@@ -110,6 +152,10 @@ pub struct QueueQuery {
     status: Option<String>,
     verified: Option<bool>,
     assigned_to: Option<Uuid>,
+    /// Clip registration time, Unix ms, inclusive lower bound.
+    created_from: Option<i64>,
+    /// Clip registration time, Unix ms, exclusive upper bound.
+    created_to: Option<i64>,
     /// `newest` (default), `oldest`, `score`.
     sort: Option<String>,
     cursor: Option<String>,
@@ -128,7 +174,7 @@ pub async fn queue(
         return Err(ApiErr::validation("sort must be newest, oldest or score"));
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c JOIN users u ON u.id = c.owner_id \
+        "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c {ITEM_JOINS} \
          WHERE c.upload_status = 'uploaded'"
     ));
     if let Some(t) = q.tournament.as_deref().filter(|t| !t.is_empty()) {
@@ -180,6 +226,19 @@ pub async fn queue(
     if let Some(a) = q.assigned_to {
         qb.push(" AND c.assigned_editor = ").push_bind(a);
     }
+    if let (Some(from), Some(to)) = (q.created_from, q.created_to)
+        && from > to
+    {
+        return Err(ApiErr::validation(
+            "created_from must not be after created_to",
+        ));
+    }
+    if let Some(from) = q.created_from {
+        qb.push(" AND c.created_at >= ").push_bind(from);
+    }
+    if let Some(to) = q.created_to {
+        qb.push(" AND c.created_at < ").push_bind(to);
+    }
     if let Some(cur) = q.cursor.as_deref() {
         let (key, id) = page::decode(cur)?;
         let bad = || ApiErr::validation("invalid cursor");
@@ -217,7 +276,7 @@ pub async fn queue(
     let take = usize::try_from(limit).unwrap_or(50);
     let mut items = Vec::new();
     for r in rows.iter().take(take) {
-        items.push(item_from_row(r)?);
+        items.push(item_from_row(&state, r)?);
     }
     let mut next_cursor = None;
     if rows.len() > take
@@ -465,12 +524,7 @@ pub async fn collection_create(
     Ok((StatusCode::CREATED, Json(collection_from_row(&row)?)))
 }
 
-/// `GET /v1/admin/collections/{id}`
-pub async fn collection_get(
-    State(state): State<AppState>,
-    RequireEditor(_): RequireEditor,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Json<CollectionDetail>> {
+async fn collection_detail(state: &AppState, id: Uuid) -> ApiResult<CollectionDetail> {
     let row = sqlx::query(&format!("{COLLECTION_SELECT} WHERE c.id = $1"))
         .bind(id)
         .fetch_optional(&state.db)
@@ -478,16 +532,220 @@ pub async fn collection_get(
         .ok_or_else(|| ApiErr::not_found("collection not found"))?;
     let rows = sqlx::query(&format!(
         "SELECT {CLIP_COLS}, {ITEM_COLS} FROM collection_items ci
-         JOIN clips c ON c.id = ci.clip_id JOIN users u ON u.id = c.owner_id
+         JOIN clips c ON c.id = ci.clip_id {ITEM_JOINS}
          WHERE ci.collection_id = $1 ORDER BY ci.position, ci.added_at"
     ))
     .bind(id)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(CollectionDetail {
+    Ok(CollectionDetail {
         collection: collection_from_row(&row)?,
-        items: rows.iter().map(item_from_row).collect::<ApiResult<_>>()?,
-    }))
+        items: rows
+            .iter()
+            .map(|r| item_from_row(state, r))
+            .collect::<ApiResult<_>>()?,
+    })
+}
+
+/// `GET /v1/admin/collections/{id}`
+pub async fn collection_get(
+    State(state): State<AppState>,
+    RequireEditor(_): RequireEditor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<CollectionDetail>> {
+    Ok(Json(collection_detail(&state, id).await?))
+}
+
+fn validate_collection_text(name: Option<&str>, description: Option<&str>) -> ApiResult<()> {
+    if let Some(n) = name
+        && (n.is_empty() || n.chars().count() > 120)
+    {
+        return Err(ApiErr::validation("name must be 1..=120 characters"));
+    }
+    if description.is_some_and(|d| d.chars().count() > 2000) {
+        return Err(ApiErr::validation("description too long"));
+    }
+    Ok(())
+}
+
+/// Lock a collection row for the rest of `tx` (serialises item/position changes); 404 if absent.
+async fn lock_collection(tx: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiErr::not_found("collection not found"))?;
+    Ok(())
+}
+
+/// Renumber positions to `0..n` keeping the current order.
+async fn compact_positions(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE collection_items ci SET position = r.rn - 1
+         FROM (SELECT clip_id, row_number() OVER (ORDER BY position, added_at, clip_id) AS rn
+               FROM collection_items WHERE collection_id = $1) r
+         WHERE ci.collection_id = $1 AND ci.clip_id = r.clip_id",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// `PATCH /v1/admin/collections/{id}` (editor+) — `{name?, description?}`; an empty
+/// `description` clears it.
+pub async fn collection_update(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    RequireEditor(user): RequireEditor,
+    Path(id): Path<Uuid>,
+    AppJson(req): AppJson<UpdateCollectionRequest>,
+) -> ApiResult<Json<Collection>> {
+    let name = req.name.as_deref().map(str::trim);
+    validate_collection_text(name, req.description.as_deref())?;
+    let updated = sqlx::query(
+        "UPDATE collections SET name = COALESCE($2, name),
+                description = CASE WHEN $3::text IS NULL THEN description ELSE NULLIF($3, '') END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&req.description)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiErr::not_found("collection not found"));
+    }
+    audit::record(
+        &state,
+        Some(user.user_id),
+        "collection.update",
+        Some("collection"),
+        Some(id.to_string()),
+        Some(&ip),
+        json!({ "name": name, "description_changed": req.description.is_some() }),
+    )
+    .await;
+    let row = sqlx::query(&format!("{COLLECTION_SELECT} WHERE c.id = $1"))
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(collection_from_row(&row)?))
+}
+
+/// `DELETE /v1/admin/collections/{id}` (editor+) — the collection and its item list (clips are
+/// kept). `204`.
+pub async fn collection_delete(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    RequireEditor(user): RequireEditor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let name: Option<String> =
+        sqlx::query_scalar("DELETE FROM collections WHERE id = $1 RETURNING name")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(name) = name else {
+        return Err(ApiErr::not_found("collection not found"));
+    };
+    audit::record(
+        &state,
+        Some(user.user_id),
+        "collection.delete",
+        Some("collection"),
+        Some(id.to_string()),
+        Some(&ip),
+        json!({ "name": name }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/admin/collections/{id}/items/{clip_id}` (editor+) — remaining items keep their
+/// order (positions are renumbered `0..n`). `204`.
+pub async fn collection_remove_item(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    RequireEditor(user): RequireEditor,
+    Path((id, clip_id)): Path<(Uuid, ClipId)>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    lock_collection(&mut tx, id).await?;
+    let removed =
+        sqlx::query("DELETE FROM collection_items WHERE collection_id = $1 AND clip_id = $2")
+            .bind(id)
+            .bind(clip_id.0)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if removed == 0 {
+        return Err(ApiErr::not_found("clip is not in this collection"));
+    }
+    compact_positions(&mut tx, id).await?;
+    tx.commit().await?;
+    audit::record(
+        &state,
+        Some(user.user_id),
+        "collection.remove_item",
+        Some("collection"),
+        Some(id.to_string()),
+        Some(&ip),
+        json!({ "clip": clip_id.to_string() }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/admin/collections/{id}/items` (editor+) — `{clip_ids}` must be a permutation of
+/// the collection's current items (`400` otherwise, e.g. after a concurrent change; reload and
+/// retry). Returns the reordered [`CollectionDetail`].
+pub async fn collection_reorder(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    RequireEditor(user): RequireEditor,
+    Path(id): Path<Uuid>,
+    AppJson(req): AppJson<ReorderCollectionRequest>,
+) -> ApiResult<Json<CollectionDetail>> {
+    let wanted: Vec<Uuid> = req.clip_ids.iter().map(|c| c.0).collect();
+    let mut tx = state.db.begin().await?;
+    lock_collection(&mut tx, id).await?;
+    let mut current: Vec<Uuid> =
+        sqlx::query_scalar("SELECT clip_id FROM collection_items WHERE collection_id = $1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut sorted = wanted.clone();
+    sorted.sort_unstable();
+    current.sort_unstable();
+    if sorted != current {
+        return Err(ApiErr::validation(
+            "clip_ids must be a permutation of the collection's current items",
+        )
+        .with_extra("item_count", json!(current.len())));
+    }
+    sqlx::query(
+        "UPDATE collection_items ci SET position = (x.ord - 1)::integer
+         FROM unnest($2::uuid[]) WITH ORDINALITY AS x(clip_id, ord)
+         WHERE ci.collection_id = $1 AND ci.clip_id = x.clip_id",
+    )
+    .bind(id)
+    .bind(&wanted)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    audit::record(
+        &state,
+        Some(user.user_id),
+        "collection.reorder",
+        Some("collection"),
+        Some(id.to_string()),
+        Some(&ip),
+        json!({ "items": wanted.len() }),
+    )
+    .await;
+    Ok(Json(collection_detail(&state, id).await?))
 }
 
 /// `POST /v1/admin/collections/{id}/items`
@@ -573,6 +831,22 @@ pub async fn collection_add_item(
 }
 
 // ------------------------------------------------------------------ storage analytics
+
+/// Grace period for the previous server secret after a rotation, seconds
+/// (`CSL_SECRET_ROTATION_GRACE_S`, default 900; `0` = the old secret stops working at once).
+pub static SECRET_ROTATION_GRACE_S: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| match std::env::var("CSL_SECRET_ROTATION_GRACE_S") {
+        Err(_) => 900,
+        Ok(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
+            tracing::error!("CSL_SECRET_ROTATION_GRACE_S is not a number; using 900");
+            900
+        }),
+    });
+
+fn rotation_grace_until(now: i64) -> Option<i64> {
+    let grace = *SECRET_ROTATION_GRACE_S;
+    (grace > 0).then(|| now.saturating_add(i64::try_from(grace.min(86_400)).unwrap_or(900) * 1000))
+}
 
 /// `GET /v1/admin/storage`
 pub async fn storage(
@@ -698,6 +972,7 @@ pub async fn servers_register(
     RequireAdmin(user): RequireAdmin,
     AppJson(req): AppJson<RegisterServerRequest>,
 ) -> ApiResult<(StatusCode, Json<ServerSecret>)> {
+    require_recent_login(&user)?;
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiErr::validation("name must be 1..=100 characters"));
@@ -743,15 +1018,23 @@ pub async fn servers_rotate(
     RequireAdmin(user): RequireAdmin,
     Path(id): Path<ServerId>,
 ) -> ApiResult<Json<ServerSecret>> {
+    require_recent_login(&user)?;
     let secret = random_token();
     let enc = state.secrets.seal(id.0.as_bytes(), secret.as_bytes());
     let updated = sqlx::query(
-        "UPDATE game_servers SET secret_enc = $2, secret_epoch = secret_epoch + 1,
-                rotated_at = $3, active = true WHERE id = $1",
+        // SEC-028: rotation never re-activates a deactivated server, and the previous secret
+        // stays valid for `CSL_SECRET_ROTATION_GRACE_S` so the plugin can be reconfigured
+        // without dropping telemetry (SET uses the pre-update `secret_enc`).
+        "UPDATE game_servers SET prev_secret_enc = CASE WHEN $4::bigint IS NULL THEN NULL
+                                                        ELSE secret_enc END,
+                prev_secret_expires_at = $4,
+                secret_enc = $2, secret_epoch = secret_epoch + 1, rotated_at = $3
+         WHERE id = $1",
     )
     .bind(id.0)
     .bind(enc)
     .bind(now_ms())
+    .bind(rotation_grace_until(now_ms()))
     .execute(&state.db)
     .await?
     .rows_affected();
@@ -765,7 +1048,7 @@ pub async fn servers_rotate(
         Some("server"),
         Some(id.to_string()),
         Some(&ip),
-        json!({}),
+        json!({ "previous_secret_grace_s": *SECRET_ROTATION_GRACE_S }),
     )
     .await;
     Ok(Json(ServerSecret {
@@ -891,6 +1174,8 @@ pub async fn user_roles_set(
     Path(id): Path<UserId>,
     AppJson(req): AppJson<SetRolesRequest>,
 ) -> ApiResult<Json<AdminUser>> {
+    // SEC-005: role changes need a fresh sign-in.
+    require_recent_login(&actor)?;
     if id == actor.user_id && !req.roles.contains(&Role::Admin) {
         return Err(ApiErr::conflict(
             "admins cannot remove their own admin role",
@@ -927,6 +1212,26 @@ pub async fn user_roles_set(
         .await?;
     }
     tx.commit().await?;
+    // Existing sessions of the target were issued under the old roles (and the old lifetime
+    // policy): end them so the new role set and SEC-005 lifetimes apply from the next login.
+    let mut before_names: Vec<String> = before
+        .roles
+        .iter()
+        .map(|r| role_str(*r).to_owned())
+        .collect();
+    before_names.sort();
+    before_names.dedup();
+    let mut after_sorted = names.clone();
+    after_sorted.sort();
+    let changed = before_names != after_sorted;
+    let revoked = if changed {
+        let keep = (id == actor.user_id).then_some(actor.family_id);
+        revoke_user_families(&state, id, keep, "roles_changed")
+            .await?
+            .len()
+    } else {
+        0
+    };
     audit::record(
         &state,
         Some(actor.user_id),
@@ -937,6 +1242,7 @@ pub async fn user_roles_set(
         json!({
             "before": before.roles.iter().map(|r| role_str(*r)).collect::<Vec<_>>(),
             "after": names,
+            "sessions_revoked": revoked,
         }),
     )
     .await;

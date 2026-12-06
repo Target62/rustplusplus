@@ -115,16 +115,13 @@ pub async fn verify_assertion(
         return Err(VerifyError::Invalid("response_nonce expired"));
     }
 
-    // Replay protection: a nonce may be accepted exactly once.
-    let inserted = sqlx::query(
-        "INSERT INTO steam_nonces (nonce, seen_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(nonce)
-    .bind(now_ms())
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if inserted == 0 {
+    // Cheap pre-check (no insert yet): a nonce we already accepted is a replay.
+    let seen: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM steam_nonces WHERE nonce = $1)")
+            .bind(nonce)
+            .fetch_one(&state.db)
+            .await?;
+    if seen {
         return Err(VerifyError::Replay);
     }
 
@@ -159,6 +156,20 @@ pub async fn verify_assertion(
         .any(|l| l.trim().eq_ignore_ascii_case("is_valid:true"));
     if !valid {
         return Err(VerifyError::Rejected);
+    }
+    // Replay protection: a nonce may be accepted exactly once. Recorded only after Steam
+    // confirmed the assertion (SEC-024), so rejected assertions do not fill the table; the
+    // unique insert still settles concurrent submissions of the same assertion.
+    let inserted = sqlx::query(
+        "INSERT INTO steam_nonces (nonce, seen_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(nonce)
+    .bind(now_ms())
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(VerifyError::Replay);
     }
     Ok(steam_id)
 }

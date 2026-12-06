@@ -1,0 +1,471 @@
+//! SEC-009: self-service account export and deletion, plus the retention hooks of
+//! `docs/security/privacy-data-inventory.md` §2.
+//!
+//! * `GET /v1/me/export` — [`AccountExport`]: profile, roles, clips (metadata), sessions and
+//!   the highlights detected for the user's SteamID (GDPR Art. 15 / 20).
+//! * `DELETE /v1/me` — erasure (Art. 17), staged so that the database is consistent first and
+//!   no object is ever orphaned:
+//!   1. all sessions are revoked, open multipart uploads aborted (best effort; the bucket's
+//!      abort-incomplete-multipart rule covers failures);
+//!   2. in one transaction: every object key of the user (clip, `approved/` copy, thumbnail) is
+//!      queued in `pending_object_deletions`, the audit trail is anonymised (actor, IP, user
+//!      target and personal detail fields), and the `users` row is deleted — which cascades to
+//!      roles, sessions, device requests, clips, uploads and unlinks highlights/collections;
+//!   3. the queued objects are deleted right away; failures stay queued and are retried by
+//!      [`process_pending_deletions`] (hook for the maintenance loop).
+//!
+//!   The last remaining admin cannot delete their account (`409`).
+//! * [`retention_tick`] applies the proposed retention periods (audit log, raw telemetry,
+//!   unclipped highlights, clip rows whose object expired). Intended to be called from the
+//!   maintenance loop (Agent 08a owns `maintenance.rs`); every period is configurable and `0`
+//!   disables that rule.
+
+use crate::audit;
+use crate::auth::{AuthUser, revoke_user_families};
+use crate::clips::{CLIP_COLS, clip_from_row};
+use crate::error::{ApiErr, ApiResult};
+use crate::state::{AppState, now_ms};
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use csl_contracts::api::{AccountExport, AccountProfile, AccountSession};
+use csl_contracts::highlight::Highlight;
+use csl_contracts::ids::{ClipId, SteamId, UserId};
+use serde_json::json;
+use sqlx::Row;
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+/// Version of the [`AccountExport`] layout.
+pub const EXPORT_FORMAT_VERSION: u32 = 1;
+const EXPORT_MAX_HIGHLIGHTS: i64 = 10_000;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// `GET /v1/me/export`
+pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<Response> {
+    state.check_rate(&format!("account_export:{}", user.user_id), 2)?;
+    let u = sqlx::query(
+        "SELECT steam_id, display_name, avatar_url, created_at, last_login_at FROM users WHERE id = $1",
+    )
+    .bind(user.user_id.0)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiErr::unauthorized("unknown user"))?;
+    let steam: i64 = u.try_get("steam_id")?;
+    let profile = AccountProfile {
+        user_id: user.user_id,
+        steam_id: SteamId(u64::try_from(steam).unwrap_or(0)),
+        display_name: u.try_get("display_name")?,
+        avatar_url: u.try_get("avatar_url")?,
+        roles: user.roles.clone(),
+        created_at: u.try_get("created_at")?,
+        last_login_at: u.try_get("last_login_at")?,
+    };
+
+    let clips = sqlx::query(&format!(
+        "SELECT {CLIP_COLS} FROM clips c WHERE c.owner_id = $1 ORDER BY c.created_at, c.id"
+    ))
+    .bind(user.user_id.0)
+    .fetch_all(&state.db)
+    .await?
+    .iter()
+    .map(clip_from_row)
+    .collect::<ApiResult<Vec<_>>>()?;
+
+    let sessions = sqlx::query(
+        "SELECT id, created_at, last_refreshed_at, expires_at, revoked_at, revoked_reason
+         FROM token_families WHERE user_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(user.user_id.0)
+    .fetch_all(&state.db)
+    .await?
+    .iter()
+    .map(|r| {
+        let id: Uuid = r.try_get("id")?;
+        Ok(AccountSession {
+            id,
+            created_at: r.try_get("created_at")?,
+            last_refreshed_at: r.try_get("last_refreshed_at")?,
+            expires_at: r.try_get("expires_at")?,
+            revoked_at: r.try_get("revoked_at")?,
+            revoked_reason: r.try_get("revoked_reason")?,
+            current: id == user.family_id,
+        })
+    })
+    .collect::<Result<Vec<_>, sqlx::Error>>()?;
+
+    let bodies: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT body FROM highlights WHERE player_steam_id = $1 OR user_id = $2
+         ORDER BY created_at, id LIMIT $3",
+    )
+    .bind(steam)
+    .bind(user.user_id.0)
+    .bind(EXPORT_MAX_HIGHLIGHTS)
+    .fetch_all(&state.db)
+    .await?;
+    let highlights: Vec<Highlight> = bodies
+        .into_iter()
+        .filter_map(|b| serde_json::from_value(b).ok())
+        .collect();
+
+    let body = AccountExport {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: now_ms(),
+        profile,
+        clips,
+        sessions,
+        highlights,
+    };
+    let mut resp = Json(body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"csl-account-export.json\""),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+/// `DELETE /v1/me` — `204`. See the module docs for the stages.
+pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
+    state.check_rate(&format!("account_delete:{}", user.user_id), 3)?;
+    let uid = user.user_id;
+
+    if user.is_admin() {
+        let others: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM user_roles WHERE role = 'admin' AND user_id <> $1",
+        )
+        .bind(uid.0)
+        .fetch_one(&state.db)
+        .await?;
+        if others == 0 {
+            return Err(ApiErr::conflict(
+                "the last admin cannot delete their account; grant admin to someone else first",
+            ));
+        }
+    }
+
+    // Stage 1: no further activity.
+    revoke_user_families(&state, uid, None, "account_deleted").await?;
+    let active = sqlx::query(
+        "SELECT object_key, provider_upload_id FROM uploads
+         WHERE owner_id = $1 AND state IN ('created', 'uploading')",
+    )
+    .bind(uid.0)
+    .fetch_all(&state.db)
+    .await?;
+    for r in &active {
+        let key: String = r.try_get("object_key")?;
+        let pid: String = r.try_get("provider_upload_id")?;
+        if let Err(e) = state.store.abort_multipart(&key, &pid).await
+            && !matches!(e, csl_storage::StorageError::NotFound)
+        {
+            tracing::warn!(error = %e, "abort of multipart upload failed during account deletion");
+        }
+    }
+
+    // Stage 2: one transaction for every row change.
+    let mut tx = state.db.begin().await?;
+    let locked = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(uid.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if locked.is_none() {
+        return Err(ApiErr::unauthorized("unknown user"));
+    }
+    let clip_rows = sqlx::query("SELECT id, object_key FROM clips WHERE owner_id = $1")
+        .bind(uid.0)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut keys = Vec::with_capacity(clip_rows.len() * 3);
+    for r in &clip_rows {
+        let clip = ClipId(r.try_get("id")?);
+        keys.push(r.try_get::<String, _>("object_key")?);
+        keys.push(csl_storage::approved_object_key(&uid, &clip));
+        keys.push(csl_storage::thumbnail_object_key(&uid, &clip));
+    }
+    keys.sort();
+    keys.dedup();
+    sqlx::query(
+        "INSERT INTO pending_object_deletions (object_key, reason, created_at)
+         SELECT k, 'account_deleted', $2 FROM unnest($1::text[]) AS k
+         ON CONFLICT (object_key) DO NOTHING",
+    )
+    .bind(&keys)
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
+    anonymise_audit(&mut tx, uid).await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(uid.0)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Stage 3: delete the objects now; leftovers are retried by the maintenance hook.
+    let left = delete_queued(&state, &keys).await?;
+    audit::record(
+        &state,
+        None,
+        "account.delete",
+        Some("user"),
+        None,
+        // No IP: the record must not re-identify the erased user.
+        None,
+        json!({ "clips": clip_rows.len(), "objects_pending": left }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove the user from the audit trail: actor id and IP of their own actions, the user id as a
+/// target, and personal fields (`owner`, `steam_id`) in details.
+async fn anonymise_audit(conn: &mut sqlx::PgConnection, uid: UserId) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE audit_log SET actor_user_id = NULL, ip = NULL, details = details - 'steam_id'
+         WHERE actor_user_id = $1",
+    )
+    .bind(uid.0)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE audit_log SET target_id = NULL, details = details - 'steam_id'
+         WHERE target_type = 'user' AND target_id = $1",
+    )
+    .bind(uid.0.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE audit_log SET details = details - 'owner' WHERE details->>'owner' = $1")
+        .bind(uid.0.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Try to delete the given queued keys; returns how many remain queued.
+async fn delete_queued(state: &AppState, keys: &[String]) -> Result<usize, sqlx::Error> {
+    let mut left = 0;
+    for key in keys {
+        match state.store.delete(key).await {
+            Ok(()) | Err(csl_storage::StorageError::NotFound) => {
+                sqlx::query("DELETE FROM pending_object_deletions WHERE object_key = $1")
+                    .bind(key)
+                    .execute(&state.db)
+                    .await?;
+            }
+            Err(e) => {
+                left += 1;
+                tracing::warn!(error = %e, "queued object deletion failed; will retry");
+                sqlx::query(
+                    "UPDATE pending_object_deletions SET attempts = attempts + 1, last_error = $2
+                     WHERE object_key = $1",
+                )
+                .bind(key)
+                .bind(e.to_string().chars().take(500).collect::<String>())
+                .execute(&state.db)
+                .await?;
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Maintenance hook: retry up to `limit` queued object deletions (oldest first). Returns the
+/// number of objects deleted.
+pub async fn process_pending_deletions(state: &AppState, limit: i64) -> Result<usize, sqlx::Error> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM pending_object_deletions ORDER BY attempts, created_at LIMIT $1",
+    )
+    .bind(limit.max(1))
+    .fetch_all(&state.db)
+    .await?;
+    let left = delete_queued(state, &keys).await?;
+    Ok(keys.len() - left)
+}
+
+// ------------------------------------------------------------------ retention
+
+/// Retention periods in days (`0` disables a rule). Env: `CSL_RETENTION_AUDIT_AUTH_DAYS` (90),
+/// `CSL_RETENTION_AUDIT_DAYS` (365), `CSL_RETENTION_TELEMETRY_DAYS` (90),
+/// `CSL_RETENTION_HIGHLIGHT_DAYS` (90, highlights not referenced by a clip),
+/// `CSL_CLIP_OBJECT_LIFETIME_DAYS` (90, must match the bucket's `clips/` lifecycle rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub audit_auth_days: u32,
+    pub audit_days: u32,
+    pub telemetry_days: u32,
+    pub highlight_days: u32,
+    pub clip_object_days: u32,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            audit_auth_days: 90,
+            audit_days: 365,
+            telemetry_days: 90,
+            highlight_days: 90,
+            clip_object_days: 90,
+        }
+    }
+}
+
+impl RetentionPolicy {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let d = Self::default();
+        let days = |name: &str, default: u32| -> Result<u32, String> {
+            get(name).map_or(Ok(default), |v| {
+                v.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|d| *d <= 36_500)
+                    .ok_or_else(|| format!("{name} must be a number of days (0 disables)"))
+            })
+        };
+        Ok(Self {
+            audit_auth_days: days("CSL_RETENTION_AUDIT_AUTH_DAYS", d.audit_auth_days)?,
+            audit_days: days("CSL_RETENTION_AUDIT_DAYS", d.audit_days)?,
+            telemetry_days: days("CSL_RETENTION_TELEMETRY_DAYS", d.telemetry_days)?,
+            highlight_days: days("CSL_RETENTION_HIGHLIGHT_DAYS", d.highlight_days)?,
+            clip_object_days: days("CSL_CLIP_OBJECT_LIFETIME_DAYS", d.clip_object_days)?,
+        })
+    }
+}
+
+pub static RETENTION: LazyLock<RetentionPolicy> = LazyLock::new(|| {
+    RetentionPolicy::from_lookup(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "invalid retention configuration; using defaults");
+        RetentionPolicy::default()
+    })
+});
+
+/// What one [`retention_tick`] removed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub audit_rows: u64,
+    pub telemetry_rows: u64,
+    pub highlight_rows: u64,
+    pub expired_clips: u64,
+}
+
+fn cutoff(now: i64, days: u32) -> Option<i64> {
+    (days > 0).then(|| now - i64::from(days) * DAY_MS)
+}
+
+/// Maintenance hook: apply `policy` once. Batched (`batch` rows / clip HEADs per rule) so a
+/// tick stays short; call it periodically (e.g. hourly).
+pub async fn retention_tick(
+    state: &AppState,
+    policy: &RetentionPolicy,
+    batch: i64,
+) -> Result<RetentionReport, sqlx::Error> {
+    let now = now_ms();
+    let batch = batch.max(1);
+    let mut rep = RetentionReport::default();
+    if let Some(c) = cutoff(now, policy.audit_auth_days) {
+        rep.audit_rows += sqlx::query(
+            "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log
+               WHERE at < $1 AND action LIKE 'auth.%' LIMIT $2)",
+        )
+        .bind(c)
+        .bind(batch)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    }
+    if let Some(c) = cutoff(now, policy.audit_days) {
+        rep.audit_rows += sqlx::query(
+            "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE at < $1 LIMIT $2)",
+        )
+        .bind(c)
+        .bind(batch)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    }
+    if let Some(c) = cutoff(now, policy.telemetry_days) {
+        rep.telemetry_rows = sqlx::query(
+            "DELETE FROM telemetry_events WHERE (server_id, secret_epoch, seq) IN (
+               SELECT server_id, secret_epoch, seq FROM telemetry_events
+               WHERE received_at < $1 LIMIT $2)",
+        )
+        .bind(c)
+        .bind(batch)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    }
+    if let Some(c) = cutoff(now, policy.highlight_days) {
+        rep.highlight_rows = sqlx::query(
+            "DELETE FROM highlights h WHERE h.id IN (
+               SELECT h2.id FROM highlights h2 WHERE h2.created_at < $1
+                 AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.highlight_id = h2.id)
+               LIMIT $2)",
+        )
+        .bind(c)
+        .bind(batch)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    }
+    if let Some(c) = cutoff(now, policy.clip_object_days) {
+        // Rows whose object the bucket lifecycle has removed (HEAD says gone).
+        let rows = sqlx::query(
+            "SELECT id, owner_id, object_key FROM clips
+             WHERE upload_status = 'uploaded' AND uploaded_at < $1
+             ORDER BY uploaded_at LIMIT $2",
+        )
+        .bind(c)
+        .bind(batch)
+        .fetch_all(&state.db)
+        .await?;
+        for r in rows {
+            let id: Uuid = r.try_get("id")?;
+            let owner: Uuid = r.try_get("owner_id")?;
+            let key: String = r.try_get("object_key")?;
+            match state.store.head(&key).await {
+                Ok(None) => {
+                    let thumb = csl_storage::thumbnail_object_key(&UserId(owner), &ClipId(id));
+                    sqlx::query(
+                        "INSERT INTO pending_object_deletions (object_key, reason, created_at)
+                         VALUES ($1, 'clip_expired', $2) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(&thumb)
+                    .bind(now)
+                    .execute(&state.db)
+                    .await?;
+                    rep.expired_clips += sqlx::query("DELETE FROM clips WHERE id = $1")
+                        .bind(id)
+                        .execute(&state.db)
+                        .await?
+                        .rows_affected();
+                }
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "retention: object HEAD failed; skipping tick");
+                    break;
+                }
+            }
+        }
+    }
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_env() {
+        let p = RetentionPolicy::from_lookup(|k| {
+            (k == "CSL_RETENTION_AUDIT_DAYS").then(|| "0".to_owned())
+        })
+        .unwrap();
+        assert_eq!(p.audit_days, 0);
+        assert_eq!(p.audit_auth_days, 90);
+        assert!(cutoff(1_000, 0).is_none());
+        assert_eq!(cutoff(DAY_MS * 2, 1), Some(DAY_MS));
+        assert!(RetentionPolicy::from_lookup(|_| Some("x".into())).is_err());
+    }
+}

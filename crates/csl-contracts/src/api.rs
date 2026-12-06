@@ -460,6 +460,13 @@ pub struct AdminClipItem {
     pub assigned_editor: Option<UserId>,
     #[serde(default)]
     pub tournament_name: Option<String>,
+    /// Short-lived (<= 10 min) presigned `GET` of the clip's JPEG thumbnail
+    /// (`thumbs/{user_id}/{clip_id}.jpg`); absent when the owner has not uploaded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// Display name of `assigned_editor` (editors cannot read the admin-only user list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_editor_name: Option<String>,
 }
 
 /// `POST /v1/admin/clips/{id}/review`
@@ -658,6 +665,85 @@ pub struct AdminMatchTeam {
     pub team_key: String,
     pub name: String,
     pub score: u32,
+}
+
+// ---------------------------------------------------------------- T2.2b (additive, Agent 08b)
+//
+// Collections editing, clip thumbnails and account export (SEC-009). Endpoints: API.md.
+
+/// `PATCH /v1/admin/collections/{id}` (editor) → [`Collection`]. Absent fields are left
+/// unchanged; an empty (or whitespace-only) `description` clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCollectionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// `PUT /v1/admin/collections/{id}/items` (editor) → [`CollectionDetail`]. The complete new
+/// order: must be a permutation of the collection's current items (else `400`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReorderCollectionRequest {
+    pub clip_ids: Vec<ClipId>,
+}
+
+/// The only accepted thumbnail media type.
+pub const THUMBNAIL_CONTENT_TYPE: &str = "image/jpeg";
+/// Maximum thumbnail size (512 KiB).
+pub const MAX_THUMBNAIL_BYTES: u64 = 524_288;
+
+/// `POST /v1/clips/{id}/thumbnail` (owner) → [`DownloadUrl`]-shaped `{url, expires_at}`: a
+/// presigned `PUT` that only accepts exactly `Content-Type: image/jpeg` and
+/// `Content-Length: size_bytes`. Then `POST /v1/clips/{id}/thumbnail/complete` (204).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailUploadRequest {
+    /// Must be [`THUMBNAIL_CONTENT_TYPE`].
+    pub content_type: String,
+    /// `1..=MAX_THUMBNAIL_BYTES`.
+    pub size_bytes: u64,
+}
+
+/// `GET /v1/me/export` — everything the backend stores about the caller (GDPR Art. 15/20).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountExport {
+    /// Export schema version (currently 1).
+    pub format_version: u32,
+    pub exported_at: UnixMillis,
+    pub profile: AccountProfile,
+    /// All registered clips (metadata only; video bytes are downloaded separately).
+    pub clips: Vec<ClipMetadata>,
+    /// Login sessions (token families), newest first. Tokens themselves are never exported.
+    pub sessions: Vec<AccountSession>,
+    /// Server-detected highlights for the caller's SteamID.
+    pub highlights: Vec<Highlight>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub user_id: UserId,
+    pub steam_id: SteamId,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    pub roles: Vec<Role>,
+    pub created_at: UnixMillis,
+    pub last_login_at: UnixMillis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSession {
+    pub id: uuid::Uuid,
+    pub created_at: UnixMillis,
+    pub last_refreshed_at: UnixMillis,
+    pub expires_at: UnixMillis,
+    #[serde(default)]
+    pub revoked_at: Option<UnixMillis>,
+    #[serde(default)]
+    pub revoked_reason: Option<String>,
+    /// The session that requested the export.
+    #[serde(default)]
+    pub current: bool,
 }
 
 #[cfg(test)]

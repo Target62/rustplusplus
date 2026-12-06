@@ -119,7 +119,9 @@ async fn full_multipart_flow() {
     let mut etags = Vec::new();
     for n in 1..=plan.part_count {
         let (s, e) = plan.range(n).unwrap();
-        let url = store.presign_upload_part(&key, &upload_id, n, TTL).unwrap();
+        let url = store
+            .presign_upload_part(&key, &upload_id, n, e - s, TTL)
+            .unwrap();
         let etag = put(&url, data[s as usize..e as usize].to_vec()).await;
         etags.push(PartEtag {
             part_number: n,
@@ -129,6 +131,14 @@ async fn full_multipart_flow() {
 
     let listed = store.list_parts(&key, &upload_id).await.unwrap();
     assert_eq!(listed, etags);
+    let sizes: Vec<u64> = store
+        .list_parts_detailed(&key, &upload_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.size_bytes)
+        .collect();
+    assert_eq!(sizes, [5 * MIB as u64, 5 * MIB as u64, 12_345]);
 
     // Completing in a shuffled order must work (R2Store sorts).
     let mut shuffled = etags.clone();
@@ -158,7 +168,7 @@ async fn abort_discards_upload() {
     let (store, _) = make_store(&ep).await;
     let key = "clips/u/abort.mp4";
     let id = store.create_multipart(key, "video/mp4").await.unwrap();
-    let url = store.presign_upload_part(key, &id, 1, TTL).unwrap();
+    let url = store.presign_upload_part(key, &id, 1, 1024, TTL).unwrap();
     put(&url, pattern(1024, 1)).await;
     store.abort_multipart(key, &id).await.unwrap();
     assert!(matches!(
@@ -181,7 +191,9 @@ async fn resume_via_list_parts_with_a_fresh_store() {
     let id = store.create_multipart(key, "video/mp4").await.unwrap();
 
     // First "session" uploads only part 1, then disappears.
-    let url1 = store.presign_upload_part(key, &id, 1, TTL).unwrap();
+    let url1 = store
+        .presign_upload_part(key, &id, 1, 5 * MIB as u64, TTL)
+        .unwrap();
     put(&url1, data[..5 * MIB].to_vec()).await;
     drop(store);
 
@@ -190,7 +202,7 @@ async fn resume_via_list_parts_with_a_fresh_store() {
     let done = store.list_parts(key, &id).await.unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].part_number, 1);
-    let url2 = store.presign_upload_part(key, &id, 2, TTL).unwrap();
+    let url2 = store.presign_upload_part(key, &id, 2, 777, TTL).unwrap();
     let e2 = put(&url2, data[5 * MIB..].to_vec()).await;
     let mut parts = done;
     parts.push(PartEtag {
@@ -212,7 +224,7 @@ async fn list_parts_paginates() {
     let key = "clips/u/paged.mp4";
     let id = store.create_multipart(key, "video/mp4").await.unwrap();
     for n in 1..=5u32 {
-        let url = store.presign_upload_part(key, &id, n, TTL).unwrap();
+        let url = store.presign_upload_part(key, &id, n, 100, TTL).unwrap();
         put(&url, pattern(100, n as u8)).await;
     }
     let parts = store.list_parts(key, &id).await.unwrap();
@@ -229,7 +241,7 @@ async fn complete_rejects_bad_input() {
     let (store, _) = make_store(&ep).await;
     let key = "clips/u/bad.mp4";
     let id = store.create_multipart(key, "video/mp4").await.unwrap();
-    let url = store.presign_upload_part(key, &id, 1, TTL).unwrap();
+    let url = store.presign_upload_part(key, &id, 1, 2048, TTL).unwrap();
     put(&url, pattern(2048, 9)).await;
 
     // gap in numbering is rejected client side
@@ -285,7 +297,7 @@ async fn copy_object_moves_clip_to_approved_prefix() {
     let dst = csl_storage::approved_object_key(&user, &clip);
     let data = pattern(4096, 5);
     let id = store.create_multipart(&src, "video/mp4").await.unwrap();
-    let url = store.presign_upload_part(&src, &id, 1, TTL).unwrap();
+    let url = store.presign_upload_part(&src, &id, 1, 4096, TTL).unwrap();
     let etag = put(&url, data.clone()).await;
     store
         .complete_multipart(
@@ -312,4 +324,131 @@ async fn copy_object_moves_clip_to_approved_prefix() {
         .await
         .unwrap_err();
     assert!(matches!(err, StorageError::NotFound), "{err:?}");
+}
+
+/// Run the botocore SigV4 oracle (`tests/sigv4_oracle.py`) on `url` for a request with
+/// `headers`; `None` when no oracle interpreter is configured (`CSL_SIGV4_PYTHON`).
+fn oracle_accepts(method: &str, url: &str, headers: &[(&str, String)]) -> Option<bool> {
+    let python = std::env::var("CSL_SIGV4_PYTHON")
+        .ok()
+        .filter(|v| !v.is_empty())?;
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sigv4_oracle.py");
+    let out = std::process::Command::new(python)
+        .arg("-I")
+        .arg(script)
+        .args([method, url, "testing", "testing"])
+        .args(headers.iter().map(|(k, v)| format!("{k}:{v}")))
+        .output()
+        .expect("run sigv4 oracle");
+    eprintln!("oracle: {}", String::from_utf8_lossy(&out.stdout).trim());
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => panic!("oracle failed: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+/// SEC-006: the part size is bound into the presigned URL. moto does not verify presigned
+/// signatures (its auth only parses an `Authorization` header), so the binding is proven with
+/// an independent SigV4 implementation (botocore), and the stored part sizes with ListParts.
+#[tokio::test]
+async fn sec_006_part_length_is_signed() {
+    let Some(ep) = endpoint() else { return };
+    let (store, _) = make_store(&ep).await;
+    let key = "clips/u/sec006.mp4";
+    let id = store.create_multipart(key, "video/mp4").await.unwrap();
+    let len = 4096u64;
+    let url = store.presign_upload_part(key, &id, 1, len, TTL).unwrap();
+    assert!(
+        url.contains("X-Amz-SignedHeaders=content-length%3Bhost"),
+        "{url}"
+    );
+
+    match oracle_accepts("PUT", &url, &[("content-length", len.to_string())]) {
+        Some(ok) => {
+            assert!(ok, "signature must verify for the planned length");
+            let bigger = oracle_accepts("PUT", &url, &[("content-length", (len + 1).to_string())]);
+            assert_eq!(bigger, Some(false), "a longer body must fail verification");
+            let huge = oracle_accepts("PUT", &url, &[("content-length", "5368709120".into())]);
+            assert_eq!(huge, Some(false));
+        }
+        None => eprintln!("NOTE: CSL_SIGV4_PYTHON not set; signature binding not checked"),
+    }
+
+    // The planned length is accepted by the emulator and ListParts reports the stored size.
+    let etag = put(&url, pattern(len as usize, 1)).await;
+    let parts = store.list_parts_detailed(key, &id).await.unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!((parts[0].size_bytes, &parts[0].etag), (len, &etag));
+    store.abort_multipart(key, &id).await.unwrap();
+}
+
+/// Thumbnails: single-object PUT with signed type + length; GET pins the response type.
+#[tokio::test]
+async fn presigned_put_and_get_response_overrides() {
+    let Some(ep) = endpoint() else { return };
+    let (store, _) = make_store(&ep).await;
+    let key = "thumbs/u/c.jpg";
+    let body = pattern(3000, 4);
+    let url = store
+        .presign_put(key, "image/jpeg", body.len() as u64, TTL)
+        .unwrap();
+    if let Some(ok) = oracle_accepts(
+        "PUT",
+        &url,
+        &[
+            ("content-length", body.len().to_string()),
+            ("content-type", "image/jpeg".into()),
+        ],
+    ) {
+        assert!(ok);
+        let wrong_type = oracle_accepts(
+            "PUT",
+            &url,
+            &[
+                ("content-length", body.len().to_string()),
+                ("content-type", "text/html".into()),
+            ],
+        );
+        assert_eq!(wrong_type, Some(false), "content type must be bound");
+    }
+    let resp = reqwest::Client::new()
+        .put(&url)
+        .header("content-type", "image/jpeg")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "PUT: {}", resp.status());
+    let head = store.head(key).await.unwrap().unwrap();
+    assert_eq!(head.size_bytes, body.len() as u64);
+    assert_eq!(head.content_type.as_deref(), Some("image/jpeg"));
+
+    // SEC-014: clip downloads are attachments of type video/mp4 whatever was stored.
+    let clip = "clips/u/c.mp4";
+    let id = store.create_multipart(clip, "video/mp4").await.unwrap();
+    let part = store.presign_upload_part(clip, &id, 1, 100, TTL).unwrap();
+    let etag = put(&part, pattern(100, 2)).await;
+    store
+        .complete_multipart(
+            clip,
+            &id,
+            &[PartEtag {
+                part_number: 1,
+                etag,
+            }],
+        )
+        .await
+        .unwrap();
+    let get = reqwest::get(store.presign_get(clip, TTL).unwrap())
+        .await
+        .unwrap();
+    assert!(get.status().is_success());
+    eprintln!(
+        "GET headers: type={:?} disposition={:?}",
+        get.headers().get("content-type"),
+        get.headers().get("content-disposition")
+    );
+    assert_eq!(get.headers()["content-type"], "video/mp4");
+    assert_eq!(get.headers()["content-disposition"], "attachment");
 }

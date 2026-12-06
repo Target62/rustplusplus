@@ -829,7 +829,10 @@ async fn user_roles_management() {
         r.json::<AdminUser>().await.unwrap().roles,
         vec![Role::Player, Role::Editor]
     );
-    // the promoted user immediately passes editor checks, but not admin checks
+    // SEC-005: sessions issued under the old role set are revoked; after signing in again
+    // the promoted user passes editor checks, but not admin checks
+    assert_eq!(app.get(&p1, "/v1/admin/tournaments").await.status(), 401);
+    let p1 = app.login(P1).await;
     assert_eq!(app.get(&p1, "/v1/admin/tournaments").await.status(), 200);
     assert_eq!(app.get(&p1, "/v1/admin/storage").await.status(), 403);
     // demote again
@@ -844,6 +847,8 @@ async fn user_roles_management() {
         r.json::<AdminUser>().await.unwrap().roles,
         vec![Role::Player]
     );
+    assert_eq!(app.get(&p1, "/v1/admin/tournaments").await.status(), 401);
+    let p1 = app.login(P1).await;
     assert_eq!(app.get(&p1, "/v1/admin/tournaments").await.status(), 403);
 
     // an admin cannot remove their own admin role

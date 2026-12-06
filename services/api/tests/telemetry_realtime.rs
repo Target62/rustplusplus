@@ -417,12 +417,31 @@ async fn secret_rotation_and_deactivation() {
     let rotated: csl_contracts::api::ServerSecret = r.json().await.unwrap();
     assert_eq!(rotated.server_id, sid);
     assert_ne!(rotated.secret, secret);
-    // old secret is dead immediately
+    // SEC-028 / rotation grace: the old secret keeps working for CSL_SECRET_ROTATION_GRACE_S
+    // (default 15 min) so the plugin can be reconfigured without losing telemetry ...
+    let (prev, until): (Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
+        "SELECT prev_secret_enc, prev_secret_expires_at FROM game_servers WHERE id = $1",
+    )
+    .bind(sid.0)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
     assert_eq!(
-        app.send_batch(sid, &secret, &batch(sid, vec![kill(2, None, P1, P2)]))
-            .await
-            .status(),
-        401
+        sb.open(sid.0.as_bytes(), &prev.unwrap()).unwrap(),
+        secret.as_bytes()
+    );
+    let grace = until.unwrap() - now_ms();
+    assert!(
+        (14 * 60_000..=15 * 60_000 + 5_000).contains(&grace),
+        "{grace}"
+    );
+    assert_eq!(
+        ack(app
+            .send_batch(sid, &secret, &batch(sid, vec![kill(2, None, P1, P2)]))
+            .await)
+        .await
+        .accepted,
+        1
     );
     // new secret works; seq restarts at 1 after rotation without colliding with old rows
     assert_eq!(
@@ -437,7 +456,20 @@ async fn secret_rotation_and_deactivation() {
         .accepted,
         1
     );
-    assert_eq!(count(&app, "telemetry_events").await, 2);
+    assert_eq!(count(&app, "telemetry_events").await, 3);
+    // ... and is rejected once the grace period is over.
+    sqlx::query("UPDATE game_servers SET prev_secret_expires_at = $2 WHERE id = $1")
+        .bind(sid.0)
+        .bind(now_ms() - 1)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, vec![kill(3, None, P1, P2)]))
+            .await
+            .status(),
+        401
+    );
 
     let r = app
         .delete(&admin, &format!("/v1/admin/servers/{sid}"))
@@ -465,6 +497,33 @@ async fn secret_rotation_and_deactivation() {
         .await
         .unwrap();
     assert!(!dump.contains(&secret) && !dump.contains(&rotated.secret));
+
+    // SEC-028: rotating a deactivated server does not re-activate it.
+    let r = app
+        .post_json(
+            &admin,
+            &format!("/v1/admin/servers/{sid}/rotate"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let again: csl_contracts::api::ServerSecret = r.json().await.unwrap();
+    let active: bool = sqlx::query_scalar("SELECT active FROM game_servers WHERE id = $1")
+        .bind(sid.0)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(!active);
+    assert_eq!(
+        app.send_batch(
+            sid,
+            &again.secret,
+            &batch(sid, vec![kill(10, None, P1, P2)])
+        )
+        .await
+        .status(),
+        401
+    );
 }
 
 #[tokio::test]

@@ -134,7 +134,50 @@ pub struct TestApp {
     pub client: reqwest::Client,
     pub cfg: Config,
     pub state: csl_api::AppState,
+    /// `__Host-csl_login` cookie per login `state` (the browser that confirmed it, SEC-001).
+    pub login_cookies: Mutex<HashMap<String, String>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// What a browser holds after opening the confirmation page.
+#[derive(Debug, Clone)]
+pub struct ConfirmPage {
+    pub status: u16,
+    pub html: String,
+    /// `__Host-csl_csrf` cookie value (set on the first visit).
+    pub csrf_cookie: Option<String>,
+    /// Hidden `csrf` form field.
+    pub csrf: Option<String>,
+}
+
+/// Value of cookie `name` from the response's `Set-Cookie` headers.
+pub fn set_cookie_value(r: &reqwest::Response, name: &str) -> Option<String> {
+    r.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let first = v.split(';').next()?.trim();
+            let (k, val) = first.split_once('=')?;
+            (k == name).then(|| val.to_owned())
+        })
+}
+
+fn state_param(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let found = u
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned());
+    found.or_else(|| {
+        // inside `openid.return_to`
+        let rt = u
+            .query_pairs()
+            .find(|(k, _)| k == "openid.return_to")?
+            .1
+            .into_owned();
+        state_param(&rt)
+    })
 }
 
 pub struct Session {
@@ -261,6 +304,7 @@ impl TestApp {
                 .unwrap(),
             cfg,
             state,
+            login_cookies: Mutex::new(HashMap::new()),
             shutdown: Some(tx),
         }
     }
@@ -301,25 +345,86 @@ impl TestApp {
         u.to_string()
     }
 
-    /// Start a device login and walk through the browser steps up to (and including) the
-    /// redirect to Steam. Returns the device start response and the `openid.return_to`.
-    pub async fn begin_login(&self) -> (DeviceAuthStart, String) {
-        let start: DeviceAuthStart = self
-            .client
+    pub async fn device_start(&self) -> DeviceAuthStart {
+        self.client
             .post(self.url("/v1/auth/device"))
             .send()
             .await
             .unwrap()
             .json()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Open the confirmation page like a browser (optionally with an existing CSRF cookie).
+    pub async fn open_confirm_page(&self, url: &str, csrf_cookie: Option<&str>) -> ConfirmPage {
+        let mut req = self.client.get(url);
+        if let Some(c) = csrf_cookie {
+            req = req.header("cookie", format!("__Host-csl_csrf={c}"));
+        }
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        let fresh = set_cookie_value(&r, "__Host-csl_csrf");
+        let html = r.text().await.unwrap();
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next().map(str::to_owned));
+        ConfirmPage {
+            status,
+            html,
+            csrf_cookie: fresh.or_else(|| csrf_cookie.map(str::to_owned)),
+            csrf,
+        }
+    }
+
+    /// Submit a confirm (`/auth/steam/start`) or deny (`/auth/steam/deny`) form.
+    pub async fn post_form(
+        &self,
+        path: &str,
+        form: &[(&str, &str)],
+        cookies: &[(&str, &str)],
+    ) -> reqwest::Response {
+        let mut req = self.client.post(self.url(path)).form(form);
+        if !cookies.is_empty() {
+            let c: Vec<String> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            req = req.header("cookie", c.join("; "));
+        }
+        req.send().await.unwrap()
+    }
+
+    /// GET a Steam callback URL from the browser that confirmed the login (sends its
+    /// `__Host-csl_login` cookie when known).
+    pub async fn callback(&self, url: String) -> reqwest::Response {
+        let cookie =
+            state_param(&url).and_then(|st| self.login_cookies.lock().unwrap().get(&st).cloned());
+        let mut req = self.client.get(url);
+        if let Some(c) = cookie {
+            req = req.header("cookie", format!("__Host-csl_login={c}"));
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Start a device login and walk through the browser steps up to (and including) the
+    /// redirect to Steam. Returns the device start response and the `openid.return_to`.
+    pub async fn begin_login(&self) -> (DeviceAuthStart, String) {
+        let start = self.device_start().await;
+        let page = self.open_confirm_page(&start.verification_url, None).await;
+        assert_eq!(page.status, 200, "{}", page.html);
+        let csrf_cookie = page.csrf_cookie.expect("csrf cookie");
         let r = self
-            .client
-            .get(format!("{}&confirm=1", start.verification_url))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 302, "start should redirect to steam");
+            .post_form(
+                "/auth/steam/start",
+                &[
+                    ("user_code", &start.user_code),
+                    ("confirm", "1"),
+                    ("csrf", page.csrf.as_deref().expect("csrf field")),
+                ],
+                &[("__Host-csl_csrf", &csrf_cookie)],
+            )
+            .await;
+        assert_eq!(r.status(), 303, "confirm should redirect to steam");
+        let login_cookie = set_cookie_value(&r, "__Host-csl_login").expect("login cookie");
         let loc = r.headers()["location"].to_str().unwrap().to_owned();
         assert!(loc.starts_with(&self.steam.endpoint()), "{loc}");
         let u = url::Url::parse(&loc).unwrap();
@@ -329,6 +434,10 @@ impl TestApp {
             .unwrap()
             .1
             .into_owned();
+        self.login_cookies
+            .lock()
+            .unwrap()
+            .insert(state_param(&return_to).expect("state"), login_cookie);
         (start, return_to)
     }
 
@@ -347,12 +456,7 @@ impl TestApp {
     pub async fn login(&self, steam_id: u64) -> Session {
         let (start, return_to) = self.begin_login().await;
         let params = self.assertion_params(&return_to, steam_id);
-        let cb = self
-            .client
-            .get(self.callback_url(&return_to, &params))
-            .send()
-            .await
-            .unwrap();
+        let cb = self.callback(self.callback_url(&return_to, &params)).await;
         assert_eq!(cb.status(), 200, "{}", cb.text().await.unwrap());
         let resp: DeviceTokenResponse = self
             .poll_token(&start.device_code)
