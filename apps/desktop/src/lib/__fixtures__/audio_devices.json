@@ -1,0 +1,26 @@
+[
+  {
+    "id": "{0.0.0.00000000}.{out-1}",
+    "is_default": true,
+    "kind": "output",
+    "name": "Speakers (Realtek(R) Audio)"
+  },
+  {
+    "id": "{0.0.0.00000000}.{out-2}",
+    "is_default": false,
+    "kind": "output",
+    "name": "Headphones (Arctis Nova 7)"
+  },
+  {
+    "id": "{0.0.1.00000000}.{in-1}",
+    "is_default": true,
+    "kind": "input",
+    "name": "Microphone (Shure MV7)"
+  },
+  {
+    "id": "{0.0.1.00000000}.{in-2}",
+    "is_default": false,
+    "kind": "input",
+    "name": "Headset Microphone (Arctis Nova 7)"
+  }
+]

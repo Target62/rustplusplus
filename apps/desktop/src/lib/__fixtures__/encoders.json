@@ -1,0 +1,32 @@
+[
+  {
+    "codecs": [
+      "h264",
+      "hevc",
+      "av1"
+    ],
+    "hardware": true,
+    "id": "nvenc",
+    "name": "NVIDIA NVENC",
+    "vendor": "NVIDIA"
+  },
+  {
+    "codecs": [
+      "h264",
+      "hevc"
+    ],
+    "hardware": true,
+    "id": "qsv",
+    "name": "Intel Quick Sync",
+    "vendor": "Intel"
+  },
+  {
+    "codecs": [
+      "h264"
+    ],
+    "hardware": false,
+    "id": "mf-sw",
+    "name": "Software (Media Foundation)",
+    "vendor": "Microsoft"
+  }
+]

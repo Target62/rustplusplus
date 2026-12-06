@@ -1,0 +1,7 @@
+{
+  "device_code": "dc_6f1d2a9b",
+  "expires_in_s": 600,
+  "poll_interval_s": 5,
+  "user_code": "KXRT-4QPL",
+  "verification_url": "https://example.invalid/auth/steam/start?user_code=KXRT-4QPL"
+}
