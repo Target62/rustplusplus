@@ -21,7 +21,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ T2.1 Desktop core ↔ recorder supervisor + IPC client
 - ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage
 - ☐ T2.3 Desktop ↔ backend: auth device flow, realtime WS + time sync, uploader
-- ☐ T2.4 Admin dashboard (Agent 09)
+- ▶ T2.4 Admin dashboard (Agent 09) — launched after T1.08 merged
 - ☐ T2.5 CI/CD: Linux + Windows workflows, installer, updater (Agent 13)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
