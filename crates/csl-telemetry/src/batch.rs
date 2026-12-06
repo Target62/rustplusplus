@@ -7,7 +7,7 @@
 
 use csl_contracts::ids::{EventId, ServerId};
 use csl_contracts::telemetry::{
-    MAX_BATCH_EVENTS, TelemetryBatch, TelemetryEvent, TelemetryEventKind,
+    MAX_BATCH_EVENTS, TelemetryBatch, TelemetryEvent, TelemetryEventKind, is_valid_map_name,
 };
 use std::collections::HashSet;
 
@@ -75,6 +75,8 @@ pub enum BatchError {
         field: &'static str,
         max: usize,
     },
+    #[error("event {index}: invalid map name (1..=64 printable characters)")]
+    InvalidMapName { index: usize },
     #[error("event {index}: field `{field}` is empty")]
     FieldEmpty { index: usize, field: &'static str },
     #[error("event {index}: too many teams ({got}, max {max})")]
@@ -198,8 +200,12 @@ fn validate_event(
             teams,
             external_ref,
             tournament_name,
+            map,
             ..
         } => {
+            if map.as_deref().is_some_and(|m| !is_valid_map_name(m)) {
+                return Err(BatchError::InvalidMapName { index });
+            }
             if teams.len() > l.max_teams {
                 return Err(BatchError::TooManyTeams {
                     index,
@@ -467,5 +473,42 @@ mod tests {
             check(&batch(s, vec![e]), s),
             Err(BatchError::RoundOutOfRange { .. })
         ));
+    }
+
+    #[test]
+    fn match_started_map_name_is_validated() {
+        let s = ServerId::new();
+        let mk = |map: Option<String>| {
+            ev(
+                1,
+                TelemetryEventKind::MatchStarted {
+                    format: TeamFormat::EightVEight,
+                    region: Region::Na,
+                    teams: vec![],
+                    external_ref: None,
+                    tournament_name: None,
+                    map,
+                },
+            )
+        };
+        for ok in [
+            None,
+            Some("Procedural Map".to_string()),
+            Some("x".repeat(64)),
+        ] {
+            assert_eq!(check(&batch(s, vec![mk(ok)]), s), Ok(()));
+        }
+        for bad in [
+            "".to_string(),
+            "   ".into(),
+            "a\nb".into(),
+            "evil\u{202E}gpj".into(),
+            "x".repeat(65),
+        ] {
+            assert_eq!(
+                check(&batch(s, vec![mk(Some(bad))]), s),
+                Err(BatchError::InvalidMapName { index: 0 })
+            );
+        }
     }
 }
