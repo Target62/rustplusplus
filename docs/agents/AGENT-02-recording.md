@@ -227,3 +227,166 @@ None. All new types are local to `csl-capture`. The audio interface agreed with 
 3. Add AAC priming edit lists.
 4. Add the Windows CI job: `cargo test` on `windows-latest` runs the Windows-only unit tests, though WGC and MF need a GPU runner.
 5. Fuzz `ipc::FrameReader` and `mux::nal` with cargo-fuzz.
+
+## 2026-12-06 — T2.1a Recorder ↔ audio integration, ADR-0013, crash handling
+
+Branch `worktree-agent-a8e8b06e3897b8570`. Commits: `2ababdd` (audio), `fc2499b` (capture adapter, priming, remux), `77dbebb` (end-to-end A/V test), `16966da` (crash handling, encoder list, Windows test hygiene), plus this report.
+
+### Tasks completed
+
+1. **AudioFeed adapter.** `csl_capture::audio::CslAudioFeed` wraps `csl_audio::AudioEngine`.
+   - A pump thread moves `EncodedAudioFrame`s into the replay buffer.
+   - Track order is Mix, Game, Voice, Microphone, for enabled sources only.
+   - `Configure`, `StartBuffer` and `StopBuffer` drive the feed. A `Configure` that changes only volumes or `include_voice_in_mix` goes to `AudioFeed::update` (`csl_audio::requires_restart` decides) with no restart. Audio-only and replay-limit changes no longer restart video.
+   - A lost device is reported as a recoverable `RecorderEvent::Error{AudioDeviceLost}` while video keeps buffering.
+   - `WindowsBackend::open_audio` returns `CslAudioFeed::windows(game_exe)`.
+2. **AAC priming.**
+   - `AudioTrackConfig.priming_samples` comes from the encoder (`AacEncoderInfo`; MF assumes 1024).
+   - The muxer's audio `elst` uses `media_time = pre_roll + lead-in`, where `pre_roll = max(priming, 1024)`.
+   - Replay snapshots keep one pre-roll AU before the clip start.
+3. **ADR-0013 in the mixer.**
+   - Voice and Mic are mixed only when `include_voice_in_mix` is set, and that flag can change live.
+   - A separate track exists only when its source is enabled.
+   - A source that is in neither the Mix nor a separate track is not captured at all.
+4. **`csl_capture::mux::remux_without_roles(src, dst, drop) -> Result<RemuxInfo, MuxError>`.**
+   - Rewrites `moov` and copies chunks, so samples are bit-exact.
+   - Output is faststart, written to `.part`, fsynced, then renamed. Works in place (`src == dst`).
+   - Keeps the source's `stco`/`co64` width and switches to `co64` if the file grows past 4 GiB.
+   - If the Mix track is dropped, the first remaining audio track becomes the default.
+5. **`RecorderStatus.audio`.** One entry per source plus Mix, with interval peak/RMS, drift and connected state. The engine polls it every 250 ms in its existing tick; there is no extra thread.
+6. **Listing helpers.**
+   - `csl_capture::list_encoders()` uses MFTEnumEx for H.264 and HEVC, hardware first, one entry per CLSID, with vendor from the PCI id or "Microsoft".
+   - `csl_audio::list_devices()` returns the contract types.
+   - Both return an empty Vec off Windows.
+7. **Crash handling (F-13c).**
+   - Panic hook (`csl_capture::crash`):
+     - On a panic in any thread, writes `crash-<unix_ms>-<pid>.json` with build, OS, thread, message, location, backtrace and the last `RecorderStatus` (recorded by the IPC writer).
+     - Then exits with code 3.
+   - Windows (`win::crash`):
+     - `SetUnhandledExceptionFilter` wakes a pre-started dumper thread, which writes `MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory`.
+     - The process then calls `TerminateProcess` with the exception code, e.g. `0xC0000005`.
+   - Folder: `%LOCALAPPDATA%\CSL Capture\crashes\`, overridable with `$CSL_CRASH_DIR`. It is rotated to 10 files / 100 MB.
+   - `crash::classify_exit` / `ExitKind` map exit codes as follows; Panic, NativeCrash, Failure and Killed should restart with backoff:
+
+     | Exit code | `ExitKind` |
+     |---|---|
+     | 0 | Clean |
+     | 1 | Failure |
+     | 2 | Usage |
+     | 3 | Panic |
+     | ≥ `0xC0000000` | NativeCrash |
+     | anything else, or a signal | Killed |
+   - `build.rs` embeds an optional VERSIONINFO resource. It runs only on a Windows host with MSVC and `rc.exe` (from `RC`, PATH or the Windows Kits folder). On other hosts it does nothing; on Windows without `rc.exe` it prints a warning.
+   - DEV ONLY: `--dev-crash panic|native[:ms]` (feature `dev-synthetic`).
+8. **Windows test hygiene.** These tests print `SKIP <test>: <reason>` instead of failing when hardware is missing:
+   - D3D device
+   - WGC → MF keyframe
+   - `list_encoders`
+   - MF AAC encoder (one AU per block, ASC)
+   - WASAPI endpoints
+9. **F-03a.** Both crates now use `windows = "0.62.2"` and `windows-core = "0.62.2"`, and the lock file has a single `windows 0.62.2`.
+
+### Tests (Linux, `CARGO_BUILD_JOBS=2`): all green
+
+- `cargo fmt --all --check`: passes.
+- `cargo clippy -p csl-capture -p csl-audio --all-targets -- -D warnings`: clean, with and without `dev-synthetic`.
+- The same clippy with `--target x86_64-pc-windows-msvc`: clean, with and without `dev-synthetic`.
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets`: passes.
+- `cargo check --workspace --all-targets`: passes.
+- `cargo test -p csl-capture --features dev-synthetic`: lib 55 passed (1 ignored, microbench), bin 1, `recorder_stdio` 5.
+- `cargo test -p csl-audio`: 48 passed (1 ignored).
+
+New tests that prove the deliverables:
+- **`engine::tests::audio_pipeline_end_to_end_alignment`.** Synthetic sources on the capture clock run through the real csl-audio pipeline (sync, resample, mix, limiter, timestamps), with ffmpeg AAC as a test-only encoder, then the replay buffer, then the muxer. It checks:
+  - The MP4 has Video, Mix, Game and Voice tracks.
+  - ffprobe start of each audio track is within 1 AAC frame of video, and its end within 1 AAC frame + 1 video frame.
+  - Capture-clock clicks decode within 1 ms of their true time.
+  - Voice is absent from the Mix (RMS < 0.003).
+  - A live volume `Configure` causes no restart.
+  - `AudioDeviceLost` is recoverable while fps stays above 30.
+  - Meters are cleared on stop.
+  - It passed 3 repeated runs.
+- **`mux::tests::aac_priming_is_trimmed_by_the_edit_list`.** Uses ffmpeg AAC at offsets 0, +250 ms and −300 ms. It checks the `elst` media_time, ffprobe `start_time` within 1 ms, duration within 1 AAC frame, and a click decoding within 0.5 ms.
+- **`mux::tests::remux_*`.** Covers dropping tracks bit-exactly (framemd5) for both `stco` and `co64`, in-place remux, a no-op remux being byte-identical, and that garbage or truncated input gives `InvalidMp4` and leaves no files.
+- **csl-audio tests.**
+  - `adr0013_voice_and_mic_are_kept_out_of_the_mix_by_default`: live opt-in changes the Mix from 0.1 to 0.6.
+  - `adr0013_track_layout_and_capture_set`.
+  - `restart_classification`.
+- **`crash::tests` and `recorder_stdio`.**
+  - Covers exit classification and report rotation.
+  - A real `csl-recorder --dev-crash panic:1500` exits with 3 and writes a JSON report containing the last status.
+  - Clean, protocol-error and usage exits are classified correctly and leave no crash files.
+
+### Verified vs type-checked only
+
+- **Verified on Linux:**
+  - The adapter, engine lifecycle, mixer rules (ADR-0013), meters, priming and edit lists, remux, panic reports and exit codes.
+  - This work used the real csl-audio DSP with synthetic sources and ffmpeg AAC.
+- **Type-checked only (never run):**
+  - `CslAudioFeed::windows` (WASAPI + MF AAC).
+  - The MF AAC first-output/priming log, `list_encoders`, `list_devices` on Windows, the minidump writer, `RtlGetVersion`, the version resource, and all Windows hardware tests.
+
+### Design decisions
+
+1. **Priming convention.**
+   - The pts of AU k is the capture time of timeline sample `k·1024 − priming`, so AU 0 starts before the epoch.
+   - The muxer trims `pre_roll = max(priming, 1024)` samples plus the lead-in with `elst`. One extra AU of MDCT pre-roll is always kept in snapshots.
+   - The MF AAC MFT's 1024-sample delay is assumed. csl-audio now logs the first output's sample time and warns if the AU count ≠ the block count, so hardware runs can confirm it.
+2. **Audio restarts clear the ring's audio**, so tracks stay gap-free. A clip spanning an audio restart (device-set change, `StopBuffer`/`StartBuffer`) has audio only from the restart. Video is unaffected.
+3. **Panics are fail-fast.** The recorder is a supervised child (ADR-0002), and exiting with 3 after any thread panics is safer than running with a dead pump or engine thread.
+4. **Native crash path.**
+   - The dumper thread is used because the crashing thread may have overflowed its stack.
+   - `TerminateProcess` from the filter avoids SEH unwinding through Rust frames.
+   - `__fastfail` and `abort()` are not caught in-process; WER LocalDumps (design option A) is needed for those.
+5. **Crash folder name.** It is `crashes` as the task asked. `docs/release/crash-reporting.md` says `crashdumps`; the doc should be aligned (Agent 13 / lead).
+6. **`Cargo.lock`.** It gained one line: the `csl-capture → csl-audio` edge. Adding the dependency requires this, even though the lock file is outside my ownership. No new external crates; only `windows` features were added.
+
+### Dependencies on other agents
+
+- **Agent 07 (desktop supervisor):**
+  - Use `csl_capture::crash::classify_exit(status.code())`:
+    - Restart with backoff on `should_restart()`.
+    - On `is_crash()`, show "recorder stopped unexpectedly" and link to `crash_dir()`.
+    - Do not restart on Usage or Clean.
+  - Exit codes are listed above; 1 and 2 are unchanged from T1.02.
+  - `remux_without_roles` has the agreed signature. Call it off the UI thread; it copies the whole file.
+  - `list_encoders()` and `csl_audio::list_devices()` are ready for the Settings UI.
+- **Agent 13 / lead:**
+  - Align the crash folder name in `docs/release/crash-reporting.md` (`crashes`).
+  - Consider a Windows CI job running `cargo test -p csl-capture -p csl-audio --features csl-capture/dev-synthetic`. Hardware tests skip cleanly on runners without a GPU.
+  - Release builds want `rc.exe` on PATH (or `RC`) so the version resource is embedded.
+
+### Windows hardware checklist (additions; run with the T1.02 list above)
+
+17. **Priming click test.** Play a click track in game audio and save a clip. In Audacity, the click must sit within ±1 ms of the matching video frame (a screen flash synced to the click).
+    - Check the `first AAC output` log line, which gives `first_sample_time_hns` and the assumed priming.
+    - Confirm the log shows no "AU count ≠ block count" warning.
+    - If MF reports a different delay, set it in `AacEncoderInfo.priming_samples`.
+18. **A/V clap test.** Clap on camera/mic, or use an in-game gunshot with a muzzle flash, on NVIDIA, AMD and Intel. The offset must be under 1 video frame at 60 and 144 fps, for each track (Mix, Game, Voice, Mic).
+19. **ADR-0013.** With Discord voice and mic enabled and `include_voice_in_mix = false`, the Mix track must contain no voice. Toggling it live must take effect without a buffer restart (`buffered_ms` keeps growing).
+20. **Device loss.** Unplug a USB headset or mic while buffering. Expect:
+    - a recoverable `AudioDeviceLost`;
+    - video unaffected;
+    - the meter shows `connected = false`, then recovers on replug.
+21. **Meters.** `RecorderStatus.audio` updates about 4 times a second and peaks follow the game volume. With CPU usage of the recorder process unchanged, there is no extra wake-up thread.
+22. **Remux.** Drop Voice/Mic from a saved clip with `remux_without_roles`. Check that:
+    - the file plays in Windows Media Player and VLC;
+    - the Mix track is the default;
+    - the result works on a clip larger than 4 GiB (`co64`).
+23. **Listing helpers.**
+    - `list_encoders()` shows NVENC, AMF or QSV as hardware with the right vendor, plus "H264 Encoder MFT" (Microsoft, software).
+    - `list_devices()` matches the Sound control panel, including the default flags.
+24. **Minidump.** Run `csl-recorder --stdio --dev-crash native:500` (dev build). Then:
+    - The exit code must be `0xC0000005` and a `crash-*.dmp` must appear under `%LOCALAPPDATA%\CSL Capture\crashes`.
+    - The dump must open in WinDbg with the `csl-dev-crash` thread stack.
+    - It must be under 64 MB.
+    - Repeat with `panic:500`: expect exit code 3 and a JSON report.
+25. **Version resource.** In Explorer → Properties → Details, `csl-recorder.exe` must show "CSL Capture recorder" with the crate version. In a build without `rc.exe`, check that the warning is printed and the build still succeeds.
+26. **Windows unit tests.** Run `cargo test -p csl-capture -p csl-audio --features csl-capture/dev-synthetic` on a GPU machine: no `SKIP` lines should appear. Then run on a VM without a GPU or audio: only `SKIP` lines and no failures.
+
+### Outstanding issues and risks
+
+1. The MF AAC priming of 1024 samples is assumed (checklist item 17).
+2. Audio from before an audio restart is dropped from the replay buffer (decision 2).
+3. In-process minidumps cannot catch fastfail or abort, and can fail on a badly corrupted heap. An out-of-process handler (crash-reporting doc, option B note) is the robust follow-up.
+4. Crash reports contain local paths (backtrace source paths, crash dir). Scrubbing is needed before any opt-in upload (Agent 08/11).
