@@ -26,6 +26,8 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
+- ▶ T2.7a Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
+- ☐ T2.7b Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
@@ -56,6 +58,9 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
 - ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
+- ☐ F-19 Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
+- ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
+- ⛔ F-21 Product decision: CSL Capture vs Medal.tv (currently 8v8.gg's "clip partner") — replace, coexist, or separate (CSL / owner)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)
