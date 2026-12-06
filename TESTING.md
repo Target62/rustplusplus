@@ -53,3 +53,7 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 ### 2026-12-06 — lead verification T2.7b desktop rebrand
 * `apps/desktop`: typecheck/lint OK; vitest **142 passed (14 files)**; build OK + prod-bundle check clean; `pnpm a11y` no serious/critical axe violations; csl-tokens.css byte-identical to admin.
 * `src-tauri`: clippy `-D warnings` clean; `cargo test` **50 passed**. Screenshots 01/08/09/27 reviewed.
+
+### 2026-12-06 — lead verification after T2.9 merge (F-27 sha256 verifier, F-31 revocation)
+* fmt OK; clippy clean; `cargo test --workspace` (PG 16 + moto): **502 passed, 0 failed, 8 ignored**.
+* `tools/qa/e2e.sh`: 1 passed (57.6 s); revoked socket Goodbye after **0.0 s** (was up to 60 s). QA-E2E-01 still printed by the e2e until F-39 updates it (service-level tests t29_backend.rs / r2_storage.rs cover quarantine).
