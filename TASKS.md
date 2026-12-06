@@ -28,7 +28,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ✅ T2.7a (merged; 181 tests, axe 0, build clean) Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
 - ▶ T2.7b Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
-- ▶ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
+- ✅ T2.6 (merged; precision/recall 1.0 vs independent oracle) End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
 - ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
@@ -69,6 +69,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-27 Backend: async sha256 verifier job for completed uploads (design in services/api/src/integrity.rs); ranged-read sniff to verify on live R2 (Agent 08)
 - ✅ F-28 (lead) Admin contracts.ts: `reauth_required` error code, `MatchContext.map`; messages for `upload_capacity` / `not_mp4` (Agent 09)
 - ☐ F-29 Telemetry: `is_valid_map_name` in `csl_telemetry::batch::validate_batch`; plugin `server.level`/`levelurl` staging check (Agent 05)
+- ☐ F-30 Highlights: matches whose start is > 10 min old are dropped whole on backlog replay — document for plugin authors + stale-drop metric (QA-E2E-03, Agent 04)
+- ☐ F-31 Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
+- ☐ F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
+- ☐ F-33 CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 1 (must close before pilot)

@@ -302,3 +302,69 @@ CI recommendation: Linux job runs `verify-all.sh --skip-windows`; Windows job ru
 3. P2: fill `e2e_pipeline.rs` steps in the order T2.2 → T2.3 → T2.1 → T2.4 (each `TODO(T2.x)` marker is a function boundary).
 4. Add the SEC-01 static policy scan and SEC-02/03 jobs (cheap, high value for the anti-cheat claim).
 5. Schedule the hardware-lab matrix (REC-09/10, AUD-06/07, PERF-01/02, SEC-07) before any performance claim goes into BENCHMARKS.md.
+
+## 2026-12-06 — T2.6 server-side end-to-end pipeline
+
+(The lead added this section from Agent 12's hand-back: the agent's own write to this file was
+refused by the harness. Content is condensed from the agent's report.)
+
+### Tasks completed
+* `tests/integration/tests/e2e_server_pipeline.rs` + `e2e_support/{mod,api,steam}.rs`: real `csl-api`
+  binary, PostgreSQL 16 and moto S3. Full Steam OpenID through a fake provider (no auth shortcut).
+  It runs only with `CSL_QA_E2E=1`; otherwise it skips.
+* Independent highlight oracle: `tests/integration/src/oracle.rs`, `tests/highlight_oracle.rs`.
+  It is written from the documented rules, not the engine code, and also runs offline.
+* `tools/qa/e2e.sh` runner (`--strict` fails on reproduced findings). It honours `CSL_QA_VENV`.
+* `telemetry-sim --first-seq` / `SimConfig::first_seq`.
+
+### Coverage
+* Admin and player device-code sign-in, including negatives: no CSRF, no login cookie, replayed
+  assertion, device code reused.
+* Server registration, with the secret never listed.
+* ADR-0012 realtime: the player sees 0 feed entries mid-round and 9 at round end; staff see 9 live;
+  no alive counts are sent to players.
+* ADR-0014 verified highlights: forged or foreign highlight ids attach nothing.
+* Duplicate clip upload gets 409.
+* Uploads, with SEC-006 checked by a SigV4 oracle. A wrong-size part is caught by the backend at
+  complete. Complete is idempotent.
+* Quotas: 413 and 429.
+* Admin queue → approve → collection → download, with an identical sha256.
+* Telemetry negatives: replayed seq, bad signature, ±400 s skew, server mismatch, oversize batch,
+  out-of-order seq.
+* Secret rotation grace, and a deactivated server.
+* GDPR export and `DELETE /v1/me`; the deleted account's socket gets `Goodbye{SessionRevoked}`.
+
+### Results (agent run, base 71d8958)
+* fmt clean; clippy clean.
+* `cargo test --workspace`: 477 passed, 0 failed, 8 ignored.
+* shellcheck clean.
+* `e2e.sh`: 1 passed in 60.7 s.
+* Highlight precision and recall were 1.0000 for every kind:
+  * HTTP pipeline: 9 matches, 100 highlights.
+  * Offline, live delivery: 52 matches, 757 highlights.
+  * Offline, burst replay: 50 matches, 673 highlights.
+
+### Findings
+* **QA-E2E-01 (medium):** the declared sha256 is not checked against the uploaded bytes
+  (`services/api/src/uploads.rs`, `complete`). Tracked as F-27 (async verifier). Until it lands,
+  treat sha256 as client-declared.
+* **QA-E2E-02 (low):** `quota::validate_env` was not called at startup. **Fixed by T2.8**
+  (`validate_policy_env` in `main.rs`).
+* **QA-E2E-03 (low, design limit):** a match is dropped whole if its start is more than 10 min old
+  (`crates/csl-highlights/src/config.rs:137`). This happens on backlog replay after an outage.
+  Document it for plugin authors, or add a stale-drop metric.
+* **Observation:** revoked sessions' sockets close only on the 60 s periodic token check. There is
+  no immediate push.
+* **Observation:** highlight rows keep the SteamID after account deletion (game-server data).
+  They expire with `CSL_RETENTION_HIGHLIGHT_DAYS`. Document this in the privacy docs.
+
+### Outstanding
+* moto does not verify presigned signatures. A MinIO or R2 leg would prove storage-side
+  rejection.
+* The desktop-side end-to-end steps are still `#[ignore]` in `e2e_pipeline.rs`.
+* Missing coverage: an editor-role RBAC matrix, and refresh-token reuse.
+
+### Dependencies
+* Agent 08: F-27 (QA-E2E-01), and the API.md revocation-delay wording.
+* Agent 04: QA-E2E-03.
+* Agent 13: an `e2e.sh` CI job (PG 16 plus a moto/botocore venv, about 75 s).
