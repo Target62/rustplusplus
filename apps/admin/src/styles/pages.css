@@ -19,7 +19,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 2px 8px 18px;
+  padding: 8px 8px 18px;
   font-size: var(--fs-lg);
   letter-spacing: 0.01em;
 }
@@ -49,13 +49,23 @@
   line-height: 1;
 }
 .wordmark__csl {
-  font-weight: 700;
-  font-size: 18px;
+  position: relative;
+  font-weight: var(--display-weight-heavy);
+  font-size: 19px;
   letter-spacing: 0.04em;
   color: var(--text-1);
 }
+/* The crown sits above the CSL wordmark (brief §3). */
+.wordmark__crown {
+  position: absolute;
+  left: 50%;
+  top: -0.62em;
+  transform: translateX(-50%);
+  width: 0.78em;
+  height: auto;
+}
 .wordmark__capture {
-  font-weight: 600;
+  font-weight: var(--display-weight);
   font-size: 15px;
   letter-spacing: 0.16em;
   color: var(--text-2);
@@ -87,7 +97,7 @@
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   color: var(--text-2);
   font-weight: 520;
 }
@@ -97,9 +107,12 @@
   text-decoration: none;
 }
 .nav-link.active {
-  background: var(--volt-soft);
-  color: var(--volt-text);
-  box-shadow: inset 2px 0 0 var(--volt);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.nav-link.active svg {
+  color: var(--accent-text);
 }
 .sidebar-foot {
   margin-top: auto;
@@ -139,8 +152,8 @@
 .avatar {
   display: grid;
   place-items: center;
-  background: var(--volt-soft);
-  color: var(--volt-text);
+  background: var(--accent-soft);
+  color: var(--text-1);
   font-weight: 700;
 }
 .usercard-text {
@@ -278,7 +291,7 @@
   color: var(--text-2);
   background: transparent;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   padding: 5px 12px;
   cursor: pointer;
   height: 28px;
@@ -323,19 +336,23 @@
   grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
   gap: 14px;
 }
+/* Hard-edged cards: 8 px radius, 1 px border, red ring at 35 % on hover (brief §3). */
 .card {
   background: var(--surface-1);
   border: 1px solid var(--line-2);
   border-radius: var(--r-lg);
   overflow: hidden;
-  transition: border-color 0.12s;
+  transition:
+    border-color var(--dur-1),
+    box-shadow var(--dur-1);
 }
 .card:hover {
-  border-color: var(--line-3);
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 1px var(--accent-ring);
 }
 .card.active {
-  border-color: var(--volt);
-  box-shadow: 0 0 0 1px var(--volt);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 .card-link {
   display: block;
@@ -358,8 +375,8 @@
   position: relative;
   aspect-ratio: 16 / 9;
   background:
-    linear-gradient(135deg, rgb(203 242 61 / 0.08), transparent 55%),
-    repeating-linear-gradient(45deg, rgb(255 255 255 / 0.025) 0 6px, transparent 6px 12px),
+    radial-gradient(60% 80% at 50% 110%, rgb(224 30 43 / 0.16), transparent 70%),
+    repeating-linear-gradient(45deg, rgb(255 255 255 / 0.02) 0 6px, transparent 6px 12px),
     var(--surface-2);
   display: grid;
   place-items: center;
@@ -496,20 +513,44 @@
 }
 
 /* ---------- sign-in ---------- */
+/* Login: league-background art behind a dark scrim (brief §4/§8), card on top. */
 .signin {
+  position: relative;
+  isolation: isolate;
   min-height: 100vh;
   display: grid;
   place-items: center;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+.signin-bg {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 70% 30%;
+}
+.signin::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   background:
-    radial-gradient(900px 500px at 50% -10%, rgb(203 242 61 / 0.08), transparent 60%), var(--bg-1);
+    linear-gradient(90deg, var(--bg-0) 0%, var(--scrim-art) 38%, rgb(7 8 11 / 55%) 100%),
+    linear-gradient(0deg, var(--bg-0) 0%, transparent 45%);
 }
 .signin-card {
   width: 440px;
-  padding: 36px 36px 28px;
+  padding: 40px 36px 28px;
   border-radius: var(--r-lg);
-  background: var(--surface-1);
+  background: rgb(15 18 24 / 0.94);
   border: 1px solid var(--line-2);
-  box-shadow: 0 30px 80px rgb(0 0 0 / 0.5);
+  border-top: 2px solid var(--accent);
+  box-shadow:
+    0 30px 80px rgb(0 0 0 / 0.6),
+    0 -18px 60px -30px var(--accent-glow);
   position: relative;
   text-align: center;
   display: grid;
@@ -519,17 +560,7 @@
 .signin-card h1 {
   font-size: var(--fs-2xl);
 }
-.signin-card::before {
-  content: '';
-  position: absolute;
-  top: -1px;
-  right: -1px;
-  width: 22px;
-  height: 22px;
-  border-top-right-radius: var(--r-lg);
-  background: linear-gradient(225deg, var(--volt) 0 34%, transparent 34%);
-  pointer-events: none;
-}
+
 .signin-lead {
   color: var(--text-2);
   margin: 0 0 8px;
@@ -551,8 +582,8 @@
   letter-spacing: 0.14em;
   padding: 12px 22px;
   border-radius: var(--r-md);
-  background: var(--surface-2);
-  border: 1px dashed var(--volt);
+  background: var(--bg-0);
+  border: 1px dashed var(--accent-line);
   color: var(--text-1);
 }
 .signin-actions {
@@ -582,7 +613,8 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--volt);
+  background: var(--live);
+  box-shadow: 0 0 8px var(--accent-glow);
   animation: pulse 1.2s ease-in-out infinite;
 }
 .access-denied {
@@ -612,9 +644,11 @@
   color: var(--text-3);
 }
 .tile-value {
-  font-size: 26px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: var(--display-weight);
+  letter-spacing: var(--display-tracking);
+  line-height: 1.1;
   font-variant-numeric: tabular-nums;
 }
 .tile-sub {
@@ -653,10 +687,10 @@
   font-family: var(--font-ui);
 }
 .bar-accent {
-  fill: var(--volt);
+  fill: var(--accent);
 }
 .bar-accent-bg {
-  background: var(--volt);
+  background: var(--accent);
 }
 .bar-pending {
   background: var(--st-pending);
@@ -732,7 +766,7 @@
   color: var(--text-2);
   background: transparent;
   border: 0;
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   padding: 9px 10px;
   cursor: pointer;
   text-align: left;
@@ -741,9 +775,9 @@
   background: var(--surface-3);
 }
 .list-select button.on {
-  background: var(--volt-faint);
-  color: var(--volt-text);
-  box-shadow: inset 2px 0 0 var(--volt);
+  background: var(--accent-faint);
+  color: var(--text-1);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .list-select button.on .muted {
   color: var(--text-2);
@@ -809,5 +843,5 @@ tr.dragging {
   opacity: 0.45;
 }
 tr.drop-target > td {
-  box-shadow: inset 0 2px 0 var(--volt);
+  box-shadow: inset 0 2px 0 var(--accent);
 }

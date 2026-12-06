@@ -63,11 +63,11 @@ function thumbnailFor(kinds: { type: string }[], n: number): string {
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">` +
     `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">` +
-    `<stop offset="0" stop-color="hsl(${hue} 35% 22%)"/><stop offset="1" stop-color="#0b0d10"/>` +
+    `<stop offset="0" stop-color="hsl(${hue} 35% 22%)"/><stop offset="1" stop-color="#0a0d13"/>` +
     `</linearGradient></defs><rect width="320" height="180" fill="url(#g)"/>` +
     `<path d="M0 140 L90 90 L150 120 L230 60 L320 110 V180 H0Z" fill="hsl(${hue} 30% 12%)" opacity=".8"/>` +
-    `<circle cx="${60 + ((n * 37) % 200)}" cy="${50 + ((n * 23) % 60)}" r="6" fill="#cbf23d" opacity=".9"/>` +
-    `<text x="14" y="168" fill="#aab1bc" font-family="sans-serif" font-size="13" letter-spacing="2">${label}</text>` +
+    `<circle cx="${60 + ((n * 37) % 200)}" cy="${50 + ((n * 23) % 60)}" r="6" fill="#e01e2b" opacity=".9"/>` +
+    `<text x="14" y="168" fill="#9ca3af" font-family="sans-serif" font-size="13" letter-spacing="2">${label}</text>` +
     `</svg>`;
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
