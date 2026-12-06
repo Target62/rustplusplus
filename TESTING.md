@@ -20,3 +20,12 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 | 2026-12-06 | Admin UI | `pnpm test` (apps/admin) | 85 passed | Lead |
 | 2026-12-06 | Storage/uploader vs S3 emulator | `run-emulator-tests.sh`, uploader e2e_moto | 6 + 1 passed | Lead |
 | 2026-12-06 | Audio 4 h drift sim | `cargo test --release -p csl-audio -- --include-ignored` | 45 passed | Lead |
+
+### 2026-12-06 — lead re-verification after T2.1a + T2.2b merges (HEAD 817e64b)
+* `cargo fmt --all --check` OK; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `cargo test --workspace` (Postgres 16 csl_test, moto S3 at 127.0.0.1:5121): **472 passed, 0 failed, 10 ignored**.
+  Includes `services/api/tests/security_round1.rs` (SEC-001/005/006/007/008/009 regressions) and
+  `r2_storage::register_upload_complete_against_s3_emulator` (ran, not skipped).
+* `cargo test -p csl-capture --features dev-synthetic`: 55 lib + 1 bin + 5 stdio passed; `cargo test -p csl-audio`: 48 passed.
+* `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets`: OK.
+* Not verifiable here: Windows runtime (WGC/MF/WASAPI, minidumps), MF AAC priming on hardware, live R2/Steam.
