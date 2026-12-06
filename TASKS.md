@@ -16,7 +16,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T1.12 QA harness: Postgres/S3-emulator/ffprobe tooling, cross-crate test plan (Agent 12)
 
 ## P2 Integration (queued)
-- ▶ T2.0 Contracts hardening v2 (Agent 01): resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
+- ✅ T2.0 Contracts hardening v2 (Agent 01) — 403 workspace tests green, ADR-0011: resolve QA findings C-1…C-17 (docs/agents/AGENT-12-qa.md) — dedicated RegisterClipRequest (C-5), forward-compatible telemetry kinds (C-4), NaN-safe floats (C-2), missing DTOs (C-6), replay/seq ADR (C-9/C-10), IPC Hello (C-12), canonical SteamId (C-7/8), validation (C-3/C-14); ADR-0011
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
 - ☐ T2.1 Recorder ← csl-audio AudioFeed + AAC priming (Agent 02, after T2.0); desktop core ↔ recorder supervisor + IPC client (Agent 07, after T1.07)
 - ☐ T2.2 Backend uses csl-highlights + csl-telemetry + csl-storage (after T2.0; owner Agent 08)

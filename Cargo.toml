@@ -52,3 +52,10 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 panic = "unwind"
+
+# Smaller dev builds: keep line tables for backtraces, drop full debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
