@@ -6,9 +6,9 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T0.1 Workspace, contracts crate, architecture docs, ADRs (Lead/01)
 
 ## P1 Parallel build (launched 2026-12-06, isolated worktrees)
-- ▶ T1.02 Recording engine core: ring buffer, pacer, MP4 muxer, IPC framing, Windows WGC+D3D11+MF encoder, `csl-recorder` binary (Agent 02)
+- ✅ T1.02 Recording engine core: ring buffer, pacer, MP4 muxer, IPC framing, Windows WGC+D3D11+MF encoder, `csl-recorder` binary (Agent 02)
 - ✅ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
-- ▶ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
+- ✅ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
 - ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
 - ✅ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
 - ▶ T1.07 Desktop app: Tauri shell + premium React UI (Agent 07)
@@ -41,3 +41,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
 - ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
 - ☐ F-03d Capture multiple voice apps (currently first running of `voice_process_names`)
+- ☐ F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
+- ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
+- ☐ F-04a Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
+- ☐ F-04b Plugin: flush ≤ 5 s, seq monotonic; recalibrate scoring weights on real telemetry (needs live data)
