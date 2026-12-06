@@ -1,0 +1,8 @@
+{
+  "bitrate_kbps": 60000,
+  "codec": "hevc",
+  "encoder": null,
+  "fps": 240.0,
+  "height": 1440,
+  "width": 2560
+}

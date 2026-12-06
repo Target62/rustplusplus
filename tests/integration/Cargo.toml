@@ -1,14 +1,31 @@
 [package]
 name = "csl-integration-tests"
-description = "Cross-crate integration, contract-stability and end-to-end tests. Owner: Agent 12 (QA)."
+description = "Cross-crate integration, contract-stability and end-to-end tests, plus the telemetry simulator. Owner: Agent 12 (QA)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "telemetry-sim"
+path = "src/bin/telemetry-sim.rs"
+
 [dependencies]
 csl-contracts.workspace = true
+csl-telemetry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+ureq = { version = "3", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
 
 [lints]
 workspace = true

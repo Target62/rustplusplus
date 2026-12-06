@@ -1,0 +1,12 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e04",
+  "kind": {
+    "round": 4,
+    "type": "round_ended",
+    "winner_team_key": "t-bravo"
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515204000,
+  "round": 2,
+  "seq": 4
+}

@@ -1,0 +1,11 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e08",
+  "kind": {
+    "team_key": "t-bravo",
+    "type": "team_eliminated"
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515208000,
+  "round": 2,
+  "seq": 8
+}

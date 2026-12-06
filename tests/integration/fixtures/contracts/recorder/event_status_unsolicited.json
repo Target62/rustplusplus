@@ -1,0 +1,16 @@
+{
+  "request_id": null,
+  "status": {
+    "buffered_bytes": 402653184,
+    "buffered_ms": 120000,
+    "capture_height": 1440,
+    "capture_width": 2560,
+    "encode_latency_us": 2400,
+    "encoder": "AMD AMF H.264",
+    "fps_actual": 239.8,
+    "frames_dropped": 3,
+    "state": "buffering",
+    "target_process": "RustClient.exe"
+  },
+  "type": "status"
+}

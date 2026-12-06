@@ -1,0 +1,25 @@
+{
+  "audio_tracks": [],
+  "created_at": 1796515200000,
+  "duration_ms": 30000,
+  "favorite": false,
+  "highlight": null,
+  "id": "01920000-0000-7000-8000-000000000c11",
+  "match_context": null,
+  "owner": null,
+  "sha256": null,
+  "size_bytes": 1000,
+  "tags": [],
+  "title": "Manual clip",
+  "upload": {
+    "type": "not_uploaded"
+  },
+  "video": {
+    "bitrate_kbps": 20000,
+    "codec": "h264",
+    "encoder": null,
+    "fps": 60.0,
+    "height": 720,
+    "width": 1280
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "max_kbps": 45000,
+  "target_kbps": 30000,
+  "type": "vbr"
+}

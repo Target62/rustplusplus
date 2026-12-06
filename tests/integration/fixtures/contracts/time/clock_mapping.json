@@ -1,0 +1,6 @@
+{
+  "capture_anchor_us": 5000000,
+  "server_offset_ms": -250,
+  "server_offset_uncertainty_ms": 12,
+  "unix_anchor_ms": 1796515200000
+}

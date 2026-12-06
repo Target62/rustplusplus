@@ -1,0 +1,27 @@
+{
+  "audio_tracks": [
+    {
+      "bitrate_kbps": 96,
+      "channels": 1,
+      "codec": "aac",
+      "index": 1,
+      "role": "microphone",
+      "sample_rate": 48000
+    }
+  ],
+  "clip_id": "01920000-0000-7000-8000-000000000c11",
+  "duration_ms": 14250,
+  "end_us": 15250000,
+  "path": "C:\\Clips\\clip.mp4",
+  "size_bytes": 71303168,
+  "start_us": 1000000,
+  "type": "clip_saved",
+  "video": {
+    "bitrate_kbps": 60000,
+    "codec": "hevc",
+    "encoder": null,
+    "fps": 240.0,
+    "height": 1440,
+    "width": 2560
+  }
+}
