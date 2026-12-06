@@ -1,63 +1,109 @@
 # API Contracts
 
 Types referenced here are defined in `crates/csl-contracts` (module in brackets). That crate is
-authoritative; this file is the endpoint/command index. Changes: see CLAUDE.md.
+authoritative; this file is the endpoint/command index. Changes: see CLAUDE.md. Wire changes
+and their before/after JSON: DECISIONS.md ADR-0011 (and ADR-0012/0013/0014).
+
+General wire rules (ADR-0011): JSON, `snake_case`; tagged enums use `"type"` (or `"status"`
+for `DeviceTokenResponse`). `SteamId` is a decimal **string** of an individual SteamID64
+(`76561197960265729..=76561202255233023`; numbers in range are still accepted). Floats are
+always finite on the wire; readers accept `null` for a float and use its documented fallback.
+Clients ignore unknown fields; message/event/kind enums have an `unknown`/`other` catch-all
+(ignored by receivers); command/authority enums (`Role`, `RecorderCommand`,
+`DeviceTokenResponse`, `RegisterServerRequest.region`) stay strict.
 
 ## 1. Backend REST (`services/api`), base `https://api.<domain>/v1`
 
-Auth: `Authorization: Bearer <access_token>` unless **public**. Errors: `ApiError` [api],
-status codes 400 validation_failed, 401 unauthorized, 403 forbidden, 404 not_found,
-409 conflict, 413 too_large, 429 rate_limited, 5xx internal.
+Auth: `Authorization: Bearer <access_token>` unless **public**. Errors: `ApiError` [api]
+`{code, message}`; `code` is a plain string from `ApiErrorCode` (unknown codes →
+`ApiErrorCode::Unknown`, treat by HTTP status): 400 `validation_failed`, 401 `unauthorized`,
+403 `forbidden`, 404 `not_found`, 409 `conflict` / `duplicate_clip`, 413 `too_large`,
+429 `rate_limited` (`Retry-After`), 502 `storage_error`, 5xx `internal`. Error bodies may carry
+extra fields (e.g. `ClipConflict`).
+Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
 |---|---|---|
-| `GET /health` | public | `{status:"ok"}` (no `/v1`) |
+| `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 otherwise; no `/v1`) |
 | `GET /v1/time` | public | → `ServerTime` |
-| `POST /v1/auth/device` | public | → `DeviceAuthStart` |
-| `GET /auth/steam/start?user_code=` | public (browser) | 302 → Steam OpenID |
-| `GET /auth/steam/callback` | public (browser) | verifies OpenID (`check_authentication`), approves device |
-| `POST /v1/auth/device/token` | public | `DeviceTokenRequest` → `DeviceTokenResponse` |
-| `POST /v1/auth/refresh` | public | `RefreshRequest` → `TokenPair` (rotates) |
-| `POST /v1/auth/logout` | user | revokes refresh family |
+| `POST /v1/auth/device` | public, IP-limited | → `DeviceAuthStart` |
+| `GET /auth/steam/start?user_code=[&confirm=1]` | public (browser) | HTML confirmation page; with `confirm=1` 302 → Steam OpenID |
+| `GET /auth/steam/deny?user_code=` | public (browser) | marks the request `denied` |
+| `GET /auth/steam/callback?user_code=&state=&openid.*` | public (browser) | verifies the assertion (`check_authentication`), approves device; HTML |
+| `POST /v1/auth/device/token` | public | `DeviceTokenRequest` → `DeviceTokenResponse` (`pending` / `slow_down{interval_s}` / `approved` / `denied` / `expired`; **200** for all, ADR-0011) |
+| `POST /v1/auth/refresh` | public, IP-limited | `RefreshRequest` → `TokenPair` (rotates; reuse → 401 + family revoked) |
+| `POST /v1/auth/logout` | user | 204, revokes the refresh family (open sockets get `Goodbye{session_revoked}`) |
 | `GET /v1/me` | user | → `Me` |
-| `POST /v1/clips` | user | `RegisterClipRequest` → `ClipMetadata` (409 + existing on sha dup) |
+| `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds) |
 | `GET /v1/clips?cursor=&limit=` | user | → `Page<ClipMetadata>` (own clips) |
 | `GET /v1/clips/{id}` | owner/editor | → `ClipMetadata` |
-| `DELETE /v1/clips/{id}` | owner/admin | deletes object + row |
-| `POST /v1/clips/{id}/upload` | owner | `CreateUploadRequest` → `CreateUploadResponse` |
-| `POST /v1/uploads/{id}/parts` | owner | `PresignPartsRequest` → `PresignPartsResponse` |
-| `POST /v1/uploads/{id}/complete` | owner | `CompleteUploadRequest` → `ClipMetadata` |
-| `DELETE /v1/uploads/{id}` | owner | abort |
-| `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime] |
-| `POST /v1/telemetry/batch` | HMAC (server) | `TelemetryBatch` [telemetry] → `{accepted:n, duplicates:n}` |
-| `GET /v1/matches/live` | user | → `Option<LiveMatch>` |
+| `DELETE /v1/clips/{id}` | owner/admin | 204 (object + row) |
+| `POST /v1/clips/{id}/upload` | owner | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload) |
+| `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` |
+| `POST /v1/uploads/{id}/complete` | owner | `CompleteUploadRequest` → `ClipMetadata` (idempotent; resolves a pending `highlight_id`) |
+| `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent) |
+| `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime]; subprotocol `csl.v1, bearer.<token>` or `?access_token=` |
+| `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when none; `LiveTeam.alive` omitted, ADR-0012) |
+| `POST /v1/telemetry/batch` | HMAC (server) | `TelemetryBatch` [telemetry] → `TelemetryAck {accepted, duplicates, ignored}` (≤ 1 MiB) |
 
-Admin (`editor` or `admin` role) — defined by Agents 08/09, added here before implementation:
+`POST /v1/clips` trust model (ADR-0011 C-5, ADR-0014): the owner comes from the token;
+`RegisterClipRequest` has no `owner`/`local_path`/`upload`/`favorite`. A highlight is sent as
+`highlight_id` (the id from `HighlightDetected`); the backend copies kinds/score/window/match
+from its own row and sets `verified` only if that highlight belongs to the caller's SteamID.
+Hotkey clips send `manual_highlight` (`source: manual`, kinds all `manual`), never verified.
+The deprecated `highlight` field (full client highlight) is accepted for one release: only its
+`id` is used.
 
-| Method & path | Role | Purpose |
+Admin (`editor` or `admin` role):
+
+| Method & path | Role | Request → Response |
 |---|---|---|
-| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&sort=&cursor=` | editor | highlight/clip queue |
-| `GET /v1/admin/clips/{id}/download` | editor | → `{url, expires_at}` presigned GET (original quality) |
-| `POST /v1/admin/clips/{id}/review` | editor | `{status: approved|rejected|needs_edit, note}` |
-| `POST /v1/admin/clips/{id}/assign` | admin | `{editor_user_id}` |
-| `GET/POST /v1/admin/collections`, `POST /v1/admin/collections/{id}/items` | editor | recap collections |
-| `GET /v1/admin/storage` | admin | storage analytics |
-| `POST /v1/admin/servers` | admin | register game server → `{server_id, secret}` (secret shown once) |
-| `POST /v1/admin/servers/{id}/rotate` | admin | rotate secret |
-| `GET/POST /v1/admin/users/{id}/roles` | admin | RBAC |
-| `GET /v1/admin/tournaments`, `GET /v1/admin/matches` | editor | browsing |
+| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&assigned_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips) |
+| `GET /v1/admin/clips/{id}/download` | editor | → `DownloadUrl` (presigned GET, 10 min) |
+| `POST /v1/admin/clips/{id}/review` | editor | `ReviewRequest` → `AdminClipItem` |
+| `POST /v1/admin/clips/{id}/assign` | admin | `AssignRequest` → `AdminClipItem` |
+| `GET /v1/admin/collections`, `POST /v1/admin/collections` | editor | → `Page<Collection>`; `CreateCollectionRequest` → 201 `Collection` |
+| `GET /v1/admin/collections/{id}` | editor | → `CollectionDetail` |
+| `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate) |
+| `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
+| `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
+| `POST /v1/admin/servers/{id}/rotate` | admin | → `ServerSecret` |
+| `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
+| `GET /v1/admin/users?query=&cursor=&limit=` | admin | → `Page<AdminUser>` |
+| `GET /v1/admin/users/{id}/roles` | admin | → `AdminUser` |
+| `POST /v1/admin/users/{id}/roles` | admin | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin) |
+| `GET /v1/admin/tournaments` | editor | → `Page<AdminTournament>` |
+| `GET /v1/admin/matches?tournament=&status=live\|ended` | editor | → `Page<AdminMatch>` |
 
 ## 2. Telemetry ingest (plugin → backend)
-See `csl_contracts::telemetry` module docs for signing (`X-CSL-Server`, `X-CSL-Timestamp`,
-`X-CSL-Signature: v1=<hex hmac>`), skew (±300 s), batch limit (500), replay protection (seq).
+See the `csl_contracts::telemetry` module docs (normative): signing (`X-CSL-Server`,
+`X-CSL-Timestamp`, `X-CSL-Signature: v1=<hex hmac>` over `"{timestamp}.{raw body}"`), skew
+(±300 s), batch limit (500), `X-CSL-Server` must equal `body.server_id` (400 otherwise; the
+header's secret is used, so a forged header fails with 401). Replay semantics (ADR-0011 C-9/C-10):
+events are deduplicated by `event_id` and by `(server_id, secret epoch, seq)`; a batch that is
+partly or fully replayed is **200** with those events counted in `duplicates`; unseen lower
+`seq` values are accepted (reordering/retries), bounded guards use `REPLAY_WINDOW` (1024).
+Unknown event kinds are not stored and are counted in `ignored`. Match identity is
+`(server_id, match_key)`; plugins should use globally unique keys (UUIDs recommended).
 
 ## 3. Realtime WebSocket
 `GET /v1/realtime` — see `csl_contracts::realtime`. Server sends `Hello` first. Client pings
 every 10 s for time sync (NTP-style; offset = server - (t0+t3)/2 over min-RTT samples).
+Server → client: `hello`, `pong`, `match_update`, `match_ended`, `round_ended`,
+`highlight_detected`, `feed_event`, `error{code,message}` (a client frame was rejected; socket
+stays open), `goodbye{reason}` (sent right before the server closes: `session_revoked`,
+`token_expired`, `idle_timeout`, `protocol_violation`, `server_shutdown`, `other`).
+Unknown message types on either side deserialize to `unknown` and are ignored.
+ADR-0012: players never receive `LiveTeam.alive` and get `feed_event`s only for ended rounds
+(enforcement: T2.2).
 
 ## 4. Recorder IPC (desktop ⇄ csl-recorder)
-See `csl_contracts::recorder`: named pipe, u32-LE length + JSON, `RecorderRequest` →
-`RecorderEvent`.
+See `csl_contracts::recorder`: stdio/named pipe, u32-LE length + JSON, `RecorderRequest` →
+`RecorderEvent`. The recorder's **first** frame is `hello{protocol, build, pid}`; the desktop
+calls `check_hello` and refuses a recorder whose `protocol != IPC_PROTOCOL_VERSION` (1).
+`SaveClip` with `end_us <= start_us` is answered with `nack{error: {code: invalid_request}}`.
+`RecorderStatus.audio` is a per-source `AudioSourceStatus[]` (role, level/peak dBFS, drift ppm,
+connected).
 
 ## 5. Desktop commands (UI ⇄ Tauri core)
 Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `settings` / `clip`.
@@ -65,11 +111,11 @@ Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `
 | Command | Args | Returns |
 |---|---|---|
 | `get_status` | — | `AppStatus` |
-| `get_settings` / `save_settings` | — / `{settings: AppSettings}` | `AppSettings` |
-| `list_clips` | `{query: ClipQuery}` | `ClipList` |
+| `get_settings` / `save_settings` | — / `{settings: AppSettings}` | `AppSettings` (save: `AppSettings::validate()`, errors as `SettingsError[]`) |
+| `list_clips` | `{query: ClipQuery}` (all fields optional; limit default 50, max 200) | `ClipList` |
 | `get_clip` | `{id}` | `ClipMetadata` |
-| `update_clip` | `{id, title?, favorite?, tags?}` | `ClipMetadata` |
-| `delete_clip` | `{id, delete_file: bool}` | — |
+| `update_clip` | `UpdateClipRequest` `{id, title?, favorite?, tags?}` | `ClipMetadata` |
+| `delete_clip` | `DeleteClipRequest` `{id, delete_file}` | — |
 | `reveal_clip` | `{id}` | opens Explorer |
 | `save_clip_now` | `{seconds?}` | `ClipId` (manual clip) |
 | `start_buffer` / `stop_buffer` | — | — |
@@ -77,8 +123,8 @@ Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `
 | `sign_in` | — | `DeviceAuthStart` (opens browser) |
 | `sign_out` | — | — |
 | `get_me` | — | `Option<Me>` |
-| `list_audio_devices` | — | `[{id, name, kind: "input"|"output", is_default}]` |
-| `list_encoders` | — | `[{id, name, vendor, codecs: VideoCodec[], hardware}]` |
+| `list_audio_devices` | — | `AudioDeviceInfo[]` `{id, name, kind: "input"\|"output", is_default}` |
+| `list_encoders` | — | `EncoderInfo[]` `{id, name, vendor: nvidia\|amd\|intel\|microsoft\|other, codecs: VideoCodec[], hardware}` |
 
 Events: `app://status` (`AppStatus`), `app://clip-saved` (`ClipSavedNotice`),
 `app://upload-progress` (`UploadProgress`), `app://notification` (`Notice`),
