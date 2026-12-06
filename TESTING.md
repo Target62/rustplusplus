@@ -46,3 +46,6 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
   Fixed test-side: `e2e_support::clip_bytes` now emits a valid `ftyp`+`mdat` prefix.
 * `CSL_QA_VENV=~/.moto-venv tools/qa/e2e.sh`: **1 passed (60.5 s)**; precision/recall 1.0000 for clutch,
   match_win, multi_kill, round_win, team_wipe (9 matches, 100 highlights); findings reproduced: 1 (QA-E2E-01 → F-27).
+
+### 2026-12-06 — lead verification T2.10 (F-29/F-30)
+* fmt OK; clippy (csl-telemetry, csl-highlights) clean; `cargo test -p csl-telemetry -p csl-highlights -p csl-integration-tests`: **163 passed, 0 failed**. Agent's full-workspace run: 492 passed, 0 failed.
