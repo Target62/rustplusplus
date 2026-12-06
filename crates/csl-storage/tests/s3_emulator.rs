@@ -329,7 +329,9 @@ async fn copy_object_moves_clip_to_approved_prefix() {
 /// Run the botocore SigV4 oracle (`tests/sigv4_oracle.py`) on `url` for a request with
 /// `headers`; `None` when no oracle interpreter is configured (`CSL_SIGV4_PYTHON`).
 fn oracle_accepts(method: &str, url: &str, headers: &[(&str, String)]) -> Option<bool> {
-    let python = std::env::var("CSL_SIGV4_PYTHON").ok().filter(|v| !v.is_empty())?;
+    let python = std::env::var("CSL_SIGV4_PYTHON")
+        .ok()
+        .filter(|v| !v.is_empty())?;
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sigv4_oracle.py");
     let out = std::process::Command::new(python)
         .arg("-I")
@@ -357,7 +359,10 @@ async fn sec_006_part_length_is_signed() {
     let id = store.create_multipart(key, "video/mp4").await.unwrap();
     let len = 4096u64;
     let url = store.presign_upload_part(key, &id, 1, len, TTL).unwrap();
-    assert!(url.contains("X-Amz-SignedHeaders=content-length%3Bhost"), "{url}");
+    assert!(
+        url.contains("X-Amz-SignedHeaders=content-length%3Bhost"),
+        "{url}"
+    );
 
     match oracle_accepts("PUT", &url, &[("content-length", len.to_string())]) {
         Some(ok) => {

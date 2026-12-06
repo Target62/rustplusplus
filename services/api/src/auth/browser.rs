@@ -39,7 +39,7 @@ const COOKIE_MAX_AGE_S: u32 = 900;
 /// | `CSL_MAX_PENDING_DEVICE_REQUESTS` | 10 000 | global cap of unexpired pending device requests |
 ///
 /// Per-IP limits derive from `Config::rl_auth_ip_per_min` (default 60): device-flow starts
-/// `/6` (10/min), unknown-code lookups on the sign-in pages `/3` (20/min).
+/// `max(/6, min(budget, 10))` (10/min), unknown-code lookups on the sign-in pages `/3` (20/min).
 #[derive(Debug, Clone)]
 pub struct AuthPolicy {
     pub staff_refresh_idle_s: u64,
@@ -114,7 +114,10 @@ fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
         ipad[i] ^= k;
         opad[i] ^= k;
     }
-    let inner = Sha256::new().chain_update(ipad).chain_update(msg).finalize();
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(msg)
+        .finalize();
     Sha256::new()
         .chain_update(opad)
         .chain_update(inner)
@@ -303,12 +306,21 @@ mod tests {
     #[test]
     fn cookie_parsing_and_attributes() {
         let mut h = HeaderMap::new();
-        h.insert(COOKIE, HeaderValue::from_static("a=1; __Host-csl_login=xyz ; b=2"));
+        h.insert(
+            COOKIE,
+            HeaderValue::from_static("a=1; __Host-csl_login=xyz ; b=2"),
+        );
         assert_eq!(cookie(&h, LOGIN_COOKIE).as_deref(), Some("xyz"));
         assert_eq!(cookie(&h, CSRF_COOKIE), None);
         let c = login_cookie("tok");
         let s = c.to_str().unwrap();
-        for attr in ["__Host-csl_login=tok", "Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
+        for attr in [
+            "__Host-csl_login=tok",
+            "Path=/",
+            "Secure",
+            "HttpOnly",
+            "SameSite=Lax",
+        ] {
             assert!(s.contains(attr), "{s}");
         }
         assert!(!s.contains("Domain"), "__Host- cookies must not set Domain");
@@ -320,9 +332,15 @@ mod tests {
         let base = "https://api.example.com";
         let mut h = HeaderMap::new();
         assert!(same_origin(&h, base));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://api.example.com"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://api.example.com"),
+        );
         assert!(same_origin(&h, base));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!same_origin(&h, base));
         let mut h = HeaderMap::new();
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));

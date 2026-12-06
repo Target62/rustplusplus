@@ -210,7 +210,9 @@ fn map_error(status: u16, body: &str) -> StorageError {
 pub(crate) fn validate_content_type(content_type: &str) -> Result<(), StorageError> {
     if content_type.is_empty()
         || content_type.len() > 255
-        || content_type.chars().any(|c| c.is_control() || !c.is_ascii())
+        || content_type
+            .chars()
+            .any(|c| c.is_control() || !c.is_ascii())
     {
         return Err(StorageError::InvalidRequest("invalid content type".into()));
     }
@@ -628,7 +630,12 @@ mod tests {
         assert_eq!(q["X-Amz-Expires"], "900");
         assert!(
             store
-                .presign_put("thumbs/u/c.jpg", "image/jpeg\r\nx: y", 1, Duration::from_secs(1))
+                .presign_put(
+                    "thumbs/u/c.jpg",
+                    "image/jpeg\r\nx: y",
+                    1,
+                    Duration::from_secs(1)
+                )
                 .is_err()
         );
     }
@@ -661,7 +668,11 @@ mod tests {
         let ttl = Duration::from_secs(60);
         assert!(store.presign_upload_part("../x", "u", 1, 1, ttl).is_err());
         assert!(store.presign_upload_part("a/b", "u", 0, 1, ttl).is_err());
-        assert!(store.presign_upload_part("a/b", "u", 10_001, 1, ttl).is_err());
+        assert!(
+            store
+                .presign_upload_part("a/b", "u", 10_001, 1, ttl)
+                .is_err()
+        );
         assert!(store.presign_upload_part("a/b", "", 1, 1, ttl).is_err());
         assert!(store.presign_get("", ttl).is_err());
     }

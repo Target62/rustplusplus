@@ -1,0 +1,10 @@
+# cargo-audit configuration (SEC-022). Reasons are documented in deny.toml and
+# docs/agents/AGENT-08b-backend-security.md.
+[advisories]
+ignore = [
+    # rsa via sqlx-mysql: lockfile-only, never compiled.
+    "RUSTSEC-2023-0071",
+    # libsqlite3-sys 0.30 pinned in the root lock by sqlx 0.8; the desktop workspace uses the
+    # fixed rusqlite 0.43. Remove with the sqlx >= 0.9 upgrade.
+    "RUSTSEC-2026-0459",
+]

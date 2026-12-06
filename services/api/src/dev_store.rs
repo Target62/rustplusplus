@@ -126,9 +126,9 @@ impl ObjectStore for MemStore {
         ttl: Duration,
     ) -> Result<String, StorageError> {
         let mut g = self.lock();
-        // Recorded as `presign_part:{key}:{part}:{ttl_s}:{signed length}` (SEC-006 assertions).
+        // Recorded as `presign_part:{key}:{part}:len={signed length}:{ttl_s}` (SEC-006).
         g.calls.push(format!(
-            "presign_part:{key}:{part_number}:{}:{content_length}",
+            "presign_part:{key}:{part_number}:len={content_length}:{}",
             ttl.as_secs()
         ));
         if !g.uploads.contains_key(upload_id) {

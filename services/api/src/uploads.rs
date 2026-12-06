@@ -143,7 +143,10 @@ fn to_completed(u: &UploadRow, parts: Vec<PartInfo>) -> Vec<CompletedPart> {
 
 /// Mark the clip's upload as abandoned (object discarded) after a failed verification.
 async fn discard(state: &AppState, u: &UploadRow) -> ApiResult<()> {
-    let _ = state.store.abort_multipart(&u.object_key, &u.provider_upload_id).await;
+    let _ = state
+        .store
+        .abort_multipart(&u.object_key, &u.provider_upload_id)
+        .await;
     let _ = state.store.delete(&u.object_key).await;
     let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
@@ -623,7 +626,14 @@ mod tests {
 
     #[test]
     fn part_lengths_cover_the_object() {
-        for size in [1u64, 5 * MIB, 16 * MIB, 16 * MIB + 1, 100 * MIB + 7, 4 * GIB] {
+        for size in [
+            1u64,
+            5 * MIB,
+            16 * MIB,
+            16 * MIB + 1,
+            100 * MIB + 7,
+            4 * GIB,
+        ] {
             let (ps, count) = plan_parts(size, 16 * MIB);
             let total: u64 = (1..=count).map(|n| part_len(size, ps, count, n)).sum();
             assert_eq!(total, size, "size {size}");

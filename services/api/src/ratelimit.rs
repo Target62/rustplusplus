@@ -97,8 +97,8 @@ impl RateLimiter {
     /// Count one hit for `key`; `Err(retry_after_seconds)` when over `limit` per minute.
     pub fn check(&self, key: &str, limit: u32, now_ms: i64) -> Result<(), u64> {
         let key = bucket_key(key);
-        let shard_ix = usize::try_from(self.hasher.hash_one(key.as_ref()) % SHARDS as u64)
-            .unwrap_or(0);
+        let shard_ix =
+            usize::try_from(self.hasher.hash_one(key.as_ref()) % SHARDS as u64).unwrap_or(0);
         let mut shard = self.shards[shard_ix]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -201,11 +201,15 @@ impl IpNet {
         let ip = canonical(ip);
         match (self.addr, ip) {
             (IpAddr::V4(n), IpAddr::V4(i)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
                 u32::from(n) & mask == u32::from(i) & mask
             }
             (IpAddr::V6(n), IpAddr::V6(i)) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
                 u128::from(n) & mask == u128::from(i) & mask
             }
             _ => false,
@@ -314,10 +318,7 @@ pub fn resolve_client_ip(
         if let Some(h) = &cfg.client_ip_header {
             return header_ip(h).unwrap_or(peer).to_string();
         }
-        let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        else {
+        let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) else {
             return peer.to_string();
         };
         let mut client = peer;
@@ -409,7 +410,11 @@ mod tests {
     fn memory_is_bounded_and_overflow_is_limited() {
         let rl = RateLimiter::with_capacity(640);
         for i in 0..10_000 {
-            let _ = rl.check(&format!("auth:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), 5, 0);
+            let _ = rl.check(
+                &format!("auth:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+                5,
+                0,
+            );
         }
         assert!(rl.tracked_keys() <= 640, "{}", rl.tracked_keys());
         // Keys tracked before the flood keep their own budget.
@@ -431,7 +436,11 @@ mod tests {
         // Regression for SEC-008 (2): 60 001 distinct keys, then 1 000 checks < 50 ms.
         let rl = RateLimiter::new();
         for i in 0..60_001u32 {
-            let _ = rl.check(&format!("auth:2001:db8:{:x}:{:x}::1", i >> 16, i & 0xffff), 60, 1);
+            let _ = rl.check(
+                &format!("auth:2001:db8:{:x}:{:x}::1", i >> 16, i & 0xffff),
+                60,
+                1,
+            );
         }
         let start = std::time::Instant::now();
         for i in 0..1_000u32 {
@@ -456,7 +465,10 @@ mod tests {
     fn client_ip_defaults_to_peer() {
         let cfg = ProxyConfig::default();
         let peer = Some("203.0.113.9".parse().unwrap());
-        let h = hm(&[("x-forwarded-for", "1.1.1.1"), ("cf-connecting-ip", "2.2.2.2")]);
+        let h = hm(&[
+            ("x-forwarded-for", "1.1.1.1"),
+            ("cf-connecting-ip", "2.2.2.2"),
+        ]);
         assert_eq!(resolve_client_ip(&h, peer, false, &cfg), "203.0.113.9");
         assert_eq!(resolve_client_ip(&h, None, false, &cfg), "unknown");
         // dual-stack socket peer
@@ -484,10 +496,7 @@ mod tests {
         let lb = Some("10.1.2.3".parse().unwrap());
         // client -> Cloudflare (173.245.48.5) -> LB (10.1.2.3) -> API; the client spoofs a
         // left-most entry that must be ignored.
-        let h = hm(&[(
-            "x-forwarded-for",
-            "1.2.3.4, 198.51.100.20, 173.245.48.5",
-        )]);
+        let h = hm(&[("x-forwarded-for", "1.2.3.4, 198.51.100.20, 173.245.48.5")]);
         assert_eq!(resolve_client_ip(&h, lb, false, &cfg), "198.51.100.20");
         // A direct (untrusted) connection cannot spoof via headers.
         let direct = Some("198.51.100.99".parse().unwrap());
@@ -535,7 +544,15 @@ mod tests {
         let n = IpNet::parse("2001:db8::/32").unwrap();
         assert!(n.contains("2001:db8:ffff::1".parse().unwrap()));
         assert!(!n.contains("2001:db9::1".parse().unwrap()));
-        assert!(IpNet::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
-        assert!(IpNet::parse("10.0.0.1").unwrap().contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(
+            IpNet::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        assert!(
+            IpNet::parse("10.0.0.1")
+                .unwrap()
+                .contains("::ffff:10.0.0.1".parse().unwrap())
+        );
     }
 }

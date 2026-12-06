@@ -128,10 +128,7 @@ pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<
 }
 
 /// `DELETE /v1/me` — `204`. See the module docs for the stages.
-pub async fn delete(
-    State(state): State<AppState>,
-    user: AuthUser,
-) -> ApiResult<StatusCode> {
+pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
     state.check_rate(&format!("account_delete:{}", user.user_id), 3)?;
     let uid = user.user_id;
 
@@ -429,8 +426,7 @@ pub async fn retention_tick(
             let key: String = r.try_get("object_key")?;
             match state.store.head(&key).await {
                 Ok(None) => {
-                    let thumb =
-                        csl_storage::thumbnail_object_key(&UserId(owner), &ClipId(id));
+                    let thumb = csl_storage::thumbnail_object_key(&UserId(owner), &ClipId(id));
                     sqlx::query(
                         "INSERT INTO pending_object_deletions (object_key, reason, created_at)
                          VALUES ($1, 'clip_expired', $2) ON CONFLICT DO NOTHING",

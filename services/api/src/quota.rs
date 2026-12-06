@@ -118,7 +118,11 @@ impl Tier {
 }
 
 /// `(stored-bytes limit, daily limit)`; `None` = unlimited.
-pub fn limits(policy: &QuotaPolicy, user_quota_bytes: u64, tier: Tier) -> (Option<u64>, Option<u64>) {
+pub fn limits(
+    policy: &QuotaPolicy,
+    user_quota_bytes: u64,
+    tier: Tier,
+) -> (Option<u64>, Option<u64>) {
     match tier {
         Tier::Staff => (None, None),
         Tier::Rostered => (
@@ -132,10 +136,7 @@ pub fn limits(policy: &QuotaPolicy, user_quota_bytes: u64, tier: Tier) -> (Optio
     }
 }
 
-pub async fn tier_of(
-    conn: &mut sqlx::PgConnection,
-    user: &AuthUser,
-) -> Result<Tier, sqlx::Error> {
+pub async fn tier_of(conn: &mut sqlx::PgConnection, user: &AuthUser) -> Result<Tier, sqlx::Error> {
     if user.is_editor() {
         return Ok(Tier::Staff);
     }
@@ -145,7 +146,11 @@ pub async fn tier_of(
             .bind(steam)
             .fetch_one(&mut *conn)
             .await?;
-    Ok(if rostered { Tier::Rostered } else { Tier::Player })
+    Ok(if rostered {
+        Tier::Rostered
+    } else {
+        Tier::Player
+    })
 }
 
 /// Lock the user row and check that `size` more bytes fit the user's tier. Must run inside the
@@ -230,7 +235,10 @@ mod tests {
     #[test]
     fn tiers_and_env() {
         let p = QuotaPolicy::default();
-        assert_eq!(limits(&p, 50 * GIB, Tier::Player), (Some(5 * GIB), Some(5 * GIB)));
+        assert_eq!(
+            limits(&p, 50 * GIB, Tier::Player),
+            (Some(5 * GIB), Some(5 * GIB))
+        );
         assert_eq!(
             limits(&p, 50 * GIB, Tier::Rostered),
             (Some(50 * GIB), Some(20 * GIB))
@@ -240,7 +248,12 @@ mod tests {
         assert_eq!(limits(&p, GIB, Tier::Player).0, Some(GIB));
 
         let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
         };
         let p = QuotaPolicy::from_lookup(env(&[
             ("CSL_QUOTA_PLAYER_BYTES", "1000"),

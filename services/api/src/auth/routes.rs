@@ -14,10 +14,10 @@ use crate::crypto::{hash_token, normalize_user_code, random_token, random_user_c
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::ratelimit::bucket_key;
 use crate::state::{AppJson, AppState, ClientIp, html_escape, now_ms};
+use axum::Json;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use csl_contracts::api::{
     DeviceAuthStart, DeviceTokenRequest, DeviceTokenResponse, Me, RefreshRequest, Role, TokenPair,
 };
@@ -42,7 +42,7 @@ pub async fn device_start(
     // budget (per /64 for IPv6) plus a global cap on pending requests.
     state.check_rate(
         &format!("device_start:{ip}"),
-        (state.cfg.rl_auth_ip_per_min / 6).max(1),
+        device_start_limit(state.cfg.rl_auth_ip_per_min),
     )?;
     let now = now_ms();
     let pending: i64 = sqlx::query_scalar(
@@ -171,12 +171,11 @@ pub async fn device_token(
             let family = create_family(&state, user_id).await?;
             let mut conn = state.db.acquire().await?;
             let tokens = issue_tokens(&state, &mut conn, user_id, family).await?;
-            let roles: Vec<String> = sqlx::query_scalar(
-                "SELECT role FROM user_roles WHERE user_id = $1 ORDER BY role",
-            )
-            .bind(user_id.0)
-            .fetch_all(&state.db)
-            .await?;
+            let roles: Vec<String> =
+                sqlx::query_scalar("SELECT role FROM user_roles WHERE user_id = $1 ORDER BY role")
+                    .bind(user_id.0)
+                    .fetch_all(&state.db)
+                    .await?;
             audit::record(
                 &state,
                 Some(user_id),
@@ -220,6 +219,12 @@ struct PendingRequest {
     requester_ip: Option<String>,
     requester_user_agent: Option<String>,
     browser_binding_hash: Option<Vec<u8>>,
+}
+
+/// Per-IP device-flow starts per minute: a sixth of the auth budget, but at least
+/// `min(budget, 10)` (60/min → 10).
+fn device_start_limit(auth_per_min: u32) -> u32 {
+    (auth_per_min / 6).max(auth_per_min.min(10)).max(1)
 }
 
 /// Look up a pending request by user code. Unknown/expired codes count against a per-IP
@@ -464,8 +469,7 @@ pub async fn steam_callback(
         return e.into_response();
     }
     let login_cookie = cookie(&headers, LOGIN_COOKIE);
-    let mut resp = match steam_callback_inner(&state, &ip, &params, login_cookie.as_deref()).await
-    {
+    let mut resp = match steam_callback_inner(&state, &ip, &params, login_cookie.as_deref()).await {
         Ok(name) => page(
             StatusCode::OK,
             "Signed in",

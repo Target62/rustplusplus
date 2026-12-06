@@ -229,7 +229,9 @@ pub async fn queue(
     if let (Some(from), Some(to)) = (q.created_from, q.created_to)
         && from > to
     {
-        return Err(ApiErr::validation("created_from must not be after created_to"));
+        return Err(ApiErr::validation(
+            "created_from must not be after created_to",
+        ));
     }
     if let Some(from) = q.created_from {
         qb.push(" AND c.created_at >= ").push_bind(from);
@@ -671,14 +673,13 @@ pub async fn collection_remove_item(
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
     lock_collection(&mut tx, id).await?;
-    let removed = sqlx::query(
-        "DELETE FROM collection_items WHERE collection_id = $1 AND clip_id = $2",
-    )
-    .bind(id)
-    .bind(clip_id.0)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let removed =
+        sqlx::query("DELETE FROM collection_items WHERE collection_id = $1 AND clip_id = $2")
+            .bind(id)
+            .bind(clip_id.0)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
     if removed == 0 {
         return Err(ApiErr::not_found("clip is not in this collection"));
     }
@@ -830,6 +831,22 @@ pub async fn collection_add_item(
 }
 
 // ------------------------------------------------------------------ storage analytics
+
+/// Grace period for the previous server secret after a rotation, seconds
+/// (`CSL_SECRET_ROTATION_GRACE_S`, default 900; `0` = the old secret stops working at once).
+pub static SECRET_ROTATION_GRACE_S: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| match std::env::var("CSL_SECRET_ROTATION_GRACE_S") {
+        Err(_) => 900,
+        Ok(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
+            tracing::error!("CSL_SECRET_ROTATION_GRACE_S is not a number; using 900");
+            900
+        }),
+    });
+
+fn rotation_grace_until(now: i64) -> Option<i64> {
+    let grace = *SECRET_ROTATION_GRACE_S;
+    (grace > 0).then(|| now.saturating_add(i64::try_from(grace.min(86_400)).unwrap_or(900) * 1000))
+}
 
 /// `GET /v1/admin/storage`
 pub async fn storage(
@@ -1005,13 +1022,19 @@ pub async fn servers_rotate(
     let secret = random_token();
     let enc = state.secrets.seal(id.0.as_bytes(), secret.as_bytes());
     let updated = sqlx::query(
-        // SEC-028: rotation never re-activates a deactivated server.
-        "UPDATE game_servers SET secret_enc = $2, secret_epoch = secret_epoch + 1,
-                rotated_at = $3 WHERE id = $1",
+        // SEC-028: rotation never re-activates a deactivated server, and the previous secret
+        // stays valid for `CSL_SECRET_ROTATION_GRACE_S` so the plugin can be reconfigured
+        // without dropping telemetry (SET uses the pre-update `secret_enc`).
+        "UPDATE game_servers SET prev_secret_enc = CASE WHEN $4::bigint IS NULL THEN NULL
+                                                        ELSE secret_enc END,
+                prev_secret_expires_at = $4,
+                secret_enc = $2, secret_epoch = secret_epoch + 1, rotated_at = $3
+         WHERE id = $1",
     )
     .bind(id.0)
     .bind(enc)
     .bind(now_ms())
+    .bind(rotation_grace_until(now_ms()))
     .execute(&state.db)
     .await?
     .rows_affected();
@@ -1025,7 +1048,7 @@ pub async fn servers_rotate(
         Some("server"),
         Some(id.to_string()),
         Some(&ip),
-        json!({}),
+        json!({ "previous_secret_grace_s": *SECRET_ROTATION_GRACE_S }),
     )
     .await;
     Ok(Json(ServerSecret {
