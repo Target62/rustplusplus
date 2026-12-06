@@ -1089,11 +1089,17 @@ impl MatchState {
                 if m.at > last + 1 {
                     let new_start = m.start.max(last + 1) - w.pre_roll_base_ms;
                     let split = ((last + w.post_roll_ms + new_start) / 2).clamp(last + 1, m.at);
+                    // INVARIANT: checked by the `if let` above.
                     let p = self.pending.remove(&player).expect("pending present");
                     self.finalize(ctx, p, Some(split));
                     m.start = m.start.max(split);
-                } else {
+                } else if m.at >= first {
                     m.start = m.start.max(m.at.max(last) - w.max_action_span_ms());
+                } else {
+                    // An old moment (recovered down) that no longer fits one clip with the
+                    // open highlight: its footage cannot be added without breaking the cap.
+                    ctx.stats.late_moments += 1;
+                    return;
                 }
             }
         }

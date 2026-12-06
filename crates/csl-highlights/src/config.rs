@@ -103,7 +103,10 @@ pub struct IngestConfig {
     /// processing frontier are rejected as late. 2 s covers the plugin's batching jitter
     /// while staying well below the post-roll, so it adds no finalization latency.
     pub reorder_window_ms: i64,
-    /// Event ids remembered per server for de-duplication (FIFO).
+    /// Event ids remembered per server for de-duplication (FIFO). Duplicates older than the
+    /// processing frontier are already rejected as late, so this only has to cover the
+    /// events inside the reorder window (a server emits tens of events per second); 4096
+    /// keeps per-server memory around 200 KB and snapshots small.
     pub dedupe_capacity: usize,
     /// Accept events whose batch signature was not verified. Highlights built from them are
     /// marked `verified: false`. Off in production.
@@ -127,7 +130,7 @@ impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             reorder_window_ms: 2_000,
-            dedupe_capacity: 65_536,
+            dedupe_capacity: 4_096,
             accept_unverified: false,
             scrim_policy: ScrimPolicy::Ignore,
             max_future_skew_ms: csl_contracts::telemetry::MAX_SIGNATURE_SKEW_SECS * 1_000,
