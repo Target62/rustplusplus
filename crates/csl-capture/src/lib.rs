@@ -11,6 +11,7 @@
 //! * [`engine`] — the recorder state machine, generic over capture/encoder/audio backends.
 //! * [`audio`] — consumer side of the audio interface shared with `csl-audio`.
 //! * [`server`] — the recorder protocol server used by the `csl-recorder` binary.
+//! * [`crash`] — crash reports, exit-code classification for the supervisor (F-13c).
 //!
 //! Windows only (`#[cfg(windows)]`): [`win`] — Windows.Graphics.Capture, D3D11 video
 //! processor conversion, Media Foundation hardware encoders, named-pipe transport.
@@ -18,6 +19,7 @@
 pub mod audio;
 pub mod buffer;
 pub mod clock;
+pub mod crash;
 pub mod engine;
 pub mod ipc;
 pub mod mux;
@@ -31,3 +33,25 @@ pub mod win;
 
 #[cfg(test)]
 mod testutil;
+
+/// Video encoders available for recording (Settings → Video → Encoder): every H.264/HEVC
+/// Media Foundation encoder MFT, hardware (NVENC / AMF / Quick Sync) first, then software.
+/// Empty on non-Windows platforms.
+pub fn list_encoders() -> Vec<csl_contracts::desktop::EncoderInfo> {
+    #[cfg(windows)]
+    {
+        win::mf::list_encoders()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod platform_tests {
+    #[test]
+    fn list_encoders_is_empty_off_windows() {
+        assert!(super::list_encoders().is_empty());
+    }
+}
