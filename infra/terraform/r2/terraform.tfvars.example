@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars (git-ignored) and adjust. No secrets belong in this file.
+
+cloudflare_account_id = "00000000000000000000000000000000" # 32 hex chars, from the Cloudflare dashboard
+
+bucket_name   = "csl-capture-clips"
+location_hint = "enam" # apac | eeur | enam | weur | wnam | oc
+jurisdiction  = "default" # default | eu | fedramp (immutable after creation)
+
+multipart_abort_after_days = 3
+unreviewed_prefix          = "clips/"
+approved_prefix            = "approved/"
+unreviewed_retention_days  = 90 # 0 = never expire
+
+# Only needed if the admin SPA fetches clips with fetch/XHR or <video crossorigin>.
+# admin_cors_origins = ["https://admin.example.com"]
+
+# backend_token_expires_on    = "2027-12-31T00:00:00Z"
+# backend_token_allowed_cidrs = ["203.0.113.10/32"]
