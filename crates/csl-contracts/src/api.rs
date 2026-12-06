@@ -449,6 +449,29 @@ pub enum ReviewStatus {
     NeedsEdit,
 }
 
+/// F-27: state of the server-side check of a clip's client-declared `sha256` against the
+/// bytes in object storage (asynchronous; see API.md "Upload integrity").
+///
+/// Until a clip is `verified`, its `sha256` is only what the uploading client declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sha256Verification {
+    /// Not checked yet (not uploaded yet, queued, or being retried after a storage error).
+    #[default]
+    Pending,
+    /// The stored object hashes to the declared `sha256`.
+    Verified,
+    /// The stored object does **not** hash to the declared `sha256`: the clip is quarantined
+    /// (object deleted; hidden from the queue, collections and downloads).
+    Mismatch,
+    /// The check could not be completed after its retries (storage errors, object missing).
+    /// The declared hash stays unverified; operators may re-queue it.
+    Error,
+    /// A state this build does not know (sent by a newer backend).
+    #[serde(other)]
+    Unknown,
+}
+
 /// One row of the editor queue (`GET /v1/admin/highlights`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminClipItem {
@@ -472,6 +495,14 @@ pub struct AdminClipItem {
     /// Display name of `assigned_editor` (editors cannot read the admin-only user list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_editor_name: Option<String>,
+    /// F-27 (additive): whether `clip.sha256` was checked against the stored bytes. Absent in
+    /// responses of older backends (= `pending`).
+    #[serde(default)]
+    pub sha256_verification: Sha256Verification,
+    /// F-27 (additive): when the clip was quarantined (declared `sha256` did not match the
+    /// stored bytes; the object was deleted). Omitted when not quarantined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<UnixMillis>,
 }
 
 /// `POST /v1/admin/clips/{id}/review`
@@ -951,5 +982,45 @@ mod tests {
             .effective_limit(),
             MAX_PAGE_LIMIT
         );
+    }
+
+    /// F-27: `sha256_verification` / `quarantined_at` are additive; older payloads parse.
+    #[test]
+    fn admin_clip_item_sha256_state_is_additive() {
+        let item = AdminClipItem {
+            clip: clip(),
+            owner_steam_id: SteamId(76_561_198_000_000_001),
+            owner_display_name: "p".into(),
+            verified: false,
+            review_status: ReviewStatus::Pending,
+            review_note: None,
+            assigned_editor: None,
+            tournament_name: None,
+            thumbnail_url: None,
+            assigned_editor_name: None,
+            sha256_verification: Sha256Verification::Mismatch,
+            quarantined_at: Some(5),
+        };
+        let mut v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["sha256_verification"], "mismatch");
+        assert_eq!(v["quarantined_at"], 5);
+        let o = v.as_object_mut().unwrap();
+        o.remove("sha256_verification");
+        o.remove("quarantined_at");
+        let old: AdminClipItem = serde_json::from_value(v).unwrap();
+        assert_eq!(old.sha256_verification, Sha256Verification::Pending);
+        assert_eq!(old.quarantined_at, None);
+        for (s, want) in [
+            ("pending", Sha256Verification::Pending),
+            ("verified", Sha256Verification::Verified),
+            ("mismatch", Sha256Verification::Mismatch),
+            ("error", Sha256Verification::Error),
+            ("skipped", Sha256Verification::Unknown),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Sha256Verification>(serde_json::json!(s)).unwrap(),
+                want
+            );
+        }
     }
 }

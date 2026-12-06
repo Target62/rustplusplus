@@ -293,6 +293,7 @@ async fn maintenance_schedules_pending_deletions_and_retention() {
             deletions_batch: 2,
             retention_every: fast,
             retention_batch: 10,
+            ..MaintenanceConfig::default()
         };
     })
     .await;
@@ -342,6 +343,7 @@ async fn disabled_maintenance_jobs_do_not_run() {
             deletions_batch: 100,
             retention_every: None,
             retention_batch: 100,
+            ..MaintenanceConfig::default()
         };
     })
     .await;

@@ -79,6 +79,10 @@ the same device flow.
 | `CSL_MAINT_PRUNE_INTERVAL_S` | no | 600 | Expired-credential pruning (`0` disables) |
 | `CSL_MAINT_DELETIONS_INTERVAL_S` / `CSL_MAINT_DELETIONS_BATCH` | no | 300 / 100 | Retry queued object deletions (SEC-009) |
 | `CSL_MAINT_RETENTION_INTERVAL_S` / `CSL_MAINT_RETENTION_BATCH` | no | 3600 / 1000 | Apply `CSL_RETENTION_*` periods (SEC-009, `src/account.rs`) |
+| `CSL_MAINT_SHA256_INTERVAL_S` / `CSL_MAINT_SHA256_BATCH` | no | 60 / 20 | F-27 sha256 verifier: run interval (`0` disables) and clips per run (`src/verifier.rs`) |
+| `CSL_MAINT_SHA256_MAX_BYTES` | no | 21474836480 (20 GiB) | Object bytes hashed per run (≥ 1 MiB; the first clip is always taken) |
+| `CSL_MAINT_SHA256_CONCURRENCY` / `CSL_MAINT_SHA256_MAX_ATTEMPTS` | no | 2 / 5 | Objects streamed at once (1..=16); claims before a failing clip becomes `error` (1..=100) |
+| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600); revocations on the same instance are pushed at once (F-31) |
 | `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER` | no | none | Trusted proxy CIDRs / edge client-IP header (`src/ratelimit.rs`) |
 | `CSL_QUOTA_*`, `CSL_DAILY_UPLOAD_*`, `CSL_RL_UPLOAD_*` | no | see `src/quota.rs` | Upload quota tiers and per-user upload limits |
 | `CSL_RETENTION_*`, `CSL_CLIP_OBJECT_LIFETIME_DAYS` | no | see `src/account.rs` | Retention periods in days (`0` disables a rule) |
@@ -126,6 +130,10 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 * Refresh-token reuse revokes the whole token family (no grace window): a client that loses
   the response to a successful refresh must sign in again.
 * Upload integrity (F-25, `src/integrity.rs`): complete checks part sizes/ETags, the `HEAD` size
-  and a ranged read of the first KiB (MP4 `ftyp` + next box). The client's `sha256` is **not**
-  verified server-side; the module docs describe the residual risk and the async verifier job
-  where full hashing belongs.
+  and a ranged read of the first KiB (MP4 `ftyp` + next box). The client's `sha256` is
+  client-declared until the asynchronous verifier (F-27, `src/verifier.rs`, `CSL_MAINT_SHA256_*`)
+  has streamed the stored object into SHA-256; a mismatch quarantines the clip (object deleted,
+  hidden from staff views and downloads, audit `clip.quarantine`, owner gets `clip_quarantined`).
+  Clips that exhaust `CSL_MAINT_SHA256_MAX_ATTEMPTS` end in `error`; to retry them run
+  `UPDATE clips SET sha256_verified='pending', sha256_attempts=0, sha256_next_attempt_at=0
+  WHERE sha256_verified='error'`.

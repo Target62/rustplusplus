@@ -3,7 +3,8 @@
 //! idempotent. Floats are finite (NaN/inf are not representable in JSON; see QA report C-7).
 
 use csl_contracts::api::{
-    CompletedPart, CreateUploadResponse, DeviceTokenResponse, Me, Page, Role, TokenPair,
+    AdminClipItem, CompletedPart, CreateUploadResponse, DeviceTokenResponse, Me, Page,
+    ReviewStatus, Role, Sha256Verification, TokenPair,
 };
 use csl_contracts::clip::{
     AudioCodec, AudioRole, AudioTrackInfo, ClipMetadata, MatchContext, UploadStatus, VideoCodec,
@@ -760,7 +761,52 @@ fn server_message() -> impl Strategy<Value = ServerMessage> {
                 occurred_at,
             }
         }),
+        (uuid_st(), text()).prop_map(|(c, reason)| ServerMessage::ClipQuarantined {
+            clip_id: ClipId(c),
+            reason,
+        }),
     ]
+}
+
+fn sha256_verification() -> impl Strategy<Value = Sha256Verification> {
+    prop_oneof![
+        Just(Sha256Verification::Pending),
+        Just(Sha256Verification::Verified),
+        Just(Sha256Verification::Mismatch),
+        Just(Sha256Verification::Error),
+        Just(Sha256Verification::Unknown),
+    ]
+}
+
+/// F-27: admin queue rows with the additive `sha256_verification` / `quarantined_at`.
+fn admin_clip_item() -> impl Strategy<Value = AdminClipItem> {
+    (
+        clip_metadata(),
+        steam(),
+        text(),
+        any::<bool>(),
+        opt(text()),
+        sha256_verification(),
+        opt(unix_ms()),
+    )
+        .prop_map(
+            |(clip, owner_steam_id, owner_display_name, verified, note, sha, quarantined_at)| {
+                AdminClipItem {
+                    clip,
+                    owner_steam_id,
+                    owner_display_name,
+                    verified,
+                    review_status: ReviewStatus::Pending,
+                    review_note: note,
+                    assigned_editor: None,
+                    tournament_name: None,
+                    thumbnail_url: None,
+                    assigned_editor_name: None,
+                    sha256_verification: sha,
+                    quarantined_at,
+                }
+            },
+        )
 }
 
 // ------------------------------------------------------------------ properties
@@ -831,6 +877,9 @@ proptest! {
 
     #[test]
     fn clip_metadata_round_trips(c in clip_metadata()) { assert_round_trips(&c)?; }
+
+    #[test]
+    fn admin_clip_item_round_trips(i in admin_clip_item()) { assert_round_trips(&i)?; }
 
     #[test]
     fn recorder_request_round_trips(id in any::<u64>(), command in recorder_command()) {

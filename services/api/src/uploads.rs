@@ -21,6 +21,12 @@
 //!   not exceed `CSL_UPLOAD_INFLIGHT_MAX_BYTES`; a new upload over it gets `429 rate_limited`,
 //!   `reason: upload_capacity`, `Retry-After` ([`check_capacity`]). The bytes never pass
 //!   through the API, so "in flight" means "promised to the provider and not yet completed".
+//!
+//! T2.9 (F-27): `complete` still cannot hash the bytes (it never sees them), so the clip's
+//! `sha256` stays client-declared (`sha256_verified = 'pending'`) until the asynchronous
+//! verifier ([`crate::verifier`]) streams the object and either marks it `verified` or
+//! quarantines the clip. A quarantined clip cannot be uploaded again (`409`,
+//! `reason: quarantined`).
 
 use crate::auth::AuthUser;
 use crate::clips::{fetch_clip, kind_tag, server_highlight};
@@ -224,7 +230,8 @@ pub async fn create(
         crate::quota::POLICY.rl_create_per_min,
     )?;
     let clip_row = sqlx::query(
-        "SELECT owner_id, size_bytes, sha256, upload_status, object_key FROM clips WHERE id = $1",
+        "SELECT owner_id, size_bytes, sha256, upload_status, object_key, quarantined_at
+         FROM clips WHERE id = $1",
     )
     .bind(clip_id.0)
     .fetch_optional(&state.db)
@@ -263,6 +270,17 @@ pub async fn create(
     }
     if upload_status == "uploaded" {
         return Err(ApiErr::conflict("clip is already uploaded"));
+    }
+    // F-27: the bytes uploaded for this clip did not match its declared sha256.
+    if clip_row
+        .try_get::<Option<i64>, _>("quarantined_at")?
+        .is_some()
+    {
+        return Err(ApiErr::conflict(
+            "clip is quarantined (uploaded content did not match its sha256); delete it and \
+             register it again",
+        )
+        .with_extra("reason", serde_json::json!("quarantined")));
     }
 
     // Resume an active upload.
@@ -631,6 +649,7 @@ pub async fn complete(
         .await?;
     }
     tx.commit().await?;
+    // The declared hash (`u.sha256`) is checked asynchronously by `crate::verifier` (F-27).
     let _ = u.sha256;
     let clip = fetch_clip(&state, u.clip_id)
         .await?

@@ -26,17 +26,23 @@
 //! No caller outside this module and `highlights`/`realtime` fan-out touches connection maps.
 
 use csl_contracts::ids::UserId;
-use csl_contracts::realtime::ServerMessage;
+use csl_contracts::realtime::{GoodbyeReason, ServerMessage};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 struct Conn {
     id: u64,
     /// Staff (editor/admin) connection: may receive observer views (ADR-0012).
     staff: bool,
+    /// Token family (session) the socket authenticated with (F-31).
+    family: Option<Uuid>,
     tx: mpsc::Sender<ServerMessage>,
+    /// F-31: out-of-band "close now" signal, separate from the bounded message queue so a
+    /// full queue can never swallow a revocation.
+    revoke: Option<oneshot::Sender<GoodbyeReason>>,
 }
 
 pub struct Hub {
@@ -50,6 +56,10 @@ pub struct Subscription {
     pub id: u64,
     pub user: UserId,
     pub rx: mpsc::Receiver<ServerMessage>,
+    /// Resolves with the reason when the session is revoked ([`Hub::revoke_families`],
+    /// [`Hub::revoke_user`]); the connection is already detached from the hub then. Resolves
+    /// with an error when the hub dropped the connection for another reason (slow consumer).
+    pub revoked: oneshot::Receiver<GoodbyeReason>,
 }
 
 impl Hub {
@@ -72,13 +82,72 @@ impl Hub {
 
     /// Subscribe; `staff` marks editor/admin connections eligible for observer messages.
     pub fn subscribe_as(&self, user: UserId, staff: bool) -> Subscription {
+        self.subscribe_session(user, staff, None)
+    }
+
+    /// Subscribe a socket authenticated with token family `family`, so that revoking the
+    /// family ([`Self::revoke_families`]) closes it at once (F-31).
+    pub fn subscribe_session(
+        &self,
+        user: UserId,
+        staff: bool,
+        family: Option<Uuid>,
+    ) -> Subscription {
         let (tx, rx) = mpsc::channel(self.queue);
+        let (revoke, revoked) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock()
-            .entry(user)
-            .or_default()
-            .push(Conn { id, staff, tx });
-        Subscription { id, user, rx }
+        self.lock().entry(user).or_default().push(Conn {
+            id,
+            staff,
+            family,
+            tx,
+            revoke: Some(revoke),
+        });
+        Subscription {
+            id,
+            user,
+            rx,
+            revoked,
+        }
+    }
+
+    /// F-31: detach every connection matching `pred` and signal it to say
+    /// `Goodbye { reason }` and close. Returns how many were signalled.
+    fn revoke_where(&self, reason: GoodbyeReason, pred: impl Fn(&UserId, &Conn) -> bool) -> usize {
+        let mut map = self.lock();
+        let mut n = 0;
+        map.retain(|user, conns| {
+            conns.retain_mut(|c| {
+                if !pred(user, c) {
+                    return true;
+                }
+                if let Some(tx) = c.revoke.take()
+                    && tx.send(reason).is_ok()
+                {
+                    n += 1;
+                }
+                false
+            });
+            !conns.is_empty()
+        });
+        n
+    }
+
+    /// Close the sockets of these token families now (logout, refresh-token reuse, role
+    /// change, account deletion) with `Goodbye { session_revoked }`. Process-local (F-08d):
+    /// sockets on other instances are closed by their periodic re-check.
+    pub fn revoke_families(&self, families: &[Uuid]) -> usize {
+        if families.is_empty() {
+            return 0;
+        }
+        self.revoke_where(GoodbyeReason::SessionRevoked, |_, c| {
+            c.family.is_some_and(|f| families.contains(&f))
+        })
+    }
+
+    /// Close every socket of `user` now with `Goodbye { session_revoked }`.
+    pub fn revoke_user(&self, user: UserId) -> usize {
+        self.revoke_where(GoodbyeReason::SessionRevoked, |u, _| *u == user)
     }
 
     pub fn unsubscribe(&self, user: UserId, id: u64) {
@@ -181,6 +250,35 @@ mod tests {
         hub.unsubscribe(a, s1.id);
         assert_eq!(hub.send(a, &feed()), 1);
         assert_eq!(hub.send(UserId::new(), &feed()), 0);
+    }
+
+    #[tokio::test]
+    async fn revocation_signals_only_matching_sessions_even_with_a_full_queue() {
+        let hub = Hub::new(1);
+        let (a, b) = (UserId::new(), UserId::new());
+        let (fa, fa2, fb) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let s1 = hub.subscribe_session(a, false, Some(fa));
+        let mut s2 = hub.subscribe_session(a, false, Some(fa2));
+        let mut s3 = hub.subscribe_session(b, true, Some(fb));
+        // s1's queue is full; the revocation must still get through.
+        assert_eq!(hub.send(a, &feed()), 2);
+        assert_eq!(hub.revoke_families(&[fa]), 1);
+        assert_eq!(s1.revoked.await.unwrap(), GoodbyeReason::SessionRevoked);
+        // Detached: a's remaining connection is s2 only.
+        assert_eq!(
+            hub.send(a, &feed()),
+            0,
+            "s2 queue (1) is full, so it is dropped"
+        );
+        assert!(s2.revoked.try_recv().is_err());
+        assert_eq!(hub.revoke_families(&[]), 0);
+        assert_eq!(hub.revoke_user(b), 1);
+        assert_eq!(
+            s3.revoked.try_recv().unwrap(),
+            GoodbyeReason::SessionRevoked
+        );
+        assert!(!hub.is_connected(b));
+        assert!(s3.rx.recv().await.is_none(), "detached queue is closed");
     }
 
     #[tokio::test]

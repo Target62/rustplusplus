@@ -8,7 +8,9 @@
 //! Intentional, ADR-approved change: `UPDATE_FIXTURES=1 cargo test -p csl-integration-tests
 //! --test contract_fixtures` rewrites the fixtures; review the diff like code.
 
-use csl_contracts::api::{ApiErrorCode, DeviceTokenResponse, Role};
+use csl_contracts::api::{
+    AdminClipItem, ApiErrorCode, DeviceTokenResponse, Role, Sha256Verification,
+};
 use csl_contracts::clip::{AudioCodec, AudioRole, UploadStatus, VideoCodec};
 use csl_contracts::desktop::{AudioDeviceInfo, AudioDeviceKind, EncoderInfo, EncoderVendor};
 use csl_contracts::highlight::{HighlightKind, HighlightSource};
@@ -346,6 +348,7 @@ fn every_realtime_message_has_a_fixture() {
             ServerMessage::FeedEvent { .. } => "feed_event",
             ServerMessage::Error { .. } => "error",
             ServerMessage::Goodbye { .. } => "goodbye",
+            ServerMessage::ClipQuarantined { .. } => "clip_quarantined",
             ServerMessage::Unknown => "unknown",
         }
     }
@@ -361,6 +364,7 @@ fn every_realtime_message_has_a_fixture() {
             "feed_event",
             "error",
             "goodbye",
+            "clip_quarantined",
             "unknown"
         ])
     );
@@ -455,6 +459,22 @@ fn every_clip_api_and_settings_variant_has_a_fixture() {
         Role::Admin => "admin",
     };
     assert_eq!(covered::<Role, _>("api/role_", r).len(), 3);
+    // F-27
+    let sv = |v: &Sha256Verification| match v {
+        Sha256Verification::Pending => "pending",
+        Sha256Verification::Verified => "verified",
+        Sha256Verification::Mismatch => "mismatch",
+        Sha256Verification::Error => "error",
+        Sha256Verification::Unknown => "unknown",
+    };
+    assert_eq!(
+        covered::<Sha256Verification, _>("api/sha256_verification_", sv),
+        set(["pending", "verified", "mismatch", "error", "unknown"])
+    );
+    let q = covered::<AdminClipItem, _>("api/admin_clip_item_", |i| {
+        (sv(&i.sha256_verification), i.quarantined_at.is_some())
+    });
+    assert!(q.contains(&("verified", false)) && q.contains(&("mismatch", true)));
     let vc = |c: &VideoCodec| match c {
         VideoCodec::H264 => 0,
         VideoCodec::Hevc => 1,
@@ -694,6 +714,15 @@ fn optional_fields_may_be_omitted_by_older_producers() {
         c.as_object_mut().unwrap().remove(k);
     }
     assert!(serde_json::from_value::<ClipMetadata>(c).is_ok());
+
+    // F-27: an admin queue row from a backend before the sha256 verifier.
+    let mut i = read_fixture("api/admin_clip_item_quarantined");
+    for k in ["sha256_verification", "quarantined_at"] {
+        i.as_object_mut().unwrap().remove(k);
+    }
+    let old: AdminClipItem = serde_json::from_value(i).unwrap();
+    assert_eq!(old.sha256_verification, Sha256Verification::Pending);
+    assert_eq!(old.quarantined_at, None);
 }
 
 #[test]

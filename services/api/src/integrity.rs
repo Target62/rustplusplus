@@ -12,23 +12,21 @@
 //!    fits in the object. Anything else (QuickTime `.mov`, images, archives, executables, random
 //!    bytes) is rejected and the object deleted.
 //!
-//! **Residual risk (documented, accepted for the pilot):** the client-supplied `sha256` is *not*
-//! verified server-side. A client can upload a file that begins like an MP4 but contains other
-//! data after the first KiB (a polyglot), or whose content does not hash to the declared
-//! `sha256`. Consequences are limited: downloads are presigned with a pinned
-//! `response-content-type: video/mp4` and `attachment` disposition (SEC-014), so browsers do not
-//! render it as HTML/script; only staff download clips; duplicate detection (F-06a) keys on the
-//! declared hash, so a lying client can only defeat de-duplication of its *own* clips.
+//! **Not checked here:** the client-supplied `sha256` (this request never sees the bytes). A
+//! client can upload a file that begins like an MP4 but contains other data after the first
+//! KiB (a polyglot), or whose content does not hash to the declared `sha256`. Until the
+//! asynchronous verifier has run, the hash is client-declared; downloads are presigned with a
+//! pinned `response-content-type: video/mp4` and `attachment` disposition (SEC-014), only staff
+//! download clips, and duplicate detection (F-06a) is per owner.
 //!
-//! **Where full verification goes:** an asynchronous verifier job (not in the request path),
-//! e.g. a maintenance task that streams each newly uploaded object once (`GET` in chunks into a
-//! SHA-256 hasher, constant memory), compares it with `clips.sha256` and quarantines mismatches
-//! (`upload_status = 'failed'`, object moved under `quarantine/`, audit entry). It must run
-//! where egress from R2 is free (R2 has no egress fees, but the CPU and bandwidth cost per GB is
-//! real), be rate limited, and be idempotent across instances (e.g. `FOR UPDATE SKIP LOCKED` on
-//! a `verified_at IS NULL` queue). Per-part `x-amz-checksum-sha256` would not help: S3/R2
-//! multipart checksums are checksums *of part checksums*, not the plain SHA-256 the desktop
-//! computes, and presigned part URLs would have to sign the checksum header per part.
+//! **Full verification (T2.9, F-27):** [`crate::verifier`] streams each uploaded object once
+//! into SHA-256 (constant memory, bounded concurrency and bytes per run, `FOR UPDATE SKIP
+//! LOCKED` + lease claims) and quarantines mismatches (object deleted, clip hidden, audit
+//! entry, owner notified). Provider-side `x-amz-checksum-sha256` is not used: R2's behaviour for
+//! it on `UploadPart`/`CompleteMultipartUpload` could not be confirmed from official Cloudflare
+//! documentation here, S3-style multipart SHA-256 checksums are checksums *of part checksums*
+//! (not the plain SHA-256 the desktop computes), and presigned part URLs would have to sign the
+//! checksum header per part.
 
 use crate::store::Store;
 use csl_storage::StorageError;

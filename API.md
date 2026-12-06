@@ -27,6 +27,8 @@ than 10 min; quota errors carry `reason`
 T2.8 (F-25) `reason` values: `upload_capacity` (429 + `Retry-After: 60`, global in-flight upload
 cap), `not_mp4` (400 on upload complete). With `CSL_TLS_TERMINATED_UPSTREAM=true` every response
 carries `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
+T2.9 (F-27) `reason: quarantined` (409 on `POST /v1/clips/{id}/upload` and on the admin
+download of a quarantined clip).
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
@@ -39,20 +41,20 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `POST /auth/steam/deny` form `user_code, csrf` | public (browser), CSRF + same-origin | marks the request `denied`; HTML |
 | `GET /auth/steam/callback?user_code=&state=&openid.*` | public (browser) + `__Host-csl_login` cookie | 400 without the confirming browser's cookie; verifies the assertion (`check_authentication`), approves device; HTML; clears the cookie |
 | `POST /v1/auth/device/token` | public | `DeviceTokenRequest` → `DeviceTokenResponse` (`pending` / `slow_down{interval_s}` / `approved` / `denied` / `expired`; **200** for all, ADR-0011) |
-| `POST /v1/auth/refresh` | public, IP-limited | `RefreshRequest` → `TokenPair` (rotates; reuse → 401 + family revoked) |
-| `POST /v1/auth/logout` | user | 204, revokes the refresh family (open sockets get `Goodbye{session_revoked}`) |
+| `POST /v1/auth/refresh` | public, IP-limited | `RefreshRequest` → `TokenPair` (rotates; reuse → 401 + family revoked; that family's open sockets get `Goodbye{session_revoked}` at once, F-31) |
+| `POST /v1/auth/logout` | user | 204, revokes the refresh family (its open sockets get `Goodbye{session_revoked}` at once, F-31) |
 | `GET /v1/me` | user | → `Me` |
 | `GET /v1/me/export` | user, 2/min | → `AccountExport` (profile, clips, sessions, highlights; `Content-Disposition: attachment`) |
-| `DELETE /v1/me` | user | 204: revokes sessions, deletes clips/objects/rows, anonymises audit (SEC-009); 409 for the last admin |
-| `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds). `match_context` is rebuilt from the server's match row (roster members only), incl. `map` (F-19; absent when the server did not report one; a client-sent `map` is discarded) |
+| `DELETE /v1/me` | user | 204: revokes sessions (open sockets get `Goodbye{session_revoked}` at once, F-31), deletes clips/objects/rows, anonymises audit (SEC-009); 409 for the last admin |
+| `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256 among the owner's clips whose hash is not disproven: pending, verified or error count, `mismatch` does not, F-27) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds). `match_context` is rebuilt from the server's match row (roster members only), incl. `map` (F-19; absent when the server did not report one; a client-sent `map` is discarded) |
 | `GET /v1/clips?cursor=&limit=` | user | → `Page<ClipMetadata>` (own clips) |
 | `GET /v1/clips/{id}` | owner/editor | → `ClipMetadata` |
 | `DELETE /v1/clips/{id}` | owner/admin | 204 (object + thumbnail + row) |
 | `POST /v1/clips/{id}/thumbnail` | owner | `ThumbnailUploadRequest {content_type:"image/jpeg", size_bytes ≤ 524288}` → `DownloadUrl` (presigned PUT of `thumbs/{user}/{clip}.jpg`, type and length signed, ≤ 15 min) |
 | `POST /v1/clips/{id}/thumbnail/complete` | owner | 204 (HEAD: present, `image/jpeg`, ≤ 512 KiB → `has_thumbnail`); 409 not uploaded; 400 wrong object (deleted) |
-| `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429. Global cap on the declared bytes of all active uploads (`CSL_UPLOAD_INFLIGHT_MAX_BYTES`, F-25) → 429 `rate_limited`, `reason: upload_capacity`, `Retry-After: 60` (a resume is never refused) |
+| `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (409 `reason: quarantined` for a quarantined clip, F-27; resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429. Global cap on the declared bytes of all active uploads (`CSL_UPLOAD_INFLIGHT_MAX_BYTES`, F-25) → 429 `rate_limited`, `reason: upload_capacity`, `Retry-After: 60` (a resume is never refused) |
 | `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` (each URL signs `content-length` = planned part size: all parts `part_size` ≥ 5 MiB, the last the remainder) |
-| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`). F-25: `HEAD` size must equal `size_bytes`, then a ranged read of the first KiB must be an MP4 (`ftyp` with an MP4 brand + a plausible next box); otherwise the object is deleted, the upload aborted and 400 `validation_failed` `reason: not_mp4`. `sha256` is not verified server-side (see `services/api/src/integrity.rs`) |
+| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`). F-25: `HEAD` size must equal `size_bytes`, then a ranged read of the first KiB must be an MP4 (`ftyp` with an MP4 brand + a plausible next box); otherwise the object is deleted, the upload aborted and 400 `validation_failed` `reason: not_mp4`. `sha256` is **not** hashed here: it stays client-declared until the asynchronous verifier (F-27, see "Upload integrity" below) checks it |
 | `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent) |
 | `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime]; subprotocol `csl.v1, bearer.<token>` or `?access_token=` |
 | `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when none; `LiveTeam.alive` omitted, ADR-0012; `map` when the server reported one, F-19) |
@@ -66,20 +68,35 @@ Hotkey clips send `manual_highlight` (`source: manual`, kinds all `manual`), nev
 The deprecated `highlight` field (full client highlight) is accepted for one release: only its
 `id` is used.
 
+**Upload integrity (T2.9, F-27).** A clip's `sha256` is **client-declared until verified**: the
+API never sees the bytes (they go straight to R2), so `complete` checks only the part plan, the
+size and the MP4 header. A background job (`CSL_MAINT_SHA256_INTERVAL_S`, default 60 s; batch
+`CSL_MAINT_SHA256_BATCH` 20, `CSL_MAINT_SHA256_MAX_BYTES` 20 GiB per run,
+`CSL_MAINT_SHA256_CONCURRENCY` 2, `CSL_MAINT_SHA256_MAX_ATTEMPTS` 5) streams each uploaded object
+once through SHA-256 and sets the clip's state (`AdminClipItem.sha256_verification`):
+`pending` → `verified`, or `mismatch` (quarantine), or `error` (storage failures after the
+retries, or object missing; the clip stays available but unverified). Quarantine: the object is
+deleted, the clip becomes `not_uploaded` with `quarantined_at` (hidden from the queue,
+collections, review/assign and downloads; `GET /v1/admin/clips/{id}` still shows it), uploading
+it again is refused (409 `reason: quarantined`; delete and re-register), an audit entry
+`clip.quarantine` records the declared and actual hashes, and the owner's open sockets get
+`clip_quarantined{clip_id, reason:"sha256_mismatch"}`. Consumers must not treat `sha256` as
+proof of content unless `sha256_verification` is `verified`.
+
 Admin (`editor` or `admin` role):
 
 | Method & path | Role | Request → Response |
 |---|---|---|
-| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&assigned_to=&created_from=&created_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips; `created_from` inclusive / `created_to` exclusive, Unix ms). Items carry `thumbnail_url` (presigned GET ≤ 10 min, when a thumbnail exists) and `assigned_editor_name` |
-| `GET /v1/admin/clips/{id}` | editor | → `AdminClipItem` (any upload/review state) |
-| `GET /v1/admin/clips/{id}/download` | editor | → `DownloadUrl` (presigned GET, 10 min) |
+| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&assigned_to=&created_from=&created_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips; quarantined ones are excluded; `created_from` inclusive / `created_to` exclusive, Unix ms). Items carry `thumbnail_url` (presigned GET ≤ 10 min, when a thumbnail exists), `assigned_editor_name`, and (T2.9, additive) `sha256_verification` (`pending`/`verified`/`mismatch`/`error`; absent from older backends = `pending`) and `quarantined_at` (omitted unless quarantined) |
+| `GET /v1/admin/clips/{id}` | editor | → `AdminClipItem` (any upload/review state, including quarantined) |
+| `GET /v1/admin/clips/{id}/download` | editor | → `DownloadUrl` (presigned GET, 10 min); 409 not uploaded, 409 `reason: quarantined` |
 | `POST /v1/admin/clips/{id}/review` | editor | `ReviewRequest` → `AdminClipItem` |
 | `POST /v1/admin/clips/{id}/assign` | admin | `AssignRequest` → `AdminClipItem` |
 | `GET /v1/admin/collections`, `POST /v1/admin/collections` | editor | → `Page<Collection>`; `CreateCollectionRequest` → 201 `Collection` |
-| `GET /v1/admin/collections/{id}` | editor | → `CollectionDetail` |
+| `GET /v1/admin/collections/{id}` | editor | → `CollectionDetail` (quarantined clips are removed from collections and never listed) |
 | `PATCH /v1/admin/collections/{id}` | editor | `UpdateCollectionRequest {name?, description?}` (`""` clears the description) → `Collection` |
 | `DELETE /v1/admin/collections/{id}` | editor | 204 (items removed, clips kept) |
-| `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate) |
+| `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate; 404 unknown or quarantined clip) |
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
 | `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
@@ -88,7 +105,7 @@ Admin (`editor` or `admin` role):
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
 | `GET /v1/admin/users?query=&cursor=&limit=` | admin | → `Page<AdminUser>` |
 | `GET /v1/admin/users/{id}/roles` | admin | → `AdminUser` |
-| `POST /v1/admin/users/{id}/roles` | admin, recent login (≤ 10 min, else 403 `reauth_required`) | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin; a change revokes the target's sessions) |
+| `POST /v1/admin/users/{id}/roles` | admin, recent login (≤ 10 min, else 403 `reauth_required`) | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin; a change revokes the target's sessions, whose open sockets get `Goodbye{session_revoked}` at once) |
 | `GET /v1/admin/tournaments` | editor | → `Page<AdminTournament>` |
 | `GET /v1/admin/matches?tournament=&status=live\|ended` | editor | → `Page<AdminMatch>` |
 
@@ -109,7 +126,16 @@ every 10 s for time sync (NTP-style; offset = server - (t0+t3)/2 over min-RTT sa
 Server → client: `hello`, `pong`, `match_update`, `match_ended`, `round_ended`,
 `highlight_detected`, `feed_event`, `error{code,message}` (a client frame was rejected; socket
 stays open), `goodbye{reason}` (sent right before the server closes: `session_revoked`,
-`token_expired`, `idle_timeout`, `protocol_violation`, `server_shutdown`, `other`).
+`token_expired`, `idle_timeout`, `protocol_violation`, `server_shutdown`, `other`),
+`clip_quarantined{clip_id, reason}` (T2.9, F-27: one of the user's clips failed the sha256 check;
+its object was deleted; `reason` today only `sha256_mismatch`).
+Session revocation (T2.9, F-31): logout, refresh-token reuse, a role change and `DELETE /v1/me`
+push `goodbye{session_revoked}` to the affected sockets immediately (tested: < 1 s) and close
+them (code 1008). The push goes through the in-process hub, so it reaches only sockets on the
+instance that performed the revocation (F-08d); every socket also re-checks its session every
+`CSL_WS_REVALIDATE_S` (default 60 s, 1..=3600) as the backstop for revocations on another
+instance and for session expiry. A socket whose session was revoked between the upgrade and its
+registration is closed right after `hello`.
 Unknown message types on either side deserialize to `unknown` and are ignored.
 ADR-0012: players never receive `LiveTeam.alive` and get `feed_event`s only for ended rounds
 (enforcement: T2.2).

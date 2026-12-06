@@ -120,7 +120,9 @@ pub struct Config {
 
     pub ws_heartbeat: Duration,
     pub ws_idle_timeout: Duration,
-    /// How often a socket re-checks that its token family is still valid.
+    /// How often a socket re-checks that its token family is still valid
+    /// (`CSL_WS_REVALIDATE_S`, default 60, 1..=3600). Backstop only: revocations made on this
+    /// instance are pushed immediately (F-31).
     pub ws_revalidate: Duration,
     pub ws_queue: usize,
 }
@@ -324,6 +326,17 @@ impl Config {
             opt("CSL_RL_PRESIGN_USER_PER_MIN"),
             c.rl_presign_user_per_min,
         )?;
+        // F-31: revocations are pushed to sockets at once; this periodic re-check is the
+        // backstop (other API instances, family expiry).
+        let revalidate_s: u64 = num(
+            "CSL_WS_REVALIDATE_S",
+            opt("CSL_WS_REVALIDATE_S"),
+            c.ws_revalidate.as_secs(),
+        )?;
+        if !(1..=3600).contains(&revalidate_s) {
+            bail!("CSL_WS_REVALIDATE_S must be 1..=3600");
+        }
+        c.ws_revalidate = Duration::from_secs(revalidate_s);
         c.validate()?;
         Ok(c)
     }
@@ -530,6 +543,57 @@ mod tests {
         );
         assert_eq!(c.maintenance.retention_batch, 50);
         assert_eq!(c.maintenance.prune_every, Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn t29_settings_parse() {
+        let base = [
+            ("CSL_DATABASE_URL", "postgres://x"),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+        ];
+        let c = Config::from_lookup(env(&base)).unwrap();
+        assert_eq!(c.ws_revalidate, Duration::from_secs(60));
+        assert_eq!(
+            c.maintenance.sha256,
+            crate::verifier::VerifierConfig::default()
+        );
+        let mut v = base.to_vec();
+        v.extend_from_slice(&[
+            ("CSL_WS_REVALIDATE_S", "15"),
+            ("CSL_MAINT_SHA256_INTERVAL_S", "5"),
+            ("CSL_MAINT_SHA256_BATCH", "3"),
+            ("CSL_MAINT_SHA256_MAX_BYTES", "1073741824"),
+            ("CSL_MAINT_SHA256_CONCURRENCY", "4"),
+            ("CSL_MAINT_SHA256_MAX_ATTEMPTS", "2"),
+        ]);
+        let c = Config::from_lookup(env(&v)).unwrap();
+        assert_eq!(c.ws_revalidate, Duration::from_secs(15));
+        let s = &c.maintenance.sha256;
+        assert_eq!(s.every, Some(Duration::from_secs(5)));
+        assert_eq!((s.batch, s.max_bytes), (3, 1 << 30));
+        assert_eq!((s.concurrency, s.max_attempts), (4, 2));
+        for bad in [
+            ("CSL_WS_REVALIDATE_S", "0"),
+            ("CSL_WS_REVALIDATE_S", "7200"),
+            ("CSL_MAINT_SHA256_MAX_BYTES", "10"),
+            ("CSL_MAINT_SHA256_CONCURRENCY", "0"),
+            ("CSL_MAINT_SHA256_MAX_ATTEMPTS", "x"),
+        ] {
+            let mut v = base.to_vec();
+            v.push(bad);
+            assert!(Config::from_lookup(env(&v)).is_err(), "{bad:?}");
+        }
+        let mut v = base.to_vec();
+        v.push(("CSL_MAINT_SHA256_INTERVAL_S", "0"));
+        assert_eq!(
+            Config::from_lookup(env(&v))
+                .unwrap()
+                .maintenance
+                .sha256
+                .every,
+            None
+        );
     }
 
     #[test]

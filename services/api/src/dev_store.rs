@@ -20,6 +20,31 @@ use std::time::Duration;
 pub const SYNTHETIC_MP4_HEAD: &[u8] =
     b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41\x00\x00\x00\x08free";
 
+/// TEST ONLY: SHA-256 of `head` followed by zeros up to `size` bytes, computed chunk-wise.
+fn synthetic_digest(head: &[u8], size: u64) -> csl_api::store::ObjectDigest {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let n = usize::try_from(size).unwrap_or(usize::MAX).min(head.len());
+    h.update(&head[..n]);
+    let zeros = [0u8; 64 * 1024];
+    let mut left = size - u64::try_from(n).unwrap_or(0);
+    while left > 0 {
+        let k = usize::try_from(left.min(zeros.len() as u64)).unwrap_or(zeros.len());
+        h.update(&zeros[..k]);
+        left -= k as u64;
+    }
+    csl_api::store::ObjectDigest {
+        sha256: h.finalize().into(),
+        bytes: size,
+    }
+}
+
+/// TEST ONLY: the hex SHA-256 of what [`MemStore::put_part`] simulates for a `size`-byte clip
+/// ([`SYNTHETIC_MP4_HEAD`] followed by zeros), i.e. the honest `sha256` to declare for it.
+pub fn synthetic_sha256(size: u64) -> String {
+    synthetic_digest(SYNTHETIC_MP4_HEAD, size).sha256_hex()
+}
+
 struct Upload {
     key: String,
     content_type: String,
@@ -35,6 +60,8 @@ struct Inner {
     objects: HashMap<String, ObjectHead>,
     /// First bytes of objects (only what tests recorded).
     heads: HashMap<String, Vec<u8>>,
+    /// Digest overrides ([`MemStore::set_object_digest`]).
+    digests: HashMap<String, [u8; 32]>,
     counter: u64,
     calls: Vec<String>,
 }
@@ -46,6 +73,8 @@ pub struct MemStore {
     pub size_skew: AtomicI64,
     /// Make `complete_multipart` fail with a backend error.
     pub fail_complete: AtomicBool,
+    /// Make `hash_object` fail with a transport error (F-27 retry tests).
+    pub fail_hash: AtomicBool,
 }
 
 impl MemStore {
@@ -97,6 +126,44 @@ impl MemStore {
         let mut out = g.heads.get(key).cloned().unwrap_or_default();
         out.resize(n, 0);
         Some(out)
+    }
+
+    /// F-27: the object's "content" is its recorded first bytes followed by zeros up to its
+    /// size (what [`Self::put_part`] simulates), unless [`Self::set_object_digest`] replaced
+    /// the digest. Hashed chunk-wise like the real streaming implementation.
+    fn digest_of(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<csl_api::store::ObjectDigest>, StorageError> {
+        let (size, head, forced) = {
+            let mut g = self.lock();
+            g.calls.push(format!("hash:{key}"));
+            if self.fail_hash.load(Ordering::Relaxed) {
+                return Err(StorageError::Transport("injected hash failure".into()));
+            }
+            let Some(obj) = g.objects.get(key) else {
+                return Ok(None);
+            };
+            (
+                obj.size_bytes,
+                g.heads.get(key).cloned().unwrap_or_default(),
+                g.digests.get(key).copied(),
+            )
+        };
+        if let Some(sha256) = forced {
+            return Ok(Some(csl_api::store::ObjectDigest {
+                sha256,
+                bytes: size,
+            }));
+        }
+        let limit = size.min(max_bytes.saturating_add(1));
+        Ok(Some(synthetic_digest(&head, limit)))
+    }
+
+    /// Pretend the stored bytes of `key` hash to `sha256` (e.g. a client that lied).
+    pub fn set_object_digest(&self, key: &str, sha256: [u8; 32]) {
+        self.lock().digests.insert(key.to_owned(), sha256);
     }
 
     pub fn object_size(&self, key: &str) -> Option<u64> {
@@ -253,6 +320,7 @@ impl ObjectStore for MemStore {
         let k = u.key.clone();
         let head = u.head.clone();
         g.uploads.remove(upload_id);
+        g.digests.remove(&k);
         match head {
             Some(h) => g.heads.insert(k.clone(), h),
             None => g.heads.remove(&k),
@@ -313,6 +381,7 @@ impl ObjectStore for MemStore {
         g.calls.push(format!("delete:{key}"));
         g.objects.remove(key);
         g.heads.remove(key);
+        g.digests.remove(key);
         Ok(())
     }
 }
@@ -327,5 +396,19 @@ csl_api::impl_dyn_store!(MemStore, {
         csl_api::store::StoreResult<Option<Vec<u8>>>,
     > {
         Box::pin(std::future::ready(Ok(self.read_head(key, len))))
+    }
+    fn hash_object<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: u64,
+    ) -> csl_api::__private::futures_util::future::BoxFuture<
+        'a,
+        csl_api::store::StoreResult<Option<csl_api::store::ObjectDigest>>,
+    > {
+        Box::pin(async move {
+            // Yield once so concurrent verifications interleave like real I/O.
+            tokio::task::yield_now().await;
+            self.digest_of(key, max_bytes)
+        })
     }
 });

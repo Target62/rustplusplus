@@ -244,7 +244,7 @@ async fn anonymise_audit(conn: &mut sqlx::PgConnection, uid: UserId) -> Result<(
 }
 
 /// Try to delete the given queued keys; returns how many remain queued.
-async fn delete_queued(state: &AppState, keys: &[String]) -> Result<usize, sqlx::Error> {
+pub(crate) async fn delete_queued(state: &AppState, keys: &[String]) -> Result<usize, sqlx::Error> {
     let mut left = 0;
     for key in keys {
         match state.store.delete(key).await {
@@ -410,6 +410,32 @@ pub async fn retention_tick(
         .rows_affected();
     }
     if let Some(c) = cutoff(now, policy.clip_object_days) {
+        // F-27: quarantined clips (object already deleted) expire like uploaded ones; the
+        // audit entry of the quarantine follows the audit retention.
+        let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "DELETE FROM clips WHERE id IN (SELECT id FROM clips
+               WHERE quarantined_at IS NOT NULL AND quarantined_at < $1 LIMIT $2)
+             RETURNING id, owner_id",
+        )
+        .bind(c)
+        .bind(batch)
+        .fetch_all(&state.db)
+        .await?;
+        let thumbs: Vec<String> = gone
+            .iter()
+            .map(|(id, owner)| csl_storage::thumbnail_object_key(&UserId(*owner), &ClipId(*id)))
+            .collect();
+        sqlx::query(
+            "INSERT INTO pending_object_deletions (object_key, reason, created_at)
+             SELECT k, 'clip_expired', $2 FROM unnest($1::text[]) AS k
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&thumbs)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+        rep.expired_clips += u64::try_from(gone.len()).unwrap_or(0);
+
         // Rows whose object the bucket lifecycle has removed (HEAD says gone).
         let rows = sqlx::query(
             "SELECT id, owner_id, object_key FROM clips

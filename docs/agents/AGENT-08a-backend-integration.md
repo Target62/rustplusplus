@@ -258,3 +258,212 @@ each, required to compile); `plugins/oxide-csl-telemetry/{CSLTelemetry.cs,README
 
 Async sha256 verifier job (new F-item); TS mirror updates above; staging check of the plugin's
 `server.level`; a live R2 check of the ranged GET (moto verified only).
+
+---
+
+# 2026-12-06 — T2.9: async sha256 verifier + quarantine (F-27, QA-E2E-01) and prompt session revocation (F-31) (Agent 08)
+
+Merged `claude/csl-capture-multi-agent-9c4sq9` (fast-forward to 1acbc19). Commits:
+`3b750ce contracts: add sha256 verification state and clip_quarantined (F-27)`,
+`2418da1 api: push session revocation to open sockets (F-31)`,
+`dd6f40f api: verify declared clip sha256 asynchronously and quarantine mismatches (F-27)`,
+`0065f6d api: document sha256 verification and prompt session revocation (T2.9)`, plus this
+report. Not pushed.
+
+## Tasks completed
+
+### F-27: asynchronous sha256 verifier (`services/api/src/verifier.rs`)
+1. **State** (migration `20261209100001_t29_sha256_verification.sql`, forward-only): `clips`
+   gains `sha256_verified` (`pending|verified|mismatch|error`, CHECK, default `pending`, so
+   existing rows are queued), `sha256_attempts`, `sha256_next_attempt_at` (lease/backoff),
+   `sha256_checked_at`, `sha256_last_error`, `quarantined_at`, plus a partial queue index
+   (`upload_status='uploaded' AND sha256_verified='pending'`).
+2. **Job**: runs in its own maintenance task (`maintenance::spawn_verifier`) so long hashes
+   never delay pruning/deletions/retention. Each tick claims up to `CSL_MAINT_SHA256_BATCH`
+   (20) due clips with `FOR UPDATE SKIP LOCKED` and a byte budget `CSL_MAINT_SHA256_MAX_BYTES`
+   (20 GiB, running sum; the first clip is always taken so one huge clip cannot starve).
+   The claim increments `sha256_attempts` and sets a lease (180 s + size at 4 MiB/s), so it is
+   multi-instance safe and a crash only delays a clip. Objects are hashed with
+   `buffer_unordered(CSL_MAINT_SHA256_CONCURRENCY)` (2, 1..=16). Interval
+   `CSL_MAINT_SHA256_INTERVAL_S` (60, `0` disables).
+3. **Streaming**: new default method `Store::hash_object(key, max_bytes)`: presigned GET
+   through the store trait, body read chunk by chunk into `sha2::Sha256` (constant memory,
+   never buffers the object), reads at most `max_bytes + 1`, 10 s connect / 60 s read timeout,
+   no redirects, an overall per-object timeout of 120 s + size at 4 MiB/s. 404 (and a 403
+   disambiguated by HEAD, needed for moto) means the object is missing.
+4. **Outcomes**: match → `verified`; size or hash differs → quarantine; transient failure →
+   back to `pending` with exponential backoff 60 s..1 h, `error` after
+   `CSL_MAINT_SHA256_MAX_ATTEMPTS` (5); missing object → `error` at once. `error` clips stay
+   available but are shown as unverified; operators can re-queue them via SQL
+   (`services/api/README.md`).
+5. **Quarantine** (`verifier::quarantine`, one transaction, guarded on `pending`+`uploaded` so
+   it is idempotent and races with deletion/retention are harmless):
+   `upload_status='not_uploaded'`, `quarantined_at`, `sha256_verified='mismatch'`; removed from
+   every collection (positions compacted, collection rows locked first in id order, same order
+   as the admin routes); the object (and the `approved_object_key` copy if any) queued in
+   `pending_object_deletions` with reason `sha256_mismatch` and deleted right after commit;
+   audit row `clip.quarantine` (system actor) with owner, declared and actual sha256, size,
+   `object_deleted`, `collections_removed`; realtime `clip_quarantined {clip_id, reason}` to the
+   owner. Effects: hidden from the admin queue and every list that requires `uploaded`;
+   `GET /v1/admin/clips/{id}` still shows it (with the state) for investigation; download →
+   409 `reason: quarantined`; adding it to a collection → 404; upload create for that clip →
+   409 `reason: quarantined` (the client must delete it and register a new clip). Retention
+   deletes quarantined rows after `clip_object_days`.
+   **Delete vs move: delete.** S3/R2 have no move; copy+delete of objects > 5 GiB needs
+   `UploadPartCopy`, which is not in `csl_storage::ObjectStore` (Agent 06's crate); keeping
+   bytes known to differ from what the user declared (possibly hostile) has no product use, and
+   the audit row keeps the forensic facts (both hashes, size, owner). An admin "hold for
+   forensics" mode can be added later if ops asks for it.
+6. **Dedupe decision** (`409 duplicate_clip`): considers `pending`, `verified` and `error`
+   hashes, **not** `mismatch`. Requiring `verified` would break F-06a (the client re-registers
+   right after upload, before the verifier has run) and open a window where duplicates are
+   created; dedupe is per owner, so a lie can only hide the liar's own clips; once disproven the
+   hash stops counting immediately. Implemented in `clips::fetch_clip_by_sha` and by rebuilding
+   the unique index `clips_owner_sha_idx` with `AND sha256_verified <> 'mismatch'`, so the owner
+   can register the real content afterwards.
+7. **Contracts (additive, ADR-0011)**: `Sha256Verification` (`pending|verified|mismatch|error`,
+   `#[serde(other)] Unknown`, default `Pending`); `AdminClipItem.sha256_verification`
+   (`#[serde(default)]`) and `AdminClipItem.quarantined_at` (optional, skipped when absent);
+   `ServerMessage::ClipQuarantined { clip_id, reason }`. 8 golden fixtures generated, an
+   older-producer compatibility test (new fields stripped) and proptest round-trips added.
+   Noted in DECISIONS.md under ADR-0011 for the lead to confirm.
+8. **R2 `x-amz-checksum-sha256`**: not relied on. developers.cloudflare.com was blocked by
+   this session's network policy, so R2 support could not be verified from official docs.
+   Also, S3-style multipart checksums are checksums of part checksums ("composite"), not the
+   plain SHA-256 of the file; this is from general S3 knowledge and was not verified here
+   either. Proposed as a new F-item below. Documented in SECURITY.md and `src/integrity.rs`.
+9. **QA-E2E-01** can now be resolved. Service-level tests:
+   `t29_backend::verifier_verifies_honest_uploads_and_quarantines_mismatches` (dev store) and
+   the moto leg of `tests/r2_storage.rs` (an MP4-headed upload with a wrong declared sha
+   completes 200, `run_once` reports 1 mismatch, the object is gone from the bucket, admin shows
+   `mismatch`). Complete still returns 200 by design (the backend never sees the bytes; hashing
+   is asynchronous), so the e2e must change as described under "Dependencies".
+
+### F-31: immediate `Goodbye{SessionRevoked}`
+1. `Hub` connections now carry the session's refresh-token family and a one-shot revocation
+   signal (outside the bounded message queue, so a full queue cannot delay it).
+   `Hub::revoke_families(&[Uuid])` / `Hub::revoke_user(UserId)`.
+2. Triggers: logout (`revoke_family`), refresh-token reuse (`rotate_refresh` reuse branch),
+   role change sign-out and `DELETE /v1/me` (`revoke_user_families`, after commit). The socket
+   loop `select!` is `biased` with revocation first; the socket sends
+   `goodbye {reason: session_revoked}` and closes.
+3. The session is also re-checked once right after registration (closes the race where a
+   revoke lands between auth and registration). The periodic re-check stays as the backstop
+   with `CSL_WS_REVALIDATE_S` (default 60, 1..=3600) and now checks the family, not just the
+   user.
+4. **F-08d limitation**: the push is in-process. With several instances, sockets on other
+   instances close at the next re-check (≤ `CSL_WS_REVALIDATE_S`). The same applies to
+   `clip_quarantined`. Documented in API.md, SECURITY.md and `src/realtime.rs`.
+
+### Documentation
+- **API.md**:
+  - upload integrity paragraph (sha256 is client-declared until verified);
+  - 409 `reason: quarantined` on upload create and admin download;
+  - dedupe wording and the admin item fields;
+  - `clip_quarantined` and a session revocation paragraph.
+- **SECURITY.md**: threat-model rows "Upload content" and "Revoked sessions", and a sha256 trust paragraph.
+- **`services/api/README.md`**: new env vars and an operations note.
+
+## Files
+* Created:
+  - `services/api/src/verifier.rs`
+  - `services/api/migrations/20261209100001_t29_sha256_verification.sql`
+  - `services/api/tests/t29_backend.rs`
+  - 8 fixtures under `tests/integration/fixtures/contracts/`:
+    - `api/admin_clip_item_{verified,quarantined}`
+    - `api/sha256_verification_{pending,verified,mismatch,error,unknown}`
+    - `realtime/server_clip_quarantined`
+* Modified:
+  - `crates/csl-contracts/src/{api.rs,realtime.rs}`
+  - `tests/integration/src/contract_cases.rs` and `tests/integration/tests/{contract_fixtures.rs,contract_props.rs}`
+  - `services/api/src/`:
+    - `{store.rs,dev_store.rs,maintenance.rs,admin.rs,clips.rs,uploads.rs,account.rs}`
+    - `{integrity.rs,lib.rs,hub.rs,realtime.rs,config.rs,auth/mod.rs}`
+  - `services/api/tests/{t28_backend.rs,r2_storage.rs}` and `services/api/README.md`
+  - `API.md`, `SECURITY.md`, `DECISIONS.md` (one ADR-0011 note) and this report.
+
+## Tests
+Setup: PostgreSQL 16 (`pg_ctlcluster 16 main start`), moto on its own port 5151 with
+`CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5151`. Moto was stopped afterwards.
+```
+cargo fmt --all --check                                   -> clean
+cargo clippy --workspace --all-targets -- -D warnings     -> clean (no output)
+cargo test --workspace                                    -> exit 0, 52 test binaries,
+                                                             500 passed; 0 failed; 8 ignored
+  t29_backend:        test result: ok. 5 passed; 0 failed; 0 ignored; ... finished in 4.64s
+  r2_storage (moto):  test result: ok. 1 passed; 0 failed; 0 ignored; ... finished in 3.29s
+  t28_backend:        test result: ok. 6 passed; 0 failed; 0 ignored; ... finished in 61.80s
+  security_round1:    test result: ok. 16 passed; 0 failed; 0 ignored; ... finished in 3.70s
+  telemetry_realtime: test result: ok. 17 passed; 0 failed; 0 ignored; ... finished in 7.29s
+  csl-api lib:        test result: ok. 40 passed; 0 failed; 0 ignored; ... finished in 0.14s
+  csl-contracts:      test result: ok. 27 passed; 0 failed; 0 ignored; ... finished in 0.00s
+  contract_fixtures:  test result: ok. 15 passed; 0 failed; 0 ignored; ... finished in 0.02s
+  csl-localdb:        test result: ok. 8 passed; 0 failed; 0 ignored; ... finished in 0.02s
+CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh         -> exit 0
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 57.80s
+  deleted account's socket got Goodbye { reason: SessionRevoked } after 0.0 s
+  findings reproduced: 1 (QA-E2E-01; expected until the e2e is updated, see below)
+```
+New tests:
+- `verifier_verifies_honest_uploads_and_quarantines_mismatches`:
+  - verified and mismatch outcomes, object deleted, audit row, collection removal;
+  - queue/download/re-upload refused, `clip_quarantined` received;
+  - dedupe ignores the disproven hash.
+- `verifier_retries_gives_up_and_respects_its_budget`: backoff, `error` after max attempts, missing object, byte budget.
+- `maintenance_loop_runs_the_verifier`.
+- `revoked_sessions_get_goodbye_within_one_second`: logout, refresh reuse, role change and `DELETE /v1/me`, each asserted under 1 s with the backstop set to 3600 s.
+- `periodic_recheck_is_the_configurable_backstop`: a DB-only revoke closes within 2 s at a 500 ms interval.
+- Unit tests for timeouts/backoff, hub revocation with a full queue, and config parsing.
+
+`cargo check --target x86_64-pc-windows-msvc` was not re-run; no Windows code was touched.
+
+## Outstanding issues
+* Complete still returns 200 for a mismatching upload (by design). Detection is
+  asynchronous: by default within about 60 s plus hashing time.
+* R2 `x-amz-checksum-sha256` behaviour is unverified (the network policy blocked the
+  Cloudflare docs), and so is the composite multipart checksum statement.
+* Revocation push and `clip_quarantined` are process-local (F-08d); other instances rely on
+  the `CSL_WS_REVALIDATE_S` backstop.
+* The claim locks up to `batch` candidate rows for the duration of the claim statement even if
+  the byte budget then updates fewer. It is short and uses `SKIP LOCKED`, so harmless.
+* `error` clips are not re-queued automatically (SQL in the README).
+* Every existing clip starts `pending`, so the first runs after deploy hash the backlog at the
+  configured budget (20 GiB per minute by default). Tune `CSL_MAINT_SHA256_MAX_BYTES` with R2
+  read operations and egress in mind.
+
+## Dependencies on other agents
+* **Agent 12 (QA, `tools/qa/e2e.sh` / e2e test):**
+  - Set `CSL_MAINT_SHA256_INTERVAL_S=1` (and optionally `CSL_WS_REVALIDATE_S`) in the e2e API env.
+  - After the mismatch upload, poll `GET /v1/admin/clips/{id}` until `sha256_verification == "mismatch"`. Then assert:
+    - `quarantined_at` is set;
+    - the object is gone from moto;
+    - the clip is absent from the admin queue;
+    - download returns 409 `reason: quarantined`;
+    - upload create for it returns 409 `reason: quarantined`;
+    - the honest clip becomes `verified`;
+    - the player socket received `clip_quarantined`.
+  - Then drop the QA-E2E-01 finding.
+  - Tighten the deleted-account Goodbye wait from 75 s to about 1 s.
+  - Add refresh-reuse and role-change revocation checks.
+* **Agent 09 (admin, `apps/admin/src/api/contracts.ts`):**
+  - Add `type Sha256Verification = 'pending' | 'verified' | 'mismatch' | 'error'` (unknown values fall back to unverified).
+  - Add `sha256_verification?: Sha256Verification` and `quarantined_at?: number | null` on `AdminClipItem`.
+  - Show a badge/filter.
+  - Handle 409 `reason: quarantined` on download.
+* **Agent 07 (desktop TS + Rust):**
+  - Handle `clip_quarantined {clip_id, reason}`: mark the clip not uploaded, tell the user, and do not retry. A 409 `quarantined` on upload create means delete and re-register.
+  - Handle the now-immediate `goodbye {reason: session_revoked}`.
+* **Agent 06 (uploader):** treat 409 `reason: quarantined` on upload create as permanent.
+* **Lead:**
+  - Confirm the additive ADR-0011 change (DECISIONS.md note).
+  - Add `CSL_MAINT_SHA256_*` and `CSL_WS_REVALIDATE_S` to env.example / deploy.
+  - Open a new F-item: "verify R2 `x-amz-checksum-sha256` / full-object checksum support from Cloudflare docs". It needs developers.cloudflare.com allowed in the network policy.
+  - Keep F-08d covering cross-instance revocation and `clip_quarantined` fan-out.
+
+## Recommended next steps
+1. QA e2e update (above).
+2. TS mirror updates.
+3. The R2 checksum F-item.
+4. F-08d `LISTEN/NOTIFY` fan-out, which would make revocation and quarantine notifications multi-instance.
+5. Optionally, an admin "re-verify" action for `error` clips.
+6. A staging run of the verifier against real R2 (only moto so far).

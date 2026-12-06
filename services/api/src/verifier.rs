@@ -1,0 +1,453 @@
+//! F-27 (QA-E2E-01): asynchronous verification of the `sha256` a client declares for a clip.
+//!
+//! The desktop PUTs clips straight to R2 (ADR-0009), so the API never sees the bytes and
+//! `complete` cannot hash them (see [`crate::integrity`] for what *is* checked synchronously).
+//! Until this job has run, `clips.sha256` is only **client-declared**.
+//!
+//! # Job
+//!
+//! Runs from the maintenance task ([`crate::maintenance`]) every `CSL_MAINT_SHA256_INTERVAL_S`
+//! (default 60 s; `0` disables). One run ([`run_once`]):
+//!
+//! 1. **Claims** up to `CSL_MAINT_SHA256_BATCH` (20) uploaded clips with
+//!    `sha256_verified = 'pending'` whose `sha256_next_attempt_at` has passed, oldest first, but
+//!    stops adding clips once their sizes exceed `CSL_MAINT_SHA256_MAX_BYTES` (20 GiB; the first
+//!    clip is always taken so a clip larger than the budget still progresses). The claim is one
+//!    `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)` that pushes `sha256_next_attempt_at`
+//!    forward by a **lease** (the per-object timeout + 60 s) and increments
+//!    `sha256_attempts`: concurrent runs on other API instances skip claimed rows, and a run
+//!    that dies leaves the clip to be retried when the lease ends. No transaction is held while
+//!    hashing.
+//! 2. **Hashes** the claimed objects, at most `CSL_MAINT_SHA256_CONCURRENCY` (2) at a time,
+//!    with [`crate::store::Store::hash_object`]: one presigned `GET` streamed chunk by chunk
+//!    into SHA-256 (constant memory, never the whole object; at most `size + 1` bytes are
+//!    read). Each object has a timeout of 120 s + size / 4 MiB/s.
+//! 3. **Records** the outcome, guarded by `sha256_verified = 'pending'` (idempotent):
+//!    * equal → `verified`;
+//!    * different → `mismatch` + **quarantine** ([`quarantine`]);
+//!    * storage error, timeout or a byte count different from the declared size → retried
+//!      with exponential backoff (1 min, 2, 4, … capped at 1 h); after
+//!      `CSL_MAINT_SHA256_MAX_ATTEMPTS` (5) claims → `error` (stays unverified; an operator can
+//!      re-queue with `UPDATE clips SET sha256_verified = 'pending', sha256_attempts = 0 …`);
+//!    * object missing → `error` at once (nothing to retry).
+//!
+//! # Quarantine (mismatch)
+//!
+//! In one transaction: the clip becomes `upload_status = 'not_uploaded'` with
+//! `quarantined_at`, which hides it from the editor queue, review/assign, downloads, storage
+//! analytics and match clip counts (all of them require `uploaded`); it is removed from every
+//! collection (positions compacted); its objects (clip and `approved/` copy) are queued in
+//! `pending_object_deletions`; an `audit_log` row `clip.quarantine` records the declared and
+//! the actual hash. After the commit the objects are deleted right away (failures stay queued
+//! for the pending-deletions job) and the owner's open sockets get
+//! `ServerMessage::ClipQuarantined` (in-process hub; F-08d multi-instance limitation applies).
+//! The clip row stays (the owner sees it as not uploaded; `GET /v1/admin/clips/{id}` shows
+//! `sha256_verification: mismatch`); uploading it again is refused, the owner deletes it.
+//!
+//! **Delete rather than move to a `quarantine/` prefix:** S3/R2 have no move — it would be a
+//! server-side copy (multipart `UploadPartCopy` above 5 GiB, not in the `ObjectStore` trait,
+//! which belongs to another agent) plus a delete, i.e. more provider calls that can fail half
+//! way, and it would keep content that is by definition not what the user claimed to upload
+//! (possibly hostile) in the bucket with no workflow that needs it. The forensic record that
+//! matters (owner, declared and actual hash, size) is in the audit log.
+//!
+//! # Duplicate detection
+//!
+//! `409 duplicate_clip` keeps considering `pending` (and `verified`/`error`) hashes and ignores
+//! `mismatch` ones (unique index `clips_owner_sha_idx … WHERE sha256_verified <> 'mismatch'`).
+//! Restricting it to verified hashes would break its purpose: the desktop re-registers a clip
+//! after a crash or reinstall *before* or while it is uploaded, i.e. long before the
+//! asynchronous check, and would create duplicate rows (and double quota) in exactly the case
+//! dedupe exists for. Trusting a pending hash is safe because dedupe is per owner: a client
+//! that lies can only make *its own* later registration collide, and the lie is undone once
+//! the verifier quarantines the clip (the hash stops counting).
+
+use crate::state::{AppState, now_ms};
+use csl_contracts::ids::{ClipId, UserId};
+use csl_contracts::realtime::ServerMessage;
+use futures_util::StreamExt;
+use serde_json::json;
+use sqlx::Row;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Assumed minimum throughput from object storage when sizing per-object timeouts.
+const MIN_BYTES_PER_S: u64 = 4 * 1024 * 1024;
+/// Fixed part of the per-object timeout.
+const BASE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lease margin beyond the per-object timeout.
+const LEASE_MARGIN: Duration = Duration::from_secs(60);
+/// First retry delay; doubles per attempt.
+const RETRY_BASE: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(3600);
+/// Reason code of [`ServerMessage::ClipQuarantined`] and of the audit entry.
+pub const REASON_SHA256_MISMATCH: &str = "sha256_mismatch";
+
+/// `CSL_MAINT_SHA256_*` (part of [`crate::maintenance::MaintenanceConfig`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierConfig {
+    /// `None` = disabled.
+    pub every: Option<Duration>,
+    /// Clips claimed per run.
+    pub batch: i64,
+    /// Object bytes per run (the first clip is always taken).
+    pub max_bytes: u64,
+    /// Objects hashed at the same time.
+    pub concurrency: usize,
+    /// Claims before a clip that keeps failing becomes `error`.
+    pub max_attempts: i32,
+}
+
+impl Default for VerifierConfig {
+    fn default() -> Self {
+        Self {
+            every: Some(Duration::from_secs(60)),
+            batch: 20,
+            max_bytes: 20 * 1024 * 1024 * 1024,
+            concurrency: 2,
+            max_attempts: 5,
+        }
+    }
+}
+
+/// Per-object timeout: 120 s + size at 4 MiB/s.
+pub fn object_timeout(size: u64) -> Duration {
+    BASE_TIMEOUT + Duration::from_secs(size / MIN_BYTES_PER_S)
+}
+
+/// Delay before claim number `attempts + 1` after a transient failure.
+pub fn retry_delay(attempts: i32) -> Duration {
+    let exp = u32::try_from(attempts.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
+    RETRY_BASE.saturating_mul(1u32 << exp).min(RETRY_MAX)
+}
+
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// What one [`run_once`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub claimed: usize,
+    pub verified: usize,
+    pub mismatched: usize,
+    /// Transient failures that will be retried.
+    pub retried: usize,
+    /// Clips that became `error`.
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Claimed {
+    id: Uuid,
+    owner: Uuid,
+    key: String,
+    size: u64,
+    declared: String,
+    attempts: i32,
+}
+
+enum Outcome {
+    Match,
+    Mismatch(String),
+    Transient(String),
+    Missing,
+}
+
+/// Claim a bounded batch (see the module docs). The lease is computed per clip from its size.
+async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, sqlx::Error> {
+    let now = now_ms();
+    let rows = sqlx::query(
+        "WITH cand AS (
+             SELECT id, size_bytes, sha256_next_attempt_at, uploaded_at FROM clips
+             WHERE upload_status = 'uploaded' AND sha256_verified = 'pending'
+               AND sha256 IS NOT NULL AND sha256_next_attempt_at <= $1
+             ORDER BY sha256_next_attempt_at, uploaded_at, id
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         ), budget AS (
+             SELECT id,
+                    sum(size_bytes) OVER w AS running,
+                    row_number() OVER w AS rn
+             FROM cand
+             WINDOW w AS (ORDER BY sha256_next_attempt_at, uploaded_at, id
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+         )
+         UPDATE clips c
+         SET sha256_attempts = c.sha256_attempts + 1,
+             sha256_next_attempt_at = $1 + $4 + (c.size_bytes::numeric * 1000 / $5)::bigint
+         FROM budget b
+         WHERE c.id = b.id AND (b.rn = 1 OR b.running <= $3)
+         RETURNING c.id, c.owner_id, c.object_key, c.size_bytes, c.sha256, c.sha256_attempts",
+    )
+    .bind(now)
+    .bind(cfg.batch.max(1))
+    .bind(i64::try_from(cfg.max_bytes).unwrap_or(i64::MAX))
+    .bind(ms(BASE_TIMEOUT + LEASE_MARGIN))
+    .bind(i64::try_from(MIN_BYTES_PER_S).unwrap_or(i64::MAX))
+    .fetch_all(&state.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Claimed {
+                id: r.try_get("id")?,
+                owner: r.try_get("owner_id")?,
+                key: r.try_get("object_key")?,
+                size: u64::try_from(r.try_get::<i64, _>("size_bytes")?).unwrap_or(0),
+                declared: r
+                    .try_get::<Option<String>, _>("sha256")?
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                attempts: r.try_get("sha256_attempts")?,
+            })
+        })
+        .collect()
+}
+
+async fn hash(state: &AppState, c: &Claimed) -> Outcome {
+    let fut = state.store.hash_object(&c.key, c.size);
+    match tokio::time::timeout(object_timeout(c.size), fut).await {
+        Err(_) => Outcome::Transient("timed out".into()),
+        Ok(Err(e)) => Outcome::Transient(e.to_string()),
+        Ok(Ok(None)) => Outcome::Missing,
+        Ok(Ok(Some(d))) if d.bytes != c.size => {
+            Outcome::Transient(format!("read {} bytes, expected {}", d.bytes, c.size))
+        }
+        Ok(Ok(Some(d))) => {
+            let actual = d.sha256_hex();
+            if actual == c.declared {
+                Outcome::Match
+            } else {
+                Outcome::Mismatch(actual)
+            }
+        }
+    }
+}
+
+/// Mark a pending clip `verified` or `error`; false when it was no longer pending.
+async fn finish(
+    state: &AppState,
+    id: Uuid,
+    verdict: &str,
+    error: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE clips SET sha256_verified = $2, sha256_checked_at = $3, sha256_last_error = $4
+         WHERE id = $1 AND sha256_verified = 'pending'",
+    )
+    .bind(id)
+    .bind(verdict)
+    .bind(now_ms())
+    .bind(error)
+    .execute(&state.db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Which `VerifyReport` counter a clip ends up in.
+enum Tally {
+    Verified,
+    Mismatched,
+    Retried,
+    Failed,
+}
+
+/// Verify one claimed clip.
+async fn verify_one(
+    state: &AppState,
+    cfg: &VerifierConfig,
+    c: Claimed,
+) -> Result<Tally, sqlx::Error> {
+    match hash(state, &c).await {
+        Outcome::Match => {
+            finish(state, c.id, "verified", None).await?;
+            Ok(Tally::Verified)
+        }
+        Outcome::Mismatch(actual) => {
+            tracing::warn!(clip = %c.id, "uploaded bytes do not match the declared sha256; quarantining");
+            quarantine(
+                state,
+                ClipId(c.id),
+                UserId(c.owner),
+                &c.key,
+                c.size,
+                &c.declared,
+                &actual,
+            )
+            .await?;
+            Ok(Tally::Mismatched)
+        }
+        Outcome::Missing => {
+            tracing::warn!(clip = %c.id, "sha256 verification: object missing");
+            finish(state, c.id, "error", Some("object missing")).await?;
+            Ok(Tally::Failed)
+        }
+        Outcome::Transient(why) => {
+            let why: String = why.chars().take(500).collect();
+            if c.attempts >= cfg.max_attempts {
+                tracing::warn!(clip = %c.id, error = %why, "sha256 verification failed; giving up");
+                finish(state, c.id, "error", Some(&why)).await?;
+                Ok(Tally::Failed)
+            } else {
+                tracing::info!(clip = %c.id, error = %why, attempt = c.attempts, "sha256 verification failed; will retry");
+                sqlx::query(
+                    "UPDATE clips SET sha256_next_attempt_at = $2, sha256_last_error = $3
+                     WHERE id = $1 AND sha256_verified = 'pending'",
+                )
+                .bind(c.id)
+                .bind(now_ms().saturating_add(ms(retry_delay(c.attempts))))
+                .bind(&why)
+                .execute(&state.db)
+                .await?;
+                Ok(Tally::Retried)
+            }
+        }
+    }
+}
+
+/// One verifier run (see the module docs).
+pub async fn run_once(state: &AppState) -> Result<VerifyReport, sqlx::Error> {
+    let cfg = &state.cfg.maintenance.sha256;
+    let claimed = claim(state, cfg).await?;
+    let mut rep = VerifyReport {
+        claimed: claimed.len(),
+        ..VerifyReport::default()
+    };
+    let mut results = futures_util::stream::iter(claimed)
+        .map(|c| verify_one(state, cfg, c))
+        .buffer_unordered(cfg.concurrency.max(1));
+    let mut first_err = None;
+    while let Some(r) = results.next().await {
+        match r {
+            Ok(Tally::Verified) => rep.verified += 1,
+            Ok(Tally::Mismatched) => rep.mismatched += 1,
+            Ok(Tally::Retried) => rep.retried += 1,
+            Ok(Tally::Failed) => rep.failed += 1,
+            // Keep going: the clip's lease expires and it is retried.
+            Err(e) => {
+                tracing::warn!(error = %e, "sha256 verification bookkeeping failed");
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let done = rep.verified + rep.mismatched + rep.retried + rep.failed;
+    match first_err {
+        // Nothing could be recorded at all: report the database problem.
+        Some(e) if done == 0 => Err(e),
+        _ => Ok(rep),
+    }
+}
+
+/// Quarantine a clip whose stored bytes hash to `actual` instead of the declared `declared`
+/// (see the module docs). Idempotent: does nothing unless the clip is still `pending` and
+/// `uploaded`.
+pub async fn quarantine(
+    state: &AppState,
+    clip: ClipId,
+    owner: UserId,
+    key: &str,
+    size: u64,
+    declared: &str,
+    actual: &str,
+) -> Result<bool, sqlx::Error> {
+    let now = now_ms();
+    let mut tx = state.db.begin().await?;
+    // Lock order as the collection endpoints: collections first, then their items.
+    let collections: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM collections WHERE id IN
+           (SELECT collection_id FROM collection_items WHERE clip_id = $1)
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(clip.0)
+    .fetch_all(&mut *tx)
+    .await?;
+    let changed = sqlx::query(
+        "UPDATE clips SET sha256_verified = 'mismatch', sha256_checked_at = $2,
+                quarantined_at = $2, sha256_last_error = NULL,
+                upload_status = 'not_uploaded', uploaded_at = NULL
+         WHERE id = $1 AND sha256_verified = 'pending' AND upload_status = 'uploaded'",
+    )
+    .bind(clip.0)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM collection_items WHERE clip_id = $1")
+        .bind(clip.0)
+        .execute(&mut *tx)
+        .await?;
+    for c in &collections {
+        crate::admin::compact_positions(&mut tx, *c).await?;
+    }
+    let keys = vec![
+        key.to_owned(),
+        csl_storage::approved_object_key(&owner, &clip),
+    ];
+    sqlx::query(
+        "INSERT INTO pending_object_deletions (object_key, reason, created_at)
+         SELECT k, $2, $3 FROM unnest($1::text[]) AS k
+         ON CONFLICT (object_key) DO NOTHING",
+    )
+    .bind(&keys)
+    .bind(REASON_SHA256_MISMATCH)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    // System action (no actor); `owner` is anonymised with the account (SEC-009).
+    sqlx::query(
+        "INSERT INTO audit_log (at, actor_user_id, action, target_type, target_id, ip, details)
+         VALUES ($1, NULL, 'clip.quarantine', 'clip', $2, NULL, $3)",
+    )
+    .bind(now)
+    .bind(clip.to_string())
+    .bind(json!({
+        "owner": owner.to_string(),
+        "reason": REASON_SHA256_MISMATCH,
+        "declared_sha256": declared,
+        "actual_sha256": actual,
+        "size_bytes": size,
+        "object_deleted": true,
+        "collections_removed": collections.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+    }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if crate::account::delete_queued(state, &keys).await? > 0 {
+        tracing::warn!(clip = %clip, "quarantined object deletion queued for retry");
+    }
+    let delivered = state.hub.send(
+        owner,
+        &ServerMessage::ClipQuarantined {
+            clip_id: clip,
+            reason: REASON_SHA256_MISMATCH.into(),
+        },
+    );
+    tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_and_backoff() {
+        assert_eq!(object_timeout(0), Duration::from_secs(120));
+        assert_eq!(
+            object_timeout(4 * 1024 * 1024 * 1024),
+            Duration::from_secs(120 + 1024)
+        );
+        assert_eq!(retry_delay(1), Duration::from_secs(60));
+        assert_eq!(retry_delay(2), Duration::from_secs(120));
+        assert_eq!(retry_delay(4), Duration::from_secs(480));
+        assert_eq!(retry_delay(10), Duration::from_secs(3600));
+        assert_eq!(retry_delay(i32::MAX), Duration::from_secs(3600));
+        assert_eq!(retry_delay(0), Duration::from_secs(60));
+    }
+}

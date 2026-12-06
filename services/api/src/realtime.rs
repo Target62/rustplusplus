@@ -6,7 +6,15 @@
 //! `FeedEvent` / `HighlightDetected`, and processes `HighlightAck`. It pings every
 //! `ws_heartbeat`, closes after `ws_idle_timeout` without any inbound frame, and closes when the
 //! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends; each of these
-//! deliberate closes is preceded by `Goodbye { reason }`. An unparsable client frame is
+//! deliberate closes is preceded by `Goodbye { reason }`.
+//!
+//! F-31: revocation is pushed. Every revocation path (`auth::revoke_family`,
+//! `auth::revoke_user_families` — logout, `DELETE /v1/me`, role changes — and refresh-token
+//! reuse in `auth::rotate_refresh`) calls [`crate::hub::Hub::revoke_families`] after its commit,
+//! which signals the socket out of band (not through the bounded message queue); the session
+//! sends `Goodbye { session_revoked }` and closes at once. The hub is process-local (F-08d), so
+//! the periodic re-check every `CSL_WS_REVALIDATE_S` (default 60 s) stays as the backstop for
+//! revocations made on another instance and for family expiry. An unparsable client frame is
 //! answered with `Error` (after 10 of them: `Goodbye { protocol_violation }` + close); an
 //! unknown-but-well-formed message type is ignored (ADR-0011). A consumer whose bounded queue
 //! overflows is disconnected (see [`crate::hub`]).
@@ -91,12 +99,27 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 }
 
 async fn session(mut socket: WebSocket, state: AppState, user: AuthUser) {
-    let mut sub = state
-        .hub
-        .subscribe_as(user.user_id, user.has_role(Role::Editor));
+    // F-31: registered with its token family, so a revocation reaches it immediately.
+    let mut sub = state.hub.subscribe_session(
+        user.user_id,
+        user.has_role(Role::Editor),
+        Some(user.family_id),
+    );
     let (id, user_id) = (sub.id, user.user_id);
-    run_session(&mut socket, &state, &user, &mut sub.rx).await;
+    run_session(&mut socket, &state, &user, &mut sub.rx, &mut sub.revoked).await;
     state.hub.unsubscribe(user_id, id);
+}
+
+/// Whether the socket's token family is still valid (not revoked, not past its lifetime).
+async fn family_alive(state: &AppState, user: &AuthUser) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM token_families
+                        WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2)",
+    )
+    .bind(user.family_id)
+    .bind(now_ms())
+    .fetch_one(&state.db)
+    .await
 }
 
 async fn run_session(
@@ -104,7 +127,21 @@ async fn run_session(
     state: &AppState,
     user: &AuthUser,
     rx: &mut tokio::sync::mpsc::Receiver<ServerMessage>,
+    revoked: &mut tokio::sync::oneshot::Receiver<GoodbyeReason>,
 ) {
+    // F-31: a revocation committed between the token check of the upgrade request and the hub
+    // registration above would have missed this socket; the registration happened first, so
+    // any later revocation is pushed and this check sees every earlier one.
+    if matches!(family_alive(state, user).await, Ok(false)) {
+        goodbye(
+            socket,
+            GoodbyeReason::SessionRevoked,
+            1008,
+            "session revoked",
+        )
+        .await;
+        return;
+    }
     if !send_msg(
         socket,
         &ServerMessage::Hello {
@@ -135,9 +172,20 @@ async fn run_session(
     revalidate.tick().await;
     let mut last_inbound = tokio::time::Instant::now();
     let mut bad_frames = 0u32;
+    // `false` once the hub dropped the revocation sender (slow consumer, handled below).
+    let mut revocable = true;
 
     loop {
         tokio::select! {
+            // Revocation first: once signalled, nothing else is delivered.
+            biased;
+            r = &mut *revoked, if revocable => match r {
+                Ok(reason) => {
+                    goodbye(socket, reason, 1008, "session revoked").await;
+                    return;
+                }
+                Err(_) => revocable = false,
+            },
             inbound = socket.recv() => {
                 let Some(Ok(msg)) = inbound else { return };
                 last_inbound = tokio::time::Instant::now();
@@ -191,16 +239,9 @@ async fn run_session(
                 }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { return; }
             }
+            // Backstop (F-31): revocations on another API instance, family expiry.
             _ = revalidate.tick() => {
-                let alive: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM token_families
-                                    WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2)",
-                )
-                .bind(user.family_id)
-                .bind(now_ms())
-                .fetch_one(&state.db)
-                .await;
-                if matches!(alive, Ok(false)) {
+                if matches!(family_alive(state, user).await, Ok(false)) {
                     goodbye(socket, GoodbyeReason::SessionRevoked, 1008, "session revoked").await;
                     return;
                 }
