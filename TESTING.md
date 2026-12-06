@@ -37,3 +37,6 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 * `apps/desktop`: lint OK; vitest **126 passed (11 files)**; `pnpm build` OK; check-prod-bundle: no dev fixture data.
 * `apps/desktop/src-tauri`: fmt OK, clippy `-D warnings` clean, `cargo test` **48 lib + 2 fixture tests passed** (incl. e2e against dev-synthetic csl-recorder).
 * Not verifiable here: named pipe, NSIS hooks, encoder/device enumeration on real Windows.
+
+### 2026-12-06 — lead re-verification after T2.8 merge (F-19 map, F-25)
+* fmt OK; clippy `-D warnings` clean; `cargo test --workspace` (PG 16 + moto): **485 passed, 0 failed, 10 ignored**; both S3-emulator tests ran (not skipped).
