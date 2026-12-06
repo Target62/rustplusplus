@@ -38,6 +38,9 @@ const GAIN_RAMP_SECS: f64 = 0.020;
 const LIMITER_RELEASE_SECS: f32 = 0.100;
 /// A source counts as active if it delivered a packet within this window.
 const ACTIVE_WINDOW_US: i64 = 1_000_000;
+/// A missing block counts as an underrun only if the source delivered this recently (a source
+/// that stopped delivering altogether — idle loopback, unplugged mic — is not underrunning).
+const UNDERRUN_WINDOW_US: i64 = 200_000;
 
 /// What a capture source reports to the engine.
 #[derive(Debug)]
@@ -364,10 +367,12 @@ impl EngineCore {
         mix.buf.fill(0.0);
         for s in &mut self.sources {
             let present = s.fifo.read(self.cursor, &mut self.scratch);
-            let active = s
+            // Underrun: the source is streaming but its data for this block has not arrived
+            // by the deadline (its production frontier is still before the block end).
+            let delivering = s
                 .last_packet_wall_us
-                .is_some_and(|t| now_us - t < ACTIVE_WINDOW_US);
-            if present < BLOCK && active {
+                .is_some_and(|t| now_us - t < UNDERRUN_WINDOW_US);
+            if present < BLOCK && delivering && s.sync.next_out() < self.cursor + BLOCK as i64 {
                 s.underruns += 1;
             }
             s.gain.apply(&mut self.scratch);

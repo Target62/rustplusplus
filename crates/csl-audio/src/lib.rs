@@ -17,10 +17,12 @@
 
 pub mod aac;
 pub mod clock;
+pub mod devices;
 pub mod engine;
 pub mod error;
 pub mod format;
 pub mod mixer;
+pub mod procs;
 pub mod resampler;
 pub mod sync;
 pub mod timeline;

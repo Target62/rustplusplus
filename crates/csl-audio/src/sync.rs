@@ -64,6 +64,9 @@ pub struct SyncConfig {
     pub track_bandwidth: f64,
     /// Seconds of acquisition after a (re)start.
     pub acquire_secs: f64,
+    /// Seconds of acquisition bandwidth after a re-anchor (phase re-acquisition; the
+    /// frequency estimate is kept).
+    pub reacquire_secs: f64,
     pub damping: f64,
     /// Time constant of the error pre-filter (s).
     pub error_filter_secs: f64,
@@ -88,6 +91,7 @@ impl Default for SyncConfig {
             acquire_bandwidth: 0.5,
             track_bandwidth: 0.1,
             acquire_secs: 15.0,
+            reacquire_secs: 5.0,
             damping: 1.0,
             error_filter_secs: 0.5,
             outlier_clamp_us: 4_000.0,
@@ -133,12 +137,15 @@ pub struct SourceSync {
     /// Integrator = frequency estimate (dimensionless; + = source fast).
     freq: f64,
     secs_since_start: f64,
+    /// Use acquisition bandwidth while `secs_since_start` is below this.
+    acquire_until: f64,
     scratch: Vec<f32>,
     stats: SyncStats,
 }
 
 impl SourceSync {
     pub fn new(cfg: SyncConfig, epoch_us: i64) -> Self {
+        let acquire_until = cfg.acquire_secs;
         Self {
             cfg,
             epoch_us,
@@ -148,6 +155,7 @@ impl SourceSync {
             filtered_err_us: 0.0,
             freq: 0.0,
             secs_since_start: 0.0,
+            acquire_until,
             scratch: Vec::new(),
             stats: SyncStats::default(),
         }
@@ -212,6 +220,7 @@ impl SourceSync {
             ));
             self.anchor(target);
             self.secs_since_start = 0.0;
+            self.acquire_until = self.cfg.acquire_secs;
         } else {
             // Overlap beyond what this packet holds is handled by the next packet(s).
             drop = self.align(pkt, target, fifo).min(frames);
@@ -277,6 +286,10 @@ impl SourceSync {
         if err_us.abs() > self.cfg.reanchor_us {
             self.flush(fifo);
             self.anchor(target);
+            // The anchor is a single (jittery) timestamp: re-acquire the phase quickly.
+            self.acquire_until = self
+                .acquire_until
+                .max(self.secs_since_start + self.cfg.reacquire_secs);
             0
         } else if err_us < -gap_tol {
             // Late: audio is missing → silence.
@@ -333,7 +346,7 @@ impl SourceSync {
         self.filtered_err_us += alpha * innovation;
 
         self.secs_since_start += dt;
-        let wn = if self.secs_since_start < self.cfg.acquire_secs {
+        let wn = if self.secs_since_start < self.acquire_until {
             self.cfg.acquire_bandwidth
         } else {
             self.cfg.track_bandwidth
@@ -350,5 +363,130 @@ impl SourceSync {
         self.stats.drift_ppm = self.freq * 1e6;
         self.stats.adjust_ppm = u * 1e6;
         self.stats.phase_error_us = self.filtered_err_us;
+    }
+}
+
+/// Sanitises device positions reported by a capture stream before they are trusted by
+/// [`SourceSync`]: some endpoints (and possibly virtual loopback devices) report 0 or
+/// non-advancing positions. Positions are passed through only once two consecutive packets
+/// were contiguous, and are disabled again if they ever move backwards or stall.
+#[derive(Debug, Clone, Default)]
+pub struct DevicePositionFilter {
+    last: Option<(u64, u64)>,
+    trusted: bool,
+}
+
+impl DevicePositionFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `position` of the first frame of a packet with `frames` frames.
+    pub fn filter(&mut self, position: u64, frames: u64) -> Option<u64> {
+        if let Some((last_pos, last_frames)) = self.last {
+            let expected = last_pos + last_frames;
+            if position == expected {
+                self.trusted = true;
+            } else if position < expected || position == last_pos {
+                // Backwards or stalled: the counter is not usable (or the stream restarted).
+                self.trusted = false;
+            }
+            // position > expected: a genuine gap; keep the current trust state.
+        }
+        self.last = Some((position, frames));
+        self.trusted.then_some(position)
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkt(ts_us: i64, frames: usize, pos: Option<u64>, disc: bool) -> SourcePacket {
+        SourcePacket {
+            sample_rate: 48_000,
+            samples: vec![0.25; frames * 2],
+            timestamp_us: ts_us,
+            device_position: pos,
+            discontinuity: disc,
+        }
+    }
+
+    #[test]
+    fn position_filter_requires_contiguity() {
+        let mut f = DevicePositionFilter::new();
+        assert_eq!(f.filter(0, 480), None);
+        assert_eq!(f.filter(0, 480), None, "stalled counter is not trusted");
+        assert_eq!(f.filter(480, 480), Some(480));
+        assert_eq!(f.filter(960, 480), Some(960));
+        assert_eq!(f.filter(4800, 480), Some(4800), "gap keeps trust");
+        assert_eq!(f.filter(100, 480), None, "backwards drops trust");
+    }
+
+    #[test]
+    fn first_packet_anchors_at_its_timestamp() {
+        let epoch = 1_000_000;
+        let mut s = SourceSync::new(SyncConfig::default(), epoch);
+        let mut fifo = TimelineFifo::new(0, 96_000);
+        // 100 ms after epoch → timeline index 4800; the sinc look-ahead (16 frames) is held.
+        s.push(&pkt(epoch + 100_000, 480, Some(0), false), &mut fifo);
+        assert_eq!(fifo.end(), 4800 + 480 - 16);
+        assert!(fifo.covers(4800, 464));
+        assert_eq!(s.stats().reanchors, 1);
+    }
+
+    #[test]
+    fn position_gap_inserts_exact_silence() {
+        let mut s = SourceSync::new(SyncConfig::default(), 0);
+        let mut fifo = TimelineFifo::new(0, 96_000);
+        s.push(&pkt(0, 480, Some(0), false), &mut fifo);
+        s.push(&pkt(10_000, 480, Some(480), false), &mut fifo);
+        // 3 packets lost; timestamp jittered by 700 µs, position exact.
+        s.push(&pkt(50_700, 480, Some(2_400), true), &mut fifo);
+        assert_eq!(s.stats().silence_inserted_frames, 1_440);
+        assert_eq!(s.stats().discontinuities, 1);
+        assert_eq!(s.stats().dropped_input_frames, 0);
+    }
+
+    #[test]
+    fn timestamp_gap_and_overlap_without_positions() {
+        let mut s = SourceSync::new(SyncConfig::default(), 0);
+        let mut fifo = TimelineFifo::new(0, 96_000);
+        s.push(&pkt(0, 480, None, false), &mut fifo);
+        // 50 ms gap, no flag → 2400 frames of silence.
+        s.push(&pkt(60_000, 480, None, false), &mut fifo);
+        let sil = s.stats().silence_inserted_frames;
+        assert!((2_399..=2_401).contains(&sil), "{sil}");
+        // Overlap: packet claims to start 30 ms earlier than continuity (70 ms).
+        s.push(&pkt(40_000, 480, None, false), &mut fifo);
+        assert_eq!(s.stats().dropped_input_frames, 480);
+        // Small jitter is absorbed by the controller, not by insert/drop.
+        let before = s.stats().clone();
+        s.push(&pkt(73_000, 480, None, false), &mut fifo);
+        assert_eq!(
+            s.stats().silence_inserted_frames,
+            before.silence_inserted_frames
+        );
+        assert_eq!(s.stats().dropped_input_frames, before.dropped_input_frames);
+    }
+
+    #[test]
+    fn long_gap_reanchors_and_rate_change_restarts() {
+        let mut s = SourceSync::new(SyncConfig::default(), 0);
+        let mut fifo = TimelineFifo::new(0, 960_000);
+        s.push(&pkt(0, 480, Some(0), false), &mut fifo);
+        s.push(&pkt(10_000_000, 480, Some(480_000), false), &mut fifo);
+        assert_eq!(s.stats().reanchors, 2);
+        assert_eq!(s.next_out(), 480_000 + 480 - 16);
+        let mut p = pkt(10_010_000, 441, None, false);
+        p.sample_rate = 44_100;
+        p.samples.truncate(441 * 2);
+        s.push(&p, &mut fifo);
+        assert_eq!(s.stats().reanchors, 3);
+        assert!(s.stats().drift_ppm.abs() < 1.0);
     }
 }
