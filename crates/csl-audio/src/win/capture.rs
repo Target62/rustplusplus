@@ -168,7 +168,13 @@ fn capture_thread(
             None
         }
     };
-    let mut process_loopback_supported = true;
+    let mut process_loopback_supported = super::process_loopback_supported();
+    if !process_loopback_supported {
+        tracing::warn!(
+            build = ?super::windows_build(),
+            "Windows build < 19041: process loopback unavailable (game audio falls back to system loopback, voice capture disabled)"
+        );
+    }
     let mut backoff = BACKOFF_MIN;
     let mut last_report: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {

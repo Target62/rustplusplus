@@ -49,6 +49,27 @@ pub fn create_sources(
     Ok(out)
 }
 
+/// First Windows build with WASAPI process loopback (Windows 10 2004).
+pub const PROCESS_LOOPBACK_MIN_BUILD: u32 = 19_041;
+
+/// The real OS build number (`RtlGetVersion` is not subject to manifest version lies).
+pub fn windows_build() -> Option<u32> {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut v = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `v` is a valid, correctly sized OSVERSIONINFOW out-parameter.
+    let status = unsafe { RtlGetVersion(&mut v) };
+    (status.0 >= 0).then_some(v.dwBuildNumber)
+}
+
+/// Whether WASAPI process loopback can be used on this OS.
+pub fn process_loopback_supported() -> bool {
+    windows_build().is_none_or(|b| b >= PROCESS_LOOPBACK_MIN_BUILD)
+}
+
 /// Map a Windows error to an [`AudioError`] with context.
 pub(crate) fn win_err(context: &'static str) -> impl Fn(windows::core::Error) -> AudioError {
     move |e| AudioError::Backend(format!("{context}: {e}"))
