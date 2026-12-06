@@ -26,7 +26,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
 - ✅ T2.4 Admin dashboard (Agent 09)
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
-- ▶ T2.7a Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
+- ✅ T2.7a (merged; 181 tests, axe 0, build clean) Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
 - ☐ T2.7b Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
 - ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 

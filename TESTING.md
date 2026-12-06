@@ -29,3 +29,6 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 * `cargo test -p csl-capture --features dev-synthetic`: 55 lib + 1 bin + 5 stdio passed; `cargo test -p csl-audio`: 48 passed.
 * `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets`: OK.
 * Not verifiable here: Windows runtime (WGC/MF/WASAPI, minidumps), MF AAC priming on hardware, live R2/Steam.
+
+### 2026-12-06 — lead re-verification T2.7a admin rebrand
+* `apps/admin`: pnpm install/typecheck/lint OK; vitest **181 passed (15 files)**; build OK; check-no-fixtures clean. Screenshots 01/02/18 reviewed.

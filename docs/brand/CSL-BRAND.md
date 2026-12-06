@@ -29,11 +29,17 @@ the same palette, type roles and vocabulary, with our own layouts and components
 | `--csl-warn` | `#e8b23c` | Warnings |
 | `--csl-text` | `#f3f4f6` | Primary text |
 | `--csl-text-2` | `#9ca3af` | Secondary text |
-| `--csl-text-3` | `#6b7280` | Tertiary text (≥ 4.5:1 only on `bg-0`/`bg-1`; check per use) |
+| `--csl-text-3` | `#8b93a1` | Tertiary text (≥ 5.0:1 on every surface). `#6b7280` fails AA everywhere (4.02–4.14) — disabled text only |
 
 Red vs blue is the league's core visual idea, used in every banner and in versus layouts. Use red
 for "you / primary action" and blue for the opposing side. Never use red and green together as the
 only way to tell states apart; always add an icon or label.
+
+### Accessible text variants (measured, see apps/admin `tokens.test.ts`)
+Raw red/blue fail AA as text on our surfaces (3.92 / 3.15). Use `--accent-text` `#ff5964` and
+`--secondary-text` `#6f9bff` for text; text on red buttons is white `#ffffff` (4.78), hover darkens to
+`#c01820`. Focus = solid `--csl-red-hot` outline (≥ 4.2:1) + 45 % red halo.
+Shared token file: `apps/admin/src/styles/csl-tokens.css` (copy verbatim to the desktop).
 
 ## 2. Typography
 
@@ -96,6 +102,7 @@ The ladder is "Seven tiers. One ladder.": **Wood, Bronze, Silver, Gold, Diamond,
 | Highlights, clip | moments (Medal's term), plays |
 | "Login with Steam" | "Sign in" |
 | Hubs: **NA** and **EU** | regions |
+| "Team wipe" (highlight kind) | kept: the wiped side is the red/blue team in that match |
 
 ## 7. Copy tone
 
