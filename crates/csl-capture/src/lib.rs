@@ -10,6 +10,7 @@
 //! * [`ipc`] — length-prefixed JSON framing of the recorder protocol.
 //! * [`engine`] — the recorder state machine, generic over capture/encoder/audio backends.
 //! * [`audio`] — consumer side of the audio interface shared with `csl-audio`.
+//! * [`server`] — the recorder protocol server used by the `csl-recorder` binary.
 //!
 //! Windows only (`#[cfg(windows)]`): [`win`] — Windows.Graphics.Capture, D3D11 video
 //! processor conversion, Media Foundation hardware encoders, named-pipe transport.
@@ -21,9 +22,12 @@ pub mod engine;
 pub mod ipc;
 pub mod mux;
 pub mod pacer;
+pub mod server;
 #[cfg(any(test, feature = "dev-synthetic"))]
 pub mod synthetic;
 pub mod thread_role;
+#[cfg(windows)]
+pub mod win;
 
 #[cfg(test)]
 mod testutil;

@@ -123,6 +123,10 @@ pub trait VideoEncoder {
     fn drain(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), PipelineError>;
     /// End of stream: emit everything still queued.
     fn flush(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), PipelineError>;
+    /// Frames the encoder discarded since it was opened (back-pressure), monotonic.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
 }
 
 /// A platform backend: creates capture sources, encoders and the audio feed.

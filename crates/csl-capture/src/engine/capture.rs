@@ -146,6 +146,8 @@ struct Session<'a, E: VideoEncoder> {
     in_flight: VecDeque<(i64, i64)>,
     out: Vec<EncodedPacket>,
     rejected: u64,
+    /// Last observed [`VideoEncoder::dropped_frames`].
+    encoder_dropped: u64,
 }
 
 impl<E: VideoEncoder> Session<'_, E> {
@@ -164,7 +166,20 @@ impl<E: VideoEncoder> Session<'_, E> {
         {
             self.in_flight.pop_front();
         }
-        self.encoder.encode(frame, pts, self.interval_us, force)
+        self.encoder.encode(frame, pts, self.interval_us, force)?;
+        let dropped = self.encoder.dropped_frames();
+        if dropped > self.encoder_dropped {
+            self.p
+                .stats
+                .frames_dropped_add(dropped - self.encoder_dropped);
+            self.encoder_dropped = dropped;
+            self.in_flight.retain(|&(p, _)| p != pts);
+            if force {
+                // The forced keyframe never reached the encoder: request it again.
+                self.need_key = true;
+            }
+        }
+        Ok(())
     }
 
     fn store(&mut self, flush: bool) -> Result<(), PipelineError> {
@@ -250,6 +265,7 @@ where
         in_flight: VecDeque::new(),
         out: Vec::with_capacity(16),
         rejected: 0,
+        encoder_dropped: 0,
     };
     let mut last_frame: Option<S::Frame> = None;
     let mut skipped_reported = 0u64;
