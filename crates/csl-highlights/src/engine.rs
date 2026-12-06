@@ -5,7 +5,7 @@ use crate::config::{EngineConfig, ScrimPolicy};
 use crate::matchstate::MatchState;
 use crate::output::{Ctx, EngineOutput, EngineStats, IgnoreReason};
 use crate::{ConfigError, SnapshotError};
-use csl_contracts::ids::{EventId, MatchId, ServerId};
+use csl_contracts::ids::{EventId, MatchId, ServerId, SteamId};
 use csl_contracts::telemetry::{TelemetryEvent, TelemetryEventKind};
 use csl_contracts::time::UnixMillis;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,10 @@ struct ServerState {
     scrim: Option<MatchState>,
     /// `MatchId`s bound by the backend, possibly before the match state exists.
     match_ids: BTreeMap<String, MatchId>,
+    /// End of each player's last clip from matches already dropped, so a following match
+    /// on this server never overlaps it. Pruned once older than any possible pre-roll.
+    #[serde(default)]
+    floors: BTreeMap<SteamId, i64>,
 }
 
 impl ServerState {
@@ -158,9 +162,16 @@ impl ServerState {
             .map(|(k, _)| k.clone())
             .collect();
         for k in idle {
-            self.matches.remove(&k);
+            if let Some(m) = self.matches.remove(&k) {
+                m.merge_floors_into(&mut self.floors);
+            }
             self.match_ids.remove(&k);
         }
+        // A new window can reach back at most one clip length plus pre-roll from the
+        // frontier (clutch extents included); older floors are irrelevant.
+        let w = &ctx.cfg.windows;
+        let horizon = target.saturating_sub(w.max_clip_ms + w.pre_roll_max_ms);
+        self.floors.retain(|_, end| *end >= horizon);
     }
 
     fn process(&mut self, ctx: &mut Ctx<'_>, b: Buffered) {
@@ -186,11 +197,15 @@ impl ServerState {
             {
                 m.abandon(ctx, ev);
             }
-            if let Some(mut old) = self.matches.remove(key) {
-                // Same key reused after the previous match ended: flush what is left.
-                old.finalize_due(ctx, i64::MAX, true);
+            // Close out every earlier match on this server (players' footage would overlap
+            // otherwise) and carry their clip floors over to the new match.
+            let mut floors = self.floors.clone();
+            for m in self.matches.values_mut() {
+                m.force_finalize(ctx, ev.occurred_at);
+                m.merge_floors_into(&mut floors);
             }
-            let m = MatchState::new(
+            self.matches.retain(|_, m| !m.is_idle());
+            let mut m = MatchState::new(
                 key.clone(),
                 *format,
                 teams,
@@ -198,6 +213,7 @@ impl ServerState {
                 self.match_ids.get(key).copied(),
                 ev.occurred_at,
             );
+            m.seed_floors(floors);
             self.matches.insert(key.clone(), m);
             self.active = Some(key.clone());
             return;
@@ -217,7 +233,12 @@ impl ServerState {
                         | TelemetryEventKind::PlayerDowned { .. }
                         | TelemetryEventKind::PlayerRevived { .. }
                 );
-                if combat && ctx.cfg.ingest.scrim_policy == ScrimPolicy::FreeForAll {
+                // Only events without a match key are scrim material; a key of an unknown or
+                // ended match is simply outside any active match.
+                if combat
+                    && ev.match_key.is_none()
+                    && ctx.cfg.ingest.scrim_policy == ScrimPolicy::FreeForAll
+                {
                     self.scrim
                         .get_or_insert_with(|| MatchState::new_ffa(ev.occurred_at))
                 } else {

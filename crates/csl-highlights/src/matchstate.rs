@@ -1204,6 +1204,28 @@ impl MatchState {
             .max(win.end_ms)
     }
 
+    /// Finalizes every open highlight now, ending windows no later than `ceiling`.
+    pub fn force_finalize(&mut self, ctx: &mut Ctx<'_>, ceiling: i64) {
+        let keys: Vec<SteamId> = self.pending.keys().copied().collect();
+        for k in keys {
+            if let Some(p) = self.pending.remove(&k) {
+                self.finalize(ctx, p, Some(ceiling));
+            }
+        }
+        self.orphans.clear();
+    }
+
+    pub fn merge_floors_into(&self, into: &mut BTreeMap<SteamId, i64>) {
+        for (p, end) in &self.final_end {
+            let e = into.entry(*p).or_insert(*end);
+            *e = (*e).max(*end);
+        }
+    }
+
+    pub fn seed_floors(&mut self, floors: BTreeMap<SteamId, i64>) {
+        self.final_end = floors;
+    }
+
     /// Finalizes pending highlights whose deadline is `< limit` (or `<= limit`).
     pub fn finalize_due(&mut self, ctx: &mut Ctx<'_>, limit: i64, inclusive: bool) {
         if self.pending.is_empty() {
