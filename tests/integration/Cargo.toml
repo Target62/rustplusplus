@@ -26,6 +26,21 @@ ureq = { version = "3", default-features = false }
 
 [dev-dependencies]
 proptest = "1"
+# Offline engine cross-validation (highlight_oracle.rs).
+csl-highlights.workspace = true
+# T2.6 end-to-end test (e2e_server_pipeline.rs): HTTP/WS clients, a fake Steam OpenID
+# provider, Postgres assertions and S3 object checks. Feature sets mirror services/api so the
+# workspace build shares one compiled copy.
+csl-storage.workspace = true
+axum = { version = "0.8", features = ["ws", "macros"] }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "json", "derive"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.29"
+url = "2"
 
 [lints]
 workspace = true
