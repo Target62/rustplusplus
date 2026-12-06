@@ -7,7 +7,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P1 Parallel build (launched 2026-12-06, isolated worktrees)
 - ▶ T1.02 Recording engine core: ring buffer, pacer, MP4 muxer, IPC framing, Windows WGC+D3D11+MF encoder, `csl-recorder` binary (Agent 02)
-- ▶ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
+- ✅ T1.03 Audio engine: resampler/drift control, mixer, track model, WASAPI process loopback + mic, MF AAC (Agent 03)
 - ▶ T1.04 Highlight engine: match state, detectors, scoring, windows, merge (Agent 04)
 - ✅ T1.05 CSL integration: HMAC signing/verify, seq replay guard, CslDirectory adapters, Oxide/Carbon plugin, integration spec (Agent 05)
 - ✅ T1.06 Storage + uploader: R2 multipart/presign, desktop resumable uploader, Terraform (Agent 06)
@@ -37,3 +37,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
 - ☐ F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
 - ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
+- ☐ F-03a Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
+- ☐ F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
+- ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
+- ☐ F-03d Capture multiple voice apps (currently first running of `voice_process_names`)
