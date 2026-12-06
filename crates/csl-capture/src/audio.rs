@@ -85,7 +85,7 @@ impl AudioSink {
         };
         if let Err(e) = self.buffer.push(pkt) {
             let n = self.rejected.fetch_add(1, Ordering::Relaxed);
-            if n % 1000 == 0 {
+            if n.is_multiple_of(1000) {
                 tracing::warn!(error = %e, rejected = n + 1, "audio frame rejected");
             }
         }

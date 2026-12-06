@@ -35,6 +35,8 @@ pub struct IngestOutcome {
     /// Newly accepted events, ascending `seq`.
     pub accepted: Vec<TelemetryEvent>,
     pub duplicates: u32,
+    /// Events of a kind this build does not know (newer plugin): not stored (ADR-0011, C-4).
+    pub ignored: u32,
     /// Plugin `match_key` -> backend match id for matches referenced by accepted events.
     pub match_ids: HashMap<String, Uuid>,
     /// Matches whose live state changed.
@@ -199,6 +201,7 @@ pub async fn ingest(
     let ack = TelemetryAck {
         accepted: u32::try_from(outcome.accepted.len()).unwrap_or(u32::MAX),
         duplicates: outcome.duplicates,
+        ignored: outcome.ignored,
     };
 
     if !outcome.accepted.is_empty() {
@@ -307,6 +310,10 @@ pub async fn persist_batch(
     let received = now_ms();
 
     for ev in events {
+        if !ev.kind.is_known() {
+            out.ignored += 1;
+            continue;
+        }
         let mut match_id: Option<Uuid> = None;
         if let Some(key) = &ev.match_key {
             match_id = match out.match_ids.get(key) {
@@ -553,7 +560,11 @@ async fn apply_state(
                 out.touched.insert(id);
             }
         }
-        K::PlayerDowned { .. } | K::PlayerConnected { .. } | K::PlayerDisconnected { .. } => {}
+        // `Unknown` never reaches here (filtered in `persist_batch`).
+        K::PlayerDowned { .. }
+        | K::PlayerConnected { .. }
+        | K::PlayerDisconnected { .. }
+        | K::Unknown => {}
     }
     Ok(resolved)
 }

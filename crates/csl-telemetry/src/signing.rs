@@ -51,7 +51,10 @@ pub fn verify(
         .trim()
         .parse()
         .map_err(|_| SignatureError::BadTimestamp)?;
-    if timestamp.trim() != timestamp || (now_unix_s - ts).abs() > MAX_SIGNATURE_SKEW_SECS {
+    // `abs_diff` cannot overflow (SEC-015: `(now - ts).abs()` panicked/wrapped on hostile input).
+    if timestamp.trim() != timestamp
+        || now_unix_s.abs_diff(ts) > MAX_SIGNATURE_SKEW_SECS.unsigned_abs()
+    {
         return Err(if timestamp.trim() != timestamp {
             SignatureError::BadTimestamp
         } else {

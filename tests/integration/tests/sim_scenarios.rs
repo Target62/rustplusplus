@@ -394,6 +394,7 @@ fn replay(events: &[TelemetryEvent]) -> Replay {
             TelemetryEventKind::PlayerConnected { .. }
             | TelemetryEventKind::PlayerDisconnected { .. }
             | TelemetryEventKind::PlayerRevived { .. } => {}
+            TelemetryEventKind::Unknown => panic!("the simulator never emits unknown kinds"),
         }
     }
     assert!(r.started && r.ended, "match must start and end");

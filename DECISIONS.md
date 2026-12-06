@@ -58,6 +58,90 @@ available. Consequences: live R2 validation is an explicit pending milestone.
 Decision: Steam OpenID (no Steam Web API key needed for identity; optional key for profile
 names/avatars), desktop device-code pairing, opaque tokens hashed (SHA-256) at rest.
 
+## ADR-0011 — Contracts hardening v2 (wire rules, replay semantics, validation) · Accepted · 2026-12-06
+Context: QA review C-1..C-18 (AGENT-12), AGENT-06/08 contract requests, F-03b/F-04a/F-06a and
+security round 1 (SEC-002/003/004/015) found unbounded/NaN-unsafe types, brittle enums, a
+register DTO that leaked local state, undefined replay semantics and missing desktop types.
+Decision (T2.0, Agent 01). `PROTOCOL_VERSION` stays **1**: telemetry and REST changes are
+additive or tolerant for old producers; the desktop and admin apps are unreleased and update
+their TS mirrors in the same release (list: docs/agents/AGENT-01-architecture.md).
+**Wire rules (normative, `csl_contracts` lib docs):**
+- Floats (C-2): never NaN/∞ on the wire. Writers map non-finite to `0.0` (`float::finite`),
+  `-120` dBFS (`finite_db`) or `null` (`opt_finite`); readers accept `null` → fallback.
+- SteamId (C-7/C-8): canonical decimal string of an *individual* SteamID64
+  (`76561197960265729..=76561202255233023`); numbers in range still accepted; leading zeros,
+  signs, whitespace, floats and out-of-range values rejected. Writers never fail.
+- Forward compatibility (C-4/C-13): data/message enums have a catch-all that receivers ignore:
+  `TelemetryEventKind::Unknown` (backend: not stored, counted in `TelemetryAck.ignored`),
+  `HighlightKind::Unknown`, `ServerMessage`/`ClientMessage::Unknown`, `GoodbyeReason::Other`,
+  `ApiErrorCode::Unknown` (`ApiError.code` stays a string), `EncoderVendor::Other`,
+  `TeamFormat::Other`, `Region::Other`. Strict (authority/commands): `Role`,
+  `RecorderCommand`, `RecorderEvent` (versioned by Hello instead), `DeviceTokenResponse`,
+  `RegisterServerRequest.region` (`Region::deserialize_strict`).
+- Invariants checked at the boundary (C-14): `TimeWindow` requires `start_ms < end_ms`
+  (`TimeWindow::new`, serde `try_from`); `SaveClipRequest::validate` (recorder answers
+  `nack{invalid_request}`); `ClockMapping` conversions saturate and the server offset is
+  bounded to ±24 h (`MAX_SERVER_OFFSET_MS`, C-1); `AppSettings::validate()` → `SettingsError[]`
+  with ranges in `settings::limits` (fps 30–240, volumes 0–2, scores 0–100, buffer 10–600 s,
+  memory 128–16384 MiB, …) (C-3/C-16); `ClipQuery` all-optional, limit default 50 / max 200;
+  `PageQuery` default 50 / max 200; `UpdateClipRequest::validate`.
+**Telemetry ingest semantics (C-9/C-10/C-11), normative in `telemetry` module docs:** events are
+deduplicated by `event_id` and by `(server_id, secret epoch, seq)`; partly/fully replayed
+batches are `200` with replays counted as `duplicates`; unseen lower `seq` values are accepted
+(retries/reordering), bounded guards use `REPLAY_WINDOW = 1024`; the plugin persists `seq`
+via reservation blocks. `X-CSL-Server` must equal `body.server_id` (400) and the header's
+secret is used (forged header → 401) — pinned by backend test
+`server_header_must_match_body_and_signing_secret`. Match identity is `(server_id, match_key)`;
+plugins should use globally unique keys (UUIDv7 recommended; current `m-yyyyMMdd-HHmmss-6hex`
+is accepted). SEC-015: the skew check uses `abs_diff` (no overflow on hostile timestamps).
+**Recorder IPC (C-12):** `IPC_PROTOCOL_VERSION = 1`; the recorder's first frame is
+`RecorderEvent::Hello{protocol, build, pid}`; the desktop calls `recorder::check_hello` and
+refuses a mismatch. **F-03b:** `RecorderStatus.audio: AudioSourceStatus[]`.
+**F-04a:** default replay buffer 150 s (highlight finalization ≤ ~107 s + push latency);
+default memory cap 1024 MiB (45 Mbit/s peak × 150 s ≈ 805 MiB + audio + 1 GOP ≈ 823 MiB, ~20 %
+headroom). **MSRV:** workspace `rust-version` 1.85 → **1.89** (rusty-s3 requires 1.89; our code
+needs 1.88 for let-chains); dependencies unchanged; CI toolchain stays current stable (1.97).
+The raise activates MSRV-gated clippy lints (e.g. `manual_is_multiple_of`); fixed in-tree.
+**Wire changes (before → after):**
+1. `POST /v1/clips` body (C-5, ADR-0014): `ClipMetadata` → `RegisterClipRequest`.
+   Before `{"id":…,"owner":"…","local_path":"C:\\…","upload":{…},"favorite":true,
+   "sha256":null|"…","highlight":{…full Highlight…},…}` → after `{"id":…,"created_at":…,
+   "title":…,"duration_ms":…,"video":{…},"audio_tracks":[…],"size_bytes":…,"sha256":"<64 hex>",
+   "highlight_id":"<uuid>"|absent,"manual_highlight":{…kinds:[{"type":"manual"}]…}|absent,
+   "match_context":{…}|null,"tags":[…]}`. `sha256` required. Legacy bodies still parse
+   (`highlight` → only its `id` is used; extra fields ignored).
+2. `409` on duplicate content (F-06a): before `{"code":"conflict","message":…,"existing":{…}}`
+   → after `ClipConflict` `{"code":"duplicate_clip","message":…,"existing_clip_id":"<uuid>",
+   "existing":{…}}`. Id owned by another user stays `{"code":"conflict",…}`.
+3. Device-flow polling too fast (C-6): before `429 {"code":"slow_down","message":…}` → after
+   `200 {"status":"slow_down","interval_s":10}`.
+4. `TelemetryAck`: before `{"accepted":n,"duplicates":n}` → after
+   `{"accepted":n,"duplicates":n,"ignored":n}` (`ignored` defaults to 0 when absent).
+5. Realtime: new server messages `{"type":"error","code":"validation_failed","message":…}`
+   (was: silently dropped), `{"type":"goodbye","reason":"session_revoked"|"token_expired"|
+   "idle_timeout"|"protocol_violation"|"server_shutdown"|…}` before every deliberate close
+   (was: close frame only), `{"type":"round_ended","match_id":…,"round":n,
+   "winner_team_key":…}`. Unknown client types are ignored (were: counted as invalid).
+6. `LiveTeam.alive` (ADR-0012): before `"alive": 2` (required) → after optional, omitted for
+   players (`alive` absent); readers default to `null`.
+7. Recorder: new first frame `{"type":"hello","protocol":1,"build":"csl-recorder/0.1.0",
+   "pid":4242}`; `RecorderStatus` gains `"audio":[{"role":"game","level_db":-18.5,
+   "peak_db":-3.25,"drift_ppm":12.5,"connected":true}]` (defaults to `[]`).
+8. Settings defaults (ADR-0013, F-04a): before `voice.enabled: true, microphone.enabled: true,
+   replay.buffer_seconds: 120` → after `false, false, 150`; new `audio.include_voice_in_mix:
+   false` and `upload.upload_voice_tracks: false` (both serde-default false).
+9. Readers now reject: non-individual SteamIds (e.g. `"0"`, `"18446744073709551615"`), windows
+   with `end_ms <= start_ms`, unknown `RegisterServerRequest.region`; readers now accept:
+   `null` floats, unknown event/kind/message/error-code/vendor/format/region strings.
+10. New types (additive): `ApiErrorCode`, `ClipConflict`, `Health`, `PageQuery`,
+    `TelemetryAck.ignored`, `GoodbyeReason`, `AudioSourceStatus`, `HandshakeError`,
+    `desktop::{AudioDeviceInfo, AudioDeviceKind, EncoderInfo, EncoderVendor,
+    UpdateClipRequest, DeleteClipRequest}`, `settings::{SettingsError, limits}`.
+Consequences: golden fixtures regenerated (tests/integration/fixtures/contracts); QA
+known-issue tests C-1/2/4/5/7/8/14 and SEC-015 are now regression tests. Behavioural follow-ups
+outside T2.0: ADR-0012 feed-after-round-end enforcement and `round_ended` emission (T2.2),
+ADR-0013 recorder mix exclusion and uploader track stripping (audio/uploader owners).
+
 ## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
 Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round
 gives information the game client does not show and could make CSL Capture a cheat aid.

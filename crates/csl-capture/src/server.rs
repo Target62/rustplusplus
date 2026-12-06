@@ -1,6 +1,9 @@
 //! The recorder protocol server: connects a byte transport (named pipe or stdio) to an
 //! [`engine`](crate::engine) instance.
 //!
+//! * The first frame written on every connection is `RecorderEvent::Hello` (IPC protocol
+//!   version, build, pid); the desktop refuses a recorder with a different protocol
+//!   (ADR-0011, C-12).
 //! * One reader loop (the calling thread) decodes requests and forwards them to the engine.
 //! * One writer thread serialises every event (responses and unsolicited) as frames.
 //! * A frame that is complete but not a valid request is answered with a `Nack`
@@ -13,10 +16,23 @@
 use crate::engine::{MediaBackend, spawn_engine};
 use crate::ipc::{FrameReader, IpcError, salvage_request_id, write_frame};
 use csl_contracts::recorder::{
-    RecorderCommand, RecorderError, RecorderErrorCode, RecorderEvent, RecorderRequest,
+    IPC_PROTOCOL_VERSION, RecorderCommand, RecorderError, RecorderErrorCode, RecorderEvent,
+    RecorderRequest,
 };
 use std::io::{Read, Write};
 use std::sync::mpsc;
+
+/// Build identifier sent in `Hello`.
+pub const BUILD: &str = concat!("csl-recorder/", env!("CARGO_PKG_VERSION"));
+
+/// The handshake frame this recorder sends first on every connection.
+pub fn hello() -> RecorderEvent {
+    RecorderEvent::Hello {
+        protocol: IPC_PROTOCOL_VERSION,
+        build: BUILD.to_owned(),
+        pid: std::process::id(),
+    }
+}
 
 /// Why [`serve`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +63,8 @@ where
     W: Write + Send + 'static,
 {
     let (events_tx, events_rx) = mpsc::channel::<RecorderEvent>();
+    // Queued before the engine exists, so it is always the first frame on the wire.
+    let _ = events_tx.send(hello());
     let writer_thread = std::thread::Builder::new()
         .name("csl-ipc-writer".into())
         .spawn(move || {
@@ -219,6 +237,38 @@ mod tests {
     }
 
     #[test]
+    fn hello_is_the_first_frame_and_passes_the_desktop_check() {
+        // Even with no input at all (peer connects and immediately hangs up).
+        let out = SharedBuf::default();
+        let end = serve(UnsupportedBackend, Cursor::new(Vec::new()), out.clone());
+        assert_eq!(end, ServeEnd::PeerClosed);
+        let ev = events(&out);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        let (build, pid) = csl_contracts::recorder::check_hello(&ev[0]).unwrap();
+        assert_eq!(build, BUILD);
+        assert_eq!(pid, std::process::id());
+
+        // And before any response to the first request.
+        let out = SharedBuf::default();
+        let mut input = req(9, RecorderCommand::GetClock);
+        input.extend(req(10, RecorderCommand::Shutdown));
+        serve(UnsupportedBackend, Cursor::new(input), out.clone());
+        let ev = events(&out);
+        assert!(matches!(
+            ev[0],
+            RecorderEvent::Hello {
+                protocol: IPC_PROTOCOL_VERSION,
+                ..
+            }
+        ));
+        assert!(
+            !ev[1..]
+                .iter()
+                .any(|e| matches!(e, RecorderEvent::Hello { .. }))
+        );
+    }
+
+    #[test]
     fn eof_and_oversized_frames_end_the_session() {
         let out = SharedBuf::default();
         let end = serve(
@@ -227,14 +277,17 @@ mod tests {
             out.clone(),
         );
         assert_eq!(end, ServeEnd::PeerClosed);
-        assert_eq!(events(&out), vec![RecorderEvent::Pong { request_id: 1 }]);
+        assert_eq!(
+            events(&out),
+            vec![hello(), RecorderEvent::Pong { request_id: 1 }]
+        );
 
         let out = SharedBuf::default();
         let input = ((csl_contracts::recorder::MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
         let end = serve(UnsupportedBackend, Cursor::new(input.to_vec()), out.clone());
         assert!(matches!(end, ServeEnd::ProtocolError(_)));
         assert!(
-            matches!(&events(&out)[..], [RecorderEvent::Error { error }] if !error.recoverable)
+            matches!(&events(&out)[..], [RecorderEvent::Hello { .. }, RecorderEvent::Error { error }] if !error.recoverable)
         );
 
         let out = SharedBuf::default();

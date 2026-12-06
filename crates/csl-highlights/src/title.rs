@@ -24,6 +24,7 @@ pub fn kind_label(k: &HighlightKind) -> String {
         HighlightKind::Headshot => "Headshot".to_owned(),
         HighlightKind::LongShot { distance_m } => format!("{:.0} m long shot", distance_m),
         HighlightKind::Manual => "Manual clip".to_owned(),
+        HighlightKind::Unknown => "Highlight".to_owned(),
     }
 }
 

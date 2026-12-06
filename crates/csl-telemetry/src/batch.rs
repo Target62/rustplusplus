@@ -251,8 +251,11 @@ fn validate_event(
             check_opt(index, "weapon", weapon, l.max_weapon_len)?;
             check_distance(index, *distance_m, l.max_distance_m)?;
         }
+        // Unknown kinds (newer plugin) pass: only the envelope is checked; ingest ignores and
+        // counts them (ADR-0011, C-4).
         TelemetryEventKind::PlayerRevived { .. }
-        | TelemetryEventKind::PlayerDisconnected { .. } => {}
+        | TelemetryEventKind::PlayerDisconnected { .. }
+        | TelemetryEventKind::Unknown => {}
         TelemetryEventKind::TeamEliminated { team_key } => {
             check_key(index, "team_key", team_key, l.max_key_len)?;
         }

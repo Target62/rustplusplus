@@ -63,7 +63,8 @@ fn uuid_st() -> impl Strategy<Value = Uuid> {
     any::<u128>().prop_map(Uuid::from_u128)
 }
 fn steam() -> impl Strategy<Value = SteamId> {
-    any::<u64>().prop_map(SteamId)
+    // ADR-0011 (C-7/C-8): readers only accept individual-account SteamID64s.
+    (SteamId::MIN_INDIVIDUAL..=SteamId::MAX_INDIVIDUAL).prop_map(SteamId)
 }
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -219,7 +220,7 @@ fn highlight() -> impl Strategy<Value = Highlight> {
         steam(),
         proptest::collection::vec(highlight_kind(), 0..4),
         0.0f32..=100.0,
-        (unix_ms(), unix_ms()),
+        (unix_ms(), 1i64..=3_600_000),
         unix_ms(),
         proptest::collection::vec(uuid_st(), 0..5),
         (opt(uuid_st()), opt(any::<u32>())),
@@ -238,7 +239,7 @@ fn highlight() -> impl Strategy<Value = Highlight> {
                     score,
                     window: TimeWindow {
                         start_ms: s,
-                        end_ms: e,
+                        end_ms: s + e,
                     },
                     peak_ms,
                     event_ids: ev.into_iter().map(EventId).collect(),
@@ -437,6 +438,7 @@ fn recorder_status() -> impl Strategy<Value = RecorderStatus> {
                 buffered_bytes: bb,
                 encode_latency_us: lat,
                 target_process: target,
+                audio: vec![],
             },
         )
 }
@@ -520,6 +522,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
             audio_source(),
             proptest::collection::vec(text(), 0..3),
             any::<bool>(),
+            any::<bool>(),
             any::<u32>(),
             any::<u32>(),
         ),
@@ -532,7 +535,13 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
             any::<u32>(),
             opt(text()),
         ),
-        (any::<bool>(), any::<u32>(), any::<bool>(), any::<u32>()),
+        (
+            any::<bool>(),
+            any::<u32>(),
+            any::<bool>(),
+            any::<u32>(),
+            any::<bool>(),
+        ),
         (text(), text()),
         (any::<bool>(), any::<bool>()),
     )
@@ -545,12 +554,13 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
                     microphone,
                     voice_process_names,
                     separate_tracks,
+                    include_voice_in_mix,
                     sample_rate,
                     bitrate_kbps,
                 ),
                 (re, bs, mm),
                 (ac, ms, pre, post, man, od),
-                (au, mu, tm, im),
+                (au, mu, tm, im, uv),
                 (sc, tb),
                 (lo, sm),
             )| AppSettings {
@@ -561,6 +571,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
                     voice_process_names,
                     microphone,
                     separate_tracks,
+                    include_voice_in_mix,
                     sample_rate,
                     bitrate_kbps,
                 },
@@ -582,6 +593,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
                     max_upload_kbps: mu,
                     throttle_during_match: tm,
                     in_match_max_upload_kbps: im,
+                    upload_voice_tracks: uv,
                 },
                 hotkeys: HotkeySettings {
                     save_clip: sc,
@@ -600,15 +612,20 @@ fn live_match() -> impl Strategy<Value = LiveMatch> {
         region(),
         opt(text()),
         proptest::collection::vec(
-            (text(), text(), any::<u32>(), any::<u32>(), any::<u32>()).prop_map(
-                |(team_key, name, score, alive, size)| LiveTeam {
+            (
+                text(),
+                text(),
+                any::<u32>(),
+                opt(any::<u32>()),
+                any::<u32>(),
+            )
+                .prop_map(|(team_key, name, score, alive, size)| LiveTeam {
                     team_key,
                     name,
                     score,
                     alive,
                     size,
-                },
-            ),
+                }),
             0..3,
         ),
         opt(any::<u32>()),
@@ -720,6 +737,13 @@ fn server_message() -> impl Strategy<Value = ServerMessage> {
             match_id: MatchId(m),
             winner_team_key
         }),
+        (uuid_st(), any::<u32>(), opt(text())).prop_map(|(m, round, winner_team_key)| {
+            ServerMessage::RoundEnded {
+                match_id: MatchId(m),
+                round,
+                winner_team_key,
+            }
+        }),
         highlight().prop_map(|highlight| ServerMessage::HighlightDetected { highlight }),
         (uuid_st(), text(), unix_ms()).prop_map(|(e, text, occurred_at)| {
             ServerMessage::FeedEvent {
@@ -741,9 +765,17 @@ proptest! {
         let id = SteamId(n);
         let json = serde_json::to_string(&id).unwrap();
         prop_assert_eq!(&json, &format!("\"{n}\""));
+        // ADR-0011 (C-7/C-8): only individual-account ids are accepted, as string or number.
+        let ok = (SteamId::MIN_INDIVIDUAL..=SteamId::MAX_INDIVIDUAL).contains(&n);
+        prop_assert_eq!(serde_json::from_str::<SteamId>(&json).ok(), ok.then_some(id));
+        prop_assert_eq!(serde_json::from_str::<SteamId>(&n.to_string()).ok(), ok.then_some(id));
+    }
+
+    #[test]
+    fn individual_steam_ids_round_trip(id in steam()) {
+        let json = serde_json::to_string(&id).unwrap();
         prop_assert_eq!(serde_json::from_str::<SteamId>(&json).unwrap(), id);
-        // legacy numeric input is accepted and yields the same id
-        prop_assert_eq!(serde_json::from_str::<SteamId>(&n.to_string()).unwrap(), id);
+        prop_assert_eq!(serde_json::from_str::<SteamId>(&id.0.to_string()).unwrap(), id);
     }
 
     #[test]

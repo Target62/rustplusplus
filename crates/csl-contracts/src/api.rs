@@ -2,17 +2,94 @@
 //! All endpoints are under `/v1`, JSON bodies, bearer-token auth unless marked public.
 //! Errors use [`ApiError`].
 
-use crate::clip::ClipMetadata;
-use crate::ids::{ClipId, SteamId, UploadId, UserId};
+use crate::clip::{AudioTrackInfo, ClipMetadata, MatchContext, UploadStatus, VideoInfo};
+use crate::highlight::{Highlight, HighlightKind, HighlightSource};
+use crate::ids::{ClipId, HighlightId, SteamId, UploadId, UserId};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
 
-/// Uniform error body for every non-2xx response.
+/// Uniform error body for every non-2xx response. Endpoints may add extra fields (e.g.
+/// [`ClipConflict`]); clients ignore fields they do not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
-    /// Machine readable, e.g. "unauthorized", "not_found", "validation_failed".
+    /// Machine readable; one of [`ApiErrorCode`] (kept a plain string on the wire so that new
+    /// codes never break older clients; use [`ApiError::kind`] to match).
     pub code: String,
     pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: ApiErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code: code.as_str().to_owned(),
+            message: message.into(),
+        }
+    }
+    /// Typed view of [`ApiError::code`]; unknown codes map to [`ApiErrorCode::Unknown`].
+    pub fn kind(&self) -> ApiErrorCode {
+        ApiErrorCode::from_code(&self.code)
+    }
+}
+
+/// Error codes used in [`ApiError::code`] and [`crate::realtime::ServerMessage::Error`]
+/// (C-15). Serializes as the snake_case string; unknown strings deserialize as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorCode {
+    /// 400 — malformed or out-of-range input.
+    ValidationFailed,
+    /// 401 — missing/invalid/expired credentials (bearer token or telemetry signature).
+    Unauthorized,
+    /// 403 — authenticated but not allowed.
+    Forbidden,
+    /// 404 — unknown resource, or one the caller may not see (no existence oracle).
+    NotFound,
+    /// 409 — state conflict (e.g. clip id owned by someone else).
+    Conflict,
+    /// 409 — `POST /v1/clips`: same content already registered; body is [`ClipConflict`].
+    DuplicateClip,
+    /// 413 — body or clip too large / quota exceeded.
+    TooLarge,
+    /// 429 — rate limited; honour `Retry-After`.
+    RateLimited,
+    /// Legacy (T1.08): device-token polling too fast as HTTP 429. Since ADR-0011 the backend
+    /// answers `200 DeviceTokenResponse::SlowDown` instead; kept so old bodies still match.
+    SlowDown,
+    /// 502 — object storage failed.
+    StorageError,
+    /// 500.
+    Internal,
+    /// A code this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ApiErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidationFailed => "validation_failed",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::DuplicateClip => "duplicate_clip",
+            Self::TooLarge => "too_large",
+            Self::RateLimited => "rate_limited",
+            Self::SlowDown => "slow_down",
+            Self::StorageError => "storage_error",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+    pub fn from_code(code: &str) -> Self {
+        serde_json::from_value(serde_json::Value::String(code.to_owned())).unwrap_or(Self::Unknown)
+    }
+}
+
+impl std::fmt::Display for ApiErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 // ---------------------------------------------------------------- auth (device flow)
@@ -35,13 +112,22 @@ pub struct DeviceTokenRequest {
     pub device_code: String,
 }
 
+/// `POST /v1/auth/device/token` response (always HTTP 200 unless the request itself is bad or
+/// rate limited per IP).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeviceTokenResponse {
     Pending,
+    /// Polling too fast (RFC 8628 `slow_down`, F-08c): wait `interval_s` seconds between
+    /// polls from now on (the server raised the interval).
+    SlowDown {
+        interval_s: u32,
+    },
     Expired,
     Denied,
-    Complete { tokens: TokenPair },
+    Complete {
+        tokens: TokenPair,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +177,151 @@ pub struct CslAccountLink {
 
 // ---------------------------------------------------------------- clips & uploads
 
-/// `POST /v1/clips` — register clip metadata before uploading. Idempotent on `id`.
-/// `sha256` + `size_bytes` are used to detect duplicates (`409` with existing clip id).
-pub type RegisterClipRequest = ClipMetadata;
+/// `POST /v1/clips` — register clip metadata before uploading (ADR-0011, C-5).
+///
+/// A dedicated DTO, not [`ClipMetadata`]: it has **no** `owner` (the backend takes the owner
+/// from the bearer token), **no** `local_path` (privacy: the user's paths never leave the
+/// machine) and **no** `upload`/`favorite` (server/local state). `sha256` is required.
+///
+/// Answers: `201` [`ClipMetadata`] (registered), `200` [`ClipMetadata`] (same `id` already
+/// registered by the same user — idempotent), `409` [`ClipConflict`] with code
+/// `duplicate_clip` (same `sha256` already registered by this user: do not upload again),
+/// `409` [`ApiError`] `conflict` (the `id` belongs to another user).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterClipRequest {
+    pub id: ClipId,
+    pub created_at: UnixMillis,
+    pub title: String,
+    pub duration_ms: u64,
+    pub video: VideoInfo,
+    #[serde(default)]
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub size_bytes: u64,
+    /// Lowercase hex SHA-256 of the file (64 chars).
+    pub sha256: String,
+    /// ADR-0014 (SEC-002): the server-authored highlight this clip was saved for — the `id` of
+    /// the highlight received in `ServerMessage::HighlightDetected`. The backend copies kinds,
+    /// score, window and match context from **its own** row and marks the clip verified only if
+    /// that highlight belongs to the caller's SteamID. Nothing the client says about the
+    /// highlight's content is trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_id: Option<HighlightId>,
+    /// Hotkey ("clip that") clips: a client-authored highlight. `source` must be `manual` and
+    /// every kind `manual` ([`RegisterClipRequest::validate_highlight`]); it is never verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_highlight: Option<Highlight>,
+    /// **Deprecated** pre-ADR-0014 field (`"highlight"`, a full client highlight). Accepted for
+    /// one release, never serialized: a telemetry-sourced one only contributes its `id` (as
+    /// [`RegisterClipRequest::highlight_id`]), a manual one is treated as `manual_highlight`.
+    #[serde(default, rename = "highlight", skip_serializing)]
+    pub legacy_highlight: Option<Highlight>,
+    /// Claimed match; kept only if the owner is on that match's roster.
+    #[serde(default)]
+    pub match_context: Option<MatchContext>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl RegisterClipRequest {
+    /// Build the wire request from a local library entry (drops `owner`, `local_path`,
+    /// `upload`, `favorite`). A telemetry highlight becomes a `highlight_id` reference, a manual
+    /// one is sent as `manual_highlight`.
+    pub fn from_clip(clip: &ClipMetadata, sha256: impl Into<String>) -> Self {
+        let (highlight_id, manual_highlight) = match &clip.highlight {
+            Some(h) if h.source == HighlightSource::Manual => (None, Some(h.clone())),
+            Some(h) => (Some(h.id), None),
+            None => (None, None),
+        };
+        Self {
+            id: clip.id,
+            created_at: clip.created_at,
+            title: clip.title.clone(),
+            duration_ms: clip.duration_ms,
+            video: clip.video.clone(),
+            audio_tracks: clip.audio_tracks.clone(),
+            size_bytes: clip.size_bytes,
+            sha256: sha256.into(),
+            highlight_id,
+            manual_highlight,
+            legacy_highlight: None,
+            match_context: clip.match_context.clone(),
+            tags: clip.tags.clone(),
+        }
+    }
+
+    /// The server highlight this clip references: `highlight_id`, else the `id` of a deprecated
+    /// telemetry-sourced `highlight`.
+    pub fn effective_highlight_id(&self) -> Option<HighlightId> {
+        self.highlight_id.or_else(|| {
+            self.legacy_highlight
+                .as_ref()
+                .filter(|h| h.source != HighlightSource::Manual)
+                .map(|h| h.id)
+        })
+    }
+
+    /// The client-authored manual highlight: `manual_highlight`, else a deprecated manual
+    /// `highlight`.
+    pub fn effective_manual_highlight(&self) -> Option<&Highlight> {
+        self.manual_highlight.as_ref().or_else(|| {
+            self.legacy_highlight
+                .as_ref()
+                .filter(|h| h.source == HighlightSource::Manual)
+        })
+    }
+
+    /// ADR-0014: a client may only author `manual` highlights (source and every kind).
+    pub fn validate_highlight(&self) -> Result<(), &'static str> {
+        if let Some(h) = &self.manual_highlight
+            && h.source != HighlightSource::Manual
+        {
+            return Err("manual_highlight.source must be manual");
+        }
+        if let Some(h) = self.effective_manual_highlight()
+            && (h.kinds.is_empty() || h.kinds.iter().any(|k| *k != HighlightKind::Manual))
+        {
+            return Err("manual_highlight.kinds must all be manual");
+        }
+        Ok(())
+    }
+
+    /// Server side: the metadata to store for `owner` (not uploaded yet, no local path). The
+    /// highlight is the (unverified) manual one; the backend replaces it with its own row when
+    /// [`RegisterClipRequest::effective_highlight_id`] resolves.
+    pub fn into_clip_metadata(self, owner: UserId) -> ClipMetadata {
+        let highlight = self.effective_manual_highlight().cloned();
+        ClipMetadata {
+            id: self.id,
+            owner: Some(owner),
+            created_at: self.created_at,
+            title: self.title,
+            duration_ms: self.duration_ms,
+            video: self.video,
+            audio_tracks: self.audio_tracks,
+            size_bytes: self.size_bytes,
+            sha256: Some(self.sha256),
+            highlight,
+            match_context: self.match_context,
+            local_path: None,
+            upload: UploadStatus::NotUploaded,
+            favorite: false,
+            tags: self.tags,
+        }
+    }
+}
+
+/// `409` body of `POST /v1/clips` when the same content is already registered (F-06a). A
+/// superset of [`ApiError`] (`code` = `duplicate_clip`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipConflict {
+    pub code: String,
+    pub message: String,
+    /// The already registered clip with the same `sha256` (same owner).
+    pub existing_clip_id: ClipId,
+    /// Its metadata, when the server includes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<ClipMetadata>,
+}
 
 /// `POST /v1/clips/{id}/upload` — start (or resume) a multipart upload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +386,38 @@ pub struct ServerTime {
     pub server_time_ms: UnixMillis,
 }
 
+/// `GET /health` (public, no `/v1` prefix).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    /// `"ok"`.
+    pub status: String,
+}
+
 // ---------------------------------------------------------------- pagination
+
+/// Default and maximum `limit` of cursor-paginated endpoints.
+pub const DEFAULT_PAGE_LIMIT: u32 = 50;
+pub const MAX_PAGE_LIMIT: u32 = 200;
+
+/// Query parameters of every cursor-paginated `GET` (`?cursor=&limit=`). Endpoints add their
+/// own filters next to these.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageQuery {
+    /// Opaque cursor from a previous [`Page::next_cursor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size; default [`DEFAULT_PAGE_LIMIT`], clamped to `1..=MAX_PAGE_LIMIT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl PageQuery {
+    pub fn effective_limit(&self) -> u32 {
+        self.limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .clamp(1, MAX_PAGE_LIMIT)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
@@ -301,6 +560,8 @@ pub struct StorageAnalytics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterServerRequest {
     pub name: String,
+    /// Strict: an unknown region is a `400`, not a silent `other` (ADR-0011).
+    #[serde(deserialize_with = "Region::deserialize_strict")]
     pub region: Region,
 }
 
@@ -326,11 +587,19 @@ pub struct GameServerInfo {
     pub last_seen_at: Option<UnixMillis>,
 }
 
-/// `{accepted, duplicates}` response of `POST /v1/telemetry/batch`.
+/// `200` response of `POST /v1/telemetry/batch`, also for (partially) replayed batches.
+/// `accepted + duplicates + ignored == events.len()`. Semantics: `csl_contracts::telemetry`
+/// module docs and ADR-0011.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryAck {
+    /// Newly stored and processed.
     pub accepted: u32,
+    /// Already seen (`event_id` or `(epoch, seq)`); dropped.
     pub duplicates: u32,
+    /// Not stored: unknown event kind (newer plugin) or `seq` outside the replay window.
+    /// Absent in pre-ADR-0011 answers (= 0).
+    #[serde(default)]
+    pub ignored: u32,
 }
 
 /// `GET /v1/admin/users`, `GET /v1/admin/users/{id}/roles`
@@ -389,4 +658,206 @@ pub struct AdminMatchTeam {
     pub team_key: String,
     pub name: String,
     pub score: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::{VideoCodec, VideoInfo};
+
+    fn clip() -> ClipMetadata {
+        ClipMetadata {
+            id: ClipId::new(),
+            owner: Some(UserId::new()),
+            created_at: 1,
+            title: "t".into(),
+            duration_ms: 1000,
+            video: VideoInfo {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                bitrate_kbps: 20_000,
+                encoder: None,
+            },
+            audio_tracks: vec![],
+            size_bytes: 10,
+            sha256: None,
+            highlight: None,
+            match_context: None,
+            local_path: Some("C:\\Users\\me\\Videos\\x.mp4".into()),
+            upload: UploadStatus::Queued,
+            favorite: true,
+            tags: vec!["a".into()],
+        }
+    }
+
+    #[test]
+    fn register_request_never_carries_local_state() {
+        let c = clip();
+        let req = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        let v = serde_json::to_value(&req).unwrap();
+        for k in ["owner", "local_path", "upload", "favorite"] {
+            assert!(v.get(k).is_none(), "{k} leaked: {v}");
+        }
+        // A legacy body (full ClipMetadata incl. owner/local_path) still parses; the extra
+        // fields are dropped.
+        let mut legacy = serde_json::to_value(&c).unwrap();
+        legacy["sha256"] = serde_json::json!("ab".repeat(32));
+        let parsed: RegisterClipRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed, req);
+        let owner = UserId::new();
+        let stored = parsed.into_clip_metadata(owner);
+        assert_eq!(stored.owner, Some(owner));
+        assert_eq!(stored.local_path, None);
+        assert_eq!(stored.upload, UploadStatus::NotUploaded);
+        // sha256 is required.
+        let mut no_sha = serde_json::to_value(&req).unwrap();
+        no_sha.as_object_mut().unwrap().remove("sha256");
+        assert!(serde_json::from_value::<RegisterClipRequest>(no_sha).is_err());
+    }
+
+    fn highlight(source: HighlightSource, kinds: Vec<HighlightKind>) -> Highlight {
+        Highlight {
+            id: HighlightId::new(),
+            player: SteamId(76_561_198_000_000_001),
+            kinds,
+            score: 99.0,
+            window: crate::highlight::TimeWindow::new(1_000, 2_000).unwrap(),
+            peak_ms: 1_500,
+            event_ids: vec![],
+            match_id: None,
+            round: None,
+            source,
+            title: "x".into(),
+        }
+    }
+
+    /// ADR-0014: telemetry highlights travel as a reference only; clients author only manual
+    /// highlights; the deprecated `highlight` field is mapped, never trusted.
+    #[test]
+    fn register_request_highlight_is_a_reference_or_manual() {
+        let mut c = clip();
+        let tele = highlight(
+            HighlightSource::Telemetry { verified: true },
+            vec![HighlightKind::TeamWipe { team_size: 4 }],
+        );
+        c.highlight = Some(tele.clone());
+        let req = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        assert_eq!(req.highlight_id, Some(tele.id));
+        assert!(req.manual_highlight.is_none());
+        let v = serde_json::to_value(&req).unwrap();
+        assert!(v.get("highlight").is_none() && v.get("manual_highlight").is_none());
+        assert!(req.validate_highlight().is_ok());
+        assert!(
+            req.clone()
+                .into_clip_metadata(UserId::new())
+                .highlight
+                .is_none()
+        );
+
+        // Legacy body: only the id of a telemetry highlight is used.
+        let mut legacy = serde_json::to_value(&c).unwrap();
+        legacy["sha256"] = serde_json::json!("ab".repeat(32));
+        let parsed: RegisterClipRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.effective_highlight_id(), Some(tele.id));
+        assert!(parsed.effective_manual_highlight().is_none());
+        assert!(parsed.into_clip_metadata(UserId::new()).highlight.is_none());
+
+        // Manual highlight: allowed with manual kinds only.
+        let manual = highlight(HighlightSource::Manual, vec![HighlightKind::Manual]);
+        c.highlight = Some(manual.clone());
+        let req = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        assert_eq!(req.highlight_id, None);
+        assert_eq!(req.manual_highlight.as_ref(), Some(&manual));
+        assert!(req.validate_highlight().is_ok());
+        assert_eq!(
+            req.into_clip_metadata(UserId::new()).highlight,
+            Some(manual)
+        );
+
+        let mut forged = RegisterClipRequest::from_clip(&c, "ab".repeat(32));
+        forged.manual_highlight = Some(highlight(
+            HighlightSource::Manual,
+            vec![HighlightKind::Manual, HighlightKind::Headshot],
+        ));
+        assert!(forged.validate_highlight().is_err());
+        forged.manual_highlight = Some(highlight(
+            HighlightSource::Telemetry { verified: true },
+            vec![HighlightKind::Manual],
+        ));
+        assert!(forged.validate_highlight().is_err());
+        forged.manual_highlight = Some(highlight(HighlightSource::Manual, vec![]));
+        assert!(forged.validate_highlight().is_err());
+    }
+
+    #[test]
+    fn error_codes() {
+        let e: ApiError = serde_json::from_str(r#"{"code":"teapot","message":"x"}"#).unwrap();
+        assert_eq!(e.kind(), ApiErrorCode::Unknown);
+        assert_eq!(e.code, "teapot", "unknown codes survive a round trip");
+        let e = ApiError::new(ApiErrorCode::DuplicateClip, "dup");
+        assert_eq!(e.code, "duplicate_clip");
+        assert_eq!(e.kind(), ApiErrorCode::DuplicateClip);
+        for c in [
+            ApiErrorCode::ValidationFailed,
+            ApiErrorCode::Unauthorized,
+            ApiErrorCode::Forbidden,
+            ApiErrorCode::NotFound,
+            ApiErrorCode::Conflict,
+            ApiErrorCode::DuplicateClip,
+            ApiErrorCode::TooLarge,
+            ApiErrorCode::RateLimited,
+            ApiErrorCode::SlowDown,
+            ApiErrorCode::StorageError,
+            ApiErrorCode::Internal,
+            ApiErrorCode::Unknown,
+        ] {
+            assert_eq!(
+                serde_json::to_value(c).unwrap(),
+                serde_json::json!(c.as_str())
+            );
+            assert_eq!(ApiErrorCode::from_code(c.as_str()), c);
+        }
+        // A ClipConflict is readable as a plain ApiError.
+        let id = ClipId::new();
+        let body = serde_json::to_vec(&ClipConflict {
+            code: "duplicate_clip".into(),
+            message: "dup".into(),
+            existing_clip_id: id,
+            existing: None,
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ApiError>(&body).unwrap().kind(),
+            ApiErrorCode::DuplicateClip
+        );
+    }
+
+    #[test]
+    fn slow_down_and_ack_compat() {
+        assert_eq!(
+            serde_json::to_value(DeviceTokenResponse::SlowDown { interval_s: 10 }).unwrap(),
+            serde_json::json!({"status": "slow_down", "interval_s": 10})
+        );
+        let ack: TelemetryAck = serde_json::from_str(r#"{"accepted":1,"duplicates":2}"#).unwrap();
+        assert_eq!(ack.ignored, 0);
+        assert_eq!(PageQuery::default().effective_limit(), DEFAULT_PAGE_LIMIT);
+        assert_eq!(
+            PageQuery {
+                cursor: None,
+                limit: Some(0)
+            }
+            .effective_limit(),
+            1
+        );
+        assert_eq!(
+            PageQuery {
+                cursor: None,
+                limit: Some(9999)
+            }
+            .effective_limit(),
+            MAX_PAGE_LIMIT
+        );
+    }
 }

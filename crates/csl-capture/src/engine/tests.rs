@@ -99,7 +99,13 @@ fn config(fps: u32) -> RecorderConfig {
             keyframe_interval_ms: 1_000,
             ..VideoSettings::default()
         },
-        audio: AudioSettings::default(),
+        // ADR-0013 made voice/mic opt-in; these tests exercise all four tracks.
+        audio: {
+            let mut a = AudioSettings::default();
+            a.voice.enabled = true;
+            a.microphone.enabled = true;
+            a
+        },
         replay: ReplaySettings {
             enabled: true,
             buffer_seconds: 10,

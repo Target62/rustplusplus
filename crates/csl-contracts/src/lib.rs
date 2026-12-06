@@ -17,10 +17,17 @@
 //! * Timestamps: wall-clock values are **Unix epoch milliseconds (UTC)**, `i64`.
 //!   Capture-timeline values are **microseconds on the recorder's monotonic clock**, `i64`
 //!   (Windows QPC converted to µs). Never mix the two without a [`time::ClockMapping`].
+//! * Floats are never NaN/inf on the wire ([`float`]); SteamIDs are canonical strings
+//!   ([`ids::SteamId`]).
+//! * Enums received from a peer that may be one release ahead (telemetry kinds, highlight kinds,
+//!   realtime messages, error codes, team format/region) have an `Unknown`/`Other` catch-all
+//!   (`#[serde(other)]`); receivers ignore it. Desktop <-> recorder IPC instead rejects version
+//!   skew with a `Hello` handshake ([`recorder::IPC_PROTOCOL_VERSION`]). DECISIONS.md ADR-0011.
 
 pub mod api;
 pub mod clip;
 pub mod desktop;
+pub mod float;
 pub mod highlight;
 pub mod ids;
 pub mod realtime;

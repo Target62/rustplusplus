@@ -5,8 +5,11 @@
 //! `Hello` first, answers `Ping` with `Pong`, pushes `MatchUpdate` / `MatchEnded` /
 //! `FeedEvent` / `HighlightDetected`, and processes `HighlightAck`. It pings every
 //! `ws_heartbeat`, closes after `ws_idle_timeout` without any inbound frame, and closes when the
-//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends. A consumer
-//! whose bounded queue overflows is disconnected (see [`crate::hub`]).
+//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends; each of these
+//! deliberate closes is preceded by `Goodbye { reason }`. An unparsable client frame is
+//! answered with `Error` (after 10 of them: `Goodbye { protocol_violation }` + close); an
+//! unknown-but-well-formed message type is ignored (ADR-0011). A consumer whose bounded queue
+//! overflows is disconnected (see [`crate::hub`]).
 
 use crate::auth::{AuthUser, authenticate_token, bearer_from_headers};
 use crate::error::{ApiErr, ApiResult};
@@ -18,8 +21,9 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use csl_contracts::PROTOCOL_VERSION;
+use csl_contracts::api::ApiErrorCode;
 use csl_contracts::ids::{EventId, HighlightId, MatchId, UserId};
-use csl_contracts::realtime::{ClientMessage, LiveMatch, LiveTeam, ServerMessage};
+use csl_contracts::realtime::{ClientMessage, GoodbyeReason, LiveMatch, LiveTeam, ServerMessage};
 use csl_contracts::telemetry::TelemetryEventKind;
 use serde::Deserialize;
 use sqlx::Row;
@@ -67,6 +71,13 @@ async fn send_msg(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
     match serde_json::to_string(msg) {
         Ok(text) => socket.send(Message::Text(text.into())).await.is_ok(),
         Err(_) => false,
+    }
+}
+
+/// `ServerMessage::Goodbye` followed by the close frame (C-13).
+async fn goodbye(socket: &mut WebSocket, reason: GoodbyeReason, code: u16, text: &'static str) {
+    if send_msg(socket, &ServerMessage::Goodbye { reason }).await {
+        close(socket, code, text).await;
     }
 }
 
@@ -139,12 +150,19 @@ async fn run_session(
                                 tracing::warn!(error = %e, "highlight ack failed");
                             }
                         }
+                        // Message type from a newer desktop: ignored (ADR-0011).
+                        Ok(ClientMessage::Unknown) => {}
                         Err(_) => {
                             bad_frames += 1;
                             if bad_frames > 10 {
-                                close(socket, 1008, "too many invalid messages").await;
+                                goodbye(socket, GoodbyeReason::ProtocolViolation, 1008, "too many invalid messages").await;
                                 return;
                             }
+                            let err = ServerMessage::Error {
+                                code: ApiErrorCode::ValidationFailed.as_str().to_owned(),
+                                message: "invalid message".to_owned(),
+                            };
+                            if !send_msg(socket, &err).await { return; }
                         }
                     },
                     Message::Binary(_) => {
@@ -166,7 +184,7 @@ async fn run_session(
             }
             _ = heartbeat.tick() => {
                 if last_inbound.elapsed() > state.cfg.ws_idle_timeout {
-                    close(socket, 1001, "idle timeout").await;
+                    goodbye(socket, GoodbyeReason::IdleTimeout, 1001, "idle timeout").await;
                     return;
                 }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { return; }
@@ -181,7 +199,7 @@ async fn run_session(
                 .fetch_one(&state.db)
                 .await;
                 if matches!(alive, Ok(false)) {
-                    close(socket, 1008, "session revoked").await;
+                    goodbye(socket, GoodbyeReason::SessionRevoked, 1008, "session revoked").await;
                     return;
                 }
             }
@@ -227,8 +245,7 @@ pub async fn live_match(
     };
     let teams = sqlx::query(
         "SELECT t.team_key, t.name, t.score,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key AND p.alive) AS alive
+                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size
          FROM match_teams t WHERE t.match_id = $1 ORDER BY t.team_key",
     )
     .bind(match_id)
@@ -238,12 +255,12 @@ pub async fn live_match(
     for t in teams {
         let score: i32 = t.try_get("score")?;
         let size: i64 = t.try_get("size")?;
-        let alive: i64 = t.try_get("alive")?;
         live_teams.push(LiveTeam {
             team_key: t.try_get("team_key")?,
             name: t.try_get("name")?,
             score: u32::try_from(score).unwrap_or(0),
-            alive: u32::try_from(alive).unwrap_or(0),
+            // ADR-0012 (SEC-003): players never get the live alive count.
+            alive: None,
             size: u32::try_from(size).unwrap_or(0),
         });
     }

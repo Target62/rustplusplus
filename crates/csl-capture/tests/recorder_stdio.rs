@@ -5,7 +5,7 @@
 use csl_capture::ipc::{FrameReader, write_frame};
 use csl_contracts::recorder::{
     MAX_FRAME_BYTES, RecorderCommand, RecorderConfig, RecorderErrorCode, RecorderEvent,
-    RecorderRequest,
+    RecorderRequest, check_hello,
 };
 use std::io::Write;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -30,11 +30,17 @@ impl Recorder {
             .expect("spawn csl-recorder");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
-        Self {
+        let mut r = Self {
             child,
             stdin,
             reader: FrameReader::new(stdout),
-        }
+        };
+        // Handshake exactly as the desktop supervisor does it (ADR-0011, C-12).
+        let first = r.reader.read_event().expect("read hello").expect("hello");
+        let (build, pid) = check_hello(&first).expect("valid hello");
+        assert!(build.starts_with("csl-recorder/"), "{build}");
+        assert_eq!(pid, r.child.id(), "hello carries the recorder pid");
+        r
     }
 
     fn send(&mut self, id: u64, command: RecorderCommand) {

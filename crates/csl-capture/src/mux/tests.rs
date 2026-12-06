@@ -532,7 +532,7 @@ fn baseline_sps(w_mbs: u32, h_mbs: u32) -> Vec<u8> {
     ue(&mut bits, h_mbs - 1);
     bits.extend([true, true, false, false]); // frame_mbs_only, direct_8x8, cropping, vui
     bits.push(true); // rbsp stop bit
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
     let mut out = vec![0x67, 66, 0xc0, 10];

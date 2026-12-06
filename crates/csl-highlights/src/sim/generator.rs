@@ -452,7 +452,10 @@ impl Gen<'_> {
         if x < acc {
             let a = st[0][0];
             let id = self.sid(a);
-            self.s.kill(Some(id), 999_000 + self.round as u64);
+            // A valid individual SteamID64 that is never on a roster (ADR-0011: snapshots and
+            // batches round-trip through serde, which rejects non-individual ids).
+            self.s
+                .kill(Some(id), 76_561_199_900_000_000 + self.round as u64);
             return;
         }
         // Reconnect a participant that dropped earlier this round.

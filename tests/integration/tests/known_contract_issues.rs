@@ -1,9 +1,9 @@
 //! Executable evidence for defects found in `csl-contracts` during QA (see the QA report, section
-//! "Contract findings"). Each test asserts the **desired** behaviour and is `#[ignore]`d because
-//! it fails today; remove the `#[ignore]` when the finding is fixed so it becomes a regression
-//! test. Run all of them with:
-//! `cargo test -p csl-integration-tests --test known_contract_issues -- --ignored`
+//! "Contract findings"). Each test asserts the **desired** behaviour. All findings covered here
+//! were fixed in T2.0 (DECISIONS.md ADR-0011), so the tests are no longer `#[ignore]`d: they are
+//! regression tests now. New findings go in as `#[ignore = "C-NN: ..."]` until fixed.
 
+use csl_contracts::api::RegisterClipRequest;
 use csl_contracts::ids::SteamId;
 use csl_contracts::recorder::{RecorderState, RecorderStatus};
 use csl_contracts::telemetry::{TelemetryBatch, TelemetryEventKind};
@@ -13,7 +13,6 @@ use csl_integration_tests::contract_cases::sample_clip_metadata;
 /// C-1: arithmetic in `ClockMapping` is unchecked; extreme (e.g. corrupted or hostile) offsets
 /// from the time-sync path panic in debug builds and silently wrap in release builds.
 #[test]
-#[ignore = "C-1: ClockMapping arithmetic overflows (panic in debug, wrap in release)"]
 fn clock_mapping_does_not_overflow_on_extreme_input() {
     let m = ClockMapping {
         unix_anchor_ms: 0,
@@ -26,25 +25,20 @@ fn clock_mapping_does_not_overflow_on_extreme_input() {
         r.is_ok(),
         "server_unix_to_capture panicked on extreme input"
     );
+    assert!(m.validate().is_err(), "the offset is out of bounds");
 }
 
 /// C-2: a non-finite float serializes as JSON `null`, which then fails to deserialize into the
 /// same type, so one NaN from the recorder (e.g. fps = 0/0) makes the whole status frame
 /// unparsable on the desktop side.
 #[test]
-#[ignore = "C-2: non-finite f32 serializes to null and cannot be read back"]
 fn non_finite_floats_do_not_poison_status_frames() {
     let st = RecorderStatus {
         state: RecorderState::Buffering,
-        encoder: None,
         capture_width: 1,
         capture_height: 1,
         fps_actual: f32::NAN,
-        frames_dropped: 0,
-        buffered_ms: 0,
-        buffered_bytes: 0,
-        encode_latency_us: 0,
-        target_process: None,
+        ..RecorderStatus::default()
     };
     let json = serde_json::to_string(&st).unwrap();
     assert!(
@@ -56,7 +50,6 @@ fn non_finite_floats_do_not_poison_status_frames() {
 /// C-4: no forward-compat escape hatch for new event kinds. A plugin one version ahead that
 /// emits a single unknown `type` makes the entire batch undeserializable (all other events lost).
 #[test]
-#[ignore = "C-4: unknown TelemetryEventKind rejects the whole batch (no #[serde(other)] fallback)"]
 fn unknown_event_kind_does_not_reject_the_whole_batch() {
     let body = serde_json::json!({
         "protocol": 1,
@@ -75,28 +68,30 @@ fn unknown_event_kind_does_not_reject_the_whole_batch() {
         parsed.events[0].kind,
         TelemetryEventKind::RoundStarted { .. }
     ));
+    assert_eq!(parsed.events[1].kind, TelemetryEventKind::Unknown);
 }
 
-/// C-5: `RegisterClipRequest` is a type alias of `ClipMetadata`, which carries the user's
-/// absolute `local_path`. Nothing in the type prevents the desktop from POSTing it, contradicting
-/// "never sent to the backend" and SECURITY.md (privacy: local paths never sent).
+/// C-5: `RegisterClipRequest` was a type alias of `ClipMetadata`, which carries the user's
+/// absolute `local_path`. It is now a dedicated DTO without `local_path`, `owner` or `upload`.
 #[test]
-#[ignore = "C-5: RegisterClipRequest can carry local_path (and a spoofable owner)"]
 fn register_clip_request_cannot_carry_local_path() {
-    let req: csl_contracts::api::RegisterClipRequest = sample_clip_metadata();
+    let meta = sample_clip_metadata();
+    assert!(meta.local_path.is_some(), "the sample has a local path");
+    let req = RegisterClipRequest::from_clip(&meta, meta.sha256.clone().unwrap());
     let json = serde_json::to_value(&req).unwrap();
-    assert!(
-        json.get("local_path").is_none(),
-        "local path leaks into the register request: {}",
-        json["local_path"]
-    );
+    for field in ["local_path", "owner", "upload"] {
+        assert!(
+            json.get(field).is_none(),
+            "{field} leaks into the register request: {}",
+            json[field]
+        );
+    }
 }
 
 /// C-7: `SteamId` parsing accepts non-canonical strings (`+`, leading zeros), so two different
 /// strings denote the same account while serializing differently; any string-keyed cache, ACL or
 /// dedupe on the wire form can be bypassed.
 #[test]
-#[ignore = "C-7: SteamId accepts non-canonical decimal strings"]
 fn steam_id_rejects_non_canonical_strings() {
     for bad in ["\"+76561198012345678\"", "\"076561198012345678\""] {
         assert!(
@@ -109,15 +104,14 @@ fn steam_id_rejects_non_canonical_strings() {
 /// C-8: `SteamId(0)` and values outside the individual-account range deserialize fine; telemetry
 /// with junk ids reaches the highlight engine and the DB.
 #[test]
-#[ignore = "C-8: SteamId performs no range validation"]
 fn steam_id_rejects_zero() {
     assert!(serde_json::from_str::<SteamId>("\"0\"").is_err());
+    assert!(serde_json::from_str::<SteamId>("\"76561197960265728\"").is_err());
 }
 
 /// C-14: `TimeWindow`/`Highlight.window` can be inverted (`end < start`) and still deserialize;
 /// `duration_ms()` is then negative and the desktop would request a negative-length clip.
 #[test]
-#[ignore = "C-14: TimeWindow invariants are not enforced on deserialization"]
 fn inverted_time_window_is_rejected() {
     let r = serde_json::from_str::<csl_contracts::highlight::TimeWindow>(
         r#"{"start_ms": 2000, "end_ms": 1000}"#,

@@ -335,10 +335,11 @@ async fn device_poll_is_rate_limited_with_slow_down() {
         DeviceTokenResponse::Pending
     );
     let fast = app.poll_token(&start.device_code).await;
-    assert_eq!(fast.status(), 429);
-    assert!(fast.headers().contains_key("retry-after"));
-    let e: ApiError = fast.json().await.unwrap();
-    assert_eq!(e.code, "slow_down");
+    assert_eq!(fast.status(), 200);
+    assert_eq!(
+        fast.json::<DeviceTokenResponse>().await.unwrap(),
+        DeviceTokenResponse::SlowDown { interval_s: 10 }
+    );
     // the interval was increased
     let interval: i32 =
         sqlx::query_scalar("SELECT poll_interval_s FROM device_auth_requests LIMIT 1")

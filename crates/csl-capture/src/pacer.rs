@@ -400,7 +400,7 @@ mod tests {
             let mut t = T0;
             for _ in 0..20_000 {
                 t += (rng.next() % 12_000) as i64;
-                if rng.next() % 3 == 0 {
+                if rng.next().is_multiple_of(3) {
                     out.take_range(p.poll(t));
                 } else {
                     // Capture timestamps lag the clock slightly and can be out of order.

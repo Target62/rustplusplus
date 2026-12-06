@@ -353,6 +353,8 @@ impl MatchState {
             TelemetryEventKind::PlayerDisconnected { player } => {
                 self.on_connection(ctx, e, *player, false);
             }
+            // Kind from a newer plugin (ADR-0011): no effect on match state.
+            TelemetryEventKind::Unknown => {}
         }
     }
 

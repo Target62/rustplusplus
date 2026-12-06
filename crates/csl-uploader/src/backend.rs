@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use csl_contracts::api::{
-    ApiError, CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
-    PresignPartsRequest, PresignPartsResponse, PresignedPart,
+    ApiError, ApiErrorCode, ClipConflict, CompleteUploadRequest, CompletedPart,
+    CreateUploadRequest, CreateUploadResponse, PresignPartsRequest, PresignPartsResponse,
+    PresignedPart, RegisterClipRequest,
 };
 use csl_contracts::clip::ClipMetadata;
 use csl_contracts::ids::{ClipId, UploadId};
@@ -32,7 +33,11 @@ pub enum RegisterOutcome {
 #[async_trait]
 pub trait BackendClient: Send + Sync {
     /// `POST /v1/clips`.
-    async fn register_clip(&self, clip: &ClipMetadata) -> Result<RegisterOutcome, BackendError>;
+    /// The body is the dedicated [`RegisterClipRequest`] (ADR-0011 C-5): no owner, no local path.
+    async fn register_clip(
+        &self,
+        request: &RegisterClipRequest,
+    ) -> Result<RegisterOutcome, BackendError>;
     /// `POST /v1/clips/{id}/upload` — start or resume.
     async fn create_upload(
         &self,
@@ -181,55 +186,38 @@ fn api_error(status: StatusCode, body: &[u8]) -> BackendError {
     }
 }
 
-/// Extract the id of the already existing clip from a 409 body. Accepts either the existing
-/// `ClipMetadata` or an `ApiError` whose `message` carries the id (the exact shape is not pinned
-/// down in API.md; see the report's contract change requests).
-pub(crate) fn existing_clip_from_conflict(body: &[u8]) -> Option<ClipId> {
-    if let Ok(meta) = serde_json::from_slice::<ClipMetadata>(body) {
-        return Some(meta.id);
+/// Classify a `409` from `POST /v1/clips` (ADR-0011 C-5, API.md): code `duplicate_clip` with a
+/// [`ClipConflict`] body means "this content is already on the server" (`Some(existing id)`;
+/// the id is `None` only if the body is not a full `ClipConflict`). Any other `409` (`conflict`:
+/// the clip id belongs to another account) is not a duplicate (`None`).
+pub(crate) fn duplicate_from_conflict(body: &[u8]) -> Option<Option<ClipId>> {
+    let err: ApiError = serde_json::from_slice(body).ok()?;
+    if err.kind() != ApiErrorCode::DuplicateClip {
+        return None;
     }
-    #[derive(serde::Deserialize)]
-    struct Loose {
-        #[serde(default)]
-        existing_clip_id: Option<ClipId>,
-        #[serde(default)]
-        existing_id: Option<ClipId>,
-        #[serde(default)]
-        message: Option<String>,
-    }
-    let loose: Loose = serde_json::from_slice(body).ok()?;
-    if let Some(id) = loose.existing_clip_id.or(loose.existing_id) {
-        return Some(id);
-    }
-    loose
-        .message?
-        .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
-        .find_map(|tok| {
-            (tok.len() == 36)
-                .then(|| tok.parse::<ClipId>().ok())
-                .flatten()
-        })
+    Some(
+        serde_json::from_slice::<ClipConflict>(body)
+            .ok()
+            .map(|c| c.existing_clip_id),
+    )
 }
 
 #[async_trait]
 impl BackendClient for ReqwestBackend {
-    async fn register_clip(&self, clip: &ClipMetadata) -> Result<RegisterOutcome, BackendError> {
-        // The local path never leaves the machine (SECURITY.md).
-        let mut wire = clip.clone();
-        wire.local_path = None;
-        let body = serde_json::to_vec(&wire).map_err(|e| BackendError::Decode(e.to_string()))?;
+    async fn register_clip(
+        &self,
+        request: &RegisterClipRequest,
+    ) -> Result<RegisterOutcome, BackendError> {
+        // `RegisterClipRequest` has no local path: it never leaves the machine (SECURITY.md).
+        let body = serde_json::to_vec(request).map_err(|e| BackendError::Decode(e.to_string()))?;
         let (status, bytes) = self.send(Method::POST, "/v1/clips", Some(body)).await?;
         if status.is_success() {
             return Ok(RegisterOutcome::Registered);
         }
-        if status == StatusCode::CONFLICT {
-            let existing = existing_clip_from_conflict(&bytes);
-            let code_is_dup = serde_json::from_slice::<ApiError>(&bytes)
-                .map(|e| e.code.contains("duplicate"))
-                .unwrap_or(false);
-            if existing.is_some() || code_is_dup {
-                return Ok(RegisterOutcome::Duplicate { existing });
-            }
+        if status == StatusCode::CONFLICT
+            && let Some(existing) = duplicate_from_conflict(&bytes)
+        {
+            return Ok(RegisterOutcome::Duplicate { existing });
         }
         Err(api_error(status, &bytes))
     }
@@ -300,15 +288,18 @@ mod tests {
     #[test]
     fn conflict_body_variants() {
         let id = ClipId::new();
-        let msg = format!(r#"{{"code":"duplicate_clip","message":"duplicate of clip {id}"}}"#);
-        assert_eq!(existing_clip_from_conflict(msg.as_bytes()), Some(id));
-        let field = format!(r#"{{"code":"conflict","message":"x","existing_clip_id":"{id}"}}"#);
-        assert_eq!(existing_clip_from_conflict(field.as_bytes()), Some(id));
-        assert_eq!(
-            existing_clip_from_conflict(br#"{"code":"conflict","message":"nope"}"#),
-            None
+        // ADR-0011 C-5: `ClipConflict` (code `duplicate_clip`) is a duplicate with its id.
+        let full = format!(
+            r#"{{"code":"duplicate_clip","message":"m","existing_clip_id":"{id}","extra":1}}"#
         );
-        assert_eq!(existing_clip_from_conflict(b"garbage"), None);
+        assert_eq!(duplicate_from_conflict(full.as_bytes()), Some(Some(id)));
+        // `duplicate_clip` without the id is still a duplicate.
+        let bare = br#"{"code":"duplicate_clip","message":"m"}"#;
+        assert_eq!(duplicate_from_conflict(bare), Some(None));
+        // A plain `conflict` (id owned by another account) is an error, not a duplicate.
+        let other = format!(r#"{{"code":"conflict","message":"x","existing_clip_id":"{id}"}}"#);
+        assert_eq!(duplicate_from_conflict(other.as_bytes()), None);
+        assert_eq!(duplicate_from_conflict(b"garbage"), None);
     }
 
     #[test]

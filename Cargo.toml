@@ -18,7 +18,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# MSRV (ADR-0011): 1.89 = rusty-s3 (csl-storage); the code itself needs 1.88 (let-chains).
+# Development/CI toolchain is current stable (1.97). Raise only with an ADR note.
+rust-version = "1.89"
 license = "LicenseRef-CSL-Proprietary"
 repository = "https://github.com/Target62/rustplusplus"
 

@@ -38,7 +38,9 @@ pub struct VideoInfo {
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
-    /// Nominal frame rate (frames per second).
+    /// Nominal frame rate (frames per second). Never non-finite on the wire
+    /// ([`crate::float`]).
+    #[serde(with = "crate::float::finite")]
     pub fps: f32,
     pub bitrate_kbps: u32,
     /// e.g. "NVIDIA NVENC H.264 (Media Foundation)".
@@ -83,6 +85,10 @@ pub enum UploadStatus {
     Failed { error: String, retryable: bool },
 }
 
+/// A clip as stored in the desktop library and as **returned** by the backend. It is never a
+/// request body: clients register clips with [`crate::api::RegisterClipRequest`], which has no
+/// `owner`, `local_path` or `upload` (ADR-0011, C-5). The backend always fills `owner` and
+/// `upload` from its own state and never returns `local_path`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipMetadata {
     pub id: ClipId,

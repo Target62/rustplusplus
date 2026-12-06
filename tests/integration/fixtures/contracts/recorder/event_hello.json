@@ -1,0 +1,6 @@
+{
+  "build": "csl-recorder/0.1.0",
+  "pid": 4242,
+  "protocol": 1,
+  "type": "hello"
+}
