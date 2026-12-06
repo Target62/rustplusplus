@@ -368,3 +368,58 @@ refused by the harness. Content is condensed from the agent's report.)
 * Agent 08: F-27 (QA-E2E-01), and the API.md revocation-delay wording.
 * Agent 04: QA-E2E-03.
 * Agent 13: an `e2e.sh` CI job (PG 16 plus a moto/botocore venv, about 75 s).
+
+## 2026-12-06 — F-39: e2e for T2.9 (sha256 verifier, quarantine, immediate revocation)
+
+### Tasks completed
+* `e2e_server_pipeline.rs` now runs the API with `CSL_MAINT_SHA256_INTERVAL_S=1`. The upload step still
+  completes the QA-E2E-01 mismatch upload (complete returns 200 by design).
+* New `verifier_flow` polls `GET /v1/admin/clips/{id}` (30 s bound) until `sha256_verification=mismatch` and asserts:
+  * `quarantined_at` is set, and the clip no longer reads as uploaded;
+  * the object is gone from moto (polled up to 10 s; it was already gone at the first check);
+  * the clip is absent from every page of the admin queue, and the honest clip is listed;
+  * admin download and `POST /v1/clips/{id}/upload` both give 409 with `reason: quarantined`;
+  * the owner's websocket got `clip_quarantined{reason: sha256_mismatch}`;
+  * exactly one `clip.quarantine` audit row exists;
+  * the honest 11 MiB clip reaches `verified`.
+* QA-E2E-01 is now a passing assertion, not a finding. `--strict` passes with 0 findings.
+* New `revocation` step (two throwaway users):
+  * Refresh-token reuse: a legitimate refresh leaves the socket open; the reuse returns 401 and the socket
+    gets `Goodbye{SessionRevoked}` within 2 s.
+  * Role change (`POST /v1/admin/users/{id}/roles`): the target's socket gets the Goodbye within 2 s, and the
+    admin's own session stays valid.
+* The GDPR step's Goodbye wait is cut from 75 s to 2 s and now requires `SessionRevoked`.
+* Still gated on `CSL_QA_E2E=1`.
+
+### Results
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: **1 passed, 0 failed** in 58.6 s; "findings reproduced: 0".
+  Run time is unchanged from the T2.6 run (60.7 s).
+* Observed timings:
+  * mismatch quarantined 1.0 s after upload;
+  * honest clip verified, object deletion immediate;
+  * refresh-reuse Goodbye 0.02 s;
+  * role-change Goodbye 0.04 s;
+  * account-deletion Goodbye was already queued when the 2 s wait started.
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+* `cargo test --workspace` (PG 16 + moto, `CSL_DATABASE_URL=postgres://postgres:postgres@localhost:5432/csl_test`): **502 passed, 0 failed, 8 ignored**.
+
+### Files modified
+* `tests/integration/tests/e2e_server_pipeline.rs` (only file; `tools/qa/e2e.sh` needed no change).
+
+### Findings / product bugs
+None new. The T2.9 behaviour matched API.md in every checked respect.
+
+### Outstanding
+* The account-deletion latency is only bounded, not measured, because the wait starts after the DB and store checks.
+* Not covered: logout-triggered revocation and cross-instance push (F-08d, in-process only).
+* The moto leg still cannot test presigned-signature rejection (storage side).
+* Not covered: the verifier `error` path (missing object, retries) and the 5 GiB+ and byte-budget behaviour.
+
+### Dependencies on other agents
+* None. Agent 13: the CI `e2e.sh` job still needs adding, as before.
+
+### Recommended next steps
+* Add an editor-role RBAC matrix to the e2e.
+* Add a logout-revocation case.
+* Add a verifier `error` case: delete an object from moto before the tick and expect state `error`.
