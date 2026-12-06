@@ -37,12 +37,40 @@ fn fixtures_round_trip_through_rust_types() {
             "app_status.live" | "app_status.disconnected" => {
                 let v: AppStatus = serde_json::from_value(value.clone()).unwrap();
                 assert_eq!(serde_json::to_value(v).unwrap(), value);
+                // ADR-0012: the player UI never receives alive counts.
+                assert!(!value.to_string().contains("\"alive\""), "{name}");
             }
             "app_settings.default" => {
                 let v: AppSettings = serde_json::from_value(value.clone()).unwrap();
                 assert_eq!(v, AppSettings::default());
+                // ADR-0013: voice/mic capture and voice upload are off by default.
+                assert!(!v.audio.voice.enabled && !v.audio.microphone.enabled);
+                assert!(!v.audio.include_voice_in_mix && !v.upload.upload_voice_tracks);
             }
+            "live_match" => {
+                // ADR-0012: the player UI never receives alive counts.
+                assert!(!value.to_string().contains("\"alive\""), "{name}");
+            }
+            "recorder_health" => round_trip::<Vec<RecorderHealth>>(&value),
+            "auth_events" => round_trip::<Vec<AuthEvent>>(&value),
+            "first_run" => round_trip::<FirstRunState>(&value),
+            "export_result" => round_trip::<ExportResult>(&value),
+            "encoders" => round_trip::<Vec<EncoderInfo>>(&value),
+            "audio_devices" => round_trip::<Vec<AudioDeviceInfo>>(&value),
+            "command_errors" => round_trip::<Vec<CommandError>>(&value),
+            "feed_items" => round_trip::<Vec<FeedItem>>(&value),
+            "app_info" => round_trip::<AppInfo>(&value),
             _ => {}
         }
     }
+}
+
+use csl_capture_desktop_lib::contracts_ext::{
+    AppInfo, AudioDeviceInfo, AuthEvent, CommandError, EncoderInfo, ExportResult, FeedItem,
+    FirstRunState, RecorderHealth,
+};
+
+fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(value: &serde_json::Value) {
+    let v: T = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(&serde_json::to_value(v).unwrap(), value);
 }

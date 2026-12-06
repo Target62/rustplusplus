@@ -1,9 +1,11 @@
 //! System tray: open, start/stop buffer, save clip, quit. The icon and menu mirror
-//! `AppStatus` (refreshed from `AppState::update_status`).
+//! `AppStatus` (refreshed by the core's status pushes, see `TauriSink`).
 
-use crate::state::AppState;
+use crate::Quitting;
+use crate::core::Core;
 use csl_contracts::desktop::AppStatus;
 use csl_contracts::recorder::RecorderState;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use tauri::image::Image;
@@ -61,9 +63,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "toggle" => crate::commands::toggle_buffer_from_shortcut(app),
             "save" => crate::commands::save_clip_from_shortcut(app),
             "quit" => {
-                app.state::<AppState>()
-                    .quitting
-                    .store(true, Ordering::SeqCst);
+                app.state::<Quitting>().0.store(true, Ordering::SeqCst);
                 app.exit(0);
             }
             _ => {}
@@ -80,16 +80,16 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    if let Some(handles) = app.try_state::<TrayHandles>() {
-        if let Ok(mut g) = handles.0.lock() {
-            *g = Some(TrayItems {
-                status,
-                toggle,
-                save,
-            });
-        }
+    if let Some(handles) = app.try_state::<TrayHandles>()
+        && let Ok(mut g) = handles.0.lock()
+    {
+        *g = Some(TrayItems {
+            status,
+            toggle,
+            save,
+        });
     }
-    let status = app.state::<AppState>().status();
+    let status = app.state::<Arc<Core>>().status();
     refresh(app, &status);
     Ok(())
 }
@@ -128,7 +128,10 @@ pub fn refresh(app: &AppHandle, status: &AppStatus) {
         return;
     };
     if let Some(items) = guard.as_ref() {
-        let settings = app.state::<AppState>().settings.get();
+        let Some(core) = app.try_state::<Arc<Core>>() else {
+            return;
+        };
+        let settings = core.get_settings();
         let _ = items.status.set_text(label);
         let _ = items.toggle.set_text(if active {
             "Stop replay buffer"

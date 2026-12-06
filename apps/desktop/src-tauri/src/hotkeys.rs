@@ -1,9 +1,11 @@
 //! Global shortcuts (save clip, toggle buffer) driven by `settings.hotkeys`.
 
-use crate::state::{AppState, notify};
+use crate::core::Core;
+use crate::notify;
 use csl_contracts::desktop::NoticeLevel;
 use csl_contracts::settings::HotkeySettings;
 use std::str::FromStr;
+use std::sync::Arc;
 use tauri::plugin::TauriPlugin;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_global_shortcut::{Builder, GlobalShortcutExt, Shortcut, ShortcutState};
@@ -14,7 +16,10 @@ pub fn plugin() -> TauriPlugin<Wry> {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
-            let hotkeys = app.state::<AppState>().settings.get().hotkeys;
+            let Some(core) = app.try_state::<Arc<Core>>() else {
+                return;
+            };
+            let hotkeys = core.get_settings().hotkeys;
             if Shortcut::from_str(&hotkeys.save_clip).ok().as_ref() == Some(shortcut) {
                 crate::commands::save_clip_from_shortcut(app);
             } else if Shortcut::from_str(&hotkeys.toggle_buffer).ok().as_ref() == Some(shortcut) {

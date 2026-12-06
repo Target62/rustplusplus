@@ -2,6 +2,7 @@
   "live_match": null,
   "realtime_connected": false,
   "recorder": {
+    "audio": [],
     "buffered_bytes": 0,
     "buffered_ms": 0,
     "capture_height": 0,

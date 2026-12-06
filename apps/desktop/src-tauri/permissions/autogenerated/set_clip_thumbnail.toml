@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-clip-thumbnail"
+description = "Enables the set_clip_thumbnail command without any pre-configured scope."
+commands.allow = ["set_clip_thumbnail"]
+
+[[permission]]
+identifier = "deny-set-clip-thumbnail"
+description = "Denies the set_clip_thumbnail command without any pre-configured scope."
+commands.deny = ["set_clip_thumbnail"]

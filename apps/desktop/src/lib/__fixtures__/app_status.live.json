@@ -8,14 +8,12 @@
     "started_at": 1796579280000,
     "teams": [
       {
-        "alive": 4,
         "name": "Northline",
         "score": 5,
         "size": 5,
         "team_key": "t1"
       },
       {
-        "alive": 2,
         "name": "Ember Wolves",
         "score": 3,
         "size": 5,
@@ -26,6 +24,22 @@
   },
   "realtime_connected": true,
   "recorder": {
+    "audio": [
+      {
+        "connected": true,
+        "drift_ppm": 0.0,
+        "level_db": -14.5,
+        "peak_db": -3.200000047683716,
+        "role": "mix"
+      },
+      {
+        "connected": true,
+        "drift_ppm": 0.0,
+        "level_db": -16.0,
+        "peak_db": -4.099999904632568,
+        "role": "game"
+      }
+    ],
     "buffered_bytes": 361000000,
     "buffered_ms": 96400,
     "capture_height": 1440,

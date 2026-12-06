@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-first-run"
+description = "Enables the get_first_run command without any pre-configured scope."
+commands.allow = ["get_first_run"]
+
+[[permission]]
+identifier = "deny-get-first-run"
+description = "Denies the get_first_run command without any pre-configured scope."
+commands.deny = ["get_first_run"]

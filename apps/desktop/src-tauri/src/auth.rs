@@ -1,0 +1,609 @@
+//! Backend account client: device-code sign-in (ADR-0010), token refresh (single flight),
+//! `GET /v1/me`, sign-out, account export/deletion, and the thumbnail endpoints.
+//!
+//! The refresh token lives in the OS credential store ([`crate::token_store`]); the access
+//! token only in memory. Every authenticated call goes through [`Auth::access_token`], which
+//! holds one async lock while refreshing so concurrent callers (uploader, realtime, commands)
+//! trigger a single `POST /v1/auth/refresh` and all receive the rotated token.
+
+use crate::contracts_ext::{AuthEvent, CommandError, ThumbnailUploadUrl};
+use crate::token_store::TokenStore;
+use crate::util::now_ms;
+use csl_contracts::api::{
+    ApiError, DeviceAuthStart, DeviceTokenRequest, DeviceTokenResponse, Me, RefreshRequest,
+    TokenPair,
+};
+use csl_contracts::ids::ClipId;
+use csl_contracts::time::UnixMillis;
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, watch};
+
+/// Refresh when the access token has less than this left.
+const REFRESH_MARGIN_MS: i64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum AuthError {
+    #[error("not signed in")]
+    NotSignedIn,
+    /// The session is no longer valid (refresh rejected): signed out.
+    #[error("your session expired; sign in again")]
+    SessionExpired,
+    #[error("could not reach CSL Capture cloud: {0}")]
+    Transport(String),
+    #[error("CSL Capture cloud answered {status}{}", .error.as_ref().map(|e| format!(": {}", e.message)).unwrap_or_default())]
+    Api {
+        status: u16,
+        error: Option<ApiError>,
+    },
+    #[error("unexpected answer from CSL Capture cloud: {0}")]
+    Decode(String),
+    #[error("{0}")]
+    Store(String),
+}
+
+impl From<AuthError> for CommandError {
+    fn from(e: AuthError) -> Self {
+        match e {
+            AuthError::NotSignedIn | AuthError::SessionExpired => {
+                let mut c = CommandError::not_signed_in();
+                if matches!(e, AuthError::SessionExpired) {
+                    c.message = "Your session expired. Sign in with Steam again.".into();
+                }
+                c
+            }
+            AuthError::Store(m) => CommandError::internal(m),
+            other => CommandError::network(other.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    access: Option<(String, UnixMillis)>,
+    refresh: Option<String>,
+}
+
+pub struct Auth {
+    http: reqwest::Client,
+    base: String,
+    store: Box<dyn TokenStore>,
+    session: Mutex<Session>,
+    signed_in: watch::Sender<bool>,
+    /// Running device-code poll (cancelled by a new `sign_in` or `sign_out`).
+    poll: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+pub fn http_client() -> Result<reqwest::Client, CommandError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("csl-capture-desktop/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| CommandError::internal(format!("HTTP client: {e}")))
+}
+
+impl Auth {
+    /// `base` is the API origin without `/v1`. Restores a stored session.
+    pub fn new(http: reqwest::Client, base: &str, store: Box<dyn TokenStore>) -> Arc<Self> {
+        let refresh = store.load().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the stored session");
+            None
+        });
+        let (signed_in, _) = watch::channel(refresh.is_some());
+        Arc::new(Self {
+            http,
+            base: base.trim_end_matches('/').to_owned(),
+            store,
+            session: Mutex::new(Session {
+                access: None,
+                refresh,
+            }),
+            signed_in,
+            poll: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        *self.signed_in.borrow()
+    }
+
+    /// Changes of the signed-in state (sign-in completed, sign-out, session expired).
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.signed_in.subscribe()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn set_tokens(&self, s: &mut Session, t: TokenPair) -> Result<(), AuthError> {
+        self.store
+            .save(&t.refresh_token)
+            .map_err(|e| AuthError::Store(format!("Could not store the session: {e}")))?;
+        s.refresh = Some(t.refresh_token);
+        s.access = Some((t.access_token, t.access_expires_at));
+        Ok(())
+    }
+
+    async fn drop_session(&self, s: &mut Session) {
+        s.access = None;
+        s.refresh = None;
+        if let Err(e) = self.store.clear() {
+            tracing::warn!(error = %e, "could not clear the stored session");
+        }
+        self.signed_in.send_replace(false);
+    }
+
+    /// A valid access token, refreshing (once, for all concurrent callers) when needed.
+    pub async fn access_token(&self) -> Result<String, AuthError> {
+        let mut s = self.session.lock().await;
+        if let Some((tok, exp)) = &s.access
+            && exp - now_ms() > REFRESH_MARGIN_MS
+        {
+            return Ok(tok.clone());
+        }
+        let Some(refresh) = s.refresh.clone() else {
+            return Err(AuthError::NotSignedIn);
+        };
+        let resp = self
+            .http
+            .post(self.url("/v1/auth/refresh"))
+            .json(&RefreshRequest {
+                refresh_token: refresh,
+            })
+            .send()
+            .await
+            .map_err(transport)?;
+        match resp.status() {
+            StatusCode::UNAUTHORIZED => {
+                tracing::info!("refresh token rejected; signing out");
+                self.drop_session(&mut s).await;
+                Err(AuthError::SessionExpired)
+            }
+            st if st.is_success() => {
+                let pair: TokenPair = resp
+                    .json()
+                    .await
+                    .map_err(|e| AuthError::Decode(e.to_string()))?;
+                let tok = pair.access_token.clone();
+                self.set_tokens(&mut s, pair).await?;
+                Ok(tok)
+            }
+            st => Err(api_error(st, resp).await),
+        }
+    }
+
+    /// Forget the cached access token (after a 401 or `Goodbye{token_expired}`).
+    pub async fn invalidate_access(&self) {
+        self.session.lock().await.access = None;
+    }
+
+    /// Authenticated request; on 401 refresh once and retry.
+    async fn authed(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, AuthError> {
+        for attempt in 0..2 {
+            let token = self.access_token().await?;
+            let mut req = self
+                .http
+                .request(method.clone(), self.url(path))
+                .bearer_auth(token);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let resp = req.send().await.map_err(transport)?;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.invalidate_access().await;
+                continue;
+            }
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                return Err(AuthError::SessionExpired);
+            }
+            if !resp.status().is_success() {
+                let st = resp.status();
+                return Err(api_error(st, resp).await);
+            }
+            return Ok(resp);
+        }
+        Err(AuthError::SessionExpired)
+    }
+
+    async fn authed_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, AuthError> {
+        let body = body
+            .map(|b| serde_json::to_value(b).map_err(|e| AuthError::Decode(e.to_string())))
+            .transpose()?;
+        self.authed(method, path, body)
+            .await?
+            .json()
+            .await
+            .map_err(|e| AuthError::Decode(e.to_string()))
+    }
+
+    // ------------------------------------------------------------------ device flow
+
+    /// `POST /v1/auth/device`: start a sign-in. Poll with [`Auth::poll_device`].
+    pub async fn start_device(&self) -> Result<DeviceAuthStart, AuthError> {
+        let resp = self
+            .http
+            .post(self.url("/v1/auth/device"))
+            .send()
+            .await
+            .map_err(transport)?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            return Err(api_error(st, resp).await);
+        }
+        resp.json()
+            .await
+            .map_err(|e| AuthError::Decode(e.to_string()))
+    }
+
+    /// Poll `POST /v1/auth/device/token` until approved, denied or expired, honouring the
+    /// server interval and `slow_down` (RFC 8628 §3.5). Stores the tokens on success.
+    pub async fn poll_device(&self, start: &DeviceAuthStart) -> AuthEvent {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(u64::from(start.expires_in_s));
+        let mut interval = Duration::from_secs(u64::from(start.poll_interval_s.max(1)));
+        loop {
+            tokio::time::sleep(interval).await;
+            if tokio::time::Instant::now() >= deadline {
+                return AuthEvent::Expired;
+            }
+            let resp = match self
+                .http
+                .post(self.url("/v1/auth/device/token"))
+                .json(&DeviceTokenRequest {
+                    device_code: start.device_code.clone(),
+                })
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                // A network blip: keep polling until the code expires.
+                Err(e) => {
+                    tracing::warn!(error = %e.without_url(), "device token poll failed");
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                // Legacy slow-down (HTTP 429) or per-IP limit: back off.
+                let retry = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(interval.as_secs() + 5);
+                interval = Duration::from_secs(retry.clamp(1, 60));
+                continue;
+            }
+            if status.is_server_error() {
+                continue;
+            }
+            if !status.is_success() {
+                let e = api_error(status, resp).await;
+                return AuthEvent::Failed {
+                    message: e.to_string(),
+                };
+            }
+            match resp.json::<DeviceTokenResponse>().await {
+                Ok(DeviceTokenResponse::Pending) => {}
+                Ok(DeviceTokenResponse::SlowDown { interval_s }) => {
+                    interval = Duration::from_secs(u64::from(interval_s.clamp(1, 120)));
+                }
+                Ok(DeviceTokenResponse::Expired) => return AuthEvent::Expired,
+                Ok(DeviceTokenResponse::Denied) => return AuthEvent::Denied,
+                Ok(DeviceTokenResponse::Complete { tokens }) => {
+                    let mut s = self.session.lock().await;
+                    return match self.set_tokens(&mut s, tokens).await {
+                        Ok(()) => {
+                            drop(s);
+                            self.signed_in.send_replace(true);
+                            AuthEvent::Complete
+                        }
+                        Err(e) => AuthEvent::Failed {
+                            message: e.to_string(),
+                        },
+                    };
+                }
+                Err(e) => {
+                    return AuthEvent::Failed {
+                        message: format!("unexpected sign-in answer: {e}"),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Keep the handle of the running poll so a new sign-in or sign-out cancels it.
+    pub fn set_poll_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut g = self.poll.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old) = g.replace(task) {
+            old.abort();
+        }
+    }
+
+    pub fn cancel_poll(&self) {
+        if let Some(t) = self.poll.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            t.abort();
+        }
+    }
+
+    // ------------------------------------------------------------------ account
+
+    pub async fn me(&self) -> Result<Me, AuthError> {
+        self.authed_json(Method::GET, "/v1/me", None::<&()>).await
+    }
+
+    /// `POST /v1/auth/logout` (best effort) and forget the session locally.
+    pub async fn sign_out(&self) {
+        self.cancel_poll();
+        if self.is_signed_in() {
+            match self.authed(Method::POST, "/v1/auth/logout", None).await {
+                Ok(_) | Err(AuthError::NotSignedIn | AuthError::SessionExpired) => {}
+                Err(e) => tracing::warn!(error = %e, "logout request failed; signing out locally"),
+            }
+        }
+        let mut s = self.session.lock().await;
+        self.drop_session(&mut s).await;
+    }
+
+    /// `GET /v1/me/export`: the account's data as JSON bytes.
+    pub async fn export(&self) -> Result<Vec<u8>, AuthError> {
+        let resp = self.authed(Method::GET, "/v1/me/export", None).await?;
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| AuthError::Transport(e.without_url().to_string()))
+    }
+
+    /// `DELETE /v1/me`, then forget the session.
+    pub async fn delete_account(&self) -> Result<(), AuthError> {
+        self.authed(Method::DELETE, "/v1/me", None).await?;
+        let mut s = self.session.lock().await;
+        self.drop_session(&mut s).await;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ thumbnails
+
+    /// `POST /v1/clips/{id}/thumbnail` → presigned PUT, PUT the JPEG, then
+    /// `POST /v1/clips/{id}/thumbnail/complete`.
+    pub async fn upload_thumbnail(&self, clip: ClipId, jpeg: Vec<u8>) -> Result<(), AuthError> {
+        let target: ThumbnailUploadUrl = self
+            .authed_json(
+                Method::POST,
+                &format!("/v1/clips/{clip}/thumbnail"),
+                None::<&()>,
+            )
+            .await?;
+        // The presigned URL carries its own authorization: no bearer token to R2.
+        let resp = self
+            .http
+            .put(&target.url)
+            .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+            .body(jpeg)
+            .send()
+            .await
+            .map_err(transport)?;
+        if !resp.status().is_success() {
+            return Err(AuthError::Api {
+                status: resp.status().as_u16(),
+                error: None,
+            });
+        }
+        self.authed(
+            Method::POST,
+            &format!("/v1/clips/{clip}/thumbnail/complete"),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+fn transport(e: reqwest::Error) -> AuthError {
+    AuthError::Transport(e.without_url().to_string())
+}
+
+async fn api_error(status: StatusCode, resp: reqwest::Response) -> AuthError {
+    let error = resp.json::<ApiError>().await.ok();
+    AuthError::Api {
+        status: status.as_u16(),
+        error,
+    }
+}
+
+/// [`csl_uploader::TokenProvider`] over the shared session.
+pub struct UploaderTokens(pub Arc<Auth>);
+
+#[async_trait::async_trait]
+impl csl_uploader::TokenProvider for UploaderTokens {
+    async fn access_token(&self) -> Result<String, csl_uploader::BackendError> {
+        self.0.access_token().await.map_err(|e| match e {
+            AuthError::Transport(m) => csl_uploader::BackendError::Transport(m),
+            AuthError::SessionExpired => csl_uploader::BackendError::Unauthorized,
+            other => csl_uploader::BackendError::Auth(other.to_string()),
+        })
+    }
+    async fn invalidate(&self) {
+        self.0.invalidate_access().await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::token_store::MemoryStore;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::{delete, get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Default)]
+    pub struct FakeApi {
+        pub polls: AtomicU32,
+        pub refreshes: AtomicU32,
+        pub deleted: AtomicU32,
+        pub reject_refresh: std::sync::atomic::AtomicBool,
+    }
+
+    fn pair(n: u32, ttl_ms: i64) -> TokenPair {
+        TokenPair {
+            access_token: format!("access-{n}"),
+            access_expires_at: now_ms() + ttl_ms,
+            refresh_token: format!("refresh-{n}"),
+        }
+    }
+
+    pub async fn serve(api: Arc<FakeApi>) -> String {
+        let app = Router::new()
+            .route(
+                "/v1/auth/device",
+                post(|| async {
+                    Json(DeviceAuthStart {
+                        device_code: "dev-code".into(),
+                        user_code: "ABCD-EFGH".into(),
+                        verification_url: "http://x/auth/steam/start?user_code=ABCD-EFGH".into(),
+                        expires_in_s: 30,
+                        poll_interval_s: 1,
+                    })
+                }),
+            )
+            .route(
+                "/v1/auth/device/token",
+                post(|State(api): State<Arc<FakeApi>>| async move {
+                    let n = api.polls.fetch_add(1, Ordering::SeqCst);
+                    Json(match n {
+                        0 => DeviceTokenResponse::SlowDown { interval_s: 1 },
+                        1 => DeviceTokenResponse::Pending,
+                        _ => DeviceTokenResponse::Complete {
+                            tokens: pair(0, 1_000), // already "about to expire"
+                        },
+                    })
+                }),
+            )
+            .route(
+                "/v1/auth/refresh",
+                post(
+                    |State(api): State<Arc<FakeApi>>, Json(_r): Json<RefreshRequest>| async move {
+                        // Slow enough that concurrent callers overlap.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if api.reject_refresh.load(Ordering::SeqCst) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        let n = api.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(Json(pair(n, 900_000)))
+                    },
+                ),
+            )
+            .route(
+                "/v1/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !auth.starts_with("Bearer access-") {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(serde_json::json!({
+                        "user_id": "0192f0c0-0000-7000-8000-000000000001",
+                        "steam_id": "76561198000000002",
+                        "display_name": "Tester",
+                        "avatar_url": null,
+                        "roles": ["player"],
+                        "csl_account": null
+                    })))
+                })
+                .delete(|State(api): State<Arc<FakeApi>>| async move {
+                    api.deleted.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .route(
+                "/v1/me/export",
+                get(|| async { Json(serde_json::json!({"clips": []})) }),
+            )
+            .route("/v1/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
+            .route("/unused", delete(|| async { StatusCode::NO_CONTENT }))
+            .with_state(api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn device_flow_then_single_flight_refresh_then_account_calls() {
+        let api = Arc::new(FakeApi::default());
+        let base = serve(api.clone()).await;
+        let auth = Auth::new(
+            http_client().unwrap(),
+            &base,
+            Box::new(MemoryStore::default()),
+        );
+        assert!(!auth.is_signed_in());
+        assert_eq!(auth.access_token().await, Err(AuthError::NotSignedIn));
+
+        let start = auth.start_device().await.unwrap();
+        assert_eq!(start.user_code, "ABCD-EFGH");
+        assert_eq!(auth.poll_device(&start).await, AuthEvent::Complete);
+        assert!(auth.is_signed_in());
+        assert_eq!(api.polls.load(Ordering::SeqCst), 3);
+
+        // The access token from the device flow is about to expire: 8 concurrent callers
+        // cause exactly one refresh and all get the rotated token.
+        let calls = (0..8).map(|_| {
+            let a = auth.clone();
+            tokio::spawn(async move { a.access_token().await })
+        });
+        for c in calls {
+            assert_eq!(c.await.unwrap().unwrap(), "access-1");
+        }
+        assert_eq!(api.refreshes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(auth.me().await.unwrap().display_name, "Tester");
+        assert_eq!(auth.export().await.unwrap(), br#"{"clips":[]}"#);
+        auth.delete_account().await.unwrap();
+        assert_eq!(api.deleted.load(Ordering::SeqCst), 1);
+        assert!(!auth.is_signed_in());
+    }
+
+    #[tokio::test]
+    async fn rejected_refresh_signs_out_and_clears_the_store() {
+        let api = Arc::new(FakeApi::default());
+        api.reject_refresh.store(true, Ordering::SeqCst);
+        let base = serve(api).await;
+        let store = MemoryStore::default();
+        store.save("stale").unwrap();
+        let auth = Auth::new(http_client().unwrap(), &base, Box::new(store));
+        assert!(
+            auth.is_signed_in(),
+            "a stored session restores optimistically"
+        );
+        let rx = auth.subscribe();
+        assert_eq!(auth.access_token().await, Err(AuthError::SessionExpired));
+        assert!(!auth.is_signed_in());
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(auth.access_token().await, Err(AuthError::NotSignedIn));
+    }
+}

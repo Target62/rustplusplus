@@ -4,6 +4,10 @@
     "message": "RecorderUnavailable"
   },
   {
+    "code": "recorder_error",
+    "message": "RecorderError"
+  },
+  {
     "code": "not_integrated",
     "message": "NotIntegrated"
   },
@@ -24,6 +28,10 @@
       }
     ],
     "message": "ValidationFailed"
+  },
+  {
+    "code": "network",
+    "message": "Network"
   },
   {
     "code": "io",

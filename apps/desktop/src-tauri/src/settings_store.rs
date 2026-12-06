@@ -1,12 +1,15 @@
-//! Persistent `AppSettings` (JSON in the app config dir) with validation.
+//! Persistent `AppSettings` (local database KV) with validation.
 //!
-//! The validation rules below are mirrored by `src/lib/settingsValidation.ts` so the UI can
-//! show inline errors before saving; the core re-validates every save.
+//! The friendly rules below are mirrored by `src/lib/settingsValidation.ts` so the UI can show
+//! inline errors before saving; the core re-validates every save, including the shared
+//! `csl_contracts` limits ([`validate_all`]). Product limits here are equal to or stricter than
+//! `csl_contracts::settings::limits`.
 
 use crate::contracts_ext::{CommandError, FieldError};
 use csl_contracts::settings::{AppSettings, CaptureTarget, RateControl, Resolution};
+use csl_localdb::LocalDb;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::RwLock;
 use tauri_plugin_global_shortcut::Shortcut;
@@ -15,13 +18,13 @@ pub const FPS_RANGE: (u32, u32) = (30, 240);
 pub const FIT_WIDTH_RANGE: (u32, u32) = (640, 7680);
 pub const FIT_HEIGHT_RANGE: (u32, u32) = (360, 4320);
 pub const BITRATE_KBPS_RANGE: (u32, u32) = (2_000, 150_000);
-pub const VBR_MAX_KBPS: u32 = 200_000;
+pub const VBR_MAX_KBPS: u32 = 150_000;
 pub const QP_MAX: u8 = 51;
 pub const KEYFRAME_MS_RANGE: (u32, u32) = (250, 10_000);
 pub const VOLUME_MAX: f32 = 2.0;
 pub const AUDIO_BITRATE_RANGE: (u32, u32) = (64, 320);
 pub const SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
-pub const BUFFER_SECONDS_RANGE: (u32, u32) = (10, 1_200);
+pub const BUFFER_SECONDS_RANGE: (u32, u32) = (10, 600);
 pub const BUFFER_MEMORY_MB_RANGE: (u32, u32) = (256, 16_384);
 pub const PRE_ROLL_MS_MAX: u32 = 60_000;
 pub const POST_ROLL_MS_MAX: u32 = 30_000;
@@ -144,10 +147,10 @@ pub fn validate(s: &AppSettings) -> Result<(), Vec<FieldError>> {
                 "Volume must be between 0% and 200%.",
             );
         }
-        if let Some(id) = &src.device_id {
-            if id.trim().is_empty() {
-                v.push(&format!("audio.{name}.device_id"), "Invalid device.");
-            }
+        if let Some(id) = &src.device_id
+            && id.trim().is_empty()
+        {
+            v.push(&format!("audio.{name}.device_id"), "Invalid device.");
         }
     }
     if s.audio.voice.enabled && s.audio.voice_process_names.is_empty() {
@@ -211,10 +214,10 @@ pub fn validate(s: &AppSettings) -> Result<(), Vec<FieldError>> {
             "Cannot be longer than the replay buffer.",
         );
     }
-    if let Some(dir) = &s.clips.output_dir {
-        if dir.trim().is_empty() || !is_absolute_path(dir) {
-            v.push("clips.output_dir", "Choose an absolute folder path.");
-        }
+    if let Some(dir) = &s.clips.output_dir
+        && (dir.trim().is_empty() || !is_absolute_path(dir))
+    {
+        v.push("clips.output_dir", "Choose an absolute folder path.");
     }
 
     // Uploads
@@ -242,52 +245,80 @@ pub fn validate(s: &AppSettings) -> Result<(), Vec<FieldError>> {
     if toggle.is_err() {
         v.push("hotkeys.toggle_buffer", "Not a valid shortcut.");
     }
-    if let (Ok(a), Ok(b)) = (save, toggle) {
-        if a == b {
-            v.push(
-                "hotkeys.toggle_buffer",
-                "Must differ from the save-clip shortcut.",
-            );
-        }
+    if let (Ok(a), Ok(b)) = (save, toggle)
+        && a == b
+    {
+        v.push(
+            "hotkeys.toggle_buffer",
+            "Must differ from the save-clip shortcut.",
+        );
     }
 
     if v.0.is_empty() { Ok(()) } else { Err(v.0) }
 }
 
-/// Settings persisted as pretty JSON at `<app config dir>/settings.json`.
+/// Local validation (friendly messages, desktop-only rules) plus the contracts'
+/// [`AppSettings::validate`] for every field the local rules did not already report, so a
+/// saved value always satisfies the shared limits (ADR-0011 C-3).
+pub fn validate_all(s: &AppSettings) -> Result<(), Vec<FieldError>> {
+    let mut errors = validate(s).err().unwrap_or_default();
+    if let Err(shared) = s.validate() {
+        for e in shared {
+            if !errors.iter().any(|x| x.field == e.field) {
+                errors.push(e);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+const SETTINGS_KEY: &str = "app_settings";
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Settings persisted in the local database (`csl-localdb` KV, key `app_settings`).
 pub struct SettingsStore {
-    path: PathBuf,
+    db: LocalDb,
     current: RwLock<AppSettings>,
 }
 
 impl SettingsStore {
-    /// Load from disk. A missing file yields defaults; an unreadable or invalid file is moved
-    /// aside (`settings.invalid-<unix_ms>.json`) and replaced by defaults so the app can start.
-    pub fn load(path: PathBuf) -> Self {
-        let settings = match fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<AppSettings>(&text) {
-                Ok(s) if validate(&s).is_ok() => s,
-                Ok(_) | Err(_) => {
-                    tracing::warn!(path = %path.display(), "settings invalid; using defaults");
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or_default();
-                    let aside = path.with_file_name(format!("settings.invalid-{ts}.json"));
-                    if let Err(e) = fs::rename(&path, &aside) {
-                        tracing::warn!(error = %e, "could not move invalid settings aside");
-                    }
-                    AppSettings::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read settings; using defaults");
+    /// Load from the database. On the first start after T1.07 the old `settings.json` (if any)
+    /// is imported once and renamed to `settings.json.migrated` (`.invalid` if it was
+    /// unusable). An invalid stored value is kept under `app_settings.invalid-<unix_ms>` and
+    /// replaced by defaults so the app can start.
+    pub fn load(db: LocalDb, legacy_json: Option<&Path>) -> Self {
+        let stored = db
+            .get_json::<AppSettings>(SETTINGS_KEY)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "stored settings unreadable; using defaults");
+                None
+            });
+        let settings = match stored {
+            Some(s) if validate_all(&s).is_ok() => s,
+            Some(s) => {
+                tracing::warn!("stored settings invalid; using defaults");
+                let _ = db.set_json(&format!("{SETTINGS_KEY}.invalid-{}", now_ms()), &s);
                 AppSettings::default()
             }
+            None => legacy_json
+                .and_then(migrate_legacy_file)
+                .unwrap_or_default(),
         };
+        if let Err(e) = db.set_json(SETTINGS_KEY, &settings) {
+            tracing::warn!(error = %e, "could not persist settings");
+        }
         Self {
-            path,
+            db,
             current: RwLock::new(settings),
         }
     }
@@ -299,19 +330,12 @@ impl SettingsStore {
         }
     }
 
-    /// Validate, persist atomically (write temp file + rename), then update the cache.
+    /// Validate, persist (one SQLite statement, atomic), then update the cache.
     pub fn save(&self, settings: AppSettings) -> Result<AppSettings, CommandError> {
-        validate(&settings).map_err(CommandError::validation)?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| CommandError::io("Could not create the settings folder", &e))?;
-        }
-        let json = serde_json::to_vec_pretty(&settings)
-            .map_err(|e| CommandError::internal(format!("serialize settings: {e}")))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| CommandError::io("Could not write settings", &e))?;
-        fs::rename(&tmp, &self.path)
-            .map_err(|e| CommandError::io("Could not replace settings", &e))?;
+        validate_all(&settings).map_err(CommandError::validation)?;
+        self.db
+            .set_json(SETTINGS_KEY, &settings)
+            .map_err(|e| CommandError::internal(format!("Could not save settings: {e}")))?;
         match self.current.write() {
             Ok(mut g) => *g = settings.clone(),
             Err(poisoned) => *poisoned.into_inner() = settings.clone(),
@@ -320,12 +344,32 @@ impl SettingsStore {
     }
 }
 
+/// T1.07 kept settings as JSON in the config dir. Import it once if it is valid.
+fn migrate_legacy_file(path: &Path) -> Option<AppSettings> {
+    let text = fs::read_to_string(path).ok()?;
+    let parsed = serde_json::from_str::<AppSettings>(&text)
+        .ok()
+        .filter(|s| validate_all(s).is_ok());
+    let suffix = if parsed.is_some() {
+        "json.migrated"
+    } else {
+        "json.invalid"
+    };
+    if let Err(e) = fs::rename(path, path.with_extension(suffix)) {
+        tracing::warn!(error = %e, "could not rename the old settings file");
+    }
+    if parsed.is_some() {
+        tracing::info!("imported settings.json into the local database");
+    }
+    parsed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fields(s: &AppSettings) -> Vec<String> {
-        validate(s)
+        validate_all(s)
             .err()
             .unwrap_or_default()
             .into_iter()
@@ -333,9 +377,17 @@ mod tests {
             .collect()
     }
 
+    fn db() -> LocalDb {
+        LocalDb::open_in_memory().unwrap()
+    }
+
     #[test]
     fn defaults_are_valid() {
-        assert_eq!(validate(&AppSettings::default()), Ok(()));
+        assert_eq!(validate_all(&AppSettings::default()), Ok(()));
+        // ADR-0013 privacy defaults.
+        let d = AppSettings::default();
+        assert!(!d.audio.voice.enabled && !d.audio.microphone.enabled);
+        assert!(!d.audio.include_voice_in_mix && !d.upload.upload_voice_tracks);
     }
 
     #[test]
@@ -350,11 +402,27 @@ mod tests {
         s.clips.manual_clip_seconds = 600;
         s.hotkeys.toggle_buffer = s.hotkeys.save_clip.clone();
         let f = fields(&s);
-        assert!(f.contains(&"video.fps".to_string()));
-        assert!(f.contains(&"video.rate_control.max_kbps".to_string()));
-        assert!(f.contains(&"clips.min_score".to_string()));
-        assert!(f.contains(&"clips.manual_clip_seconds".to_string()));
-        assert!(f.contains(&"hotkeys.toggle_buffer".to_string()));
+        for want in [
+            "video.fps",
+            "video.rate_control.max_kbps",
+            "clips.min_score",
+            "clips.manual_clip_seconds",
+            "hotkeys.toggle_buffer",
+        ] {
+            assert!(f.contains(&want.to_string()), "{want} missing in {f:?}");
+        }
+    }
+
+    #[test]
+    fn shared_contract_limits_are_enforced_too() {
+        let mut s = AppSettings::default();
+        // Allowed by the T1.07 local range, rejected by csl_contracts (10..=600).
+        s.replay.buffer_seconds = 900;
+        assert!(fields(&s).contains(&"replay.buffer_seconds".to_string()));
+        // A field only the contracts check: too many voice apps.
+        let mut s = AppSettings::default();
+        s.audio.voice_process_names = (0..20).map(|i| format!("v{i}.exe")).collect();
+        assert!(fields(&s).contains(&"audio.voice_process_names".to_string()));
     }
 
     #[test]
@@ -367,43 +435,68 @@ mod tests {
         assert!(f.contains(&"clips.output_dir".to_string()));
         s.clips.output_dir = Some("D:\\Clips".into());
         s.hotkeys.save_clip = "Ctrl+Shift+S".into();
-        assert_eq!(validate(&s), Ok(()));
+        assert_eq!(validate_all(&s), Ok(()));
     }
 
     #[test]
     fn save_and_reload_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let store = SettingsStore::load(path.clone());
+        let db = db();
+        let store = SettingsStore::load(db.clone(), None);
         assert_eq!(store.get(), AppSettings::default());
         let mut s = store.get();
         s.video.fps = 144;
         store.save(s.clone()).unwrap();
-        assert_eq!(SettingsStore::load(path).get(), s);
+        assert_eq!(SettingsStore::load(db, None).get(), s);
     }
 
     #[test]
     fn invalid_save_is_rejected_and_not_persisted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let store = SettingsStore::load(path.clone());
+        let db = db();
+        let store = SettingsStore::load(db.clone(), None);
         let mut s = store.get();
         s.video.fps = 1_000;
         let err = store.save(s).unwrap_err();
         assert_eq!(err.code, crate::contracts_ext::ErrorCode::ValidationFailed);
         assert_eq!(err.fields[0].field, "video.fps");
-        assert!(!path.exists());
+        assert_eq!(SettingsStore::load(db, None).get(), AppSettings::default());
     }
 
     #[test]
-    fn corrupt_file_is_moved_aside() {
+    fn legacy_json_is_imported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = AppSettings::default();
+        s.video.fps = 120;
+        fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+        let db = db();
+        assert_eq!(SettingsStore::load(db.clone(), Some(&path)).get(), s);
+        assert!(!path.exists());
+        assert!(dir.path().join("settings.json.migrated").exists());
+        // The database now owns the value; a reappearing file is ignored.
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(SettingsStore::load(db, Some(&path)).get(), s);
+    }
+
+    #[test]
+    fn corrupt_legacy_file_falls_back_to_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, "{ not json").unwrap();
-        let store = SettingsStore::load(path.clone());
+        let store = SettingsStore::load(db(), Some(&path));
         assert_eq!(store.get(), AppSettings::default());
-        assert!(!path.exists());
-        let moved = fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(moved, 1);
+        assert!(dir.path().join("settings.json.invalid").exists());
+    }
+
+    #[test]
+    fn invalid_stored_value_is_kept_aside() {
+        let db = db();
+        let mut bad = AppSettings::default();
+        bad.video.fps = 5;
+        db.set_json(SETTINGS_KEY, &bad).unwrap();
+        assert_eq!(
+            SettingsStore::load(db.clone(), None).get(),
+            AppSettings::default()
+        );
+        assert_eq!(db.load_app_settings().unwrap(), AppSettings::default());
     }
 }
