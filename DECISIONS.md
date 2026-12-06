@@ -146,6 +146,12 @@ ADR-0013 recorder mix exclusion and uploader track stripping (audio/uploader own
 `MatchContext`, `LiveMatch`; rule `telemetry::is_valid_map_name` (1–64 printable chars), null
 when unknown, never inferred. F-25 `ApiErrorCode::ReauthRequired` (`"reauth_required"`; older
 readers decode `Unknown`). Fixtures regenerated (+`api/error_code_reauth_required.json`).
+**Additive under this ADR (T2.9, F-27, proposed by Agent 08; lead to confirm):**
+`AdminClipItem.sha256_verification: Sha256Verification` (`pending|verified|mismatch|error`,
+`#[serde(other)] unknown`; `#[serde(default)]` = `pending`) and `quarantined_at:
+Option<UnixMillis>` (omitted when `None`); `ServerMessage::ClipQuarantined { clip_id, reason }`
+(older desktops decode `unknown` and ignore it). Fixtures added (`api/admin_clip_item_*`,
+`api/sha256_verification_*`, `realtime/server_clip_quarantined`); nothing renamed or removed.
 
 ## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
 Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round

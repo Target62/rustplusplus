@@ -923,6 +923,13 @@ pub fn all_cases() -> Vec<Case> {
             ServerMessage::Goodbye { reason: r },
         ));
     }
+    c.push(case(
+        "realtime/server_clip_quarantined",
+        ServerMessage::ClipQuarantined {
+            clip_id: clip_id(),
+            reason: "sha256_mismatch".into(),
+        },
+    ));
     c.push(case("realtime/server_unknown", ServerMessage::Unknown));
     c.push(case("realtime/client_unknown", ClientMessage::Unknown));
     c.push(case("realtime/live_match", sample_live_match()));
@@ -1068,6 +1075,57 @@ pub fn all_cases() -> Vec<Case> {
         "api/register_clip_request_manual",
         RegisterClipRequest::from_clip(&manual, sha),
     ));
+    // Admin queue row (F-27: `sha256_verification`, `quarantined_at`).
+    let mut uploaded = meta.clone();
+    uploaded.local_path = None;
+    uploaded.upload = UploadStatus::Uploaded {
+        uploaded_at: T0 + 120_000,
+    };
+    c.push(case(
+        "api/admin_clip_item_verified",
+        AdminClipItem {
+            clip: uploaded.clone(),
+            owner_steam_id: STEAM_A,
+            owner_display_name: "Alpha_Ace".into(),
+            verified: true,
+            review_status: ReviewStatus::Pending,
+            review_note: None,
+            assigned_editor: None,
+            tournament_name: Some("CSL Winter Cup".into()),
+            thumbnail_url: None,
+            assigned_editor_name: None,
+            sha256_verification: Sha256Verification::Verified,
+            quarantined_at: None,
+        },
+    ));
+    let mut quarantined = uploaded;
+    quarantined.upload = UploadStatus::NotUploaded;
+    c.push(case(
+        "api/admin_clip_item_quarantined",
+        AdminClipItem {
+            clip: quarantined,
+            owner_steam_id: STEAM_A,
+            owner_display_name: "Alpha_Ace".into(),
+            verified: false,
+            review_status: ReviewStatus::Pending,
+            review_note: None,
+            assigned_editor: None,
+            tournament_name: None,
+            thumbnail_url: None,
+            assigned_editor_name: None,
+            sha256_verification: Sha256Verification::Mismatch,
+            quarantined_at: Some(T0 + 600_000),
+        },
+    ));
+    for (n, v) in [
+        ("pending", Sha256Verification::Pending),
+        ("verified", Sha256Verification::Verified),
+        ("mismatch", Sha256Verification::Mismatch),
+        ("error", Sha256Verification::Error),
+        ("unknown", Sha256Verification::Unknown),
+    ] {
+        c.push(case(&format!("api/sha256_verification_{n}"), v));
+    }
     c.push(case(
         "api/clip_conflict",
         ClipConflict {

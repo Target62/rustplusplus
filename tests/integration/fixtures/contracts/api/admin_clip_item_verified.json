@@ -1,0 +1,111 @@
+{
+  "assigned_editor": null,
+  "clip": {
+    "audio_tracks": [
+      {
+        "bitrate_kbps": 160,
+        "channels": 2,
+        "codec": "aac",
+        "index": 0,
+        "role": "mix",
+        "sample_rate": 48000
+      },
+      {
+        "bitrate_kbps": 160,
+        "channels": 2,
+        "codec": "aac",
+        "index": 1,
+        "role": "game",
+        "sample_rate": 48000
+      },
+      {
+        "bitrate_kbps": 64,
+        "channels": 1,
+        "codec": "opus",
+        "index": 2,
+        "role": "voice",
+        "sample_rate": 48000
+      }
+    ],
+    "created_at": 1796515205000,
+    "duration_ms": 14250,
+    "favorite": true,
+    "highlight": {
+      "event_ids": [
+        "01920000-0000-7000-8000-000000000e01",
+        "01920000-0000-7000-8000-000000000e02",
+        "01920000-0000-7000-8000-000000000e03"
+      ],
+      "id": "01920000-0000-7000-8000-00000000041c",
+      "kinds": [
+        {
+          "count": 3,
+          "type": "multi_kill"
+        },
+        {
+          "opponents": 3,
+          "type": "clutch"
+        },
+        {
+          "distance_m": 212.5,
+          "type": "long_shot"
+        }
+      ],
+      "match_id": "01920000-0000-7000-8000-000000000a7c",
+      "peak_ms": 1796515224000,
+      "player": "76561198012345678",
+      "round": 3,
+      "score": 87.5,
+      "source": {
+        "type": "telemetry",
+        "verified": true
+      },
+      "title": "Triple kill · 1v3 clutch",
+      "window": {
+        "end_ms": 1796515230000,
+        "start_ms": 1796515212000
+      }
+    },
+    "id": "01920000-0000-7000-8000-000000000c11",
+    "match_context": {
+      "format": "5v5",
+      "map": "Procedural Map",
+      "match_id": "01920000-0000-7000-8000-000000000a7c",
+      "region": "eu",
+      "round": 3,
+      "teams": [
+        "Alpha Wolves",
+        "Bravo Squad"
+      ],
+      "tournament_id": "01920000-0000-7000-8000-000000000070",
+      "tournament_name": "CSL Winter Cup"
+    },
+    "owner": "01920000-0000-7000-8000-00000000005e",
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "size_bytes": 71303168,
+    "tags": [
+      "clutch",
+      "finals"
+    ],
+    "title": "Triple kill · 1v3 clutch",
+    "upload": {
+      "type": "uploaded",
+      "uploaded_at": 1796515320000
+    },
+    "video": {
+      "bitrate_kbps": 40000,
+      "codec": "h264",
+      "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
+      "fps": 143.856,
+      "height": 1080,
+      "width": 1920
+    }
+  },
+  "owner_display_name": "Alpha_Ace",
+  "owner_steam_id": "76561198012345678",
+  "review_note": null,
+  "review_status": "pending",
+  "sha256_verification": "verified",
+  "tournament_name": "CSL Winter Cup",
+  "verified": true
+}

@@ -9,7 +9,7 @@
 //! have to infer it from close codes.
 
 use crate::highlight::Highlight;
-use crate::ids::{EventId, MatchId};
+use crate::ids::{ClipId, EventId, MatchId};
 use crate::telemetry::{Region, TeamFormat};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,12 @@ pub enum ServerMessage {
     Error { code: String, message: String },
     /// The server is about to close the socket.
     Goodbye { reason: GoodbyeReason },
+    /// F-27 (additive): one of the connected user's uploaded clips was quarantined and its
+    /// stored object deleted. `reason` is a snake_case code; today only `sha256_mismatch`
+    /// (the uploaded bytes do not hash to the `sha256` declared for the clip). Clients should
+    /// show the clip as not uploaded; uploading that clip id again is refused (delete it and
+    /// register it again).
+    ClipQuarantined { clip_id: ClipId, reason: String },
     /// A message type this desktop build does not know (sent by a newer backend). Ignored.
     #[serde(other)]
     Unknown,
