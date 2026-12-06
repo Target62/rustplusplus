@@ -48,6 +48,9 @@ async fn method_not_allowed() -> Response {
         .into_response()
 }
 
+/// `Strict-Transport-Security` value sent when `CSL_TLS_TERMINATED_UPSTREAM` is set.
+pub const HSTS: &str = "max-age=31536000; includeSubDomains";
+
 pub fn router(state: AppState) -> Router {
     let cfg = &state.cfg;
     let mut app = Router::new()
@@ -155,6 +158,15 @@ pub fn router(state: AppState) -> Router {
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
                 .max_age(std::time::Duration::from_secs(600)),
         );
+    }
+
+    // F-25 / SEC-030: HSTS only when TLS terminates at a proxy/edge in front of us (the API
+    // itself speaks plain HTTP); never on a plain-HTTP deployment.
+    if cfg.tls_terminated_upstream {
+        app = app.layer(SetResponseHeaderLayer::if_not_present(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(HSTS),
+        ));
     }
 
     app.layer(SetResponseHeaderLayer::if_not_present(

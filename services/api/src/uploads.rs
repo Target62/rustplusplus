@@ -11,6 +11,16 @@
 //! * F-06a — complete is idempotent (also when a previous attempt completed at the provider but
 //!   not in the database); resume reports only parts with the planned size as completed.
 //! * SEC-030 — provider error text is never echoed to clients.
+//!
+//! T2.8 (F-25):
+//! * Integrity at complete — after the part-plan and `HEAD` size checks, a ranged read of the
+//!   first KiB must look like an MP4 ([`crate::integrity`], residual risk and the place of a
+//!   full-hash verifier documented there). Non-MP4 objects are deleted, `400` with
+//!   `reason: not_mp4`.
+//! * Global in-flight cap — the declared sizes of all active (non-stale) multipart uploads may
+//!   not exceed `CSL_UPLOAD_INFLIGHT_MAX_BYTES`; a new upload over it gets `429 rate_limited`,
+//!   `reason: upload_capacity`, `Retry-After` ([`check_capacity`]). The bytes never pass
+//!   through the API, so "in flight" means "promised to the provider and not yet completed".
 
 use crate::auth::AuthUser;
 use crate::clips::{fetch_clip, kind_tag, server_highlight};
@@ -35,6 +45,46 @@ use uuid::Uuid;
 /// Only MP4 is accepted (content-type pinning).
 pub const ALLOWED_CONTENT_TYPE: &str = "video/mp4";
 const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 200;
+/// `Retry-After` when the global in-flight cap is reached.
+pub const CAPACITY_RETRY_AFTER_S: u64 = 60;
+/// `pg_advisory_xact_lock` key serialising capacity decisions ("CSLUPCAP").
+const CAPACITY_LOCK_KEY: i64 = 0x4353_4C55_5043_4150;
+
+/// F-25: refuse a new upload of `size` bytes when the active uploads' declared bytes plus `size`
+/// exceed `CSL_UPLOAD_INFLIGHT_MAX_BYTES`. Runs in the transaction that records the upload,
+/// under a transaction-scoped advisory lock, so concurrent creates (on any API instance) cannot
+/// overshoot the cap. Uploads created longer than `CSL_UPLOAD_INFLIGHT_STALE_S` ago are
+/// considered abandoned and do not count.
+pub async fn check_capacity(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    size: u64,
+) -> ApiResult<()> {
+    let cap = state.cfg.upload_inflight_max_bytes;
+    if cap == 0 {
+        return Ok(());
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CAPACITY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let stale_ms = i64::try_from(state.cfg.upload_inflight_stale.as_millis()).unwrap_or(i64::MAX);
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(size_bytes), 0)::bigint FROM uploads
+         WHERE state IN ('created', 'uploading') AND created_at >= $1",
+    )
+    .bind(now_ms().saturating_sub(stale_ms))
+    .fetch_one(&mut *tx)
+    .await?;
+    let used = u64::try_from(used).unwrap_or(0);
+    if used.saturating_add(size) > cap {
+        tracing::warn!(used, size, cap, "global upload capacity reached");
+        let mut e = ApiErr::rate_limited(CAPACITY_RETRY_AFTER_S);
+        e.message = "upload capacity is temporarily exhausted; retry later".into();
+        return Err(e.with_extra("reason", serde_json::json!("upload_capacity")));
+    }
+    Ok(())
+}
 
 /// Plan a multipart upload: `(part_size, part_count)`.
 ///
@@ -256,6 +306,7 @@ pub async fn create(
     // no storage operation; it is released again if anything after it fails.
     let mut tx = state.db.begin().await?;
     crate::quota::check_upload(&mut tx, &state, &user, clip_id.0, req.size_bytes).await?;
+    check_capacity(&mut tx, &state, req.size_bytes).await?;
 
     if clip_sha.is_none() {
         let r = sqlx::query("UPDATE clips SET sha256 = $2 WHERE id = $1 AND sha256 IS NULL")
@@ -503,6 +554,20 @@ pub async fn complete(
                 "uploaded object size does not match the declared size; upload discarded",
             ));
         }
+    }
+
+    // F-25: the content must be an MP4 (one ranged read of the first KiB; no full download).
+    match crate::integrity::check_object(state.store.as_ref(), &u.object_key, declared).await {
+        Ok(crate::integrity::Verdict::Ok) => {}
+        Ok(crate::integrity::Verdict::Rejected(why)) => {
+            tracing::warn!(upload = %u.id, reason = %why, "upload rejected by the MP4 content check");
+            discard(&state, &u).await?;
+            return Err(ApiErr::validation(format!(
+                "uploaded object is not an MP4 video ({why}); upload discarded"
+            ))
+            .with_extra("reason", serde_json::json!("not_mp4")));
+        }
+        Err(e) => return Err(storage_err(e)),
     }
 
     // ADR-0014: a server-highlight reference that did not resolve at registration (the

@@ -73,11 +73,22 @@ the same device flow.
 | `CSL_PRESIGN_TTL_S` | no | 900 | Presigned PUT lifetime (1..=900) |
 | `CSL_RL_AUTH_IP_PER_MIN` | no | 60 | Per-IP limit on public auth endpoints |
 | `CSL_RL_PRESIGN_USER_PER_MIN` | no | 120 | Per-user limit on part presigning |
+| `CSL_TLS_TERMINATED_UPSTREAM` | no | `false` | TLS ends at a proxy/edge in front of the API: send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on every response. Leave off for plain-HTTP deployments |
+| `CSL_UPLOAD_INFLIGHT_MAX_BYTES` | no | 256 GiB | Global cap on the declared bytes of all active multipart uploads (`0` = off; else ≥ `CSL_MAX_CLIP_BYTES`). Over it: `429 rate_limited`, `reason: upload_capacity`, `Retry-After: 60` |
+| `CSL_UPLOAD_INFLIGHT_STALE_S` | no | 43200 (12 h) | Active uploads older than this no longer count towards the cap (≥ 900) |
+| `CSL_MAINT_PRUNE_INTERVAL_S` | no | 600 | Expired-credential pruning (`0` disables) |
+| `CSL_MAINT_DELETIONS_INTERVAL_S` / `CSL_MAINT_DELETIONS_BATCH` | no | 300 / 100 | Retry queued object deletions (SEC-009) |
+| `CSL_MAINT_RETENTION_INTERVAL_S` / `CSL_MAINT_RETENTION_BATCH` | no | 3600 / 1000 | Apply `CSL_RETENTION_*` periods (SEC-009, `src/account.rs`) |
+| `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER` | no | none | Trusted proxy CIDRs / edge client-IP header (`src/ratelimit.rs`) |
+| `CSL_QUOTA_*`, `CSL_DAILY_UPLOAD_*`, `CSL_RL_UPLOAD_*` | no | see `src/quota.rs` | Upload quota tiers and per-user upload limits |
+| `CSL_RETENTION_*`, `CSL_CLIP_OBJECT_LIFETIME_DAYS` | no | see `src/account.rs` | Retention periods in days (`0` disables a rule) |
 | `RUST_LOG` | no | `info,sqlx=warn` | tracing filter (logs are JSON) |
 
 Configuration is validated at start (bad URL scheme, short keys, partial R2 config, out-of-range
-TTLs fail fast). Secrets are never logged; request logs contain method + path only (no query
-string, no headers).
+TTLs fail fast). Since T2.8 this includes the lazily read policies (`CSL_TRUSTED_PROXIES`,
+`CSL_CLIENT_IP_HEADER`, `CSL_QUOTA_*`, `CSL_RETENTION_*`, `CSL_MAINT_*`): `serve` exits with
+`invalid configuration: …` naming the variable. Secrets are never logged; request logs contain
+method + path only (no query string, no headers).
 
 ## Tests
 
@@ -114,3 +125,7 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
   blob carries a key-version byte so a dual-key rollover can be added without a schema change.
 * Refresh-token reuse revokes the whole token family (no grace window): a client that loses
   the response to a successful refresh must sign in again.
+* Upload integrity (F-25, `src/integrity.rs`): complete checks part sizes/ETags, the `HEAD` size
+  and a ranged read of the first KiB (MP4 `ftyp` + next box). The client's `sha256` is **not**
+  verified server-side; the module docs describe the residual risk and the async verifier job
+  where full hashing belongs.

@@ -66,15 +66,91 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<String>;
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>>;
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>>;
+
+    /// The first `len` bytes of an object (fewer when it is shorter); `None` when it does not
+    /// exist. Used for the F-25 content sniff ([`crate::integrity`]), so it must never transfer
+    /// the whole object.
+    ///
+    /// Default: a ranged `GET` (`Range: bytes=0-{len-1}`) of a 60 s presigned URL from
+    /// [`Store::presign_get`] (the `Range` header is not part of the SigV4 signature, so this
+    /// works with R2 and any S3 API). The body is read chunk by chunk and the connection
+    /// dropped after `len` bytes, even if a provider ignored the range.
+    fn read_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        len: u32,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let url = self.presign_get(key, Duration::from_secs(60))?;
+            ranged_get(&url, len).await
+        })
+    }
+}
+
+/// HTTP client for [`Store::read_prefix`]'s default implementation.
+static RANGE_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("csl-api/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+
+/// `GET url` with `Range: bytes=0-{len-1}`; at most `len` bytes are buffered.
+async fn ranged_get(url: &str, len: u32) -> StoreResult<Option<Vec<u8>>> {
+    let http = RANGE_HTTP
+        .as_ref()
+        .map_err(|e| StorageError::Transport(e.clone()))?;
+    let want = usize::try_from(len).unwrap_or(usize::MAX);
+    let mut resp = http
+        .get(url)
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes=0-{}", len.saturating_sub(1)),
+        )
+        .send()
+        .await
+        .map_err(|e| StorageError::Transport(e.without_url().to_string()))?;
+    match resp.status().as_u16() {
+        200 | 206 => {}
+        404 => return Ok(None),
+        // Range not satisfiable: the object is empty.
+        416 => return Ok(Some(Vec::new())),
+        s => {
+            return Err(StorageError::Backend {
+                status: Some(s),
+                message: "ranged GET failed".into(),
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(want.min(64 * 1024));
+    while out.len() < want {
+        match resp
+            .chunk()
+            .await
+            .map_err(|e| StorageError::Transport(e.without_url().to_string()))?
+        {
+            Some(c) => out.extend_from_slice(&c[..c.len().min(want - out.len())]),
+            None => break,
+        }
+    }
+    Ok(Some(out))
 }
 
 pub type DynStore = Arc<dyn Store>;
 
 /// Implement [`Store`] for a concrete `csl_storage::ObjectStore` type.
+///
+/// An optional trailing block overrides provided methods of [`Store`] (e.g. a test double's
+/// `read_prefix`): `impl_dyn_store!(MyStore, { fn read_prefix<'a>(…) -> … { … } });`.
 #[macro_export]
 macro_rules! impl_dyn_store {
-    ($ty:ty) => {
+    ($ty:ty $(, { $($extra:tt)* })?) => {
         impl $crate::store::Store for $ty {
+            $($($extra)*)?
             fn create_multipart<'a>(
                 &'a self,
                 key: &'a str,

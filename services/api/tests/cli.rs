@@ -19,6 +19,11 @@ fn bin() -> Command {
         "CSL_R2_ACCOUNT_ID",
         "CSL_DEV_MEMORY_STORE",
         "CSL_BIND_ADDR",
+        "CSL_TRUSTED_PROXIES",
+        "CSL_CLIENT_IP_HEADER",
+        "CSL_QUOTA_PLAYER_BYTES",
+        "CSL_RETENTION_AUDIT_DAYS",
+        "CSL_MAINT_RETENTION_INTERVAL_S",
     ] {
         c.env_remove(k);
     }
@@ -149,4 +154,32 @@ async fn serve_fails_fast_without_object_storage_and_with_pending_migrations() {
     assert!(!o.status.success());
     assert!(text(&o).contains("csl-api migrate"), "{}", text(&o));
     drop_db(&name).await;
+}
+
+/// F-25: lazily read policies (trusted proxies, quotas, retention) and the maintenance
+/// schedule are validated at startup; a bad value stops `serve` before it touches the database
+/// or object storage, naming the variable.
+#[test]
+fn serve_fails_fast_on_invalid_policy_environment() {
+    for (k, v) in [
+        ("CSL_TRUSTED_PROXIES", "10.0.0.0/8,not-a-cidr"),
+        ("CSL_CLIENT_IP_HEADER", "bad header"),
+        ("CSL_QUOTA_PLAYER_BYTES", "lots"),
+        ("CSL_RETENTION_AUDIT_DAYS", "forever"),
+        ("CSL_MAINT_RETENTION_INTERVAL_S", "hourly"),
+    ] {
+        let mut c = bin();
+        // An unreachable database: validation must fail before any connection attempt.
+        serve_env(&mut c, "postgres://postgres:postgres@127.0.0.1:1/none");
+        c.env(k, v);
+        let o = c.output().unwrap();
+        assert!(!o.status.success(), "{k}");
+        let t = text(&o);
+        assert!(t.contains("invalid configuration"), "{k}: {t}");
+        assert!(
+            t.contains(k) || (k == "CSL_TRUSTED_PROXIES" && t.contains("not-a-cidr")),
+            "{k}: {t}"
+        );
+        assert!(!t.contains("database connection failed"), "{k}: {t}");
+    }
 }

@@ -60,7 +60,9 @@ async fn register_upload_complete_against_s3_emulator() {
     let admin = app.login_as(76561198000000099, &[Role::Admin]).await;
 
     // 11 MiB -> 3 parts (5 + 5 + 1)
-    let data = pattern(11 * MIB as usize);
+    // F-25: the content check reads the first KiB with a ranged GET, so start like an MP4.
+    let mut data = pattern(11 * MIB as usize);
+    data[..mem_store::SYNTHETIC_MP4_HEAD.len()].copy_from_slice(mem_store::SYNTHETIC_MP4_HEAD);
     let sha = hex::encode(Sha256::digest(&data));
     let mut clip: ClipMetadata = sample_clip(1, data.len() as u64);
     clip.sha256 = Some(sha.clone());
@@ -149,4 +151,67 @@ async fn register_upload_complete_against_s3_emulator() {
         .unwrap();
     assert_eq!(bytes.len(), data.len());
     assert_eq!(Sha256::digest(&bytes), Sha256::digest(&data));
+
+    // F-25 against the real S3 API: a non-MP4 object (6 MiB, 2 parts) is detected by the
+    // ranged read of its first KiB, deleted, and the upload refused.
+    let junk = pattern(6 * MIB as usize);
+    let mut clip: ClipMetadata = sample_clip(2, junk.len() as u64);
+    clip.sha256 = Some(hex::encode(Sha256::digest(&junk)));
+    register_clip(&app, &user, &clip).await;
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/clips/{}/upload", clip.id),
+            &CreateUploadRequest {
+                size_bytes: clip.size_bytes,
+                sha256: clip.sha256.clone().unwrap(),
+                content_type: "video/mp4".into(),
+            },
+        )
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let up: CreateUploadResponse = r.json().await.unwrap();
+    let presigned: PresignPartsResponse = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/parts", up.upload_id),
+            &PresignPartsRequest {
+                part_numbers: (1..=up.part_count).collect(),
+            },
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut done = vec![];
+    for p in &presigned.parts {
+        let start = (u64::from(p.part_number) - 1) * up.part_size;
+        let end = (start + up.part_size).min(junk.len() as u64);
+        let r = http
+            .put(&p.url)
+            .body(junk[start as usize..end as usize].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        done.push(CompletedPart {
+            part_number: p.part_number,
+            etag: r.headers()["etag"].to_str().unwrap().to_owned(),
+        });
+    }
+    let r = app
+        .post_json(
+            &user,
+            &format!("/v1/uploads/{}/complete", up.upload_id),
+            &CompleteUploadRequest { parts: done },
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["reason"], "not_mp4", "{body}");
+    let key = format!("clips/{}/{}.mp4", user.user_id, clip.id);
+    assert!(
+        app.state.store.head(&key).await.unwrap().is_none(),
+        "rejected object is deleted from the bucket"
+    );
 }
