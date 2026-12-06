@@ -84,7 +84,10 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(json, "\"76561198000000001\"");
         assert_eq!(serde_json::from_str::<SteamId>(&json).unwrap(), id);
-        assert_eq!(serde_json::from_str::<SteamId>("76561198000000001").unwrap(), id);
+        assert_eq!(
+            serde_json::from_str::<SteamId>("76561198000000001").unwrap(),
+            id
+        );
     }
 
     #[test]

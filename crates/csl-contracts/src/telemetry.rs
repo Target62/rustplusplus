@@ -193,7 +193,10 @@ mod tests {
 
     #[test]
     fn team_format_wire_names() {
-        assert_eq!(serde_json::to_string(&TeamFormat::EightVEight).unwrap(), "\"8v8\"");
+        assert_eq!(
+            serde_json::to_string(&TeamFormat::EightVEight).unwrap(),
+            "\"8v8\""
+        );
         assert_eq!(TeamFormat::FiveVFive.team_size(), Some(5));
     }
 }

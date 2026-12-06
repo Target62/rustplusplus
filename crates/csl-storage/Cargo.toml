@@ -9,5 +9,7 @@ license.workspace = true
 [dependencies]
 csl-contracts.workspace = true
 
+thiserror.workspace = true
+
 [lints]
 workspace = true

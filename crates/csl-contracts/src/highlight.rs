@@ -9,17 +9,27 @@ use serde::{Deserialize, Serialize};
 pub enum HighlightKind {
     Kill,
     /// `count` kills within the multi-kill window.
-    MultiKill { count: u32 },
+    MultiKill {
+        count: u32,
+    },
     /// `count` consecutive kills without dying in the current round/match.
-    KillStreak { count: u32 },
+    KillStreak {
+        count: u32,
+    },
     /// Last player alive on their team who won the round against `opponents` players.
-    Clutch { opponents: u32 },
+    Clutch {
+        opponents: u32,
+    },
     /// The player (or their team) eliminated an entire enemy team of `team_size`.
-    TeamWipe { team_size: u32 },
+    TeamWipe {
+        team_size: u32,
+    },
     RoundWin,
     MatchWin,
     Headshot,
-    LongShot { distance_m: f32 },
+    LongShot {
+        distance_m: f32,
+    },
     /// User pressed the "clip that" hotkey.
     Manual,
 }

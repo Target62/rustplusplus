@@ -26,10 +26,17 @@ pub enum Resolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RateControl {
-    Cbr { kbps: u32 },
-    Vbr { target_kbps: u32, max_kbps: u32 },
+    Cbr {
+        kbps: u32,
+    },
+    Vbr {
+        target_kbps: u32,
+        max_kbps: u32,
+    },
     /// Constant quality. Lower = better.
-    Cqp { qp: u8 },
+    Cqp {
+        qp: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +50,9 @@ pub enum CaptureTarget {
 
 impl Default for CaptureTarget {
     fn default() -> Self {
-        Self::GameWindow { exe_name: "RustClient.exe".into() }
+        Self::GameWindow {
+            exe_name: "RustClient.exe".into(),
+        }
     }
 }
 
@@ -66,7 +75,10 @@ impl Default for VideoSettings {
             resolution: Resolution::Native,
             codec: VideoCodec::H264,
             encoder: EncoderPreference::Auto,
-            rate_control: RateControl::Vbr { target_kbps: 30_000, max_kbps: 45_000 },
+            rate_control: RateControl::Vbr {
+                target_kbps: 30_000,
+                max_kbps: 45_000,
+            },
             keyframe_interval_ms: 1_000,
             capture_target: CaptureTarget::default(),
             capture_cursor: false,
@@ -86,7 +98,11 @@ pub struct AudioSourceSettings {
 
 impl AudioSourceSettings {
     pub fn on() -> Self {
-        Self { enabled: true, volume: 1.0, device_id: None }
+        Self {
+            enabled: true,
+            volume: 1.0,
+            device_id: None,
+        }
     }
 }
 
@@ -129,7 +145,11 @@ pub struct ReplaySettings {
 
 impl Default for ReplaySettings {
     fn default() -> Self {
-        Self { enabled: true, buffer_seconds: 120, max_memory_mb: 1024 }
+        Self {
+            enabled: true,
+            buffer_seconds: 120,
+            max_memory_mb: 1024,
+        }
     }
 }
 
@@ -189,7 +209,10 @@ pub struct HotkeySettings {
 
 impl Default for HotkeySettings {
     fn default() -> Self {
-        Self { save_clip: "Alt+F10".into(), toggle_buffer: "Alt+F9".into() }
+        Self {
+            save_clip: "Alt+F10".into(),
+            toggle_buffer: "Alt+F9".into(),
+        }
     }
 }
 

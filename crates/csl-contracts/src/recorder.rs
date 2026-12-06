@@ -37,11 +37,15 @@ pub struct SaveClipRequest {
 pub enum RecorderCommand {
     Ping,
     /// Apply configuration. Restarts the pipeline if it is running.
-    Configure { config: RecorderConfig },
+    Configure {
+        config: RecorderConfig,
+    },
     /// Start capturing into the replay buffer.
     StartBuffer,
     StopBuffer,
-    SaveClip { request: SaveClipRequest },
+    SaveClip {
+        request: SaveClipRequest,
+    },
     GetStatus,
     /// Report a capture/wall clock pair (used to build a ClockMapping).
     GetClock,
@@ -92,11 +96,25 @@ pub struct RecorderStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecorderEvent {
-    Ack { request_id: u64 },
-    Nack { request_id: u64, error: RecorderError },
-    Pong { request_id: u64 },
-    Status { request_id: Option<u64>, status: RecorderStatus },
-    Clock { request_id: u64, unix_ms: UnixMillis, capture_us: CaptureMicros },
+    Ack {
+        request_id: u64,
+    },
+    Nack {
+        request_id: u64,
+        error: RecorderError,
+    },
+    Pong {
+        request_id: u64,
+    },
+    Status {
+        request_id: Option<u64>,
+        status: RecorderStatus,
+    },
+    Clock {
+        request_id: u64,
+        unix_ms: UnixMillis,
+        capture_us: CaptureMicros,
+    },
     ClipSaved {
         clip_id: ClipId,
         path: String,
@@ -108,8 +126,13 @@ pub enum RecorderEvent {
         video: VideoInfo,
         audio_tracks: Vec<AudioTrackInfo>,
     },
-    ClipFailed { clip_id: ClipId, error: RecorderError },
-    Error { error: RecorderError },
+    ClipFailed {
+        clip_id: ClipId,
+        error: RecorderError,
+    },
+    Error {
+        error: RecorderError,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

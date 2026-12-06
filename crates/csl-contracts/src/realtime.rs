@@ -14,7 +14,10 @@ pub enum ClientMessage {
     /// Time-sync probe; server answers with `Pong`.
     Ping { client_time_ms: UnixMillis },
     /// Client saved (or decided not to save) the highlight.
-    HighlightAck { highlight_id: crate::ids::HighlightId, saved: bool },
+    HighlightAck {
+        highlight_id: crate::ids::HighlightId,
+        saved: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,13 +48,27 @@ pub struct LiveTeam {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Hello { protocol: u32, server_time_ms: UnixMillis },
-    Pong { client_time_ms: UnixMillis, server_time_ms: UnixMillis },
+    Hello {
+        protocol: u32,
+        server_time_ms: UnixMillis,
+    },
+    Pong {
+        client_time_ms: UnixMillis,
+        server_time_ms: UnixMillis,
+    },
     /// The user's current match changed (started, round changed, score changed).
     MatchUpdate { live: LiveMatch },
-    MatchEnded { match_id: MatchId, #[serde(default)] winner_team_key: Option<String> },
+    MatchEnded {
+        match_id: MatchId,
+        #[serde(default)]
+        winner_team_key: Option<String>,
+    },
     /// A highlight for the connected user. The desktop should save the window from its buffer.
     HighlightDetected { highlight: Highlight },
     /// Lightweight per-event notification for UI feeds (kill feed in the tournament view).
-    FeedEvent { event_id: EventId, text: String, occurred_at: UnixMillis },
+    FeedEvent {
+        event_id: EventId,
+        text: String,
+        occurred_at: UnixMillis,
+    },
 }

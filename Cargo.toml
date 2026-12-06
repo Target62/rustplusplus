@@ -10,6 +10,7 @@ members = [
     "crates/csl-storage",
     "crates/csl-localdb",
     "services/api",
+    "tests/integration",
 ]
 # apps/desktop/src-tauri is its own package (heavy GUI deps); it is added to the
 # workspace by the Desktop agent once it exists. See ARCHITECTURE.md §9.
