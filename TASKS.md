@@ -28,7 +28,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - 🔍 T2.5 CI/CD (merged; actionlint-clean; awaits first real GitHub run — repo access blocked): Linux + Windows workflows, installer, updater, plugin compile job (Agent 13)
 - ✅ T2.7a (merged; 181 tests, axe 0, build clean) Admin rebrand to CSL / 8v8.gg brand (docs/brand/CSL-BRAND.md, assets/brand/csl) — shared csl-tokens.css (Agent 09)
 - ☐ T2.7b Desktop rebrand with the same tokens, format banners, map art, TierBadge — after T2.3 merges (Agent 07)
-- ☐ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
+- ▶ T2.6 End-to-end test: telemetry → highlight → save → upload → admin (Agent 12)
 
 ## P3 Hardening (queued)
 - ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
@@ -58,13 +58,13 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
 - ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
-- ☐ F-19 Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
+- ▶ F-19 (T2.8, Agent 08) Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
 - ⛔ F-21 Product decision: CSL Capture vs Medal.tv (currently 8v8.gg's "clip partner") — replace, coexist, or separate (CSL / owner)
 - ☐ F-22 Recorder: clip spanning an audio-device restart has audio only from restart; WER LocalDumps for fastfail/abort (Agent 02)
 - ☐ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13)
 - ☐ F-24 Desktop supervisor uses `csl_capture::crash::classify_exit` for restart policy (exit 0/1/2/3/0xC…) (Agent 07)
-- ☐ F-25 Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
+- ▶ F-25 (T2.8) Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
 - ☐ F-26 ADR: sqlx 0.9 (MSRV 1.94) to drop rusqlite 0.32 from root lockfile (SEC-022 residual) (Agent 01)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
