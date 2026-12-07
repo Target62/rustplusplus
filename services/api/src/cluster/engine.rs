@@ -70,9 +70,19 @@ struct DriverStats {
     stats_rows: std::sync::atomic::AtomicU64,
 }
 
+/// A task that is aborted when its owner is dropped or aborted.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// See the module docs.
 pub struct EngineDriver {
-    state: AppState,
+    /// Only the pool (not the whole state: the state holds the driver).
+    db: sqlx::PgPool,
     sink: Arc<EngineSink>,
     status: Arc<ClusterStatus>,
     cfg: DriverConfig,
@@ -100,7 +110,7 @@ impl EngineDriver {
         cfg: DriverConfig,
     ) -> Arc<EngineDriver> {
         let d = Arc::new(EngineDriver {
-            state: state.clone(),
+            db: state.db.clone(),
             sink,
             status,
             cfg,
@@ -165,7 +175,7 @@ impl EngineDriver {
         let server: Option<Uuid> =
             sqlx::query_scalar("SELECT server_id FROM realtime_outbox WHERE id = $1")
                 .bind(outbox)
-                .fetch_optional(&self.state.db)
+                .fetch_optional(&self.db)
                 .await?;
         let Some(server) = server else {
             return Ok(()); // pruned: nothing to feed
@@ -232,13 +242,13 @@ impl EngineDriver {
         let steam = i64::try_from(h.player.0).unwrap_or(0);
         let user: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE steam_id = $1")
             .bind(steam)
-            .fetch_optional(&self.state.db)
+            .fetch_optional(&self.db)
             .await?;
         let match_id: Option<Uuid> = match h.match_id {
             Some(m) => {
                 sqlx::query_scalar("SELECT id FROM matches WHERE id = $1")
                     .bind(m.0)
-                    .fetch_optional(&self.state.db)
+                    .fetch_optional(&self.db)
                     .await?
             }
             None => None,
@@ -269,8 +279,11 @@ impl EngineDriver {
             // The tenure runs in its own task so that a panic still ends it cleanly.
             let me = self.clone();
             let (stop_c, roles_c) = (stop.clone(), roles.clone());
-            let h = tokio::spawn(async move { me.tenure(roles_c, stop_c).await });
-            let r = h.await;
+            // R105-04: aborting this loop (a timed-out shutdown) aborts the tenure with it.
+            let mut h = AbortOnDrop(tokio::spawn(
+                async move { me.tenure(roles_c, stop_c).await },
+            ));
+            let r = (&mut h.0).await;
             self.sink.end_tenure().await;
             if r.is_err() {
                 tracing::error!("engine leader tenure panicked; the engines were dropped");
@@ -434,7 +447,7 @@ impl EngineDriver {
     /// Read the stats row now (tests; the reader does it every few seconds).
     pub async fn refresh_stats(&self) -> Result<(), sqlx::Error> {
         let row = sqlx::query("SELECT stats FROM engine_stats_snapshots WHERE id = 1")
-            .fetch_optional(&self.state.db)
+            .fetch_optional(&self.db)
             .await?;
         let parsed: Option<TelemetryEngineStats> = match row {
             Some(r) => {

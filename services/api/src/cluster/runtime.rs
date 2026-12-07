@@ -2405,7 +2405,13 @@ impl ClusterStatus {
                 () = super::stopped(&mut stop) => return,
                 () = tokio::time::sleep(self.cfg.probe_retry) => {}
             }
-            match self.probe_once().await {
+            // R94-08: a stop interrupts a probe that waits for the pool or its timeout.
+            let probe = tokio::select! {
+                biased;
+                () = super::stopped(&mut stop) => return,
+                p = self.probe_once() => p,
+            };
+            match probe {
                 Ok(true) => {
                     self.probe_passed.store(true, Ordering::Relaxed);
                     tracing::info!("cluster startup probe passed (background retry)");
@@ -2718,7 +2724,14 @@ impl Cluster {
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         for t in self.tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(6), t).await;
+            // R94-08: a task that does not stop in time is aborted, not detached.
+            let abort = t.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(6), t)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
         }
         let _ = sqlx::query("DELETE FROM api_instances WHERE id = $1")
             .bind(self.status.bus.instance())
