@@ -28,6 +28,13 @@ pub struct Inner {
     pub refresh_keys: crate::crypto::EpochKeyRing,
     /// ADR-0017 Decision 7: refresh outcome counters.
     pub refresh_stats: crate::auth::refresh::RefreshStats,
+    /// ADR-0018: the cluster bus. [`crate::cluster::Bus::Local`] in `single` mode (the default:
+    /// nothing is ever sent, call sites keep their direct hub calls).
+    pub bus: crate::cluster::Bus,
+    /// ADR-0018 phase 1a: the running cluster runtime of a `postgres`-mode instance, installed
+    /// by [`AppState::install_cluster`]. Empty in `single` mode, where `/health/ready` is
+    /// unchanged.
+    cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterStatus>>,
 }
 
 /// Building [`AppState`] failed (m-12: typed; only the binary uses `anyhow`).
@@ -61,6 +68,12 @@ impl AppState {
             .build()?;
         let secrets = SecretBox::new(&cfg.secret_key);
         let hub = Hub::new(cfg.ws_queue);
+        let bus = match cfg.cluster_mode {
+            crate::config::ClusterMode::Single => crate::cluster::Bus::local(),
+            crate::config::ClusterMode::Postgres => {
+                crate::cluster::Bus::postgres(uuid::Uuid::new_v4())
+            }
+        };
         let refresh_keys = crate::crypto::EpochKeyRing::new(std::time::Duration::from_secs(
             cfg.refresh_grace_s.max(1),
         ));
@@ -75,7 +88,20 @@ impl AppState {
             secrets,
             refresh_keys,
             refresh_stats: Default::default(),
+            bus,
+            cluster: std::sync::OnceLock::new(),
         })))
+    }
+
+    /// Hand the running cluster runtime to the state so `/health/ready` follows its readiness
+    /// (RE-10). Returns `false` if one is installed already.
+    pub fn install_cluster(&self, status: Arc<crate::cluster::ClusterStatus>) -> bool {
+        self.cluster.set(status).is_ok()
+    }
+
+    /// The installed cluster runtime, `None` in `single` mode.
+    pub fn cluster(&self) -> Option<&Arc<crate::cluster::ClusterStatus>> {
+        self.cluster.get()
     }
 
     /// m-23: count one request of `subject` (client IP or user id) against `class`.

@@ -651,7 +651,7 @@ impl Config {
 
 /// A `postgres://` or `postgresql://` URL that sqlx can connect with (sqlx itself accepts any
 /// scheme, which would only fail later at connect time).
-fn is_pg_url(u: &str) -> bool {
+pub(crate) fn is_pg_url(u: &str) -> bool {
     use std::str::FromStr;
     url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "postgres" | "postgresql"))
         && sqlx::postgres::PgConnectOptions::from_str(u).is_ok()

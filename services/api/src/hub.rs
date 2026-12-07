@@ -292,6 +292,19 @@ impl Hub {
         self.lock().contains_key(&user)
     }
 
+    /// Token families of every local socket that has one (ADR-0018 catch-up step 1 and the
+    /// `rf` handler: the families whose revocation this instance must verify).
+    pub fn local_families(&self) -> Vec<Uuid> {
+        let mut v: Vec<Uuid> = self
+            .lock()
+            .values()
+            .flat_map(|conns| conns.iter().filter_map(|c| c.family))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn connected_users(&self) -> Vec<UserId> {
         self.lock().keys().copied().collect()
     }

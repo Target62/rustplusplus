@@ -134,6 +134,14 @@ impl MaintenanceConfig {
     }
 }
 
+/// ADR-0018 Decision 5: prune of `realtime_outbox` (rows live 10 min). `now()` is stable, so
+/// the planner can use `realtime_outbox_created_idx` (T2.87 item 2; tested with `EXPLAIN`).
+pub const PRUNE_OUTBOX_SQL: &str =
+    "DELETE FROM realtime_outbox WHERE created_at < now() - interval '10 minutes'";
+/// ADR-0018 Decision 5: prune of `api_instances` (unseen for 10 min), `now()` as above.
+pub const PRUNE_INSTANCES_SQL: &str =
+    "DELETE FROM api_instances WHERE last_seen_at < now() - interval '10 minutes'";
+
 /// Delete expired access tokens, old Steam nonces and long-dead device requests; abort upload
 /// reservations left in `creating` (M-1).
 pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
@@ -181,22 +189,20 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?
         .rows_affected();
-    // ADR-0018 (phase 0): stale cluster rows, in both modes. `single` never writes these
-    // tables, but a rollback from `postgres` leaves rows behind. Database time, like the
-    // columns (`clock_timestamp()`, RE-14): outbox rows live 10 minutes, instance rows are
-    // dropped when unseen for 10 minutes.
-    n += sqlx::query(
-        "DELETE FROM realtime_outbox WHERE created_at < clock_timestamp() - interval '10 minutes'",
-    )
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    n += sqlx::query(
-        "DELETE FROM api_instances WHERE last_seen_at < clock_timestamp() - interval '10 minutes'",
-    )
-    .execute(&state.db)
-    .await?
-    .rows_affected();
+    // ADR-0018: stale cluster rows, in both modes. `single` never writes these tables, but a
+    // rollback from `postgres` leaves rows behind. Database time, like the columns (RE-14):
+    // outbox rows live 10 minutes, instance rows are dropped when unseen for 10 minutes. The
+    // cutoff is `now()` (stable), never an inline `clock_timestamp()`: a volatile expression
+    // cannot be an index bound, so the delete would scan the table instead of using
+    // `realtime_outbox_created_idx` (T2.87 item 2).
+    n += sqlx::query(PRUNE_OUTBOX_SQL)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    n += sqlx::query(PRUNE_INSTANCES_SQL)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
     // Sequence numbers that fell out of the replay window can never be accepted again.
     n += crate::seqguard::prune(&state.db).await?;
     // M-1: upload reservations orphaned between reserve and provider call.
