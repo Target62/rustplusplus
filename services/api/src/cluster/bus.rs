@@ -345,22 +345,24 @@ impl PgBus {
         g.as_ref().and_then(|h| h(m))
     }
 
-    /// Run `pg_notify` for `env` on `conn` (inside the caller's transaction).
+    /// Run `pg_notify` for `env` on `conn` (inside the caller's transaction). Returns `false`
+    /// when the message could not be encoded and nothing was queued: the caller must raise the
+    /// RE-18 flag **after its transaction commits** (R97-06), never before, so a body that
+    /// rolls back leaves no flag.
     pub(crate) async fn send_on(
         &self,
         conn: &mut PgConnection,
         env: &Envelope,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         // R94-06: a notification never decides whether its fact commits (RE-9). An encoder
-        // error (an over-cap payload) means "not notified": log, count, raise the RE-18 flag
-        // so the next `hb` makes every instance catch up, and let the fact commit.
+        // error (an over-cap payload) means "not notified": log, count, and let the fact
+        // commit; the caller raises the RE-18 flag once it has (R97-06).
         let payload = match encode(env) {
             Ok(p) => p,
             Err(e) => {
                 self.stats.encode_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(kind = env.message.kind(), error = %e, "bus message not encoded; fact committed without notification, catch-up will announce it");
-                self.flag_raise();
-                return Ok(());
+                return Ok(false);
             }
         };
         #[cfg(debug_assertions)]
@@ -372,7 +374,7 @@ impl PgBus {
             .bind(payload)
             .execute(conn)
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Send one message in its own short transaction on `conn`, over a connection that is not
@@ -387,8 +389,11 @@ impl PgBus {
         let env = Envelope::new(message);
         let mut conn = pool.acquire().await?;
         let mut tx = conn.begin().await?;
-        self.send_on(&mut tx, &env).await?;
+        let queued = self.send_on(&mut tx, &env).await?;
         tx.commit().await?;
+        if !queued {
+            self.flag_raise();
+        }
         Ok(env.id)
     }
 }
@@ -455,7 +460,14 @@ impl Bus {
         let mut tx = conn.begin().await?;
         let out = body(&mut tx, &notifier).await?;
         match tx.commit().await {
-            Ok(()) => Ok(out),
+            Ok(()) => {
+                if notifier.unencoded.load(Ordering::Relaxed)
+                    && let Some(b) = notifier.bus
+                {
+                    b.flag_raise();
+                }
+                Ok(out)
+            }
             // Re-run only if a notification was sent: nothing else can fill the queue (R94-12).
             Err(e) if notifier.sent() > 0 && is_queue_full(&e) => {
                 // INVARIANT: `enabled()` implies the PgBus.
@@ -483,6 +495,8 @@ pub struct Notifier<'a> {
     bus: Option<&'a Arc<PgBus>>,
     /// Notifications this body queued (attempted) in the transaction.
     sent: AtomicU64,
+    /// A message could not be encoded: raise the RE-18 flag after the commit (R97-06).
+    unencoded: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> Notifier<'a> {
@@ -490,6 +504,7 @@ impl<'a> Notifier<'a> {
         Self {
             bus,
             sent: AtomicU64::new(0),
+            unencoded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -516,7 +531,10 @@ impl<'a> Notifier<'a> {
         match self.bus {
             Some(b) => {
                 self.sent.fetch_add(1, Ordering::Relaxed);
-                b.send_on(tx, &Envelope::new(message)).await
+                if !b.send_on(tx, &Envelope::new(message)).await? {
+                    self.unencoded.store(true, Ordering::Relaxed);
+                }
+                Ok(())
             }
             None => Ok(()),
         }
@@ -531,7 +549,9 @@ impl<'a> Notifier<'a> {
         let Some(b) = self.bus else { return Ok(()) };
         self.sent.fetch_add(1, Ordering::Relaxed);
         for m in Message::rf_chunks(families) {
-            b.send_on(tx, &Envelope::new(m)).await?;
+            if !b.send_on(tx, &Envelope::new(m)).await? {
+                self.unencoded.store(true, Ordering::Relaxed);
+            }
         }
         Ok(())
     }

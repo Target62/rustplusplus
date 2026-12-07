@@ -11,7 +11,7 @@
 //! * `single` (local bus): the body runs once, nothing is sent (`BusTx::send*` are no-ops);
 //!   the statements on the wire are `BEGIN`, the body's, `COMMIT`, as with `pool.begin()`.
 //! * `postgres`: the body runs with notifications enabled. If the `COMMIT` fails with SQLSTATE
-//!   `54000` (notification queue full), the whole body runs once more from `BEGIN` on the same
+//!   `54000` (notification queue full) and the body sent a notification (R94-12), the whole body runs once more from `BEGIN` on the same
 //!   connection with notifications disabled; the re-run is counted and logged at `error`, and
 //!   after it commits the RE-18 flag is raised. Any other error, or a second failure, is
 //!   returned unchanged and nothing is re-run. A body error rolls back and is returned as is.
@@ -28,16 +28,66 @@ use uuid::Uuid;
 
 /// An open transaction handed to a [`Bus::transact_owned`] body. It owns the connection and
 /// must be returned by the body (`(tx, result)`); the helper commits or rolls back.
+///
+/// Cancel safety (R97-01): the transaction is opened with a raw `BEGIN`, which sqlx does not
+/// track, so a connection dropped while it is open would go back to the pool idle in
+/// transaction. `open` is true from before `BEGIN` until a `COMMIT`/`ROLLBACK` is known to have
+/// ended the transaction; a `BusTx` dropped while `open` (future cancelled at any await point,
+/// body panic, early return) closes its connection instead of pooling it, and the server rolls
+/// the transaction back when the session ends.
 pub struct BusTx {
-    conn: PoolConnection<Postgres>,
+    /// Always `Some` except inside [`BusTx::into_conn`] (taken there, after which `self` is
+    /// consumed).
+    conn: Option<PoolConnection<Postgres>>,
     /// `Some` only when notifications are enabled (the `postgres` bus, first attempt).
     bus: Option<Arc<PgBus>>,
+    /// A transaction may be open on `conn`.
+    open: bool,
+    /// Notifications this body asked for (R94-12: no send, no `54000` re-run).
+    sent: u32,
+    /// A message could not be encoded: raise the RE-18 flag after the commit (R97-06).
+    unencoded: bool,
+}
+
+impl Drop for BusTx {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(c) = self.conn.as_mut()
+        {
+            c.close_on_drop();
+        }
+    }
 }
 
 impl BusTx {
+    fn new(conn: PoolConnection<Postgres>, bus: Option<Arc<PgBus>>) -> Self {
+        Self {
+            conn: Some(conn),
+            bus,
+            open: false,
+            sent: 0,
+            unencoded: false,
+        }
+    }
+
+    /// Take the connection back; one with a possibly open transaction is marked to close.
+    fn into_conn(mut self) -> PoolConnection<Postgres> {
+        // INVARIANT: `conn` is `Some` until this call, which consumes `self`.
+        let mut c = self.conn.take().expect("BusTx connection present");
+        if self.open {
+            c.close_on_drop();
+        }
+        c
+    }
+
+    fn raw(&mut self) -> &mut PoolConnection<Postgres> {
+        // INVARIANT: see `into_conn`.
+        self.conn.as_mut().expect("BusTx connection present")
+    }
+
     /// The transaction's connection, for `sqlx::query(…).execute(tx.conn())`.
     pub fn conn(&mut self) -> &mut PgConnection {
-        &mut self.conn
+        self.raw()
     }
 
     /// Are notifications enabled (`postgres` mode, not the re-run after a `54000`)?
@@ -52,17 +102,28 @@ impl BusTx {
         {
             return self.send_rf(families).await;
         }
-        match &self.bus {
-            Some(b) => b.send_on(&mut self.conn, &Envelope::new(message)).await,
+        match self.bus.clone() {
+            Some(b) => {
+                self.sent += 1;
+                if !b.send_on(self.conn(), &Envelope::new(message)).await? {
+                    self.unencoded = true;
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }
 
     /// `rf` for `families`, chunked at 150 ids per message.
     pub async fn send_rf(&mut self, families: &[Uuid]) -> Result<(), sqlx::Error> {
-        let Some(b) = &self.bus else { return Ok(()) };
+        let Some(b) = self.bus.clone() else {
+            return Ok(());
+        };
         for m in Message::rf_chunks(families) {
-            b.send_on(&mut self.conn, &Envelope::new(m)).await?;
+            self.sent += 1;
+            if !b.send_on(self.conn(), &Envelope::new(m)).await? {
+                self.unencoded = true;
+            }
         }
         Ok(())
     }
@@ -77,35 +138,50 @@ enum Failure<E> {
     Commit(sqlx::Error),
 }
 
-/// One `BEGIN` … `COMMIT` run of `body`. Returns the connection for a possible re-run.
+/// One `BEGIN` … `COMMIT` run of `body`. Returns the connection for a possible re-run and the
+/// number of notifications the body sent.
 async fn run_once<T, E, Fut>(
-    mut conn: PoolConnection<Postgres>,
+    conn: PoolConnection<Postgres>,
     bus: Option<Arc<PgBus>>,
     body: &mut impl FnMut(BusTx) -> Fut,
-) -> (PoolConnection<Postgres>, Result<T, Failure<E>>)
+) -> (PoolConnection<Postgres>, u32, Result<T, Failure<E>>)
 where
     Fut: Future<Output = (BusTx, Result<T, E>)>,
 {
-    if let Err(e) = sqlx::query("BEGIN").execute(&mut *conn).await {
-        conn.close_on_drop();
-        return (conn, Err(Failure::Begin(e)));
+    let flag_bus = bus.clone();
+    let mut tx = BusTx::new(conn, bus);
+    // Open from before BEGIN is sent: a cancel while it is in flight must not pool the
+    // connection either.
+    tx.open = true;
+    if let Err(e) = sqlx::query("BEGIN").execute(tx.conn()).await {
+        return (tx.into_conn(), 0, Err(Failure::Begin(e)));
     }
-    let (mut tx, result) = body(BusTx { conn, bus }).await;
+    let (mut tx, result) = body(tx).await;
+    let sent = tx.sent;
     match result {
-        Ok(v) => match sqlx::query("COMMIT").execute(&mut *tx.conn).await {
-            Ok(_) => (tx.conn, Ok(v)),
-            Err(e) => (tx.conn, Err(Failure::Commit(e))),
+        Ok(v) => match sqlx::query("COMMIT").execute(tx.conn()).await {
+            Ok(_) => {
+                tx.open = false;
+                if tx.unencoded
+                    && let Some(b) = flag_bus
+                {
+                    b.flag_raise();
+                }
+                (tx.into_conn(), sent, Ok(v))
+            }
+            Err(e) => {
+                // A server-side error ends the transaction (rolled back); anything else
+                // (I/O) leaves the state unknown and the connection is closed.
+                tx.open = !matches!(e, sqlx::Error::Database(_));
+                (tx.into_conn(), sent, Err(Failure::Commit(e)))
+            }
         },
         Err(e) => {
             // If the rollback itself fails the session state is unknown: never reuse it.
-            if sqlx::query("ROLLBACK")
-                .execute(&mut *tx.conn)
-                .await
-                .is_err()
-            {
-                tx.conn.close_on_drop();
+            if sqlx::query("ROLLBACK").execute(tx.conn()).await.is_ok() {
+                tx.open = false;
             }
-            (tx.conn, Err(Failure::Body(e)))
+            (tx.into_conn(), sent, Err(Failure::Body(e)))
         }
     }
 }
@@ -127,13 +203,14 @@ impl Bus {
     {
         let enabled = self.pg().cloned();
         let conn = pool.acquire().await?;
-        let (conn, first) = run_once(conn, enabled.clone(), &mut body).await;
+        let (conn, sent, first) = run_once(conn, enabled.clone(), &mut body).await;
         match first {
             Ok(v) => Ok(v),
             Err(Failure::Body(e)) => Err(e),
             Err(Failure::Begin(e)) => Err(e.into()),
             Err(Failure::Commit(e)) => match enabled {
-                Some(bus) if is_queue_full(&e) => {
+                // R94-12 / R97-02: re-run only if the body sent a notification.
+                Some(bus) if sent > 0 && is_queue_full(&e) => {
                     bus.stats()
                         .full_queue_reruns
                         .fetch_add(1, Ordering::Relaxed);
@@ -142,7 +219,7 @@ impl Bus {
                          without notifications"
                     );
                     // The failed commit rolled the first attempt back entirely.
-                    let (_conn, second) = run_once(conn, None, &mut body).await;
+                    let (_conn, _, second) = run_once(conn, None, &mut body).await;
                     match second {
                         Ok(v) => {
                             bus.flag_raise();

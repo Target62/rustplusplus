@@ -524,7 +524,12 @@ async fn quarantine_from(
             },
         )
     };
-    tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
+    if state.bus.is_cluster() {
+        // R97-07: delivery is the `cq` listener's, so there is no local socket count to log.
+        tracing::info!(clip = %clip, delivery = "bus", "clip quarantined");
+    } else {
+        tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
+    }
     Ok(true)
 }
 

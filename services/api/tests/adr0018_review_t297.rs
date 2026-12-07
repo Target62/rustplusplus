@@ -51,7 +51,6 @@ async fn idle_in_transaction(app: &TestApp) -> i64 {
 /// `pool.begin()` (the code before T2.93, and `Bus::transact`) the dropped `Transaction` queues
 /// a `ROLLBACK` that the pool's release ping flushes. This is `single` mode, the default.
 #[tokio::test]
-#[ignore = "R97-01: a cancelled transact_owned body leaks its open transaction into the pool"]
 async fn r97_01_a_cancelled_transact_owned_body_never_commits() {
     let app = TestApp::spawn().await;
     assert!(!app.state.bus.is_cluster(), "single mode");
@@ -107,16 +106,25 @@ async fn r97_01_a_cancelled_transact_owned_body_never_commits() {
     )
     .await;
     assert!(cancelled.is_err(), "the body was cancelled");
-    // The next borrower (here: any request's `pool.begin()` … `commit()`).
-    let mut t = pool.begin().await.unwrap();
-    let in_tx_already: bool = sqlx::query_scalar(
-        "SELECT xact_start < statement_timestamp() FROM pg_stat_activity
-          WHERE pid = pg_backend_pid()",
-    )
-    .fetch_one(&mut *t)
-    .await
-    .unwrap();
-    t.commit().await.unwrap();
+    // The next borrower. T2.98: the probe now runs in autocommit (`acquire`); inside a fresh
+    // `pool.begin()` the condition `xact_start < statement_timestamp()` is always true, so it
+    // could not tell a leaked transaction from the borrower's own. The assertion is unchanged.
+    let mut t = pool.acquire().await.unwrap();
+    // Simple protocol (`raw_sql`): one message, so `xact_start == statement_timestamp()` in
+    // autocommit; the extended protocol's Parse/Bind/Execute would make them differ.
+    let in_tx_already: bool = {
+        use sqlx::Row;
+        sqlx::raw_sql(
+            "SELECT xact_start < statement_timestamp() FROM pg_stat_activity
+              WHERE pid = pg_backend_pid()",
+        )
+        .fetch_one(&mut *t)
+        .await
+        .unwrap()
+        .get(0)
+    };
+    sqlx::query("COMMIT").execute(&mut *t).await.ok(); // the unrelated COMMIT
+    drop(t);
     let v2: i32 = sqlx::query_scalar("SELECT v FROM t297 WHERE id = 2")
         .fetch_one(&app.db)
         .await
@@ -133,7 +141,6 @@ async fn r97_01_a_cancelled_transact_owned_body_never_commits() {
 /// connection returns to the pool idle in a transaction that holds the family row's lock and
 /// the uncommitted revocation, until some later borrower commits or rolls it back.
 #[tokio::test]
-#[ignore = "R97-01: a request cut by the timeout leaves its revocation transaction open"]
 async fn r97_01_a_logout_cut_by_the_request_timeout_leaves_no_open_transaction() {
     let app = TestApp::spawn_with(|c| c.request_timeout = Duration::from_millis(500)).await;
     let s = app.login(P1).await;
@@ -196,7 +203,6 @@ async fn arm_schema(app: &TestApp) {
 /// producer uses, still re-runs a body that sent nothing when its commit fails with `54000`
 /// (counted as a full-queue re-run and logged at `error`, then the RE-18 flag is raised).
 #[tokio::test]
-#[ignore = "R97-02: transact_owned re-runs on 54000 although the body sent nothing (R94-12)"]
 async fn r97_02_transact_owned_does_not_rerun_a_body_that_sent_nothing() {
     let app = TestApp::spawn_with(|c| c.cluster_mode = ClusterMode::Postgres).await;
     arm_schema(&app).await;
