@@ -157,3 +157,67 @@ Created: `crates/csl-uploader/tests/e2e_reasons.rs`.
   "This clip was blocked after an integrity check", quota_exceeded / daily_upload_cap -> quota
   messages, upload_capacity -> "Servers are busy, will retry automatically".
 * Capacity wait cap is per backend call (not per clip lifetime); the queue auto-retry then applies.
+
+## 2026-12-07 — T2.16 uploader F-50, F-55 (Agent 06 part), SEC-211 URL policy
+
+### Tasks completed
+**F-50 (csl-uploader)**
+- `UploadFailure` (now `Default`, serde) gains `limit_bytes: Option<u64>`, `tier: Option<String>`, `auth_failed: bool`. Parsed from the error body the API sends for `quota_exceeded` (413) and `daily_upload_cap` (429): `{code, message, reason, tier, limit_bytes, used_bytes}` (`services/api/src/quota.rs`). Parsing is lenient (a malformed extra never hides the reason) and only applied to those two reasons. `used_bytes` is sent by the server but not typed yet (add if the UI wants it). `BackendError::Api` carries it in a boxed `QuotaDetail` (accessors `limit_bytes()`, `tier()`).
+- `QueueEntry` (now serde) gains `next_retry_at: Option<UnixMillis>` (`#[serde(default)]`): end of the current capacity wait while `waiting_for_capacity`, or the scheduled automatic retry of a failed item. Additive only; nothing renamed.
+- Daily cap: a `429 daily_upload_cap` is no longer retried inside the run (it used to burn 6 attempts in ~90 min); the item fails as retryable and the queue's auto-retry waits `Retry-After + 1 s`, capped by new `UploaderConfig::max_daily_cap_wait` (default 25 h). Without `Retry-After` the generic backoff applies. Still consumes one of `auto_retry.max_retries`.
+- Auth-failed uploads, decision: **re-queued, once per failure episode**. New `Uploader::auth_restored() -> usize` re-queues items that failed with `Unauthorized`/`Auth` (typed via `failure.auth_failed`, or by the persisted error text after a restart). An item re-queued this way that fails auth again without sending data is NOT re-queued by the next `auth_restored()`; the user retries manually (`retry()` re-arms) or restarts the app (a restart re-queues auth failures once as well). No timers, so no loop. Call it after a successful sign-in, not on every token refresh.
+- `UploadError::UrlPolicy`, `BackendError::is_auth/is_daily_cap`, `UploadError::is_auth` added.
+
+**F-55 (my part)**
+- Uploader `ApiReason::parse`/`as_str` delegate to `csl_contracts::api::ApiReason`; `Other(String)` kept verbatim (also `"unknown"`, empty, wrong case). Added `to_contract()` (Other -> `Unknown`) and serde as the wire string.
+- Vocabulary pin tests (`error::tests`): exhaustive match without wildcard over the contracts enum (compile error when a reason is added), every `ApiReason::ALL` value maps to a typed variant, round-trips string/serde/contract; unknown reasons stay verbatim.
+- csl-storage helpers (new `crates/csl-storage/src/fetch.rs`, re-exported at the crate root). `services/api/src/store.rs` untouched.
+
+**SEC-211 follow-up (uploader URL policy)**
+- `UrlPolicy` (`url_policy.rs`): presigned part URL must be `https`, no user info, host = API host | `*.r2.cloudflarestorage.com` | configured extras. Fails closed with `UrlPolicyError { Invalid, Credentials, NotHttps, HostNotAllowed(host) }`, surfaced as `UploadError::UrlPolicy` (permanent, not retried), checked on every presigned part URL right after presign and before any byte is sent.
+- Presigned URLs in this client are the part `PUT`s only; complete and abort are authenticated API calls to the API base (not presigned URLs), so there is nothing to check there. Redirects are never followed: `Uploader::start`'s part client and `ReqwestBackend::new` use `redirect::Policy::none()` (a 3xx on a part is a permanent failure).
+- No production bypass: `http` loopback is allowed only through `UrlPolicy::allow_loopback_http()`, which exists only with cargo feature `dev-loopback` (own dev-dependency enables it for the crate's tests; `tests/support::fast_config()` uses it for moto / in-memory fixtures).
+
+### API for Agent 07 (desktop wiring)
+```rust
+let policy = csl_uploader::UrlPolicy::for_api(&api_base, csl_uploader::parse_host_list(option_env!("CSL_UPLOAD_HOSTS").unwrap_or("")));
+// debug builds against a local http backend: enable feature `dev-loopback` of csl-uploader in
+// the desktop's debug profile only, then `policy.allow_loopback_http()`.
+let cfg = UploaderConfig { url_policy: policy, ..UploaderConfig::default() };
+```
+`UploaderConfig::default().url_policy` is `UrlPolicy::default()` = R2 hosts only (fail closed), so until wired the desktop accepts only `*.r2.cloudflarestorage.com`. After a successful sign-in call `uploader.auth_restored().await`. If the desktop passes its own client to `start_with_client`, it must use `redirect::Policy::none()`. `limit_bytes`/`tier` surface via `snapshot()[i].failure`; the desktop's `UploadDetail` can add them (additive). `next_retry_at` is a ready absolute Unix ms time (the desktop's own `retry_after_at` computation can use it).
+
+### csl-storage helper API (for Agent 08 to replace the duplicate in `services/api/src/store.rs`)
+```rust
+use csl_storage::{ObjectDigest, StreamHasher, ranged_get, streaming_sha256};
+pub struct ObjectDigest { pub sha256: [u8; 32], pub bytes: u64 }   // .sha256_hex(), .exceeded(max_bytes)
+StreamHasher::new(max_bytes: u64); .update(&[u8]) -> bool /*false = limit reached, stop reading*/; .bytes(); .finish() -> ObjectDigest
+async fn streaming_sha256(url: &str, max_bytes: u64) -> Result<Option<ObjectDigest>, StorageError>
+async fn ranged_get(url: &str, len: u32) -> Result<Option<Vec<u8>>, StorageError>
+```
+Semantics are identical to `store.rs`: the hasher reads at most `max_bytes + 1` bytes (`bytes > max_bytes` means "longer than declared"); `streaming_sha256` = plain GET, `404 -> None`, other non-200 -> `StorageError::Backend{status}` (the caller disambiguates `403` with `head()` as `Store::hash_object` does), 60 s read timeout, redirects off, no total timeout; `ranged_get` = `Range: bytes=0-{len-1}`, 200/206 accepted, at most `len` bytes buffered, `404 -> None`, `416 -> Some(vec![])`, 30 s total timeout (`len == 0` returns empty without a request). `csl-storage` gained a normal dependency on `sha2`; `ObjectDigest` there is the same shape as `store::ObjectDigest` (Agent 08 can re-export it). Agent 08 also keeps `read_prefix` / `hash_object` defaults, just calling these.
+
+### Files
+Created: `crates/csl-storage/src/fetch.rs`, `crates/csl-uploader/src/url_policy.rs`, `crates/csl-uploader/tests/e2e_f50.rs`. Modified: `crates/csl-storage/{Cargo.toml,src/lib.rs}`, `crates/csl-uploader/{Cargo.toml,src/{lib,backend,config,error,worker}.rs,tests/support/{mod,fake_backend}.rs}`, `Cargo.lock`.
+Commits: `04dd4be` storage helpers; `570fde9` ApiReason delegation + quota details; `5671bf3` F-50 + URL policy; `6cdd084` box quota detail (clippy `result_large_err`).
+
+### Tests
+New: storage `fetch::tests` (6, local TCP server: hash vs one-shot, `max+1` cap, 404/403/416/500 mapping, Range header sent, body capped when range ignored); uploader unit (pin tests, quota parsing, auth text, URL policy 5); `e2e_f50` (7: typed quota/daily-cap details, daily-cap waits for `Retry-After` with exactly one call before it and `next_retry_at` ~3 s, capacity wait exposes `next_retry_at`, auth re-queue once, no re-queue loop, non-auth failures untouched, non-allowed URL refused before any PUT). 
+```
+cargo fmt --all --check: clean
+cargo clippy --workspace --all-targets -- -D warnings: Finished, no warnings
+cargo test --workspace (PG 16 + own moto on :5191): rc=0, 619 passed, 0 failed, 9 ignored
+cd apps/desktop/src-tauri && cargo check --tests: 3 x E0063 in src/uploads.rs tests (struct literals, fix above); lib itself compiles
+```
+
+### Outstanding issues
+- **Desktop test compile break (needs Agent 07 / lead)**: adding the fields breaks 3 struct literals in `apps/desktop/src-tauri/src/uploads.rs` tests (`details_carry_reason_capacity_wait_and_a_stable_retry_time`, lines ~1027, 1040, 1047). `cargo check --tests` in `apps/desktop/src-tauri` reports exactly these 3 `E0063` errors (the non-test lib compiles). Fix: add `next_retry_at: None,` to both `QueueEntry` literals and `..UploadFailure::default()` to the `UploadFailure` literal (`UploadFailure` now derives `Default`). I did not edit the desktop.
+- `UploadItem` was not extended (desktop builds it with literals), so the auth-failure marker of a persisted item is the error text (`is_auth_failure_text`, pinned by a test against the real `Display`).
+- `max_daily_cap_wait` and `url_policy` are new `UploaderConfig` fields (all in-repo users use `..Default`).
+
+### Dependencies on other agents
+- Agent 07 / lead: the desktop test fix above; wire `UrlPolicy` (SEC-211) and call `Uploader::auth_restored()` after sign-in; optionally show `limit_bytes`/`tier`/`next_retry_at` in `UploadDetail`.
+- Agent 08: switch `services/api/src/store.rs` to `csl_storage::{streaming_sha256, ranged_get, ObjectDigest, StreamHasher}` and drop its two `LazyLock` clients.
+
+### Recommended next steps
+Type `used_bytes` too if the UI wants "x of y used"; consider a persisted failure kind on `UploadItem` (contracts/desktop literal change) to replace the text match.
