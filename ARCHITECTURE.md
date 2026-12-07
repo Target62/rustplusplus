@@ -153,9 +153,11 @@ core product; any future CV must run off the game process and never read game me
   device-code flow; short-lived access tokens (15 min, opaque, hashed at rest) + rotating
   refresh tokens. Roles: player, editor, admin.
   Planned:
-  * ADR-0017: an idempotent 60 s retry window on refresh rotation for lost responses. Reuse
-    detection is kept, and successor tokens are HMAC-derived so that the server stores hashes
-    only.
+  * ADR-0017 (amended after the Agent 11 review): an idempotent retry window (30..=120 s, off
+    by default until a deployment's client-IP resolution is verified) on refresh rotation for
+    lost responses. Reuse detection is kept. Successor tokens are HMAC-derived under an
+    ephemeral in-memory key ring (never persisted), so the server stores hashes only and a
+    restart or another instance falls back to today's reuse behaviour.
   * ADR-0016: read-only monitoring credentials (`csl_mon_…`, not users) for alert pollers,
     accepted only on `/v1/monitor/*`.
 * Uploads: desktop registers clip → backend `CreateMultipartUpload` on R2 → desktop requests
