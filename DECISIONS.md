@@ -895,9 +895,9 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94; amended in T2.99 from the review T2.97; amended in T2.103 from the phase-2a implementation T2.100) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94; amended in T2.99 from the review T2.97; amended in T2.103 from the phase-2a implementation T2.100; amended in T2.110 from the phase-2b implementation T2.104, the review T2.105 and the fixes T2.107/T2.108) · 2026-12-07
 
-Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment. T2.97 Agent 11 (implementation review of phase 1b and the R94 fixes): accepted with the blocker code fix R97-01; its ADR points R97-03..R97-07 are taken into the T2.99 amendment.
+Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment. T2.97 Agent 11 (implementation review of phase 1b and the R94 fixes): accepted with the blocker code fix R97-01; its ADR points R97-03..R97-07 are taken into the T2.99 amendment. T2.105 Agent 11 (implementation review of phase 2b): accepted with fixes; the blocker R105-01 (release build) and R105-02..R105-06 and R105-11 in part are fixed in T2.107, with the CI release gate in T2.108; its ADR points (R105-02, R105-07..R105-10, the positions on Agent 08's six T2.104 ambiguities) are taken into the T2.110 amendment.
 
 Lead decision (2026-12-07): accepted. I checked the T2.74 text of RE-18, RE-19 and RE-20 against addendum B.6 of the review; it matches. The default stays `CSL_CLUSTER_MODE=single` and the deploy files keep exactly one instance until phase 3, whose gate is review §12 items 1-16 plus an Agent 11 implementation review of each phase. Open point carried into the phase-2 implementation review (not a condition): a flagged `hb` delayed more than about 55 s after the queue drains can let catch-up steps 2-3 miss an un-notified `hl`/`in` (T2.74 report); `rf` is unaffected. Agent 08 should either make the receiver use a `t_lost` no later than the sender's first un-notified commit, or Agent 11 accepts the backstops in that review.
 
@@ -1123,7 +1123,11 @@ edits are marked "(T2.96)". No public wire or contract change (item 17).
       index, 10 min horizon). Fixed in Decision 2 (end of catch-up).
     * The test hooks gated by `cfg(debug_assertions)` (T2.89 item 9) are adequate, because the
       release image is built without debug assertions (R94-13). A `cluster-test-hooks` feature,
-      guarded like `dev-memory-store`, is optional before phase 3.
+      guarded like `dev-memory-store`, is optional before phase 3. **(T2.110)** Adequate only
+      with a release compile gate: R105-01 was a hook field whose initialiser lacked the
+      attribute, so only the release build failed. Since T2.107 every integration test target
+      that drives a debug-only hook is `#![cfg(debug_assertions)]`, and since T2.108 CI checks
+      the release profile; see the T2.110 amendment, item 12.
 
 *Phase-2 decisions*
 
@@ -1592,6 +1596,190 @@ in review §6, including the end-to-end `serve` test in `postgres` mode and Agen
 review. R102-08: the TCP options move from the startup `options` parameter to `SET` statements
 after connect, so a session-mode pooler that rejects unknown startup parameters still works.
 
+Amendment (2026-12-07, from T2.104/T2.105/T2.107; Agent 01, T2.110): this amendment takes in
+the phase-2b implementation (`services/api/src/cluster/engine.rs`, the maintenance split, the
+health fields, `serve` in `postgres` mode; Agent 08 report T2.104 step 2), Agent 11's review of
+it (`docs/reviews/review-2026-12-07-adr0018-phase2b.md`, R105-01..R105-11, code read at
+`3e6e406`) and the fixes T2.107 and T2.108. Items 1–6 record Agent 08's six T2.104 readings
+with Agent 11's positions (review §3, all agreed). Items 7–11 rule on R105-02 and
+R105-07..R105-10. Item 12 records the release gate. In-place edits are marked "(T2.110)".
+There is no wire or contract change (ADR-0003): in `csl-contracts` only two doc comments change
+(`ClusterHealth::notify_queue_ppm`, `HighlightEngineCounters`), and no type. `single` mode gains
+one statement per ingest batch (item 7) and no observable change.
+
+*Readings from T2.104 (Agent 08's ambiguities 1–6)*
+
+1. **The pool `hb` waits until the leader session has been down for 2 × the `hb` interval.**
+   This is T2.103 ruling 1. The lead's decision on it settles the consequence: a `Goodbye`
+   about 50 s after a silent break of the whole session route (R102-07, accepted). As built,
+   the pool `hb` runs at most once per interval (R102-04), in the RE-19 transaction form with
+   `lock_timeout = '1s'`, and never carries `c`. No change.
+2. **Watermark 0 for a server without a snapshot.** The restore sets `watermark_S` only for
+   the servers it restored from a snapshot, to their highest outbox id in the restore's own
+   snapshot. Every other server starts at 0, so the tenure's first feed gives the engine every
+   retained outbox row of that server, in id order. That is right: there is no state to replay
+   onto, so the engine starts from the oldest row that still exists.
+   * *Bound: outbox retention.* Prune deletes rows older than 10 min at every prune run
+     (default interval 600 s), so the feed covers at most about 20 min of rows. It is unbounded
+     only while prune does not run: interval `0`, or no maintenance leader, which alerts after
+     2 min (Decision 5).
+   * A highlight that an earlier leader already stored is re-detected with the same
+     deterministic id, so its insert is a 0-row replay (commit without `hl`, keep the role).
+     Rows that old mostly end as `ignored_late` (behind the engine's frontier). They are
+     counted, because this is the live feed, not the restore replay.
+   * Fixed in Decision 4 (Engine leader): "a server without a snapshot" replaces "a server
+     without rows".
+3. **Scope of row errors.**
+   * *Snapshots and the stats row: yes.* Each is one autocommit statement, so its implicit
+     commit belongs to the statement, and a class 22, 23 or 54 error of it is a row error. A
+     skipped snapshot row is marked dirty again and retried at the next flush (R105-03, fixed
+     in T2.107). A skipped stats write leaves the served stats to age (`engine_stats_age_s`).
+   * *Highlights: the insert stage only.* A `COMMIT` error other than the commit-time `54000`
+     re-run (T2.103 item 3) demotes and closes the session. The code does exactly this. Agent
+     08's report ("commit-stage errors") reads wider than the code, and the code is the rule.
+   * *The backstop.* The demote-once backstop (T2.103 item 4) makes the second identical
+     demoting error on one instance within 10 min a row error. That includes `40P01` or `53100`
+     when they recur on the same key. This is intended: leadership must not flap, and a
+     database-wide fault shows elsewhere (readiness, stats age, the database's own alerts).
+   * *Alert.* The phase-3 alert on `fenced_row_errors` is the runbook's match on its `error`
+     line (Agent 13). No health field is added (T2.103 item 4).
+4. **`notify_queue_ppm` is server-wide.** `pg_notification_queue_usage()` reports the single
+   notification queue of the PostgreSQL server, which every database on it shares. The value
+   therefore includes other databases' traffic (another deployment, a test database) and
+   cannot be attributed to this deployment. It is still the right alert input: a queue filled
+   from any database fails this deployment's `NOTIFY` commits with `54000` too (RE-9). The
+   runbook finds the blocking PID in the PostgreSQL log, whatever its database. Fixed in
+   Decision 7 (the RE-7 list), the `ClusterHealth::notify_queue_ppm` doc comment and API.md.
+   The test brackets the value between two direct readings (R105-06, T2.107).
+5. **The engine's catch-up runs after step 3.** Agreed. Step 4 (feed above the watermarks)
+   follows steps 1–3 in the same run. A step-4 failure fails the run: `t_lost` stays, and the
+   retry repeats every step. The delivered-here set (task 21) suppresses repeated step-3
+   sends, and `feed_outbox` is idempotent under the watermark. No change.
+6. **Stats cadence, and an age bound of 60–85 s.** The leader writes the row every snapshot
+   tick (5 s). Every instance, the leader included, reads the row into a cache every 5 s and
+   serves the cache. The served counters are 60–75 s old when written (the ring keeps a sample
+   every 15 s). The write adds up to 5 s and the cache up to 5 s more, so the bound is
+   **60–85 s**, not 60–80 s. The SEC-307 lower bound is unchanged: the leader writes only
+   delayed counters, and a new leader writes the empty result until its ring is 60 s old.
+   `engine_stats_age_s` is the age of the write only (under about 5 s while healthy), and its
+   alert threshold of 2 min (Agent 13 task 5) is unchanged; the "stats age > 85 s" in review §7
+   item 4 is this 60–85 s bound for the counters, not a threshold for that field. Fixed in
+   Decision 7 and API.md.
+
+*Rulings from the review T2.105*
+
+7. **R105-02: a per-server transaction lock `CSLSRV` in the seq guard, in both modes (as
+   built in T2.107).**
+   * *Problem.* The seq guard's row lock is per `(server_id, secret_epoch)`, and ingest reads
+     the epoch before its transaction. Around a secret rotation, two batches of one server
+     could therefore run at once, and their outbox ids could commit out of id order. The
+     leader's watermark could then pass a row that committed later, and that row was never fed
+     (demonstrated by `r105_02_…`).
+   * *Rule.* The first statement of `seqguard::check_and_record_batch`, and so of every ingest
+     transaction, is
+     `SELECT pg_advisory_xact_lock(hashtext('CSLSRV'), hashtext($server_id::text))`. The lock is
+     released at commit or rollback. The `54000` re-run is a new transaction and takes it again.
+     So all batches of one server are serialised from their first statement to their commit,
+     whatever epoch they read. A server's outbox ids commit in id order, and every lower id of
+     S has committed or rolled back when X commits. That is the invariant the gap-free feed
+     (RE-22) rests on.
+   * *Lock order.* `CSLSRV` first, then the seq-state row lock. No path takes them the other
+     way round (`seqguard::prune` takes no `CSLSRV`), so they cannot deadlock.
+   * *An internal lock.* It is not a role lock. No `pg_locks` query of this ADR looks for it,
+     and no health field reports it.
+   * *Both modes.* Every caller goes through the seq guard, so the guard takes the lock in
+     `single` mode too. There it is uncontended (one plugin per server sends its batches one
+     after another), so it adds one statement per batch and changes no observable behaviour
+     (T2.99 item 6). The cost is not measured: Agent 10's ingest p99 measurement covers it (the
+     10 % budget), in both modes.
+   * *Key space.* `CSLSRV` uses the two-`int4` key form, which `pg_locks` lists with
+     `objsubid = 2`. Bigint keys have `objsubid = 1`, and PostgreSQL keeps the two key spaces
+     apart. So it cannot collide with `CSLSINGL`, `CSLLDENG`, `CSLLDMNT`, `CSLUPCAP`, `CSLMONCR`
+     or the `hashtextextended` keys. The ADR's `pg_locks` queries (guard check, fence, squatter
+     check, leader present) all filter `objsubid = 1` and never see it. Two servers whose ids
+     hash to the same `int4` share the lock, so their batches serialise against each other.
+     That costs latency only, and is rare.
+   * The deploy note "secret rotation (R105-02 until fixed)" in review §7 item 5 is no longer
+     needed. Fixed in Decision 2 (outbox bullet), Decision 4 (key list, RE-22 invariant), the
+     Performance budget and task 10.
+8. **R105-07: the lease check guards fenced writes and job starts, not the engine's in-memory
+   work. The text is amended to match the code.**
+   * *As built.* The tenure ticks, feeds and publishes without `check_lease`. The leader-session
+     loop checks the lease before every fenced write (snapshots, stats, highlight), and
+     `maintenance::gate` checks it before every job.
+   * *Ruling: keep the code.* The engine's in-memory work reaches nothing outside the process
+     except through the fenced writes: a highlight reaches anyone only through its fenced insert
+     and the `hl` sent with it. A lease check on the tick would therefore protect nothing that
+     the write's own lease check and fence do not. A stale leader's extra work is at most one
+     tick of duplicate detection, which the lease check and then the fence drop. Its reads
+     (outbox, events) are harmless.
+   * `check_lease(Role::Engine)` at the top of each loop arm is allowed but not required. It
+     would only demote a few milliseconds earlier, and nothing may depend on it.
+   * Fixed in Decision 4 (Heartbeat, lease check) and task 12.
+9. **R105-08: fix required (one line, before phase 3).** `check_lease` bumps `demote_tx`
+   before it calls `demote_all`, so a leader tick between the two always sees the change and
+   cannot re-elect on the session that is about to close. Safety holds meanwhile: a role
+   re-elected in that window fails the lease check of its writes, and the session closes.
+10. **R105-09: accepted, no fix required.** It is safe to clear the engines before taking the
+    watermark lock, and not to tie the tenure to a lock generation:
+    * the fence refuses a stale write;
+    * `on_in` and `feed_all` do nothing while the role is not held, so the watermark does not
+      advance in a gap;
+    * a demote and re-acquire that the roles watch coalesces continues gap-free from that
+      watermark (within outbox retention), and the interim leader's detections are
+      deduplicated by id;
+    * the next real loss restores.
+
+    Clearing under the lock and a generation counter are optional cleanups.
+11. **R105-10: events that arrive while no engine leader exists are not counted. Accepted
+    with a bound; no phase-3 task.**
+    * *What is not counted.* Take a server restored from a snapshot. Its events received after
+      that snapshot's `taken_at` and before the new leader's restore reach the new engine only
+      through the restore replay, which RE-22 keeps out of `EngineStats`. The old leader
+      counted any of them only in memory. So these events are in no served counter, and the
+      replay does not write the `ignored_stale` `warn` line either. A server without a snapshot
+      is fed live from the outbox (item 2), so its events are counted.
+    * *Bound per handover, on a direct connection:*
+      * graceful stop (final fenced flush, then unlock): about 5 s (one election poll) plus
+        the restore;
+      * crash with a clean close, or a terminated backend: up to 5 s since the last snapshot,
+        plus about 5 s, plus the restore;
+      * silent loss: up to 5 s, plus the 40 s failover target.
+
+      So at most about 45 s of each server's ingest per failover. Behind a proxy the window
+      lasts until the proxy's client timeout, but the engine-leader-present alert fires after
+      2 min.
+    * *Why accepted.* The counters already break at every handover: a new leader serves the
+      empty result until its ring holds data 60 s old (Decision 7), so a poller sees a reset
+      and its rate thresholds must skip that window anyway. SEC-307 is unaffected: counters can
+      only come out low, never high, and never younger than 60 s. A condition that
+      `ignored_stale` alerts on (a plugin replaying spilled telemetry) spans many batches and
+      is counted after the window.
+    * Counting the replay of rows that the snapshot did not cover would be exact, but it needs
+      a per-server map from the snapshot to the events. It is deferred and not scheduled.
+      Reopen it if the alert poller needs exact counts across failovers.
+    * Fixed in Decision 4 (Restore replay is not counted), Decision 7 and the
+      `HighlightEngineCounters` doc comment.
+
+*Recorded*
+
+12. **Debug-only hooks and the release gate (R105-01; T2.107, T2.108).** The cluster test hooks
+    stay behind `cfg(debug_assertions)` (T2.96 item 14). That gate alone let a release-only
+    compile error (E0560) reach the Dockerfile's `cargo build --release`.
+    * *Test targets.* Since T2.107 every integration test target that drives a debug-only hook
+      is `#![cfg(debug_assertions)]` (`adr0018_phase0`, `_phase1a`, `_phase1b`, `_phase2a`,
+      `_phase2b`, `_phase2b_fenced`, `_review_t2102`, `_review_t2105`), so
+      `--release --all-targets` compiles. In a release-profile test run those targets are empty
+      and run nothing: the hook tests run in the debug profile, as CI's `rust-linux` and `e2e`
+      jobs do.
+    * *CI gate.* Since T2.108 the `rust-release-check` job, which `ci-ok` requires, runs
+      `cargo check --release --workspace --all-targets --locked` (a superset of the Dockerfile
+      build) and the Windows release check.
+    * *R94-13* (a test-hooks feature that `compile_error!` refuses in release builds) stays
+      optional, because the gate catches the defect class it was meant to prevent. The lead
+      decides. Adding the release check to the CLAUDE.md verification list is also the lead's.
+    * Fixed in T2.96 item 14 (in place).
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
@@ -1743,7 +1931,10 @@ Decision:
      * The outbox row is the **last statement** of the ingest transaction before the `in`
        notification: after the seq-guard row lock (`seqguard.rs:200`), so one server's outbox
        ids are in commit order, and with `created_at = clock_timestamp()`, so `created_at` is
-       close to the commit.
+       close to the commit. **(T2.110)** The ordering comes from the seq guard's per-server
+       transaction lock `CSLSRV`, its first statement, in both modes (R105-02). The state-row
+       lock alone is per `(server, epoch)`, so it did not serialise one server's batches across
+       a secret rotation (T2.110 amendment, item 7).
      * Prune deletes rows older than 10 min, in both modes (a rollback to `single` leaves rows
        behind). Its cutoff is `now() - interval '10 minutes'` (stable) or a bound parameter, not
        an inline `clock_timestamp()`, so the delete can use the `created_at` index (T2.87).
@@ -2037,7 +2228,13 @@ Decision:
    its own lock so they can live on different instances: `engine` (`CSLLDENG`,
    `0x4353_4C4C_4445_4E47`) and `maintenance` (`CSLLDMNT`, `0x4353_4C4C_444D_4E54`). They share
    the bigint advisory key space with the existing transaction locks (`CSLUPCAP`, `CSLMONCR`,
-   `hashtextextended` keys); the constants differ. In `pg_locks` a key appears as
+   `hashtextextended` keys); the constants differ. **(T2.110)** The seq guard's per-server
+   transaction lock `CSLSRV` (`pg_advisory_xact_lock(hashtext('CSLSRV'), hashtext(server id))`,
+   R105-02) is an internal lock in both modes. It uses the two-`int4` key form (`objsubid = 2`
+   in `pg_locks`), a key space that PostgreSQL keeps apart from the bigint keys
+   (`objsubid = 1`), so it cannot collide with `CSLSINGL`, `CSLLDENG` or `CSLLDMNT`, and no
+   query of this ADR, all of which filter `objsubid = 1`, sees it (T2.110 amendment, item 7).
+   In `pg_locks` a bigint key appears as
    `classid` = high 32 bits (`0x4353_4C4C`), `objid` = low 32 bits, `objsubid = 1`, and
    `database` = the oid of the database the lock was taken in. `pg_locks` lists the advisory
    locks of **every** database of the server, so every `pg_locks` query that is not filtered by
@@ -2102,9 +2299,12 @@ Decision:
        client-side timeout of the `hb` transaction, a leader demotes at once: it stops the
        role's tasks, drops its in-memory engines *without* flushing them, closes the session,
        then reconnects and competes again. A non-leader closes and reconnects.
-     * **Before every leader action** (an engine tick batch, a snapshot flush, a stats write,
-       the start of a maintenance job) the leader checks that its last successful lease
-       heartbeat is less than 8 s old on the monotonic clock; otherwise it demotes. Linux's
+     * **Before every leader action** (every fenced write: a snapshot flush, a stats write, a
+       highlight insert; and the start of a maintenance job; T2.110) the leader checks that its
+       last successful lease heartbeat is less than 8 s old on the monotonic clock; otherwise
+       it demotes. The engine's in-memory tick, feed and publish need no check of their own:
+       they reach nothing outside the process except through those fenced writes (T2.110
+       amendment, item 8, R105-07). Linux's
        `CLOCK_MONOTONIC` may not advance across a VM pause, so the lease check can miss a pause;
        that is acceptable only because the fence below, not the lease, carries safety.
    * **Overlap is possible; safety does not depend on timing.** Two leaders of one role can
@@ -2191,8 +2391,8 @@ Decision:
          `watermark_S < id ≤ X`, ordered by id, feeds them in that order and sets
          `watermark_S` to X. An `in` at or below the watermark is ignored. One server's ids are
          in commit order, and every lower id of S has committed or rolled back by the time X
-         commits (seq-guard row lock, Decision 2), so the range has no gap that a later commit
-         could fill.
+         commits (the seq guard's per-server `CSLSRV` lock, Decision 2; T2.110), so the range
+         has no gap that a later commit could fill.
        * A lost `in` (overflow, handler error, listener gap) is therefore fed, in order, with
          the server's next batch, about 1–2 s later and well before the engine's frontier
          (wall clock − 7 s), where a replay would mostly be dropped as `Late`.
@@ -2202,7 +2402,9 @@ Decision:
      * On acquiring the role it runs today's `EngineSink::restore` (snapshots, then replay of
        `telemetry_events` received since `taken_at - 120 s`). The restore reads each server's
        highest outbox id in the same snapshot as its `telemetry_events` replay; that is the
-       starting `watermark_S` (0 for a server without rows). It already listens, so batches
+       starting `watermark_S`; it is 0 for a server without a snapshot, whose first feed then
+       starts at its oldest retained outbox row, bounded by outbox retention (T2.110
+       amendment, item 2). It already listens, so batches
        that commit during the restore are queued and fed afterwards from the watermark; the
        engine drops duplicate event ids, as in today's restore. The `telemetry_events` replay
        is used for this restore only, never on catch-up.
@@ -2210,7 +2412,11 @@ Decision:
        do not count into `EngineStats` (`received`, `ignored_clock`, `ignored_stale` and the
        rest); Agent 08 may count them into separate fields instead. The gap-free feed gives
        each outbox row to the engine once per tenure, so live counting stays as today and the
-       SEC-307 stats and the alert poller are not inflated.
+       SEC-307 stats and the alert poller are not inflated. **(T2.110)** The other side of
+       this rule: events that arrive while no engine leader exists, for a server restored from
+       a snapshot, reach the next leader only through that replay and are never counted. This
+       is accepted with a bound of about 45 s of a server's ingest per failover on a direct
+       connection (T2.110 amendment, item 11, R105-10).
      * Startup in `postgres` mode does not restore (`main.rs:207-213`); only the leader does.
      * Graceful shutdown: flush snapshots on the leader session (fenced), then
        `pg_advisory_unlock_all()` or close the session, so the next leader takes over within one
@@ -2307,17 +2513,21 @@ Decision:
      serves that row, so both telemetry-stats routes give the same answer everywhere.
    * The served data stays at least 60 s old (SEC-307). A newly elected leader writes the empty
      result until its own ring holds data at least 60 s old; it never writes younger counters.
-     The upper bound grows from 60–75 s to 60–80 s for a steady poller, within the ADR-0012a
-     addendum's "thresholds tolerate the lag". Before the first row exists the answer is the
+     The upper bound grows from 60–75 s to 60–85 s for a steady poller (T2.110: the row is
+     written every 5 s and every instance, the leader included, serves it from a cache read
+     every 5 s; T2.110 amendment, item 6), within the ADR-0012a addendum's "thresholds tolerate
+     the lag". Events that arrive while no engine leader exists are not counted (T2.110
+     amendment, item 11). Before the first row exists the answer is the
      empty result, as before the first snapshot today.
    * **Cluster health fields (RE-7).** Agent 01 adds an optional `cluster` object to
      `StorageAnalytics` and `MonitoringStorageHealth` (additive and optional, ADR-0003; absent
      in `single` mode; aggregate health only, as ADR-0016 requires): live instance count,
      engine leader present, maintenance leader present, the oldest enabled job's age in seconds
      (Decision 5), the number of disabled jobs, engine stats age in seconds,
-     `pg_notification_queue_usage()` in parts per million (an integer, because both types
-     derive `Eq`; per mille would be too coarse for the growth alert of RE-9, one step being
-     8 MB of queue) and a configuration-mismatch flag. Agent 13's alerts read these over the
+     `pg_notification_queue_usage()` in parts per million (server-wide: the PostgreSQL
+     server's single queue, shared by every database on it, T2.110; an integer, because both
+     types derive `Eq`; per mille would be too coarse for the growth alert of RE-9, one step
+     being 8 MB of queue) and a configuration-mismatch flag. Agent 13's alerts read these over the
      existing monitor route instead of running SQL from the backup container.
      * **Leader present (RE-16)** means a live `api_instances` row lists the role **and** its
        `leader_pid` holds the role's lock in `pg_locks` (`granted`, and `database` = the
@@ -2465,7 +2675,9 @@ before multi-instance is documented as supported; nothing here is a measured cla
   Disk: the notification queue can grow to 8 GB in `pg_notify/` while a session pins it
   (Failure modes); the database volume is sized for it or alerted on.
 * Ingest: one extra `INSERT` (outbox) and one `pg_notify` per batch; p99 ack latency grows at
-  most 10 % over `single` mode.
+  most 10 % over `single` mode. Both modes also take the seq guard's per-server `CSLSRV`
+  transaction lock, one statement per batch (T2.110, R105-02); Agent 10 measures ingest with
+  it.
 * Fan-out: per batch and instance *with local sockets*: one outbox read plus one primary-key
   event read, plus today's `publish_inner` queries; one primary-key read per `hl` and `cq`.
   Instances without sockets read nothing.
@@ -2543,7 +2755,8 @@ Alternatives:
 Consequences:
 * No breaking wire or contract change, `PROTOCOL_VERSION` unchanged. The only contract change is
   the optional `cluster` health object (7), additive under ADR-0003. The default `single` mode
-  keeps today's behaviour; its only addition is one idle connection for the guard lock.
+  keeps today's behaviour; its only additions are one idle connection for the guard lock and
+  the seq guard's `CSLSRV` lock statement per ingest batch (T2.110 amendment, item 7).
 * In `postgres` mode:
   * Revocations, highlights, quarantine notices and the match fan-out reach every instance, with
     the revocation bound of Decision 2.
@@ -2663,7 +2876,8 @@ migration.
     handler runs `publish_inner` on the local hub, skips processed ids and, outside catch-up,
     ignores outbox rows older than 10 min (RE-15). Tests: the golden sequence of messages per
     socket is identical in `single` and `postgres` mode for a scripted match; concurrent
-    batches of one server get outbox ids in commit order; a repeated `in` is processed once; an
+    batches of one server get outbox ids in commit order, also across a secret rotation
+    (`CSLSRV`, T2.110; R105-02's test); a repeated `in` is processed once; an
     `in` for an 11 min old row is ignored; with the test trigger the batch commits and the plugin
     gets its ack.
 11. `cluster::leader`, election (4): a dedicated leader `PgConnection`, never reconnected while
@@ -2686,7 +2900,8 @@ migration.
     (`SELECT clock_timestamp()`); demote then close on any error or timeout of the lease
     statement, and on a connection failure or the 3 s client timeout of the `hb` transaction;
     any SQL error of the `hb` transaction is only a failed send (RE-19); a lease check (< 8 s
-    since the last lease heartbeat, monotonic clock) before every leader action; the `error`
+    since the last lease heartbeat, monotonic clock) before every fenced write and every
+    maintenance job start, not in the engine's in-memory tick (T2.110, R105-07); the `error`
     log for a role lock held by a backend that is not a live instance's leader session (live:
     seen within 60 s; holders whose backend is younger than 10 s spared; the own row upserted
     at once on a new leader pid; T2.103, amendment items 5–6); the pool `hb` while the leader

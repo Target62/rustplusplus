@@ -1528,3 +1528,112 @@ In-place fixes are marked "(T2.103)". The header names T2.103.
 ### Recommended next steps
 1. Agent 08: the phase-2b deltas above, together with tasks 14–16, 19 and 21.
 2. Lead: merge T2.101 and this amendment together, so Decision 7 reads consistently.
+
+## 2026-12-07 — T2.110: ADR-0018 amended with the phase-2b findings (T2.104, T2.105, T2.107)
+
+### Tasks completed
+* New ADR-0018 amendment "Amendment (2026-12-07, from T2.104/T2.105/T2.107; Agent 01,
+  T2.110)", placed after the lead decision on the T2.103 amendment, items 1–12:
+  * Items 1–6 record Agent 08's six T2.104 ambiguities with Agent 11's positions:
+    * pool `hb` gate at 2 × interval: settled by T2.103 ruling 1 and the ~50 s lead decision;
+    * watermark 0 for "a server without a snapshot": bounded by outbox retention, about
+      20 min with the default 600 s prune interval;
+    * row errors: snapshots and stats yes; highlights insert stage only, and a `COMMIT` error
+      other than the ruled `54000` re-run demotes, as the code does;
+    * `notify_queue_ppm` is server-wide;
+    * engine catch-up is step 4, after step 3;
+    * stats row every 5 s, read through a 5 s cache: the age bound is 60–85 s.
+  * Item 7 (R105-02): the `CSLSRV` per-server transaction lock, as built in T2.107. It is taken
+    in both modes. It is internal and uncontended in `single` mode. Lock order and deadlock
+    freedom are stated. It uses the two-`int4` key space (`objsubid = 2`), so it cannot collide
+    with `CSLSINGL`/`CSLLDENG`/`CSLLDMNT` or any bigint key.
+  * Item 8 (R105-07): ruling to keep the code and amend the text. The lease check guards fenced
+    writes and maintenance job starts. The engine's in-memory tick, feed and publish need none,
+    because their only external effect goes through the fenced writes.
+  * Item 9 (R105-08): fix required (bump `demote_tx` before `demote_all`), one line, before
+    phase 3.
+  * Item 10 (R105-09): accepted, no fix.
+  * Item 11 (R105-10): accepted with a bound, no phase-3 task. Events that arrive while no
+    engine leader exists are uncounted: at most about 45 s of a server's ingest per failover on
+    a direct connection. The counters already reset at a handover, and SEC-307 is unaffected.
+  * Item 12: the debug-only hook test targets are `#![cfg(debug_assertions)]` (T2.107), and
+    CI's `rust-release-check` gate (T2.108) runs. R94-13 stays optional.
+* In-place fixes marked "(T2.110)":
+  * the header and the Review status line;
+  * T2.96 item 14 (the hooks);
+  * Decision 2 (outbox bullet: `CSLSRV`);
+  * Decision 4 (the lock-key list gains `CSLSRV`; "before every leader action" now reads every
+    fenced write and job start; the RE-22 invariant cites `CSLSRV`; "a server without a
+    snapshot"; restore replay not counted, with the R105-10 bound);
+  * Decision 7 (60–80 s becomes 60–85 s; `notify_queue_ppm` server-wide);
+  * the Performance budget (ingest);
+  * Consequences (`single` mode additions);
+  * tasks 10 and 12.
+* `csl-contracts` doc comments only, no type change:
+  * `ClusterHealth` (type doc and `notify_queue_ppm`: server-wide);
+  * `HighlightEngineCounters`: the stale "process-local" sentence now names `single` mode,
+    states that `postgres` mode serves the leader's counters, and gives the R105-10 gap.
+* API.md:
+  * `GET /v1/admin/storage`: `notify_queue_ppm` is server-wide;
+  * `GET /v1/admin/stats/telemetry`: the `postgres`-mode semantics (leader's row, 60–85 s,
+    empty after a leader change, uncounted leaderless gap).
+
+### Files modified
+* `DECISIONS.md` (ADR-0018 only), `crates/csl-contracts/src/api.rs` (doc comments),
+  `API.md` (two table rows), and this report.
+
+### Tests
+* `cargo fmt --all --check`: clean (FMT_OK).
+* `cargo test -p csl-contracts`: `test result: ok. 59 passed; 0 failed` (doc-tests: 0).
+* `cargo clippy -p csl-contracts --all-targets -- -D warnings`: clean. `cargo doc -p
+  csl-contracts --no-deps`: no warnings.
+* Every claim about the code was checked against the tree at `5e107b7`:
+  * `seqguard.rs:51` (`CSLSRV`, the first statement of the batch);
+  * `engine.rs` tenure loop (no `check_lease`; `leading()` checks the role);
+  * `runtime.rs:1219-1229` (`check_lease` demotes before the bump, so R105-08 is still open);
+  * `highlights.rs` (`restore_for_tenure` sets watermarks only for restored servers;
+    `servers_behind` defaults to 0; the restore replay does not call `warn_on_clock_drops`;
+    the stats ring samples every delay/4 = 15 s);
+  * `engine.rs` `stats_refresh` = 5 s;
+  * the CI `rust-release-check` job;
+  * the `#![cfg(debug_assertions)]` test targets.
+* Added prose lines in DECISIONS.md are ≤ 100 columns (checked over the diff).
+
+### Outstanding issues
+* API.md's realtime section still says revocation push and the socket caps are process-local
+  (F-08d). With phase 2b the revocation push reaches every instance in `postgres` mode. That
+  update belongs to the ADR's "API.md with the implementation" item for Agent 01 and is left
+  for a follow-up (it is not one of the T2.110 points). ARCHITECTURE.md §8 likewise.
+
+### Dependencies on other agents
+* **Agent 08:**
+  * R105-08: swap the two lines in `check_lease` (bump, then demote), before phase 3;
+  * R105-07 optional: `check_lease(Role::Engine)` at the top of the tenure's loop arms;
+  * R105-09 optional cleanups.
+* **Agent 10:** measure ingest p99 with the `CSLSRV` statement, in both modes (budget ≤ 10 %).
+* **Agent 13:**
+  * the `fenced_row_errors` alert is a runbook log match (no health field);
+  * the `notify_queue_ppm` alert text says server-wide;
+  * the secret-rotation deploy note for R105-02 is not needed;
+  * the stats counters' age bound is 60–85 s (the `engine_stats_age_s` 2 min alert is
+    unchanged).
+* **Agent 11 or the lead (SECURITY.md):** the "Revoked sessions" row text proposed in review
+  §4.6.
+* **Lead:** add `cargo check --release --locked -p csl-api --all-targets` to the CLAUDE.md
+  verification list.
+
+### Decisions needed from the lead
+1. R105-07: amend the text to the code (lease check on fenced writes and job starts only)
+   rather than require a per-batch check in the engine loop.
+2. R105-08: require the one-line fix before phase 3.
+3. R105-09: accept without a fix.
+4. R105-10: accept the uncounted leaderless gap with the stated bound (about 45 s per failover
+   on a direct connection), with no phase-3 task.
+5. R105-02: confirm that `CSLSRV` stays in both modes (one uncontended statement per batch in
+   `single` mode).
+6. R94-13: keep `cfg(debug_assertions)` plus the CI release gate; the feature stays optional.
+
+### Recommended next steps
+1. Agent 08: the R105-08 swap with the remaining phase-3 code items (R94-08 remainder, R102-10,
+   R105-11 head-of-line).
+2. Agent 01: an API.md/ARCHITECTURE.md §8 pass for the `postgres`-mode realtime notes.
