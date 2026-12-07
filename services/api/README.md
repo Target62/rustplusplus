@@ -142,8 +142,10 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 ### Monitoring and alert thresholds (F-58)
 
 There is no metrics stack (Prometheus etc.) in this service; the existing admin endpoints are the
-surface. Poll them with an admin session (or a service account with the admin role) every 60 s
-and alert on:
+surface. There is **no service account**: access tokens last 15 min (`CSL_ACCESS_TTL_S`) and
+refresh tokens rotate, so a poller signs in as a staff account and refreshes before each poll.
+`docs/release/ops-alerting.md` has the poller, the credential options and the alert actions. Poll
+every 60 s and alert on:
 
 | signal | source | recommended alert |
 |---|---|---|
@@ -151,6 +153,17 @@ and alert on:
 | maintenance job panics | `GET /v1/admin/storage` `maintenance_job_panics` (since process start; resets on restart) | warn on any increase (the job retries at its next interval; the cause is in the `error` log, message "maintenance job panicked"); page on 3 or more within 1 h |
 | dropped stale telemetry | `GET /v1/admin/stats/telemetry` `totals.ignored_stale` (and per `servers[]`) | warn on any increase (those highlights are lost; a dropped `match_started` loses the match); page when the 15-minute increase exceeds 1 % of `received` |
 | clock skew | same, `totals.ignored_clock` | warn on any sustained increase (a game server clock is wrong) |
+
+`GET /v1/admin/stats/telemetry` is **delayed** (SEC-307, ADR-0012/0012a): per-server counters
+and `pending` would show an admin, mid-round, that something just happened on a given server, so
+the endpoint serves the newest snapshot that is at least 60 s old (a snapshot is taken at most
+every 15 s, on a request; values are therefore 60 to 75 s behind, or as old as the previous poll
+for a rare poller). Before the first snapshot is 60 s old, the answer is empty (zero totals, no
+servers). Alert rules are unaffected apart from that lag. `EngineSink::live_stats` is for tests.
+
+Shutdown (SEC-308): once the shutdown signal fires, open realtime sockets get
+`Goodbye { server_shutdown }` and new `GET /v1/realtime` upgrades are answered `503` with
+`Retry-After`.
 
 `ignored_*` counters are process-local (F-08d): with several API instances sum the per-instance
 values and treat a decrease as a restart. `contains_private_audio` on admin queue items is not an
