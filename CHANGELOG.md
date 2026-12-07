@@ -23,6 +23,10 @@ hardware (see PROGRESS.md).
 - ADR-0017 refresh retry window (migration `20261216100001`): a refresh retried after a lost
   response gets the identical token pair instead of revoking the session. **Off by default**
   (`CSL_REFRESH_GRACE_S=0`); enable only after the runbook gate in `infra/deploy/README.md`.
+- Maintenance job `upload_reaper`: uploads stuck in `created`/`uploading` past the bucket's
+  multipart lifecycle (default 3 days) are aborted, the clip reset and its quota released.
+- Desktop/admin: admin thumbnails refetch once when their presigned URL expired; the collection
+  PATCH response is validated; hover preview flips above near the viewport bottom.
 - Admin: cross-tab refresh coordination (Web Locks + BroadcastChannel), "Labels unreadable" and
   "Undeclared voice" queue chips.
 
@@ -38,6 +42,8 @@ hardware (see PROGRESS.md).
 - `tools/qa/e2e.sh` and `verify-all.sh` use a per-run database and a free moto port.
 
 ### Security
+- `#![forbid(unsafe_code)]` in csl-contracts, csl-highlights, csl-telemetry, csl-storage and
+  csl-uploader (csl-api and csl-localdb already had it).
 - Refresh rotation re-reads the token family after the row lock (no new pair for a family revoked
   meanwhile); token responses carry `Cache-Control: no-store` and `Pragma: no-cache`.
 - `dev-loopback` (loopback http storage) is refused in any release-profile build of the uploader

@@ -40,7 +40,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-06c Live R2 validation — needs Cloudflare account/bucket/token (human)
 - ✅ F-08a (done; confirmed by T3.3 review) Wire `csl_storage::R2Store` into `services/api` `build_store` (removes dev-memory-store requirement) — T2.2
 - ✅ F-08b (done; confirmed by T3.3 review) Swap backend batch validation for `csl_telemetry::ingest::verify_request` + Postgres `SeqGuard`; plug `csl-highlights` into `HighlightSink` — T2.2
-- ☐ F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
+- ✅ (SlowDown T2.0; grace window ADR-0017 T2.55; reaper F-77 T2.64; WS 400 documented T2.64) F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
 - ▶ (T2.62 ADR-0018 Proposed: CSL_CLUSTER_MODE single|postgres, LISTEN/NOTIFY hints + outbox, advisory-lock leader for engine and maintenance, per-instance limits; T2.68 Agent 11 review next; implementation phases 0-3 after lead approval) F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
 - ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
 - ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
@@ -173,7 +173,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ (human/GitHub; split from T2.0b by T2.61) T2.0c First GitHub run of the `plugin (oxide compile)` job, make it blocking; Carbon coverage
 - ⛔ (needs live CSL data; split from F-04b) F-04c Recalibrate highlight scoring weights on real telemetry
 - ⛔ (needs the human-held updater key F-13d; split from F-13b) F-13e Updater `pubkey` and `tauri-plugin-updater` dependency
-- ☐ F-77 F-08c remainder: maintenance reaper for uploads stuck in `created`/`uploading` past the bucket multipart lifecycle (abort multipart, reset clip upload status, audit); decide/document realtime 400 vs 401 on missing upgrade headers (Agent 08)
+- ✅ (T2.64 7f44391: `CSL_UPLOAD_REAP_AFTER_S` (new; `CSL_UPLOAD_INFLIGHT_STALE_S` already meant the F-25 window), job `upload_reaper`, realtime 400 kept and documented) F-77 F-08c remainder: maintenance reaper for uploads stuck in `created`/`uploading` past the bucket multipart lifecycle (abort multipart, reset clip upload status, audit); decide/document realtime 400 vs 401 on missing upgrade headers (Agent 08)
 - ✅ (T2.65 03402fd/2334383; installer hook unverified on Windows) F-78 Crash folders: in-process handler writes `crashes`, WER LocalDumps writes `crashdumps`; pick one folder, align installer hook and docs/release/crash-reporting.md (F-23) (Agents 13/02)
 - ✅ (T2.66 8c31495; coverage mapped to e2e_server_pipeline/admin tests; clock-skew case added to release-checklist §5) F-79 m-15: remove or port the four `#[ignore]` placeholder tests in `tests/integration/tests/e2e_pipeline.rs` (Agent 12)
 - ✅ (lead: five crates forbid unsafe_code; desktop crate has Windows FFI in recorder/launcher.rs so stays under the SAFETY-comment rule) F-80 n-1: `#![forbid(unsafe_code)]` in crates without FFI (csl-contracts, csl-highlights, csl-telemetry, csl-storage, csl-uploader, desktop crate if feasible) (crate owners; lead batch)
