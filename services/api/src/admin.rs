@@ -330,9 +330,8 @@ pub async fn download(
     let status: String = row.try_get("upload_status")?;
     if row.try_get::<Option<i64>, _>("quarantined_at")?.is_some() {
         // F-27: the uploaded bytes did not match the declared sha256; the object is gone.
-        return Err(
-            ApiErr::conflict("clip is quarantined").with_extra("reason", json!("quarantined"))
-        );
+        return Err(ApiErr::conflict("clip is quarantined")
+            .with_reason(csl_contracts::api::ApiReason::Quarantined));
     }
     if status != "uploaded" {
         return Err(ApiErr::conflict("clip has not been uploaded"));

@@ -101,7 +101,7 @@ pub async fn check_capacity(
         tracing::warn!(used, size, cap, "global upload capacity reached");
         let mut e = ApiErr::rate_limited(CAPACITY_RETRY_AFTER_S);
         e.message = "upload capacity is temporarily exhausted; retry later".into();
-        return Err(e.with_extra("reason", serde_json::json!("upload_capacity")));
+        return Err(e.with_reason(csl_contracts::api::ApiReason::UploadCapacity));
     }
     Ok(())
 }
@@ -294,7 +294,7 @@ pub async fn create(
             "clip is quarantined (uploaded content did not match its sha256); delete it and \
              register it again",
         )
-        .with_extra("reason", serde_json::json!("quarantined")));
+        .with_reason(csl_contracts::api::ApiReason::Quarantined));
     }
 
     // Resume an active upload.
@@ -680,7 +680,7 @@ pub async fn complete(
             return Err(ApiErr::validation(format!(
                 "uploaded object is not an MP4 video ({why}); upload discarded"
             ))
-            .with_extra("reason", serde_json::json!("not_mp4")));
+            .with_reason(csl_contracts::api::ApiReason::NotMp4));
         }
         Err(e) => return Err(storage_err(e)),
     }

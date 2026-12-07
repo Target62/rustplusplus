@@ -87,6 +87,11 @@ impl ApiErr {
         self.extra.push((key, value));
         self
     }
+    /// Adds the typed `reason` refinement (T2.15, m-25; `csl_contracts::api::ApiReason`, the
+    /// vocabulary clients such as the uploader classify on).
+    pub fn with_reason(self, reason: csl_contracts::api::ApiReason) -> Self {
+        self.with_extra("reason", Value::String(reason.as_str().to_owned()))
+    }
 }
 
 impl IntoResponse for ApiErr {
@@ -128,4 +133,24 @@ impl From<StorageError> for ApiErr {
 /// True when the error is a Postgres unique violation (SQLSTATE 23505).
 pub fn is_unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csl_contracts::api::{ApiError, ApiErrorReason, ApiReason};
+
+    /// m-25: every typed reason reaches the wire as the string clients decode back to it, next
+    /// to the unchanged `{code, message}`.
+    #[tokio::test]
+    async fn with_reason_round_trips_through_the_contract_types() {
+        for reason in ApiReason::ALL {
+            let resp = ApiErr::conflict("x").with_reason(reason).into_response();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let err: ApiError = serde_json::from_slice(&body).unwrap();
+            assert_eq!((err.code.as_str(), err.message.as_str()), ("conflict", "x"));
+            let r: ApiErrorReason = serde_json::from_slice(&body).unwrap();
+            assert_eq!(r.reason, Some(reason));
+        }
+    }
 }

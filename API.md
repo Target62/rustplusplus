@@ -30,6 +30,9 @@ cap), `not_mp4` (400 on upload complete). With `CSL_TLS_TERMINATED_UPSTREAM=true
 carries `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 T2.9 (F-27) `reason: quarantined` (409 on `POST /v1/clips/{id}/upload` and on the admin
 download of a quarantined clip).
+T2.15 (m-25): the `reason` vocabulary is the shared enum `csl_contracts::api::ApiReason` (decode
+it next to `ApiError` with `ApiErrorReason`); unknown strings decode as `unknown`, so adding a
+reason is additive. The server emits reasons only through that enum.
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
