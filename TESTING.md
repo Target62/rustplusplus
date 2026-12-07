@@ -68,3 +68,7 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 * `security` (blocking): cargo-audit + cargo-deny for root and desktop locks (`.github/deny-desktop.toml`, no ignores), `pnpm audit --prod` for both apps. Expected red until the desktop lock update (T2.13c, SEC-203).
 * `lint-meta`: `.github/scripts/check-updater-config.sh` (SEC-216).
 * Local: actionlint clean; e2e.sh --strict 1 passed (56.5 s, 0 findings); root audit/deny clean; desktop lock: 4 advisories (RUSTSEC-2026-0459/-0009/-0194/-0195).
+
+### 2026-12-07 — lead verification after T2.13a merge (+ CSL_REQUIRE_E2E fix)
+* fmt OK; clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` (PG 16 + moto): **529 passed, 0 failed, 9 ignored** (e2e skipped cleanly without CSL_REQUIRE_E2E).
+* `tools/qa/e2e.sh --strict`: 1 passed (57.7 s), findings 0; ADR-0012a: staff 0 mid-round / 9 at round end; GDPR delete leaves 0 highlight rows.
