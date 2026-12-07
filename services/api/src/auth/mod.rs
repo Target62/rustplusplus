@@ -28,6 +28,9 @@ pub struct AuthUser {
     pub family_id: Uuid,
     /// When this session (token family) was created, i.e. the Steam login time.
     pub session_started_at: i64,
+    /// When the access token used for this request expires (Unix ms). F-45: a realtime socket
+    /// is closed with `Goodbye { token_expired }` at this instant.
+    pub access_expires_at: i64,
     /// Sorted lowest to highest privilege; always contains `Player`.
     pub roles: Vec<Role>,
 }
@@ -40,21 +43,16 @@ fn rank(r: Role) -> u8 {
     }
 }
 
-pub fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Player => "player",
-        Role::Editor => "editor",
-        Role::Admin => "admin",
-    }
+/// `user_roles.role` (names from csl-contracts, [`crate::wire`]).
+pub fn role_str(r: Role) -> String {
+    crate::wire::as_wire(&r)
 }
 
 pub fn parse_roles(names: &[String]) -> Vec<Role> {
     let mut roles = vec![Role::Player];
     for n in names {
-        let r = match n.as_str() {
-            "editor" => Role::Editor,
-            "admin" => Role::Admin,
-            _ => continue,
+        let Some(r) = crate::wire::from_wire::<Role>(n) else {
+            continue;
         };
         if !roles.contains(&r) {
             roles.push(r);
@@ -90,7 +88,7 @@ pub fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 /// Resolve an access token to its user (checks expiry and family revocation).
 pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<AuthUser> {
     let row = sqlx::query(
-        "SELECT a.user_id, a.family_id, u.steam_id, f.created_at AS family_created_at,
+        "SELECT a.user_id, a.family_id, a.expires_at, u.steam_id, f.created_at AS family_created_at,
                 COALESCE((SELECT array_agg(r.role) FROM user_roles r WHERE r.user_id = u.id), '{}') AS roles
          FROM access_tokens a
          JOIN token_families f ON f.id = a.family_id
@@ -109,6 +107,7 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<Auth
         steam_id: SteamId(u64::try_from(steam).unwrap_or(0)),
         family_id: row.try_get("family_id")?,
         session_started_at: row.try_get("family_created_at")?,
+        access_expires_at: row.try_get("expires_at")?,
         roles: parse_roles(&roles),
     })
 }
@@ -171,6 +170,9 @@ const STAFF_ROLES_SQL: &str = "EXISTS (SELECT 1 FROM user_roles r WHERE r.user_i
 pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
     let now = now_ms();
+    // m-10: insert and staff clamp in one transaction, so a staff family never exists with
+    // the player lifetime (not even after a crash between the two statements).
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO token_families (id, user_id, created_at, last_refreshed_at, expires_at)
          VALUES ($1, $2, $3, $3, $4)",
@@ -179,11 +181,11 @@ pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sq
     .bind(user_id.0)
     .bind(now)
     .bind(now + to_ms(state.cfg.refresh_ttl_s))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     // Staff sessions get the short absolute lifetime right away.
-    let mut conn = state.db.acquire().await?;
-    clamp_staff_family(&mut conn, id).await?;
+    clamp_staff_family(&mut tx, id).await?;
+    tx.commit().await?;
     Ok(id)
 }
 

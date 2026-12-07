@@ -65,11 +65,12 @@ the same device flow.
 | `CSL_AUTO_MIGRATE` | no | `true` | Apply migrations at start; `false` = fail while any are pending |
 | `CSL_HIGHLIGHT_TICK_MS` | no | 500 | Highlight engine `tick(now)` period (100..=5000; AGENT-04: 250..=1000) |
 | `CSL_HIGHLIGHT_SNAPSHOT_S` | no | 5 | Interval for persisting dirty highlight-engine snapshots |
+| `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` | no | 600000 | F-34: the highlight engine ignores events older than this at receive time (60000..=259200000, i.e. 1 min..72 h; also applied to restored snapshots). Drops are logged at warn and counted in `ignored_stale` (`GET /v1/admin/stats/telemetry`) |
 | `CSL_TRUST_PROXY` | no | false | Use the last `X-Forwarded-For` entry as client IP (only behind your own proxy) |
 | `CSL_ACCESS_TTL_S` / `CSL_REFRESH_TTL_S` | no | 900 / 5184000 | Token lifetimes (15 min / 60 days) |
 | `CSL_MAX_CLIP_BYTES` | no | 4 GiB | Max clip size |
 | `CSL_USER_QUOTA_BYTES` | no | 50 GiB | Per-user storage quota (uploaded + in-flight) |
-| `CSL_PART_SIZE_BYTES` | no | 16 MiB | Preferred multipart part size (min 5 MiB; raised automatically to stay <= 10 000 parts) |
+| `CSL_PART_SIZE_BYTES` | no | 16 MiB | Preferred multipart part size (5 MiB..=5 GiB, rounded up to whole MiB; raised automatically to stay <= 10 000 parts) |
 | `CSL_PRESIGN_TTL_S` | no | 900 | Presigned PUT lifetime (1..=900) |
 | `CSL_RL_AUTH_IP_PER_MIN` | no | 60 | Per-IP limit on public auth endpoints |
 | `CSL_RL_PRESIGN_USER_PER_MIN` | no | 120 | Per-user limit on part presigning |

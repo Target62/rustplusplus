@@ -93,3 +93,14 @@ Merged `worktree-agent-a0439455920c7ba6b` plus lead fixes 2874aad (desktop core 
 - Admin: typecheck OK, lint OK, prettier OK, `Tests 197 passed (197)`.
 - Drift guards caught the new field as designed (9 desktop failures before the TS mirror was added).
 - Not verified here: Windows pipe peer check, drive/junction checks (hardware checklist 27–31).
+
+## 2026-12-07 — lead verification T2.15 (backend follow-ups) merge
+
+Merged `worktree-agent-a3b266454fde67130` (40e3209..4e6cd72) on top of T2.13b; lead commit 58efa80 (report + env.example).
+
+- `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `CSL_REQUIRE_S3=1 cargo test --workspace` (PG 16 + moto :5121): 568 passed, 0 failed, 8 ignored.
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`: OK.
+- `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
+- Desktop core `cargo check --tests`: OK.
+- Admin: typecheck OK, `Tests 197 passed (197)`, build OK. Desktop: typecheck OK, `Tests 316 passed (316)`, build OK.

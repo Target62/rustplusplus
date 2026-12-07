@@ -26,6 +26,13 @@ pub struct Inner {
     pub secrets: SecretBox,
 }
 
+/// Building [`AppState`] failed (m-12: typed; only the binary uses `anyhow`).
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("cannot build the outbound HTTP client: {0}")]
+    Http(#[from] reqwest::Error),
+}
+
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
 
@@ -42,7 +49,7 @@ impl AppState {
         db: PgPool,
         store: DynStore,
         sink: Arc<dyn HighlightSink>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, StateError> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
@@ -60,6 +67,15 @@ impl AppState {
             sink,
             secrets,
         })))
+    }
+
+    /// m-23: count one request of `subject` (client IP or user id) against `class`.
+    pub fn limit(
+        &self,
+        class: crate::ratelimit::Limit,
+        subject: impl std::fmt::Display,
+    ) -> ApiResult<()> {
+        self.check_rate(&class.key(subject), class.per_min(&self.cfg))
     }
 
     pub fn check_rate(&self, key: &str, limit: u32) -> ApiResult<()> {

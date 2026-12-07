@@ -14,6 +14,11 @@
 //!   `CSL_HIGHLIGHT_SNAPSHOT_S` (default 5 s) and on shutdown; [`EngineSink::restore`] loads the
 //!   snapshots at startup and replays `telemetry_events` received since the snapshot (minus a
 //!   safety margin; the engine de-duplicates by event id), so a crash loses nothing.
+//! * **Health (F-34).** Events the engine drops for their timestamps are counted in
+//!   `EngineStats::ignored_clock` / `ignored_stale` (older than `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`,
+//!   default 10 min, at receive time). Every increase is logged at `warn` with the server, and
+//!   [`HighlightSink::stats`] feeds `GET /v1/admin/stats/telemetry`. A restored snapshot keeps
+//!   its stored engine config except `max_event_age_ms`, which always follows the environment.
 //! * **Output.** Only `Finalized` highlights are stored (`highlights`, server-authored per
 //!   ADR-0014: kinds, score, window, event ids, player SteamID, match, round) and pushed as
 //!   `HighlightDetected` to the owning user (looked up by SteamID). A player without an account
@@ -22,12 +27,14 @@
 
 use crate::state::{AppState, now_ms};
 use async_trait::async_trait;
+use csl_contracts::api::{HighlightEngineCounters, ServerEngineCounters, TelemetryEngineStats};
 use csl_contracts::highlight::Highlight;
 use csl_contracts::ids::{MatchId, ServerId, UserId};
 use csl_contracts::realtime::ServerMessage;
 use csl_contracts::telemetry::TelemetryEvent;
 use csl_highlights::{
-    EngineConfig, EngineOutput, EngineSnapshot, HighlightEngine, IngestMeta, SnapshotError,
+    EngineConfig, EngineOutput, EngineSnapshot, EngineStats, HighlightEngine, IngestMeta,
+    SnapshotError,
 };
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -56,6 +63,12 @@ pub trait HighlightSink: Send + Sync {
 
     /// Persist volatile state (called periodically and on shutdown).
     async fn flush(&self) {}
+
+    /// Engine health counters for `GET /v1/admin/stats/telemetry` (F-34); `None` when no
+    /// engine is attached.
+    fn stats(&self) -> Option<TelemetryEngineStats> {
+        None
+    }
 }
 
 /// No highlight engine attached: nothing is detected (tests, tools).
@@ -97,6 +110,50 @@ fn finalized(outputs: Vec<EngineOutput>, into: &mut Vec<Highlight>) {
             | EngineOutput::Retracted { .. }
             | EngineOutput::Ignored { .. } => {}
         }
+    }
+}
+
+fn counters(stats: &EngineStats, pending: usize) -> HighlightEngineCounters {
+    HighlightEngineCounters {
+        received: stats.received,
+        accepted: stats.accepted,
+        ignored_clock: stats.ignored_clock,
+        ignored_stale: stats.ignored_stale,
+        ignored_late: stats.ignored_late,
+        ignored_duplicate: stats.ignored_duplicate,
+        ignored_outside_match: stats.ignored_outside_match,
+        pending: u64::try_from(pending).unwrap_or(u64::MAX),
+    }
+}
+
+/// F-34: log at `warn` when a batch made the engine drop events for their timestamps.
+fn warn_on_clock_drops(server: ServerId, before: (u64, u64), after: &EngineStats) {
+    let stale = after.ignored_stale.saturating_sub(before.0);
+    let clock = after.ignored_clock.saturating_sub(before.1);
+    if stale > 0 || clock > 0 {
+        tracing::warn!(
+            server = %server.0,
+            stale,
+            clock,
+            total_stale = after.ignored_stale,
+            total_clock = after.ignored_clock,
+            "highlight engine ignored telemetry events for their timestamps (stale: older than \
+             CSL_HIGHLIGHT_MAX_EVENT_AGE_MS at receive time; clock: implausible occurred_at); \
+             highlights of those events are lost"
+        );
+    }
+}
+
+/// Override `config.ingest.max_event_age_ms` of a stored snapshot (JSON) with `max_age`, so the
+/// environment wins over the value the snapshot was taken with. A snapshot without that field
+/// (other format) is left untouched; `from_snapshot` then validates it as usual.
+fn override_max_event_age(snap: &mut serde_json::Value, max_age: i64) {
+    if let Some(v) = snap
+        .get_mut("config")
+        .and_then(|c| c.get_mut("ingest"))
+        .and_then(|i| i.get_mut("max_event_age_ms"))
+    {
+        *v = serde_json::Value::from(max_age);
     }
 }
 
@@ -144,7 +201,8 @@ impl EngineSink {
         for row in rows {
             let server = ServerId(row.try_get("server_id")?);
             let taken_at: i64 = row.try_get("taken_at")?;
-            let snap: serde_json::Value = row.try_get("snapshot")?;
+            let mut snap: serde_json::Value = row.try_get("snapshot")?;
+            override_max_event_age(&mut snap, self.cfg.ingest.max_event_age_ms);
             let engine = match serde_json::from_value::<EngineSnapshot>(snap)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
@@ -251,11 +309,44 @@ impl HighlightSink for EngineSink {
             slot.engine.bind_match_id(batch.server_id, key, *id);
         }
         let meta = IngestMeta::verified(batch.now_ms);
+        let st = slot.engine.stats();
+        let before = (st.ignored_stale, st.ignored_clock);
         for ev in batch.events {
             finalized(slot.engine.ingest(batch.server_id, ev, meta), &mut found);
         }
+        warn_on_clock_drops(batch.server_id, before, slot.engine.stats());
         slot.dirty = true;
         found
+    }
+
+    fn stats(&self) -> Option<TelemetryEngineStats> {
+        let g = self.lock();
+        let mut servers: Vec<ServerEngineCounters> = g
+            .iter()
+            .map(|(id, s)| ServerEngineCounters {
+                server_id: *id,
+                counters: counters(s.engine.stats(), s.engine.pending_count()),
+            })
+            .collect();
+        drop(g);
+        servers.sort_by_key(|s| s.server_id);
+        let mut totals = HighlightEngineCounters::default();
+        for s in &servers {
+            let c = &s.counters;
+            totals.received += c.received;
+            totals.accepted += c.accepted;
+            totals.ignored_clock += c.ignored_clock;
+            totals.ignored_stale += c.ignored_stale;
+            totals.ignored_late += c.ignored_late;
+            totals.ignored_duplicate += c.ignored_duplicate;
+            totals.ignored_outside_match += c.ignored_outside_match;
+            totals.pending += c.pending;
+        }
+        Some(TelemetryEngineStats {
+            max_event_age_ms: self.cfg.ingest.max_event_age_ms,
+            totals,
+            servers,
+        })
     }
 
     async fn tick(&self, now_ms: i64) -> Vec<(ServerId, Highlight)> {

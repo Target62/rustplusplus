@@ -31,7 +31,7 @@ Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06), status up
 | Desktop WebView | XSS → local file/command abuse | Strict CSP, no FS/shell/HTTP JS APIs, commands take ids/enums not paths, asset scope = clips folder (SEC-206/210 open) |
 | Uploads | Storage abuse | Size caps, per-user quota, rate limits, content-type pinning; global in-flight cap reserved in a short transaction, provider call outside any lock (M-1); thumbnails must be 128 B..512 KiB with a JPEG SOI + JFIF/Exif header, checked server-side by ranged read, and are deleted with a quarantined clip (SEC-209) |
 | Upload content | Client uploads bytes other than the ones it declared (`sha256`), e.g. a polyglot behind an MP4 header | At complete: part plan, size, MP4 header sniff (F-25). After: async verifier streams the object into SHA-256; mismatch → quarantine (object deleted, hidden from staff views and downloads, audit `clip.quarantine`, owner notified) (F-27). **`sha256` is client-declared until `sha256_verification = verified`**; do not rely on it before |
-| Revoked sessions | A stolen/revoked token keeps an open WebSocket | Logout, refresh reuse, role change and account deletion push `Goodbye{session_revoked}` to the session's sockets at once (in-process; other instances: periodic re-check, `CSL_WS_REVALIDATE_S`, default 60 s) (F-31) |
+| Revoked sessions | A stolen/revoked token keeps an open WebSocket | Logout, refresh reuse, role change and account deletion push `Goodbye{session_revoked}` to the session's sockets at once (in-process; other instances: periodic re-check, `CSL_WS_REVALIDATE_S`, default 60 s) (F-31). A socket also closes with `Goodbye{token_expired}` when the access token it was opened with expires (≤ 15 min; per-socket timer, F-45), so a leaked access token cannot keep a socket open past its lifetime |
 | Privacy | Voice/mic recorded unintentionally | Voice/mic off by default and not mixed (ADR-0013); Voice/Mic tracks stripped on upload unless opted in (gap: voice in the Mix, SEC-201); auto-upload off by default; local paths never sent; account export/deletion |
 | Supply chain | Malicious deps | cargo-audit, cargo-deny, pnpm audit in CI (non-blocking; desktop lockfile not yet covered, SEC-203); lockfiles committed |
 
@@ -47,7 +47,10 @@ Account deletion (`DELETE /v1/me`, SEC-009/204/207): sessions revoked, clips, up
 (clip, `approved/` copy, thumbnail) and the highlights detected for the SteamID deleted; audit
 rows keep the action but lose the actor id, IP and personal detail fields (`steam_id`, `owner`,
 and `editor` of `clip.assign`, replaced by `editor_deleted: true`, so the assignment history of
-the clip stays intelligible without naming the person). **Kept**, because they are tournament
+the clip stays intelligible without naming the person). Objects are queued in the same
+transaction that deletes the rows; the request deletes them for at most 10 s and the maintenance
+job finishes the rest (T2.15, m-8), so a slow store delays erasure of the bytes but never loses
+it. **Kept**, because they are tournament
 records produced by the game servers about every player (users and non-users alike) and are
 keyed by SteamID, not by the account: raw `telemetry_events` (deleted by the telemetry retention,
 default 90 d) and the `matches`/`match_teams`/`match_players`/`rounds` rosters and results (no

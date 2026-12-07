@@ -14,10 +14,14 @@
 //!    stops adding clips once their sizes exceed `CSL_MAINT_SHA256_MAX_BYTES` (20 GiB; the first
 //!    clip is always taken so a clip larger than the budget still progresses). The claim is one
 //!    `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)` that pushes `sha256_next_attempt_at`
-//!    forward by a **lease** (the per-object timeout + 60 s) and increments
-//!    `sha256_attempts`: concurrent runs on other API instances skip claimed rows, and a run
-//!    that dies leaves the clip to be retried when the lease ends. No transaction is held while
-//!    hashing.
+//!    forward by a **lease** and increments `sha256_attempts`: concurrent runs on other API
+//!    instances skip claimed rows, and a run that dies leaves the clip to be retried when the
+//!    lease ends. No transaction is held while hashing. The lease accounts for queueing
+//!    inside the batch (T2.15, m-3): a clip's budget is its per-object timeout + 60 s, and the
+//!    clip of rank `k` gets `now + (budgets of clips 1..k-1) / concurrency + own budget`, an
+//!    upper bound on when it finishes since workers take clips in rank order; before, every
+//!    clip got only its own budget and the last ones of a slow batch could be re-claimed by
+//!    another instance before they started.
 //! 2. **Hashes** the claimed objects, at most `CSL_MAINT_SHA256_CONCURRENCY` (2) at a time,
 //!    with [`crate::store::Store::hash_object`]: one presigned `GET` streamed chunk by chunk
 //!    into SHA-256 (constant memory, never the whole object; at most `size + 1` bytes are
@@ -155,7 +159,8 @@ enum Outcome {
     Missing,
 }
 
-/// Claim a bounded batch (see the module docs). The lease is computed per clip from its size.
+/// Claim a bounded batch (see the module docs). The lease is computed per clip from its size
+/// and its rank in the batch (m-3), and the batch is returned in rank order.
 async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, sqlx::Error> {
     let now = now_ms();
     let rows = sqlx::query(
@@ -176,33 +181,49 @@ async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, s
          )
          UPDATE clips c
          SET sha256_attempts = c.sha256_attempts + 1,
-             sha256_next_attempt_at = $1 + $4 + (c.size_bytes::numeric * 1000 / $5)::bigint
+             -- m-3: queue-aware lease. Clip `rn` starts once the clips ahead of it leave a
+             -- worker free: with `$6` workers that is at most (their budgets) / $6 from now
+             -- (greedy list scheduling keeps every worker busy until then). Its own budget is
+             -- added on top. budget = $4 (base timeout + margin) + size / $5 (bytes per ms).
+             sha256_next_attempt_at = $1 + (
+                 ((b.rn - 1) * $4 + (b.running - c.size_bytes) * 1000 / $5) / $6
+                 + $4 + c.size_bytes::numeric * 1000 / $5
+             )::bigint
          FROM budget b
          WHERE c.id = b.id AND (b.rn = 1 OR b.running <= $3)
-         RETURNING c.id, c.owner_id, c.object_key, c.size_bytes, c.sha256, c.sha256_attempts",
+         RETURNING c.id, c.owner_id, c.object_key, c.size_bytes, c.sha256, c.sha256_attempts,
+                   b.rn",
     )
     .bind(now)
     .bind(cfg.batch.max(1))
     .bind(i64::try_from(cfg.max_bytes).unwrap_or(i64::MAX))
     .bind(ms(BASE_TIMEOUT + LEASE_MARGIN))
     .bind(i64::try_from(MIN_BYTES_PER_S).unwrap_or(i64::MAX))
+    .bind(i64::try_from(cfg.concurrency.max(1)).unwrap_or(1))
     .fetch_all(&state.db)
     .await?;
-    rows.iter()
+    let mut claimed = rows
+        .iter()
         .map(|r| {
-            Ok(Claimed {
-                id: r.try_get("id")?,
-                owner: r.try_get("owner_id")?,
-                key: r.try_get("object_key")?,
-                size: u64::try_from(r.try_get::<i64, _>("size_bytes")?).unwrap_or(0),
-                declared: r
-                    .try_get::<Option<String>, _>("sha256")?
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
-                attempts: r.try_get("sha256_attempts")?,
-            })
+            Ok((
+                r.try_get::<i64, _>("rn")?,
+                Claimed {
+                    id: r.try_get("id")?,
+                    owner: r.try_get("owner_id")?,
+                    key: r.try_get("object_key")?,
+                    size: u64::try_from(r.try_get::<i64, _>("size_bytes")?).unwrap_or(0),
+                    declared: r
+                        .try_get::<Option<String>, _>("sha256")?
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                    attempts: r.try_get("sha256_attempts")?,
+                },
+            ))
         })
-        .collect()
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    // RETURNING order is unspecified: hash in lease (rank) order, which the leases assume.
+    claimed.sort_by_key(|(rn, _)| *rn);
+    Ok(claimed.into_iter().map(|(_, c)| c).collect())
 }
 
 async fn hash(state: &AppState, c: &Claimed) -> Outcome {

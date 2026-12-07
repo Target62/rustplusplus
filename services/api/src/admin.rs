@@ -17,9 +17,9 @@ use axum::http::StatusCode;
 use csl_contracts::api::{
     AddCollectionItemRequest, AdminClipItem, AdminMatch, AdminMatchTeam, AdminTournament,
     AdminUser, AssignRequest, Collection, CollectionDetail, CreateCollectionRequest, DownloadUrl,
-    GameServerInfo, Page, RegisterServerRequest, ReorderCollectionRequest, ReviewRequest,
-    ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification, StorageAnalytics,
-    StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
+    GameServerInfo, Page, PageQuery, RegisterServerRequest, ReorderCollectionRequest,
+    ReviewRequest, ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification,
+    StorageAnalytics, StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
 };
 use csl_contracts::ids::{ClipId, MatchId, ServerId, SteamId, TournamentId, UserId};
 use serde::Deserialize;
@@ -46,33 +46,18 @@ fn steam_id_arg(s: &str) -> Option<i64> {
         .flatten()
 }
 
-fn review_str(s: ReviewStatus) -> &'static str {
-    match s {
-        ReviewStatus::Pending => "pending",
-        ReviewStatus::Approved => "approved",
-        ReviewStatus::Rejected => "rejected",
-        ReviewStatus::NeedsEdit => "needs_edit",
-    }
+/// `clips.review_status` (names from csl-contracts, [`crate::wire`]).
+fn review_str(s: ReviewStatus) -> String {
+    crate::wire::as_wire(&s)
 }
 
 pub(crate) fn parse_review(s: &str) -> ReviewStatus {
-    match s {
-        "approved" => ReviewStatus::Approved,
-        "rejected" => ReviewStatus::Rejected,
-        "needs_edit" => ReviewStatus::NeedsEdit,
-        _ => ReviewStatus::Pending,
-    }
+    crate::wire::from_wire(s).unwrap_or(ReviewStatus::Pending)
 }
 
 /// `clips.sha256_verified` (F-27).
 pub(crate) fn parse_sha256_state(s: &str) -> Sha256Verification {
-    match s {
-        "pending" => Sha256Verification::Pending,
-        "verified" => Sha256Verification::Verified,
-        "mismatch" => Sha256Verification::Mismatch,
-        "error" => Sha256Verification::Error,
-        _ => Sha256Verification::Unknown,
-    }
+    crate::wire::from_wire(s).unwrap_or(Sha256Verification::Unknown)
 }
 
 const ITEM_COLS: &str = "c.created_at, c.highlight_score, c.review_status, c.review_note, \
@@ -188,7 +173,7 @@ pub async fn queue(
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c {ITEM_JOINS} \
-         WHERE c.upload_status = 'uploaded'"
+         WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL"
     ));
     if let Some(t) = q.tournament.as_deref().filter(|t| !t.is_empty()) {
         match Uuid::parse_str(t) {
@@ -204,8 +189,13 @@ pub async fn queue(
         qb.push(" AND c.match_id = ").push_bind(m);
     }
     if let Some(t) = q.team.as_deref().filter(|t| !t.is_empty()) {
-        qb.push(" AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE ")
-            .push_bind(like(t))
+        // H2 (T2.15): the joined-names condition uses the trigram index
+        // `clips_team_names_trgm_idx`; the per-element EXISTS keeps the exact semantics.
+        let pattern = like(t);
+        qb.push(" AND csl_team_names_text(c.team_names) ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE ")
+            .push_bind(pattern)
             .push(")");
     }
     if let Some(p) = q.player.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -285,7 +275,10 @@ pub async fn queue(
     });
     qb.push(" LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(&state.db).await?;
+    // H2: unnamed statement, so every run is planned with its actual filter values (a cached
+    // generic plan cannot tell a rare substring from one most clips match, and would pick the
+    // trigram bitmap scan + sort for both).
+    let rows = qb.build().persistent(false).fetch_all(&state.db).await?;
     let take = usize::try_from(limit).unwrap_or(50);
     let mut items = Vec::new();
     for r in rows.iter().take(take) {
@@ -322,9 +315,8 @@ pub async fn download(
     let status: String = row.try_get("upload_status")?;
     if row.try_get::<Option<i64>, _>("quarantined_at")?.is_some() {
         // F-27: the uploaded bytes did not match the declared sha256; the object is gone.
-        return Err(
-            ApiErr::conflict("clip is quarantined").with_extra("reason", json!("quarantined"))
-        );
+        return Err(ApiErr::conflict("clip is quarantined")
+            .with_reason(csl_contracts::api::ApiReason::Quarantined));
     }
     if status != "uploaded" {
         return Err(ApiErr::conflict("clip has not been uploaded"));
@@ -458,12 +450,6 @@ fn collection_from_row(r: &PgRow) -> ApiResult<Collection> {
 const COLLECTION_SELECT: &str = "SELECT c.id, c.name, c.description, c.created_by, c.created_at, \
     (SELECT count(*) FROM collection_items i WHERE i.collection_id = c.id) AS item_count \
     FROM collections c";
-
-#[derive(Deserialize)]
-pub struct PageQuery {
-    cursor: Option<String>,
-    limit: Option<u32>,
-}
 
 /// `GET /v1/admin/collections`
 pub async fn collections_list(
@@ -875,6 +861,20 @@ fn rotation_grace_until(now: i64) -> Option<i64> {
     (grace > 0).then(|| now.saturating_add(i64::try_from(grace.min(86_400)).unwrap_or(900) * 1000))
 }
 
+/// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health counters,
+/// notably `ignored_stale` / `ignored_clock`. Process-local (F-08d). 404 when this build runs
+/// without a highlight engine.
+pub async fn telemetry_stats(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> ApiResult<Json<csl_contracts::api::TelemetryEngineStats>> {
+    state
+        .sink
+        .stats()
+        .map(Json)
+        .ok_or_else(|| ApiErr::not_found("no highlight engine attached"))
+}
+
 /// `GET /v1/admin/storage`
 pub async fn storage(
     State(state): State<AppState>,
@@ -884,7 +884,11 @@ pub async fn storage(
         "SELECT count(*) AS total,
                 count(*) FILTER (WHERE upload_status = 'uploaded') AS uploaded,
                 COALESCE(sum(size_bytes) FILTER (WHERE upload_status = 'uploaded'), 0)::bigint AS bytes,
-                count(*) FILTER (WHERE upload_status = 'uploaded' AND verified) AS verified
+                count(*) FILTER (WHERE upload_status = 'uploaded' AND verified) AS verified,
+                count(*) FILTER (WHERE upload_status = 'uploaded' AND sha256_verified = 'pending')
+                    AS sha_pending,
+                min(uploaded_at) FILTER (WHERE upload_status = 'uploaded'
+                                         AND sha256_verified = 'pending') AS sha_oldest
          FROM clips",
     )
     .fetch_one(&state.db)
@@ -957,6 +961,8 @@ pub async fn storage(
                 })
             })
             .collect::<ApiResult<_>>()?,
+        sha256_pending: u(totals.try_get("sha_pending")?),
+        sha256_oldest_pending_at: totals.try_get("sha_oldest")?,
     }))
 }
 
@@ -1219,7 +1225,7 @@ pub async fn user_roles_set(
         .ok_or_else(|| ApiErr::not_found("user not found"))?;
     let before = admin_user(&before)?;
 
-    let names: Vec<String> = wanted.iter().map(|r| role_str(*r).to_owned()).collect();
+    let names: Vec<String> = wanted.iter().map(|r| role_str(*r)).collect();
     let mut tx = state.db.begin().await?;
     sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND NOT (role = ANY($2))")
         .bind(id.0)
@@ -1241,11 +1247,7 @@ pub async fn user_roles_set(
     tx.commit().await?;
     // Existing sessions of the target were issued under the old roles (and the old lifetime
     // policy): end them so the new role set and SEC-005 lifetimes apply from the next login.
-    let mut before_names: Vec<String> = before
-        .roles
-        .iter()
-        .map(|r| role_str(*r).to_owned())
-        .collect();
+    let mut before_names: Vec<String> = before.roles.iter().map(|r| role_str(*r)).collect();
     before_names.sort();
     before_names.dedup();
     let mut after_sorted = names.clone();

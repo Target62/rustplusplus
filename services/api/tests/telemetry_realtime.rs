@@ -1530,3 +1530,133 @@ async fn previous_secret_is_accepted_during_rotation_grace() {
         401
     );
 }
+
+/// Raw text frames the socket delivers within `ms` (pings ignored), as JSON values, so a test
+/// can assert on what is on the wire (e.g. that no `alive` key is ever sent).
+async fn drain_raw(ws: &mut Ws, ms: u64) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => return out,
+            Ok(Some(Ok(Message::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+            Ok(Some(Ok(_))) => continue,
+            Ok(_) => return out,
+        }
+    }
+}
+
+/// Whether any object anywhere inside `v` has an `alive` key.
+fn has_alive_key(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => m.contains_key("alive") || m.values().any(has_alive_key),
+        serde_json::Value::Array(a) => a.iter().any(has_alive_key),
+        _ => false,
+    }
+}
+
+/// F-49 (ADR-0012a, SEC-202): staff observers, an editor and an admin who are not on the match
+/// roster, get the player view on the wire: during a live round 0 kill-feed entries and no
+/// `alive` key in any frame, however many kill batches arrive; at round end every withheld
+/// entry, in order, right before `round_ended`. Until T2.15 only the QA e2e covered the admin
+/// observer.
+#[tokio::test]
+async fn staff_observers_get_no_kill_feed_or_alive_mid_round_and_everything_at_round_end() {
+    let app = TestApp::spawn().await;
+    let (_a, sid, secret) = admin_and_server(&app).await;
+    let editor = app.login_as(P4 + 300, &[Role::Editor]).await;
+    let admin_obs = app.login_as(P4 + 301, &[Role::Admin]).await;
+    let mut observers = [
+        ("editor observer", ws_connect(&app, &editor).await),
+        ("admin observer", ws_connect(&app, &admin_obs).await),
+    ];
+    for (_, ws) in &mut observers {
+        assert!(matches!(next_msg(ws).await, ServerMessage::Hello { .. }));
+    }
+
+    let start = vec![
+        match_started(
+            1,
+            "obs",
+            &[("a", "Alpha", &[P1, P2]), ("b", "Bravo", &[P3, P4])],
+        ),
+        ev_round(2, "obs", 1, TelemetryEventKind::RoundStarted { round: 1 }),
+    ];
+    ack(app.send_batch(sid, &secret, &batch(sid, start)).await).await;
+    for (name, ws) in &mut observers {
+        let got = drain_raw(ws, 300).await;
+        assert!(!got.is_empty(), "{name}: no boundary update");
+        for f in &got {
+            assert_eq!(f["type"], "match_update", "{name}: {f}");
+            assert!(!has_alive_key(f), "{name}: alive on the wire: {f}");
+            assert!(f["live"]["own_team_key"].is_null(), "{name}: {f}");
+        }
+    }
+
+    // Three separate batches of kills/downs/revives during round 1.
+    let mut seq = 3;
+    let mut kill_ids = vec![];
+    for (a, v) in [(P1, P3), (P3, P2), (P1, P4)] {
+        let mut events = vec![ev_round(
+            seq,
+            "obs",
+            1,
+            TelemetryEventKind::PlayerDowned {
+                attacker: Some(csl_contracts::ids::SteamId(a)),
+                victim: csl_contracts::ids::SteamId(v),
+                weapon: Some("rifle.ak".into()),
+                distance_m: Some(12.0),
+                headshot: false,
+            },
+        )];
+        let k = kill_round(seq + 1, "obs", 1, a, v);
+        kill_ids.push(k.event_id.0);
+        events.push(k);
+        seq += 2;
+        ack(app.send_batch(sid, &secret, &batch(sid, events)).await).await;
+        for (name, ws) in &mut observers {
+            let got = drain_raw(ws, 250).await;
+            assert!(got.is_empty(), "{name} received mid-round: {got:?}");
+        }
+    }
+
+    // Round end: every withheld kill, in order, then round_ended, then the score update.
+    let end = ev_round(
+        seq,
+        "obs",
+        1,
+        TelemetryEventKind::RoundEnded {
+            round: 1,
+            winner_team_key: Some("a".into()),
+        },
+    );
+    ack(app.send_batch(sid, &secret, &batch(sid, vec![end])).await).await;
+    for (name, ws) in &mut observers {
+        let got = drain_raw(ws, 500).await;
+        assert!(got.iter().all(|f| !has_alive_key(f)), "{name}: {got:?}");
+        let types: Vec<&str> = got.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        let feeds = types.iter().filter(|t| **t == "feed_event").count();
+        let ended_at = types.iter().position(|t| *t == "round_ended");
+        assert!(feeds >= kill_ids.len(), "{name}: {types:?}");
+        assert!(
+            ended_at.is_some_and(|i| types[..i].iter().all(|t| *t == "feed_event")),
+            "{name}: feed must precede round_ended: {types:?}"
+        );
+        assert_eq!(types.last(), Some(&"match_update"), "{name}: {types:?}");
+        let feed_ids: Vec<String> = got
+            .iter()
+            .filter(|f| f["type"] == "feed_event")
+            .filter_map(|f| f["event_id"].as_str().map(str::to_owned))
+            .collect();
+        let kills: Vec<String> = feed_ids
+            .into_iter()
+            .filter(|id| kill_ids.iter().any(|k| k.to_string() == *id))
+            .collect();
+        assert_eq!(
+            kills,
+            kill_ids.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+            "{name}: every kill, in order"
+        );
+    }
+}

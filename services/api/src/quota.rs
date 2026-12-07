@@ -188,7 +188,7 @@ pub async fn check_upload(
                 limit,
                 tier.as_str()
             ))
-            .with_extra("reason", json!("quota_exceeded"))
+            .with_reason(csl_contracts::api::ApiReason::QuotaExceeded)
             .with_extra("tier", json!(tier.as_str()))
             .with_extra("limit_bytes", json!(limit))
             .with_extra("used_bytes", json!(used)));
@@ -212,7 +212,7 @@ pub async fn check_upload(
             let retry_ms = row.1.map_or(DAY_MS, |oldest| oldest + DAY_MS - now_ms());
             let retry_s = u64::try_from(retry_ms.max(1000) / 1000).unwrap_or(1);
             let mut e = ApiErr::rate_limited(retry_s)
-                .with_extra("reason", json!("daily_upload_cap"))
+                .with_reason(csl_contracts::api::ApiReason::DailyUploadCap)
                 .with_extra("tier", json!(tier.as_str()))
                 .with_extra("limit_bytes", json!(limit))
                 .with_extra("used_bytes", json!(used));
