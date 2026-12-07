@@ -95,8 +95,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
 - ▶ (T2.15) F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
 - ⛔ F-46 Retention rule for match rosters/results kept after account deletion (CSL / owner decision)
-- ☐ F-47 Desktop: delete-dialog wording (SEC-207), `reauth_required` on delete-account, WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
-- ▶ F-48 Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
+- ☐ F-47 Desktop: delete-dialog wording incl. kept match records (SEC-207), re-sign-in flow on `reauth_required` (SEC-204), WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
+- ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
+- ☐ F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
+- ☐ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
