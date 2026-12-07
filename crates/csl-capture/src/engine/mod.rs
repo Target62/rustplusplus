@@ -26,6 +26,7 @@ pub use backend::{
 use crate::audio::{AudioFeed, AudioSink, AudioTrackConfig, track_id_for_role};
 use crate::buffer::{BufferLimits, SharedReplayBuffer};
 use crate::clock;
+use crate::latency::LatencyWindow;
 use crate::pacer::{MAX_FPS, MIN_FPS};
 use capture::{CaptureParams, CaptureReport};
 use csl_contracts::clip::VideoCodec;
@@ -35,6 +36,7 @@ use csl_contracts::recorder::{
     RecorderRequest, RecorderState, RecorderStatus, SaveClipRequest,
 };
 use csl_contracts::settings::{ReplaySettings, Resolution};
+use csl_contracts::time::CaptureMicros;
 use output::OutputPolicy;
 use saver::{SaveJob, Saver};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -68,6 +70,8 @@ pub(crate) struct LiveStats {
     frames_dropped: AtomicU64,
     /// Exponentially weighted moving average, µs.
     latency_ewma_us: AtomicU64,
+    /// P-H4: the same samples, as a rolling 10 s histogram (lock-free, no allocation).
+    latency_window: LatencyWindow,
     width: AtomicU32,
     height: AtomicU32,
     info: Mutex<(Option<String>, Option<String>)>,
@@ -83,7 +87,9 @@ impl LiveStats {
     pub(crate) fn frames_dropped_add(&self, n: u64) {
         self.frames_dropped.fetch_add(n, Ordering::Relaxed);
     }
-    pub(crate) fn record_latency(&self, us: u64) {
+    /// One frame's encode latency `us`, measured (packet out) at capture-clock time `now_us`.
+    /// Capture thread, once per encoded frame: no allocation, no lock.
+    pub(crate) fn record_latency(&self, us: u64, now_us: CaptureMicros) {
         // EWMA with alpha = 1/16; single writer (capture thread), so load+store is fine.
         let old = self.latency_ewma_us.load(Ordering::Relaxed);
         let new = if old == 0 {
@@ -92,6 +98,7 @@ impl LiveStats {
             old - old / 16 + us / 16
         };
         self.latency_ewma_us.store(new, Ordering::Relaxed);
+        self.latency_window.record(us, now_us);
     }
     pub(crate) fn set_running(
         &self,
@@ -261,11 +268,10 @@ impl<B: MediaBackend> Engine<B> {
             buffered_ms: (b.duration_us() / 1_000) as u64,
             buffered_bytes: b.bytes,
             encode_latency_us: self.stats.latency_ewma_us.load(Ordering::Relaxed),
+            encode_latency_histogram: self.stats.latency_window.snapshot(clock::now_us()),
             target_process,
             audio: self.audio_status.clone(),
             game_audio_mode: self.game_audio_mode,
-            // P-H4: histogram not wired yet (Agent 02).
-            encode_latency_histogram: None,
         }
     }
 
@@ -458,6 +464,8 @@ impl<B: MediaBackend> Engine<B> {
                 "replay buffer is disabled in settings",
             ));
         }
+        // P-H4: the latency window starts empty with every buffering run (no writer yet).
+        self.stats.latency_window.reset();
         // Start the capture thread and wait for its first report.
         self.generation += 1;
         let stop = Arc::new(AtomicBool::new(false));

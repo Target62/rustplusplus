@@ -213,7 +213,7 @@ impl<E: VideoEncoder> Session<'_, E> {
                 .position(|&(pts, _)| pts == pkt.pts_us)
                 && let Some((_, t)) = self.in_flight.remove(i)
             {
-                self.p.stats.record_latency((now - t).max(0) as u64);
+                self.p.stats.record_latency((now - t).max(0) as u64, now);
             }
         }
         let mut need_key = false;
