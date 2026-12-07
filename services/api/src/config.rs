@@ -125,6 +125,17 @@ pub struct Config {
     /// instance are pushed immediately (F-31).
     pub ws_revalidate: Duration,
     pub ws_queue: usize,
+    /// SEC-021: concurrent sockets per user (`CSL_WS_MAX_PER_USER`, default 8, 1..=1000).
+    pub ws_max_per_user: usize,
+    /// SEC-021: concurrent sockets per client IP bucket, IPv4 /32 or IPv6 /64
+    /// (`CSL_WS_MAX_PER_IP`, default 64, 1..=100000). LAN events behind one NAT need headroom.
+    pub ws_max_per_ip: usize,
+    /// SEC-021: WebSocket upgrade attempts per client IP bucket and minute, counted before
+    /// authentication (`CSL_RL_WS_UPGRADE_IP_PER_MIN`, default 120).
+    pub rl_ws_upgrade_ip_per_min: u32,
+    /// SEC-021: WebSocket upgrades per user and minute (`CSL_RL_WS_UPGRADE_USER_PER_MIN`,
+    /// default 30).
+    pub rl_ws_upgrade_user_per_min: u32,
 }
 
 impl std::fmt::Debug for Config {
@@ -152,7 +163,7 @@ impl Config {
         Self {
             bind_addr: SocketAddr::from(([0, 0, 0, 0], 8080)),
             database_url: database_url.into(),
-            db_max_connections: 10,
+            db_max_connections: 20,
             public_base_url: public_base_url.into().trim_end_matches('/').to_owned(),
             secret_key,
             admin_origins: vec![],
@@ -189,6 +200,10 @@ impl Config {
             ws_idle_timeout: Duration::from_secs(60),
             ws_revalidate: Duration::from_secs(60),
             ws_queue: 256,
+            ws_max_per_user: 8,
+            ws_max_per_ip: 64,
+            rl_ws_upgrade_ip_per_min: 120,
+            rl_ws_upgrade_user_per_min: 30,
         }
     }
 
@@ -225,7 +240,11 @@ impl Config {
         if let Some(v) = opt("CSL_BIND_ADDR") {
             c.bind_addr = v.parse().with_context(|| "invalid CSL_BIND_ADDR")?;
         }
-        c.db_max_connections = num("CSL_DB_MAX_CONNECTIONS", opt("CSL_DB_MAX_CONNECTIONS"), 10)?;
+        c.db_max_connections = num(
+            "CSL_DB_MAX_CONNECTIONS",
+            opt("CSL_DB_MAX_CONNECTIONS"),
+            c.db_max_connections,
+        )?;
         if let Some(v) = opt("CSL_ADMIN_ORIGINS") {
             c.admin_origins = v
                 .split(',')
@@ -337,6 +356,36 @@ impl Config {
             bail!("CSL_WS_REVALIDATE_S must be 1..=3600");
         }
         c.ws_revalidate = Duration::from_secs(revalidate_s);
+        // SEC-021: socket caps and upgrade rate limits.
+        c.ws_max_per_user = num(
+            "CSL_WS_MAX_PER_USER",
+            opt("CSL_WS_MAX_PER_USER"),
+            c.ws_max_per_user,
+        )?;
+        if !(1..=1000).contains(&c.ws_max_per_user) {
+            bail!("CSL_WS_MAX_PER_USER must be 1..=1000");
+        }
+        c.ws_max_per_ip = num(
+            "CSL_WS_MAX_PER_IP",
+            opt("CSL_WS_MAX_PER_IP"),
+            c.ws_max_per_ip,
+        )?;
+        if !(1..=100_000).contains(&c.ws_max_per_ip) {
+            bail!("CSL_WS_MAX_PER_IP must be 1..=100000");
+        }
+        c.rl_ws_upgrade_ip_per_min = num(
+            "CSL_RL_WS_UPGRADE_IP_PER_MIN",
+            opt("CSL_RL_WS_UPGRADE_IP_PER_MIN"),
+            c.rl_ws_upgrade_ip_per_min,
+        )?;
+        c.rl_ws_upgrade_user_per_min = num(
+            "CSL_RL_WS_UPGRADE_USER_PER_MIN",
+            opt("CSL_RL_WS_UPGRADE_USER_PER_MIN"),
+            c.rl_ws_upgrade_user_per_min,
+        )?;
+        if c.rl_ws_upgrade_ip_per_min == 0 || c.rl_ws_upgrade_user_per_min == 0 {
+            bail!("CSL_RL_WS_UPGRADE_*_PER_MIN must be positive");
+        }
         c.validate()?;
         Ok(c)
     }
@@ -554,6 +603,11 @@ mod tests {
         ];
         let c = Config::from_lookup(env(&base)).unwrap();
         assert_eq!(c.ws_revalidate, Duration::from_secs(60));
+        assert_eq!((c.ws_max_per_user, c.ws_max_per_ip), (8, 64));
+        assert_eq!(
+            (c.rl_ws_upgrade_ip_per_min, c.rl_ws_upgrade_user_per_min),
+            (120, 30)
+        );
         assert_eq!(
             c.maintenance.sha256,
             crate::verifier::VerifierConfig::default()
@@ -566,9 +620,18 @@ mod tests {
             ("CSL_MAINT_SHA256_MAX_BYTES", "1073741824"),
             ("CSL_MAINT_SHA256_CONCURRENCY", "4"),
             ("CSL_MAINT_SHA256_MAX_ATTEMPTS", "2"),
+            ("CSL_WS_MAX_PER_USER", "3"),
+            ("CSL_WS_MAX_PER_IP", "500"),
+            ("CSL_RL_WS_UPGRADE_IP_PER_MIN", "10"),
+            ("CSL_RL_WS_UPGRADE_USER_PER_MIN", "5"),
         ]);
         let c = Config::from_lookup(env(&v)).unwrap();
         assert_eq!(c.ws_revalidate, Duration::from_secs(15));
+        assert_eq!((c.ws_max_per_user, c.ws_max_per_ip), (3, 500));
+        assert_eq!(
+            (c.rl_ws_upgrade_ip_per_min, c.rl_ws_upgrade_user_per_min),
+            (10, 5)
+        );
         let s = &c.maintenance.sha256;
         assert_eq!(s.every, Some(Duration::from_secs(5)));
         assert_eq!((s.batch, s.max_bytes), (3, 1 << 30));
@@ -579,6 +642,10 @@ mod tests {
             ("CSL_MAINT_SHA256_MAX_BYTES", "10"),
             ("CSL_MAINT_SHA256_CONCURRENCY", "0"),
             ("CSL_MAINT_SHA256_MAX_ATTEMPTS", "x"),
+            ("CSL_WS_MAX_PER_USER", "0"),
+            ("CSL_WS_MAX_PER_IP", "0"),
+            ("CSL_RL_WS_UPGRADE_IP_PER_MIN", "0"),
+            ("CSL_RL_WS_UPGRADE_USER_PER_MIN", "-1"),
         ] {
             let mut v = base.to_vec();
             v.push(bad);

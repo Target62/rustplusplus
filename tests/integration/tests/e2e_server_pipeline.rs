@@ -10,8 +10,8 @@
 //!  2. Player (on the simulated roster) signs in the same way; player and admin open
 //!     `/v1/realtime`.
 //!  3. Signed clutch telemetry is replayed batch by batch: mid-round the player gets no kill
-//!     feed, no per-kill match update and no alive counts (WS and REST), while the staff
-//!     observer does (positive control); the feed is released at round end (ADR-0012).
+//!     feed, no per-kill match update and no alive counts (WS and REST), and neither does the
+//!     staff observer (ADR-0012a, SEC-202); the feed is released to both at round end.
 //!  4. Team-wipe, multi-kill, teamkill and full 2v2/5v5/8v8 matches are replayed.
 //!  5. The player receives the server-authored clutch highlight (ADR-0014), registers a clip
 //!     for it, and uploads it multipart to S3 through presigned URLs: sha/size checks, SEC-006
@@ -469,6 +469,7 @@ async fn realtime_round(
 ) -> Result<()> {
     let total_kills: usize = p.requests.iter().map(kills_in).sum();
     let mut staff_live_feed = 0usize;
+    let mut staff_round_end_feed = 0usize;
     let mut staff_alive_seen = false;
     let mut player_match_updates = 0usize;
     let mut rest_checked = false;
@@ -535,7 +536,7 @@ async fn realtime_round(
             }
         } else if ends_round && !round_over {
             round_over = true;
-            staff_live_feed += feed(&am);
+            staff_round_end_feed += feed(&am);
             // The withheld feed is released, then RoundEnded.
             let pos_end = pm
                 .iter()
@@ -559,13 +560,20 @@ async fn realtime_round(
         player_match_updates >= 1,
         "player got no MatchUpdate at all (boundary updates expected)"
     );
-    // Positive controls: the staff observer saw the live feed and alive counts.
+    // ADR-0012a (SEC-202): the staff observer gets the player view: nothing mid-round, the
+    // withheld entries at round end, never alive counts.
     ensure!(
-        staff_live_feed >= total_kills - 1,
-        "staff observer saw {staff_live_feed} live feed entries (expected >= {})",
-        total_kills - 1
+        staff_live_feed == 0,
+        "SEC-202: staff observer saw {staff_live_feed} feed entries mid-round"
     );
-    ensure!(staff_alive_seen, "staff observer never saw alive counts");
+    ensure!(
+        staff_round_end_feed == total_kills,
+        "staff observer got {staff_round_end_feed} feed entries at round end, expected {total_kills}"
+    );
+    ensure!(
+        !staff_alive_seen,
+        "SEC-202: staff observer saw alive counts"
+    );
     let ended = pws
         .wait_for(Duration::from_secs(5), |m| {
             matches!(m, ServerMessage::MatchEnded { .. })
@@ -575,7 +583,7 @@ async fn realtime_round(
     // A non-rostered admin has no live match of their own.
     w.steps.log(format!(
         "ADR-0012 ok: player saw 0 feed entries mid-round, {total_kills} at round end; \
-         staff saw {staff_live_feed} live"
+         staff saw {staff_live_feed} mid-round, {staff_round_end_feed} at round end"
     ));
     Ok(())
 }

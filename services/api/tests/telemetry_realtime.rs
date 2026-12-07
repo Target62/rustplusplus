@@ -723,22 +723,42 @@ async fn match_map_is_optional_validated_and_persisted() {
 
 // ------------------------------------------------------------------ realtime
 
+/// How the test client presents its access token on the upgrade request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsAuth {
+    /// `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` (the desktop's way).
+    Subprotocol,
+    /// `Authorization: Bearer <token>` (non-browser clients).
+    Header,
+    /// `?access_token=<token>`: refused since SEC-013.
+    Query,
+    /// No token at all.
+    None,
+}
+
 async fn ws_connect_with(
     app: &TestApp,
     token: &str,
-    header: bool,
+    auth: WsAuth,
 ) -> Result<(Ws, Option<String>), tokio_tungstenite::tungstenite::Error> {
-    let url = if header {
-        format!("{}/v1/realtime", app.ws_base)
-    } else {
+    let url = if auth == WsAuth::Query {
         format!("{}/v1/realtime?access_token={token}", app.ws_base)
+    } else {
+        format!("{}/v1/realtime", app.ws_base)
     };
     let mut req = url.into_client_request().unwrap();
-    if header {
-        req.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            format!("csl.v1, bearer.{token}").parse().unwrap(),
-        );
+    match auth {
+        WsAuth::Subprotocol => {
+            req.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                format!("csl.v1, bearer.{token}").parse().unwrap(),
+            );
+        }
+        WsAuth::Header => {
+            req.headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        WsAuth::Query | WsAuth::None => {}
     }
     let (ws, resp) = connect_async(req).await?;
     let proto = resp
@@ -749,7 +769,10 @@ async fn ws_connect_with(
 }
 
 async fn ws_connect(app: &TestApp, s: &Session) -> Ws {
-    ws_connect_with(app, &s.bearer(), true).await.unwrap().0
+    ws_connect_with(app, &s.bearer(), WsAuth::Subprotocol)
+        .await
+        .unwrap()
+        .0
 }
 
 async fn next_msg(ws: &mut Ws) -> ServerMessage {
@@ -803,7 +826,9 @@ async fn ws_hello_ping_pong_and_auth_modes() {
     let app = TestApp::spawn().await;
     let s = app.login(P1).await;
 
-    let (mut ws, proto) = ws_connect_with(&app, &s.bearer(), true).await.unwrap();
+    let (mut ws, proto) = ws_connect_with(&app, &s.bearer(), WsAuth::Subprotocol)
+        .await
+        .unwrap();
     assert_eq!(proto.as_deref(), Some("csl.v1"));
     match next_msg(&mut ws).await {
         ServerMessage::Hello {
@@ -827,16 +852,27 @@ async fn ws_hello_ping_pong_and_auth_modes() {
         }
         other => panic!("expected Pong, got {other:?}"),
     }
-    // query-string token also works
-    let (mut ws2, _) = ws_connect_with(&app, &s.bearer(), false).await.unwrap();
+    // `Authorization: Bearer` works too (non-browser clients)
+    let (mut ws2, _) = ws_connect_with(&app, &s.bearer(), WsAuth::Header)
+        .await
+        .unwrap();
     assert!(matches!(
         next_msg(&mut ws2).await,
         ServerMessage::Hello { .. }
     ));
 
+    // SEC-013: a token in the URL is refused (400) even when it is valid
+    let err = ws_connect_with(&app, &s.bearer(), WsAuth::Query)
+        .await
+        .expect_err("query-string token must be refused");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(r) => assert_eq!(r.status(), 400),
+        other => panic!("{other:?}"),
+    }
+
     // missing / invalid token: handshake refused with 401
-    for token in ["", "garbage"] {
-        let err = ws_connect_with(&app, token, !token.is_empty())
+    for (token, auth) in [("", WsAuth::None), ("garbage", WsAuth::Subprotocol)] {
+        let err = ws_connect_with(&app, token, auth)
             .await
             .expect_err("must be refused");
         match err {
@@ -969,7 +1005,8 @@ async fn drain(ws: &mut Ws, ms: u64) -> Vec<ServerMessage> {
 
 /// ADR-0012 (SEC-003): while a round is live a player receives no enemy alive counts, no live
 /// kill feed and no per-kill update (its timing would reveal kills). The round's feed and
-/// `RoundEnded` arrive after the round ended. Staff observers keep the live view.
+/// `RoundEnded` arrive after the round ended. ADR-0012a (SEC-202): staff observers (editor/admin
+/// not on the roster) get exactly the same player view, without `own_team_key`.
 #[tokio::test]
 async fn no_enemy_information_reaches_players_during_a_live_round() {
     let app = TestApp::spawn().await;
@@ -978,7 +1015,7 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
     let p3 = app.login(P3).await; // team b (the enemy)
     let outsider = app.login(P4 + 100).await;
     let editor = app.login_as(P4 + 200, &[Role::Editor]).await; // staff observer, not on roster
-    // a staff member who also plays must NOT get the observer view
+    // a staff member who also plays gets their own team's player view
     let playing_staff = app.login_as(P2, &[Role::Admin]).await;
     let mut ws1 = ws_connect(&app, &p1).await;
     let mut ws3 = ws_connect(&app, &p3).await;
@@ -1020,9 +1057,10 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
         })
         .expect("staff observer gets match updates");
     assert!(
-        ed_live.teams.iter().all(|t| t.alive == Some(2)),
-        "staff observers see alive counts: {ed_live:?}"
+        ed_live.teams.iter().all(|t| t.alive.is_none()),
+        "SEC-202: alive counts sent to a staff observer: {ed_live:?}"
     );
+    assert_eq!(ed_live.own_team_key, None);
     let ps = drain(&mut ws_ps, 100).await;
     assert!(ps.iter().all(|m| match m {
         ServerMessage::MatchUpdate { live } => live.teams.iter().all(|t| t.alive.is_none()),
@@ -1043,22 +1081,36 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
         ("victim/enemy", &mut ws3),
         ("outsider", &mut ws_out),
         ("playing staff", &mut ws_ps),
+        // SEC-202: the staff observer gets nothing mid-round either (no feed, no update)
+        ("staff observer", &mut ws_ed),
     ] {
         let got = drain(ws, 400).await;
         assert!(got.is_empty(), "{name} received mid-round: {got:?}");
     }
-    // staff observer sees the live feed and the updated alive counts
-    let ed = drain(&mut ws_ed, 400).await;
-    assert_eq!(
-        ed.iter()
-            .filter(|m| matches!(m, ServerMessage::FeedEvent { .. }))
-            .count(),
-        2,
-        "{ed:?}"
+    // SEC-202: neither does the REST view: a non-rostered editor has no live match, a
+    // rostered admin gets no alive counts.
+    let v: serde_json::Value = app
+        .get(&editor, "/v1/matches/live")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(v.is_null(), "{v}");
+    let v: serde_json::Value = app
+        .get(&playing_staff, "/v1/matches/live")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["own_team_key"], "a");
+    assert!(
+        v["teams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("alive").is_none()),
+        "{v}"
     );
-    assert!(ed.iter().any(|m| matches!(m,
-        ServerMessage::MatchUpdate { live }
-            if live.teams.iter().find(|t| t.team_key == "b").and_then(|t| t.alive) == Some(0))));
 
     // round end: feed first, then RoundEnded, then the score update
     let end = ev_round(
@@ -1082,6 +1134,25 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
         })
         .collect();
     assert_eq!(kinds, ["feed", "feed", "round_ended", "update"], "{got:?}");
+    // SEC-202: the staff observer gets the withheld entries at round end, like the players
+    let ed = drain(&mut ws_ed, 300).await;
+    let ed_kinds: Vec<&str> = ed
+        .iter()
+        .map(|m| match m {
+            ServerMessage::FeedEvent { .. } => "feed",
+            ServerMessage::RoundEnded { .. } => "round_ended",
+            ServerMessage::MatchUpdate { live } => {
+                assert!(live.teams.iter().all(|t| t.alive.is_none()), "{live:?}");
+                "update"
+            }
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        ed_kinds,
+        ["feed", "feed", "round_ended", "update"],
+        "{ed:?}"
+    );
     let ids: Vec<_> = got
         .iter()
         .filter_map(|m| match m {
@@ -1107,13 +1178,15 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
     let late = kill_round(6, "m1", 1, P1, P3);
     let late_id = late.event_id;
     ack(app.send_batch(sid, &secret, &batch(sid, vec![late])).await).await;
-    let got = drain(&mut ws1, 400).await;
-    assert!(
-        got.iter().any(
-            |m| matches!(m, ServerMessage::FeedEvent { event_id, .. } if event_id.0 == late_id.0)
-        ),
-        "{got:?}"
-    );
+    for ws in [&mut ws1, &mut ws_ed] {
+        let got = drain(ws, 400).await;
+        assert!(
+            got.iter()
+                .any(|m| matches!(m, ServerMessage::FeedEvent { event_id, .. }
+                if event_id.0 == late_id.0)),
+            "{got:?}"
+        );
+    }
 
     // the next round is dark again
     let r2 = vec![
@@ -1121,12 +1194,15 @@ async fn no_enemy_information_reaches_players_during_a_live_round() {
         kill_round(8, "m1", 2, P3, P1),
     ];
     ack(app.send_batch(sid, &secret, &batch(sid, r2)).await).await;
-    let got = drain(&mut ws1, 400).await;
-    assert!(
-        got.iter()
-            .all(|m| matches!(m, ServerMessage::MatchUpdate { .. })),
-        "round 2 leaked: {got:?}"
-    );
+    for (name, ws) in [("player", &mut ws1), ("staff observer", &mut ws_ed)] {
+        let got = drain(ws, 400).await;
+        assert!(
+            got.iter()
+                .all(|m| matches!(m, ServerMessage::MatchUpdate { live }
+                if live.teams.iter().all(|t| t.alive.is_none()))),
+            "round 2 leaked to the {name}: {got:?}"
+        );
+    }
 }
 
 #[tokio::test]
