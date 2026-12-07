@@ -151,6 +151,10 @@ instance that performed the revocation (F-08d); every socket also re-checks its 
 `CSL_WS_REVALIDATE_S` (default 60 s, 1..=3600) as the backstop for revocations on another
 instance and for session expiry. A socket whose session was revoked between the upgrade and its
 registration is closed right after `hello`.
+Access-token expiry (T2.15, F-45): a socket lives no longer than the access token it was opened
+with (15 min, `CSL_ACCESS_TTL_S`). A per-socket timer sends `goodbye{token_expired}` at the
+token's `expires_at` and closes with code 1008; the desktop refreshes its token and reconnects
+at once (no backoff). The session (refresh family) is unaffected.
 Unknown message types on either side deserialize to `unknown` and are ignored.
 ADR-0012 / ADR-0012a (SEC-202, T2.13a): **every** subscriber, staff included, gets the player view:
 no `LiveTeam.alive` ever, `match_update` only on match/round boundaries, and `feed_event`s only

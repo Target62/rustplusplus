@@ -28,6 +28,9 @@ pub struct AuthUser {
     pub family_id: Uuid,
     /// When this session (token family) was created, i.e. the Steam login time.
     pub session_started_at: i64,
+    /// When the access token used for this request expires (Unix ms). F-45: a realtime socket
+    /// is closed with `Goodbye { token_expired }` at this instant.
+    pub access_expires_at: i64,
     /// Sorted lowest to highest privilege; always contains `Player`.
     pub roles: Vec<Role>,
 }
@@ -90,7 +93,7 @@ pub fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 /// Resolve an access token to its user (checks expiry and family revocation).
 pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<AuthUser> {
     let row = sqlx::query(
-        "SELECT a.user_id, a.family_id, u.steam_id, f.created_at AS family_created_at,
+        "SELECT a.user_id, a.family_id, a.expires_at, u.steam_id, f.created_at AS family_created_at,
                 COALESCE((SELECT array_agg(r.role) FROM user_roles r WHERE r.user_id = u.id), '{}') AS roles
          FROM access_tokens a
          JOIN token_families f ON f.id = a.family_id
@@ -109,6 +112,7 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<Auth
         steam_id: SteamId(u64::try_from(steam).unwrap_or(0)),
         family_id: row.try_get("family_id")?,
         session_started_at: row.try_get("family_created_at")?,
+        access_expires_at: row.try_get("expires_at")?,
         roles: parse_roles(&roles),
     })
 }

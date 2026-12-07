@@ -7,8 +7,10 @@
 //! `Hello` first, answers `Ping` with `Pong`, pushes `MatchUpdate` / `MatchEnded` /
 //! `FeedEvent` / `HighlightDetected`, and processes `HighlightAck`. It pings every
 //! `ws_heartbeat`, closes after `ws_idle_timeout` without any inbound frame, and closes when the
-//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends; each of these
-//! deliberate closes is preceded by `Goodbye { reason }`.
+//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends, and (F-45) when
+//! the access token presented at the upgrade expires (`Goodbye { token_expired }`, a per-socket
+//! timer; the desktop refreshes and reconnects); each of these deliberate closes is preceded by
+//! `Goodbye { reason }`.
 //!
 //! SEC-021: upgrades are rate limited per client IP bucket (before the token is looked up) and
 //! per user, and the number of concurrent sockets is capped per user and per IP bucket
@@ -224,6 +226,11 @@ async fn run_session(
     let mut revalidate = tokio::time::interval(state.cfg.ws_revalidate);
     revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revalidate.tick().await;
+    // F-45: the socket lives no longer than the access token it was opened with. A per-socket
+    // timer (no polling); a token that expired between the upgrade and here fires at once.
+    let token_left = u64::try_from(user.access_expires_at - now_ms()).unwrap_or(0);
+    let token_expiry = tokio::time::sleep(std::time::Duration::from_millis(token_left));
+    tokio::pin!(token_expiry);
     let mut last_inbound = tokio::time::Instant::now();
     let mut bad_frames = 0u32;
     // `false` once the hub dropped the revocation sender (slow consumer, handled below).
@@ -240,6 +247,10 @@ async fn run_session(
                 }
                 Err(_) => revocable = false,
             },
+            () = &mut token_expiry => {
+                goodbye(socket, GoodbyeReason::TokenExpired, 1008, "access token expired").await;
+                return;
+            }
             inbound = socket.recv() => {
                 let Some(Ok(msg)) = inbound else { return };
                 last_inbound = tokio::time::Instant::now();
