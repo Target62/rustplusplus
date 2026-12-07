@@ -104,3 +104,13 @@ Merged `worktree-agent-a3b266454fde67130` (40e3209..4e6cd72) on top of T2.13b; l
 - `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
 - Desktop core `cargo check --tests`: OK.
 - Admin: typecheck OK, `Tests 197 passed (197)`, build OK. Desktop: typecheck OK, `Tests 316 passed (316)`, build OK.
+
+## 2026-12-07 — lead verification T2.13c (desktop round-2 + installer), T2.19 (admin), T2.17 (backend)
+
+T2.13c merged at 3365081, T2.19 merged, T2.17 merged, plus lead commit 6071b7c (admin shows `contains_private_audio`, `maintenance_job_panics`).
+
+- Desktop (after T2.13c): typecheck, lint OK; `Test Files 19 passed (19)`, `Tests 339 passed (339)`; build OK (no dev fixtures in the bundle); a11y: no serious or critical violations.
+- Desktop core: fmt and clippy clean; `cargo test` 70 passed + fixtures 2 passed; `cargo audit`: 0 vulnerabilities, 4 allowed warnings (chrono RUSTSEC-2026-0543, zbus_names/zvariant/zvariant_derive RUSTSEC-2026-0371/0370/0372; no fixed release); `cargo deny … check advisories licenses bans sources`: all ok; `check-updater-config.sh`: OK; `security_round2`: 8 passed.
+- Admin (T2.19 + lead additions): typecheck, lint OK; `Tests 231 passed (231)`; build clean; a11y 0 violations.
+- Workspace after T2.17: fmt and clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` 572 passed, 0 failed, 8 ignored; Windows-target check OK; `e2e.sh --strict` 1 passed, `findings reproduced: 0`; desktop core `cargo check --tests` OK; admin 231 passed and build OK; desktop 339 passed and build OK.
+- Not verified here: NSIS pages, Apps & features publisher, `GetNamedPipeServerProcessId` and local-drive checks (Windows hardware / CI `rust-windows`).
