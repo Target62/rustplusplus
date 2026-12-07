@@ -78,6 +78,7 @@ export CSL_QA_DATABASE_URL="$DB_URL"
 export CSL_QA_API_BIN="$TARGET_DIR/debug/csl-api"
 export CSL_SIGV4_PYTHON="$VENV_DIR/bin/python"
 export CSL_QA_E2E_STRICT="$STRICT"
+export CSL_REQUIRE_E2E=1
 if [[ "$STRICT" -eq 1 ]]; then export CSL_REQUIRE_S3=1; fi
 
 log "running e2e_server_pipeline (moto :$PORT, database $DB)"

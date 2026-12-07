@@ -85,19 +85,23 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-42 Verify R2 `x-amz-checksum-sha256` support on multipart (needs developers.cloudflare.com allowed in network policy, or a live R2 test) (Agent 06)
 - ☐ F-43 Staging run of the sha256 verifier against real R2 (cost/throughput) — needs R2 credentials (human, then Agent 08)
 - ☐ F-44 Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
-- ▶ T2.13a Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
+- ✅ T2.13a (merged) Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
 - ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
 - ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
-- ▶ R-M1 (in T2.13a) Upload create holds global lock + pooled conn across R2 call (Agent 08)
+- ✅ R-M1 (T2.13a merged) Upload create holds global lock + pooled conn across R2 call (Agent 08)
 - ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job red until T2.13c desktop lock update) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
 - ▶ R-M4 (in T2.12) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
 - ☐ R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
 - ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
+- ☐ F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
+- ⛔ F-46 Retention rule for match rosters/results kept after account deletion (CSL / owner decision)
+- ☐ F-47 Desktop: delete-dialog wording (SEC-207), `reauth_required` on delete-account, WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
+- ☐ F-48 Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
 - ▶ (T2.13b recorder/contracts → then desktop) SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
-- ▶ (T2.13a) SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
+- ✅ (T2.13a merged) SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
 - ☐ SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
 
 ## Release blockers from security round 1 (must close before pilot)

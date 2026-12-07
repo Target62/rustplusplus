@@ -149,6 +149,7 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
       CSL_REQUIRE_S3: "1"
+      CSL_REQUIRE_E2E: "1"
     steps:
       - uses: actions/checkout@v4
 

@@ -467,3 +467,71 @@ New tests:
 4. F-08d `LISTEN/NOTIFY` fan-out, which would make revocation and quarantine notifications multi-instance.
 5. Optionally, an admin "re-verify" action for `error` clips.
 6. A staging run of the verifier against real R2 (only moto so far).
+
+## 2026-12-07 — T2.13a backend round-2 security fixes + code review M-1
+
+(The lead added this section from Agent 08's hand-back, because the agent's own write to this
+file was refused. It is condensed.)
+
+### Tasks completed
+* **SEC-202 / ADR-0012a.** Staff now get the player view.
+  * Nobody receives `LiveTeam.alive`, over WebSocket or REST.
+  * `match_update` is sent only at match/round start and end.
+  * The kill feed is held until the round ends and then flushed just before `round_ended`.
+  * `GET /v1/matches/live` returns `null` to anyone not playing in that live match.
+* **SEC-013.** A WebSocket token in the query string is refused with 400. Tokens are accepted
+  only via `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` or `Authorization: Bearer`.
+* **SEC-021.** WebSocket caps, each answering 429 with Retry-After:
+  * `CSL_RL_WS_UPGRADE_IP_PER_MIN` (120)
+  * `CSL_RL_WS_UPGRADE_USER_PER_MIN` (30)
+  * `CSL_WS_MAX_PER_USER` (8)
+  * `CSL_WS_MAX_PER_IP` (64)
+* **SEC-204.** `DELETE /v1/me` requires a login within the last 10 minutes; otherwise it returns
+  403 `reauth_required`.
+* **SEC-207.** Deleting an account also deletes the user's highlights. The editor name in
+  `clip.assign` audit rows is anonymised. Tournament telemetry (90-day retention) and match
+  rosters/results (no retention rule yet) are kept on purpose; SECURITY.md documents this.
+* **SEC-208.** The export is now `format_version` 2. Additive fields: `clip_states`, `audit`
+  (capped at 10k), `matches` (capped at 5k) and `telemetry_events_count`.
+* **SEC-209.** Thumbnail rules:
+  * size must be 128 B–512 KiB;
+  * the file must start with a JPEG SOI marker plus a JFIF/Exif header, checked at complete;
+  * a thumbnail on a quarantined clip returns 409;
+  * quarantining a clip deletes its thumbnail.
+* **SEC-219.** Callback text fix.
+* **Review M-1.** Upload create is now two-phase:
+  1. reserve (`state='creating'`) under the capacity lock and commit;
+  2. call R2 with no transaction or connection held;
+  3. finalise, or cancel and return 502.
+
+  Maintenance cancels reservations stuck in `creating` for more than 10 min.
+  `CSL_DB_MAX_CONNECTIONS` now defaults to 20. Migration
+  `20261210100001_t213a_two_phase_upload_create.sql`.
+* **QA e2e.** The staff positive control is now "0 mid-round, all at round end, never `alive`"
+  (the lead authorised this change).
+
+### Tests
+* fmt/clippy clean.
+* `cargo test --workspace` with PG 16 and moto: **529 passed, 0 failed, 9 ignored**.
+* New `services/api/tests/security_round2.rs` (12 tests).
+* `m1_slow_provider_does_not_starve_auth_or_ingest` fails against the old `uploads.rs`.
+* `tools/qa/e2e.sh --strict`: 1 passed, 0 findings. Staff saw 0 entries mid-round and 9 at round
+  end.
+
+### Outstanding issues
+* T2.14 made the e2e test require `CSL_REQUIRE_S3`. Because CI sets that for the whole workspace
+  job, the `rust-linux` job would fail. **The lead fixed this** by switching the check to
+  `CSL_REQUIRE_E2E`, which only e2e.sh and the CI `e2e` job set.
+* Open sockets outlive the 15-min access token until the session is revoked or expires
+  (decision needed).
+* Socket caps and the hub are per-process (F-08d).
+* Match rosters have no retention rule (needs a CSL decision).
+
+### Dependencies
+* **Agent 07:**
+  * delete-dialog wording (SEC-207);
+  * `reauth_required` on delete-account;
+  * thumbnails ≥ 128 B with a JFIF/Exif header;
+  * back off on WebSocket 429 using Retry-After.
+* **Agent 11:** update the privacy inventory and close the fixed findings.
+* **Agent 01:** consider moving `MIN_THUMBNAIL_BYTES` into contracts.

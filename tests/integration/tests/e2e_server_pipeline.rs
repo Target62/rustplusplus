@@ -218,10 +218,12 @@ fn batch_has(r: &SignedRequest, f: impl Fn(&TelemetryEventKind) -> bool) -> bool
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_server_pipeline() -> Result<()> {
     let Some(env) = E2eEnv::from_env()? else {
-        // CI sets CSL_REQUIRE_S3=1 so a skipped e2e run fails the job instead of passing (M-2).
+        // `tools/qa/e2e.sh` (and CI's `e2e` job) set CSL_REQUIRE_E2E=1 so a skipped e2e run fails
+        // instead of passing (review M-2). Deliberately not CSL_REQUIRE_S3: the plain workspace
+        // test job sets that one but does not provide the e2e environment.
         ensure!(
-            std::env::var_os("CSL_REQUIRE_S3").is_none(),
-            "CSL_REQUIRE_S3 is set but the e2e environment (CSL_QA_E2E=1, Postgres, S3) is missing"
+            std::env::var_os("CSL_REQUIRE_E2E").is_none(),
+            "CSL_REQUIRE_E2E is set but the e2e environment (CSL_QA_E2E=1, Postgres, S3) is missing"
         );
         println!(
             "SKIP e2e_server_pipeline: set CSL_QA_E2E=1 with Postgres/S3 env (run tools/qa/e2e.sh)"
