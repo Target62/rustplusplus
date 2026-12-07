@@ -202,6 +202,23 @@ limiters when gains ≤ 1).
 11. Bitrate snapping (e.g. 140 kbit/s → 128) and 44.1 kHz output setting.
 12. MMCSS: verify registration succeeds (no warning) and capture survives heavy game CPU load
     without discontinuities.
+13. **Engine wake-ups and emission timing** (added T2.84; T2.76 event-driven engine, review
+    T77-08). During the item 10 run (game + Discord voice + mic), note the system timer
+    resolution (`powercfg /energy` report, or Sysinternals ClockRes) and whether another app
+    (browser, the game) raised it. Read the final `AudioStats` (returned by
+    `AudioEngine::stop()`) and check:
+    * `engine_wakeups` ≈ 90–110 per second of capture (about 2 per 21.3 ms block plus 10/s
+      for stats). About 200/s or more means a source did not accept the waker and the engine
+      fell back to 5 ms polling (still correct, but costs CPU).
+    * `emit_lateness_mean_us` ≈ 5–10 ms (Linux real-time test 5.6 ms; simulation 7.9 ms with
+      either an exact or a 15.625 ms-tick timer). A mean of 16 ms or more means blocks wait for
+      timed wake-ups instead of WASAPI packet notifications. Report it.
+    * `ready_blocks / blocks_emitted` ≥ 0.95 in a clean session. The rest went out at the
+      150 ms deadline because a source was silent or underran. Record `emit_lateness_max_us`
+      without a threshold: it is bounded by the deadline plus one tick and is dominated by
+      sources resuming after silence.
+    * `underruns` and `late_frames` ≈ 0 (item 10), and the item 9 A/V offset is unchanged.
+      Wake-up timing never enters `pts_us`.
 
 ### Verified vs. type-checked only
 * Verified by tests on Linux: everything outside `src/win/`.
@@ -360,3 +377,175 @@ cargo clippy --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture --all-t
 1. Windows hardware run of the checklist with the new `engine_wakeups` stat.
 2. If more CPU matters, profile the sinc resampler and mixer, which dominate engine-thread
    time, before working on wake-ups.
+
+## 2026-12-07 — T2.84 Windows wake-up granularity and prompt-stop tests (review T77-08)
+
+### Tasks completed
+1. **Windows timer granularity: decision and handling.** On Windows a timed condvar wait
+   (`Condvar::wait_timeout`) is rounded up to whole milliseconds and ends on the next system
+   timer tick (15.625 ms by default). Since Windows 10 2004, finer ticks are not guaranteed
+   unless this process raises the resolution itself. A timed wake-up of the event-driven
+   engine can therefore be up to about 16.6 ms late. Decision:
+   * **Source notifications are the primary trigger and the timer is only a backstop.** A
+     condvar notify ends the wait at once on every platform. In steady state the packet that
+     completes a block arrives after the block end, so its notification emits the block. Any
+     notification also re-checks the timer deadlines, so a late timer adds at most about one
+     packet period (10 ms) while any source delivers. It adds up to one tick on top of the
+     150 ms deadline only when every source is silent.
+   * **Deadlines stay absolute and exact.** No early margin: on a tick grid, asking for the
+     exact deadline already gives the first tick at or after it. An earlier request only adds
+     a wake-up that finds the block not ready. Each wake-up re-checks the deadline against the
+     clock, so lateness cannot accumulate. Wake-up timing never enters `pts_us`, so there is
+     no A/V drift.
+   * **No `timeBeginPeriod`.** It would cost power for the whole session to save at most one
+     tick, on a path with a 150 ms budget and no sync effect.
+   * The wait decision is now a pure function, `wake_deadline(plan, timer, state, now)`,
+     plus `timed_wait`. The engine thread and the simulation both call the same code. The
+     behaviour is unchanged (same conditions as T2.76). It is documented in a new module-doc
+     section, "Wake-up timing and timer granularity".
+2. **Measurement hooks for the hardware run.** `AudioStats` gains three additive fields:
+   * `ready_blocks`: blocks emitted with every source present.
+   * `emit_lateness_mean_us` and `emit_lateness_max_us`: `now − block end` at the emission of
+     those blocks, since start.
+   * The review asked for "emission lateness (`now − end_us`)". Blocks emitted at the deadline
+     are excluded, because they are underruns, not wake-up delay.
+3. **Simulation of the event-driven engine (`sim.rs`).** New `WakeModel::EventDriven(TimerModel)`:
+   * It runs the production `wake_deadline` with a notification at each packet delivery
+     (outages deliver nothing).
+   * Timed waits end exactly (`Exact`) or per the Windows model (`Tick`: round up to whole
+     ms, then to the 15.625 ms tick grid).
+   * The existing polling simulations are unchanged (`WakeModel::Polling`), with identical
+     figures.
+4. **"Stops at once" tests tightened from 30 s to 500 ms** (`PROMPT_STOP`, shared helper
+   `assert_prompt_stop`).
+   * What `stop()` costs: one wake-up (a notify, µs), `finish` of a few blocks through the
+     PCM test encoder, one frame batch, and joining the sources one by one. A push source
+     sleeps up to 10 ms between packets.
+   * Measured: 0.6–2.8 ms with one pull source and 12–33 ms with three push sources.
+   * 500 ms is about 15× the slowest measured stop. That leaves room for a loaded CI runner
+     to deschedule the test for several time slices. The bound still fails any engine that
+     waits out its poll interval (1 h in both tests) or regresses to a multi-second stop.
+   * The polling test has no packet wake-ups, so it proves the urgent stop notification
+     itself.
+
+### Files modified
+* `crates/csl-audio/src/engine.rs`:
+  * module docs (Windows wake-up behaviour);
+  * `wake_deadline` / `timed_wait` (extracted from `WakeHub::wait_event_driven`);
+  * `pub(crate)` on `STATS_INTERVAL_US`, `WakeState` and `source_bit`, for the simulation;
+  * `AudioStats::{ready_blocks, emit_lateness_mean_us, emit_lateness_max_us}` and the
+    `EngineCore` counters;
+  * 2 new tests, and the tightened stop assertions.
+* `crates/csl-audio/src/sim.rs`:
+  * `WakeModel`, `TimerModel`, `WakeFigures`, `SimSource::next_delivery`;
+  * `run` refactored into `SimEngine::{step, next_wake}`;
+  * 3 new tests.
+* `docs/agents/AGENT-03-audio.md`: hardware checklist step 13 (text below), and this section.
+
+### Tests (new)
+* `engine::tests::wake_deadline_runs_on_notifications_and_sleeps_to_absolute_deadlines`:
+  * It runs at once on urgent, on a reached timer, on a reached overdue time, and when the
+    block end is reached with every missing source delivered.
+  * Otherwise it sleeps to the exact block end, or to the stats/overdue backstop.
+  * A wake-up one Windows tick late runs at once.
+  * `timed_wait` is between 1 µs and 100 ms.
+* `engine::tests::emission_lateness_counts_ready_blocks_from_their_end`: lateness 3 ms and
+  7 ms gives mean 5 ms and max 7 ms. In a catch-up step, each block is measured from its own
+  end. An overdue block is not counted.
+* `sim::tests::windows_timer_model_rounds_up_to_ms_then_tick`: the model ends on the tick
+  grid, is never early, and is less than 1 ms + 1 tick late (100 000 random cases).
+* `sim::tests::four_hours_event_driven_windows_timer_scaled_rate`: the 4 h drift scenario
+  (±300 ppm skew, jitter and spikes, flagged dropouts, stalls, engine hiccups) driven by the
+  event-driven engine on the Windows tick model.
+  * It passes the same A/V bounds as the polling engine. Figures are identical to the
+    polling run: max error 517 / 1077 / 48.5 µs, final 78 / 691 / 27 µs.
+  * Overdue emission timer lateness is ≤ 9.3 ms (bound < 16.6 ms).
+  * 27 820 of 28 124 blocks were complete; their mean emission lateness is 7.4 ms.
+* `sim::tests::event_driven_exact_vs_windows_timer_full_rate`: 48 kHz timeline, 120 s, a 3 s
+  window with every source silent, exact vs Windows timer.
+
+  | Timer | Engine runs per block | Mean lateness, complete blocks | Max lateness | Overdue timer late by |
+  |---|---|---|---|---|
+  | Exact | 2.05 | 7 892 µs | 128.7 ms | 0 µs |
+  | Windows | 1.99 | 7 902 µs | 133.8 ms | ≤ 16 083 µs |
+
+  * The A/V figures are identical for both timers.
+  * The assertions are:
+    * the Windows mean is within 1 ms of the exact mean;
+    * the Windows max is within one tick plus 1 ms of the exact max;
+    * the overdue timer is late by < 16.6 ms on Windows and ≤ 1 µs on the exact timer;
+    * there are fewer than 3 runs per block.
+  * The 128 ms max is data arrival: a source resuming after a stall completes a block late.
+    It is not wake-up delay, and both timers show it.
+* The real-time test `event_driven_engine_wakes_per_block_not_per_poll_and_stops_at_once` now
+  also prints emission lateness. On Linux: mean 5.6–5.8 ms, max 14–15.5 ms, about 102
+  wake-ups/s.
+
+### Verification
+```
+cargo fmt --all --check                                        → clean
+cargo clippy --workspace --all-targets -- -D warnings          → clean
+cargo test -p csl-audio      → test result: ok. 68 passed; 0 failed; 1 ignored (44–55 s)
+cargo test -p csl-capture    → ok. 77 passed; 2 ignored / 1 passed / 1 passed / 5 passed
+cargo check --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture → Finished
+cargo clippy --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture --all-targets -- -D warnings → clean
+```
+Flakiness check: the whole `csl-audio` lib suite (68 tests, in parallel, so the two stop tests
+run alongside the heavy simulations) ran 10 times in a loop. Result: 10 × "ok. 68 passed; 0
+failed". Stop times per run, in ms (pull-source test / three-push-source test):
+2.4/27.7, 1.3/17.2, 2.8/14.2, 2.3/26.3, 2.3/26.1, 1.5/33.2, 0.7/12.1, 1.3/27.6, 2.1/15.9 and
+0.6/23.6. The worst is 33 ms against the 500 ms bound.
+
+### Proposed hardware checklist item (exact text, added as step 13 of the "Hardware validation checklist" in this file)
+```
+13. **Engine wake-ups and emission timing** (added T2.84; T2.76 event-driven engine, review
+    T77-08). During the item 10 run (game + Discord voice + mic), note the system timer
+    resolution (`powercfg /energy` report, or Sysinternals ClockRes) and whether another app
+    (browser, the game) raised it. Read the final `AudioStats` (returned by
+    `AudioEngine::stop()`) and check:
+    * `engine_wakeups` ≈ 90–110 per second of capture (about 2 per 21.3 ms block plus 10/s
+      for stats). About 200/s or more means a source did not accept the waker and the engine
+      fell back to 5 ms polling (still correct, but costs CPU).
+    * `emit_lateness_mean_us` ≈ 5–10 ms (Linux real-time test 5.6 ms; simulation 7.9 ms with
+      either an exact or a 15.625 ms-tick timer). A mean of 16 ms or more means blocks wait for
+      timed wake-ups instead of WASAPI packet notifications. Report it.
+    * `ready_blocks / blocks_emitted` ≥ 0.95 in a clean session. The rest went out at the
+      150 ms deadline because a source was silent or underran. Record `emit_lateness_max_us`
+      without a threshold: it is bounded by the deadline plus one tick and is dominated by
+      sources resuming after silence.
+    * `underruns` and `late_frames` ≈ 0 (item 10), and the item 9 A/V offset is unchanged.
+      Wake-up timing never enters `pts_us`.
+```
+
+### Outstanding issues
+* Still type-checked only on Windows. The tick model is a model, not a measurement. The real
+  WASAPI delivery cadence and the timer resolution in effect need the step 13 hardware run
+  (P-WIN).
+* The 120 s comparison uses the linear kernel for debug-build speed (9.5 s). Wake-up timing
+  does not depend on the kernel. A sinc run of the same test (about 58 s in debug) gave the
+  same lateness figures (7 892 vs 7 902 µs became 8 222 vs 8 232 µs) and identical A/V figures.
+* `cargo test -p csl-audio` wall time is about 48–55 s. The new 4 h event-driven simulation
+  costs about as much CPU as the existing 4 h polling one (about 46 s each, run in parallel).
+
+### Dependencies on other agents
+* **Lead:** in `docs/release/release-checklist.md` §5, the Audio line says "12 steps". Change
+  it to "13 steps" and add the step 13 check to its list. Proposed line:
+  `- [ ] **Audio**: full checklist in docs/agents/AGENT-03-audio.md ("Hardware validation
+  checklist", 13 steps): Game/Voice track isolation, Discord restart, device unplug, Windows 10
+  1909 fallback, AAC priming constant, **A/V offset < 5 ms at start and after 4 h**, 4 h run
+  bounded, engine wake-ups ≈ 100/s and emission lateness (step 13).`
+* **Agent 02 (optional, helps step 13):** in `crates/csl-capture/src/audio.rs`
+  `CslAudioFeed::stop`, add `engine_wakeups`, `blocks_emitted`, `ready_blocks`,
+  `emit_lateness_mean_us`, `emit_lateness_max_us` and `latency_us` to the "audio feed
+  stopped" `tracing::info!`. Hardware testers then get the figures from the log without a
+  debugger. The fields are additive, and nothing else changes for csl-capture.
+* **Agent 10:** BENCHMARKS.md may cite the simulated figures above, labelled as a model
+  (method: the `sim.rs` event-driven model). The Windows numbers come from step 13.
+
+### Recommended next steps
+1. Run the P-WIN hardware session with checklist step 13. If `emit_lateness_mean_us` is 16 ms
+   or more, first check that the WASAPI sources call `SourceWaker::packets()`, before changing
+   any timer setting.
+2. Only if hardware shows a real problem, consider a high-resolution waitable timer
+   (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for the backstop. Keep it in `src/win/` and do
+   not use `timeBeginPeriod`.
