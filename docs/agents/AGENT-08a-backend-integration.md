@@ -958,3 +958,55 @@ Audit: `SELECT * FROM audit_log WHERE action = 'clips.file_audio_recheck_request
 1. Lead: record migration `20261213100001` and the new subcommand in CHANGELOG/TESTING.
 2. After the operator pass in production, the recheck columns can stay (cheap) or be dropped by a
    later forward migration.
+
+## 2026-12-07 T2.42: review fixes R-01, R-03, R-04, R-05, R-10, R-11, R-12, R-14, R-15
+
+Source: `docs/reviews/review-2026-12-07-t232-t239.md`. Commits: `651bc76` (R-01), `01cdb64` (the rest).
+
+### Status per finding
+
+| ID | Status | What changed |
+|---|---|---|
+| R-01 | Fixed | `mp4_tracks.rs`: every track whose handler type is not `vide` is classified by name. `Malformed` for zero tracks, no `vide` track, a `trak` without `hdlr`, more than one `hdlr` per `mdia`, more than one `mdia` per `trak` (reviewer's suggestion, same rule), and a second top-level `moov`. The scanner keeps walking top-level boxes by length after the first `moov` (no extra I/O, 16 bytes of state), so the scan is now complete only at the end of the object (`is_done()` is true only then). A truncated or size-0 box after a good `moov` keeps the `moov` result. Tests: reviewer repros built from the committed fixtures (`soun` patched to `meta`/`text`, `cmov`-only `moov`, audio-only, no `hdlr`, doubled `hdlr`, doubled `mdia`, `moov moov mdat`, `moov mdat moov`, empty and size-0 second `moov`), byte-by-byte equals whole-buffer, plus an end-to-end test in `t235_file_audio.rs`. |
+| R-03 | Fixed | A recheck whose bytes no longer match the verified sha256 now goes through the same quarantine transaction as the main verifier (`quarantine_from(.., "verified")`: `sha256_verified = 'mismatch'`, `quarantined_at`, `not_uploaded`, collections compacted, objects queued and deleted, `clip.quarantine` audit with `detected_by: file_audio_recheck`, `ClipQuarantined` to the owner), plus the existing `clip.file_audio_recheck_failed` audit and `file_audio_recheck_failed_at`. If the clip was quarantined or deleted meanwhile, it falls back to the old give-up path. ADR note needed from the lead/Agent 01 (see below). |
+| R-04 | Fixed | Clips with `file_audio_recheck_failed_at` set are not marked unless `--include-failed`; they are reported as `gave_up` and are not part of `remaining`. `--include-failed` is a single explicit retry pass (a clip that fails again is marked again by the next `--include-failed` run, so do not loop on it). |
+| R-05 | Fixed | Eligibility is: never checked, or (stored outcome is not `checked` and `file_audio_rechecked_at IS NULL`). New migration `20261214100001_t242_recheck_followup.sql` adds `file_audio_rechecked_at` (nullable, no rewrite). `finish_recheck` sets it and clears `failed_at`. A recheck that stays unreadable (e.g. `malformed`) is final, which keeps the loop finite. The `finish` of the main verifier does not set it. Limitation: a clip already rechecked once with an unreadable result is not re-read after a later scanner improvement without SQL (`UPDATE clips SET file_audio_rechecked_at = NULL WHERE ...`). |
+| R-10 | Fixed | The `clips.file_audio_recheck_requested` audit row now has `operator` (`user@host` from the CLI), `limit`, `include_failed`, `first_clip_id`, `last_clip_id`, `uploaded_at_min`, `uploaded_at_max`. `target_id` stays NULL (a batch action). `request_file_audio_recheck` now takes `RecheckOptions { limit, include_failed, operator }`. |
+| R-11 | Fixed | New audit action `clip.file_audio_understated` (target_type `clip`, target_id = clip, no actor, details `source` = `verifier`/`recheck`, `outcome`, `unrecognised_tracks`), written only when the check was actually stored (verifier and recheck), next to the existing warn. Not done: ops-poller counter and queue server-side filter (not in the lead's decision; a contracts/admin change). |
+| R-12 | Documented | The T2.39 index migration is already applied, so it is left untouched (checksum). The new migration's comment says why the index stays and that sqlx supports `-- no-transaction` for `CREATE INDEX CONCURRENTLY` in a one-statement migration file for any future index on `clips`. |
+| R-14 | Fixed | `verifier.rs` module doc lines rewrapped. |
+| R-15 | Fixed | `declared_private(clip, metadata)` logs a warn when stored metadata does not parse. |
+
+### CLI
+
+`csl-api recheck-file-audio [LIMIT] [--include-failed]` (flag before or after LIMIT). Output:
+
+```
+marked N clip(s); A marked clip(s) awaiting the verifier; R eligible clip(s) not yet marked
+G clip(s) skipped because an earlier recheck gave up on them (see audit_log `clip.file_audio_recheck_failed`); `--include-failed` retries them once     (only when G > 0)
+done: no clip is left to mark or waiting for the verifier                    (when R = 0 and A = 0)
+all eligible clips are marked: run again once the awaiting count reaches 0   (when R = 0 and A > 0)
+```
+
+### Updated runbook text for `docs/release/ops-alerting.md` (lead to apply; steps 2 to 5)
+
+2. Run `csl-api recheck-file-audio 500` with the production `CSL_DATABASE_URL` from any host that can reach the database (start smaller, e.g. 50, the first time). It prints `marked N clip(s); A marked clip(s) awaiting the verifier; R eligible clip(s) not yet marked`. Clips verified before the file audio check existed, and clips whose stored check was unreadable (for example `beyond_scan_limit` from an older build), are eligible. The operator is recorded in the audit log.
+3. (unchanged) The running verifier re-reads each marked object once from R2 ... Watch the log lines `file audio recheck run` (`checked`, `retried`, `failed`).
+4. Run the command again (it marks the next batch) until it prints `done: no clip is left to mark or waiting for the verifier` (that is `0 eligible clip(s) not yet marked` and `0 ... awaiting`). Re-running is harmless (idempotent). A recheck that still cannot read a file's layout is final, and a clip a recheck gave up on is skipped (and counted in the extra `skipped` line), so this always ends.
+5. Check failures: `SELECT at, target_id, details FROM audit_log WHERE action = 'clip.file_audio_recheck_failed' ORDER BY at DESC;`. A missing object or a storage failure leaves the clip verified and uploaded; investigate. If the stored bytes no longer match the recorded sha256, the clip is quarantined like any sha256 mismatch (`clip.quarantine` audit row with `detected_by = file_audio_recheck`): this is an integrity incident, investigate how the object changed. To retry the skipped clips once after fixing the cause, run `csl-api recheck-file-audio 500 --include-failed` (a single pass; do not repeat it until `0`, a clip that fails again is retried again). Requests are audited as `clips.file_audio_recheck_requested` (operator, range of clips). Clips whose declaration understated the file leave `clip.file_audio_understated` rows (target = clip).
+
+### Tests
+
+```
+cargo fmt --all --check                                  ok
+cargo clippy --workspace --all-targets -- -D warnings    Finished, no warnings
+CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5137 cargo test --workspace
+                                                         695 passed; 0 failed; 12 ignored (summed over all "test result" lines)
+CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict   findings reproduced: 0; ok (1 passed)
+mp4_tracks unit tests 20 (14 before); t235_file_audio 10; t239_recheck 5 (was 3); cli 5
+```
+
+### Outstanding / dependencies on other agents
+
+* Lead / Agent 01: ADR-0013 amendment 3 note that a file audio recheck can quarantine (R-03), and the threat-model limits sentence (R-02). Apply the runbook text above to `docs/release/ops-alerting.md`; its alert poller could count `clip.file_audio_recheck_failed` and `clip.quarantine` rows with `detected_by = file_audio_recheck` (page-level), and `clip.file_audio_understated` (info).
+* Agent 09 (admin): a quarantined clip from a recheck shows as `mismatch`/quarantined with no file audio check; nothing else changes in the contract.
