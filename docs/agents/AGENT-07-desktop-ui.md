@@ -1944,3 +1944,142 @@ pnpm build                                          OK: no dev fixture data in t
   the window, with a test against the server's real behaviour.
 - Consider a persistent status flag (not only a toast) for "sign-in not saved" if the lead wants
   it on the Account screen; that needs an `AppStatus` field in `csl-contracts` (ADR).
+
+## 2026-12-07 — T2.67: F-81 crash folder, P-H6 replay-cap sizing guidance
+
+### Tasks completed
+- **F-81.** `FolderKind::Crashes` (wire `"crashes"`) in `contracts_ext.rs`. The desktop crate
+  already depends on `csl-capture`, so the path comes from `csl_capture::crash::crash_dir()`. That
+  is the folder the recorder's panic hook, minidump handler and WER `DumpFolder` share
+  (`%LOCALAPPDATA%\CSL Capture\crashes`). The recorder is spawned without `env_clear`, so both
+  processes resolve it from the same environment. `open_folder` now goes through a pure
+  `folder_dir(kind, paths, settings)`. Its safety rules have not changed: the UI can only send a
+  `FolderKind` enum value, never a path, and an unknown value fails to deserialize. The folder is
+  created lazily with `create_dir_all`, the same as the other kinds.
+  `AppInfo.crash_dir` (desktop-local wire type) carries the path for display.
+  UI changes:
+  - Settings → About → Recorder: an "Open crash folder" button next to the crash count.
+  - Settings → About → Folders: a new "Crash reports" row with the path.
+  - Home: when the recorder is restarting, an "Open crash folder" button under the "The recorder
+    stopped unexpectedly…" text.
+  - The tooltips say "Crash reports and dumps stay on this PC".
+- **P-H6.** The flat estimate (`estimateBufferBytes`) is replaced by `src/lib/replayEstimate.ts`:
+  - MEASURED: resident = payload × 1.06 (low) … × 1.09 (high), from BENCHMARKS.md §1 "Replay
+    ring" (line 49 and the RSS column, lines 45-47).
+  - SETTING: CBR uses `kbps`. VBR uses `target_kbps` for the low figure and `max_kbps` for the
+    high figure, the same way `DEFAULT_REPLAY_MEMORY_MB` is sized in csl-contracts.
+  - ESTIMATE (labelled in the UI as "an estimate, not a measurement"): the CQP bitrate is
+    width × height × fps × a fixed bits-per-pixel figure, anchored at 40 Mbps for 1080p60 at
+    QP 20. 40 Mbps was the old flat figure, and QP 20 is the UI's default when switching to CQP.
+    This is linear in fps, so it errs high at high frame rates. For a ceiling that is the safe
+    side, because the ring evicts at the cap and does not reserve memory. With Native
+    resolution, the estimate uses the recorder's reported capture size when it is connected.
+    Otherwise it assumes 1080p and says so. A QP other than 20 gets a "needs more / needs less"
+    note. No QP scaling factor was invented.
+  - Payload seconds = buffer length + one keyframe interval (the GOP kept for snapping, as in the
+    `DEFAULT_REPLAY_MEMORY_MB` comment). Audio is the bitrate × 4 tracks when separate tracks are
+    on.
+  - Suggested limit = the high figure rounded up to the 256 MiB slider step, clamped to 256..16384.
+  UI changes:
+  - The Memory limit description shows the low–high range and explains the method.
+  - If the limit is too low, a warning names the suggested limit and a "Use <X>" button applies
+    it.
+  - A sizing-guide table for the chosen buffer length lists 1080p60 / 1440p144 / 4K60 with the
+    estimated bitrate, the memory needed and the suggested limit. At the default 2:30 buffer:
+    1080p60 = 40 Mbps / 797 MB / 1.0 GB, 1440p144 = 170.7 Mbps / 3.3 GB / 3.5 GB, 4K60 =
+    160 Mbps / 3.1 GB / 3.3 GB. A note under the table says these are CQP estimates, that
+    CBR/VBR memory follows the set bitrate, and that the limit is a ceiling.
+  - The slider maximum was raised from 8192 to the validated 16384 MiB, so the suggestions for
+    long 4K buffers can be reached.
+- The a11y smoke check gained `settings-replay` and `home-crashed`.
+
+### Files
+- Modified:
+  - `apps/desktop/src-tauri/src/contracts_ext.rs` (`FolderKind::Crashes`, `AppInfo.crash_dir`)
+  - `apps/desktop/src-tauri/src/commands.rs` (`folder_dir`, 3 unit tests)
+  - `apps/desktop/src-tauri/fixtures/samples.rs`
+  - `apps/desktop/src/lib/__fixtures__/app_info.json` (regenerated with `pnpm fixtures`)
+  - `apps/desktop/src/lib/contracts.ts`
+  - `apps/desktop/src/test/contractSchemas.ts`
+  - `apps/desktop/src/screens/Settings.tsx`
+  - `apps/desktop/src/screens/Home.tsx`
+  - `apps/desktop/src/screens/Settings.test.tsx`
+  - `apps/desktop/src/styles/screens.css`
+  - `apps/desktop/scripts/a11y.mjs`
+- Created:
+  - `apps/desktop/src/lib/replayEstimate.ts`
+  - `apps/desktop/src/lib/replayEstimate.test.ts` (9 tests)
+  - `apps/desktop/src/screens/Home.test.tsx` (2 tests)
+- Wire types: `FolderKind` and `AppInfo` are desktop-local and not in the golden set
+  (`tests/integration/fixtures/contracts`), so `NOT_MIRRORED` is unchanged. The local fixture,
+  sample and schema were updated together, and `fixtures_up_to_date` passes.
+
+### Tests
+```
+src-tauri: cargo fmt --check                        clean
+cargo clippy --all-targets -- -D warnings           Finished `dev` profile (no warnings)
+cargo test                                          lib: ok. 97 passed; 0 failed (was 94)
+                                                    fixtures_up_to_date: ok. 2 passed
+pnpm install --frozen-lockfile                      Done
+pnpm typecheck                                      tsc -b --noEmit (clean)
+pnpm lint                                           exit 0; All matched files use Prettier code style!
+pnpm test                                           Test Files 23 passed (23)  Tests 405 passed (405) (was 21 / 390)
+pnpm build                                          OK: no dev fixture data in the production bundle.
+pnpm a11y                                           15 pages, OK: no serious or critical axe violations
+```
+New Rust tests:
+- `commands::tests::crash_folder_resolves_like_the_recorder`
+- `commands::tests::every_kind_maps_to_a_fixed_app_folder`
+- `commands::tests::folder_kind_wire_names_are_fixed` (also checks that a path string is
+  rejected)
+
+New vitest tests:
+- the estimate arithmetic (CBR, VBR, CQP scaling, Native capture vs assumed, audio tracks, cap
+  rounding and clamps, presets, buffer length)
+- the About crash-folder action
+- the replay estimate copy and the guide rows
+- the "Use 1.5 GB" action
+- the CQP Native 1080p-assumed copy
+- the Home crash-folder button: shown when restarting, absent when live or disconnected
+
+The screens were also checked visually in fixture mode: Settings → Replay with CQP,
+Settings → About, and the Home `crashed` scenario.
+
+### Commits
+| Commit | Summary |
+|---|---|
+| 0db6056 | desktop: open the recorder crash folder from Settings and the restart notice (F-81) |
+| e0b0bf7 | desktop: size the replay memory limit with measured overhead and per-profile guidance (P-H6) |
+
+### Outstanding issues
+- No real CQP bitrate has been measured, and none of these profiles has been measured on Windows.
+  The CQP figures and the guide table are estimates until the Windows run exists.
+- The 1.06-1.09× overhead comes from a synthetic Linux ring benchmark (60 Mbit/s filler). It is
+  not a Windows RSS measurement of the recorder.
+- `CSL_CRASH_DIR` (a test override) would make the in-process folder differ from the WER
+  `DumpFolder`. This only affects dev setups.
+- The Home button appears whenever the supervisor reports `restarting`. A restart that wrote no
+  crash file (for example a plain exit code 1) opens an empty folder.
+
+### Dependencies on other agents
+- **Agent 10 (BENCHMARKS.md, do not edit here):**
+  - Line 324: change the H6 row from "Open" to "Addressed in the desktop UI (T2.67): the settings
+    estimate applies the measured 1.06-1.09× and shows 1440p144/4K60 guidance. The CQP bitrate is
+    an estimate. Windows verification is still open."
+  - Line 164 (hotspot table): the "Surface the sizing arithmetic in settings" part is done. The
+    "verify on Windows" part remains.
+  - "Not measured" section: add "real encoder bitrate per profile (CQP 20 at 1080p60 / 1440p144 /
+    4K60) and recorder RSS against `replay.max_memory_mb`". These numbers would replace the
+    `CQP_BITS_PER_PIXEL` estimate in `apps/desktop/src/lib/replayEstimate.ts`.
+- **Agent 02 / lead (docs/release/crash-reporting.md, lines 65-67):** the "Not built yet → Desktop
+  UI" bullet is now done. Settings → About has "Open crash folder" and a "Crash reports" folder
+  row, Home links to it while the recorder restarts, and `FolderKind::Crashes` resolves through
+  `crash_dir()`.
+- **Agent 02 (Windows benchmark plan):** measure the CQP bitrate for the three profiles, and
+  confirm that the replay ring's RSS stays within the cap on Windows.
+
+### Recommended next steps
+- Once Windows numbers exist, replace `CQP_BITS_PER_PIXEL` and the guide's "estimate" labels
+  with measured figures. Cite the BENCHMARKS line in the module doc.
+- Optionally use the machine's total RAM (it would need a status field) to warn when the
+  suggested limit is a large share of system memory.
