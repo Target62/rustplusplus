@@ -22,6 +22,7 @@ pub mod engine;
 pub mod error;
 pub mod format;
 pub mod mixer;
+pub mod procgroup;
 pub mod procs;
 pub mod resampler;
 pub mod route;
