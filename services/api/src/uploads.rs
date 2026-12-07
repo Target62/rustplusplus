@@ -520,6 +520,28 @@ const REAP_RUN_BUDGET: Duration = Duration::from_secs(10 * 60);
 /// An upload this much older than the reap age is reaped even if an object exists at its key
 /// (a stale object of an earlier attempt must not pin the upload, its quota and the clip's
 /// `uploading` state forever). The object is kept.
+/// Clock-skew tolerance for the object's `Last-Modified` against the upload's `created_at`.
+const REAP_ASSEMBLED_SKEW_MS: i64 = 5 * 60_000;
+
+/// Whether a HEAD result is the object this upload's `complete` assembled: the size matches
+/// and the object is not older than the upload (minus skew). An object from an earlier attempt
+/// (same size, written before this upload existed) must not pin the row. A missing
+/// `Last-Modified` falls back to the size check alone.
+fn assembled_for_upload(head: &csl_storage::ObjectHead, declared: i64, created_at_ms: i64) -> bool {
+    if i64::try_from(head.size_bytes) != Ok(declared) {
+        return false;
+    }
+    let Some(modified) = head.last_modified else {
+        return true;
+    };
+    let modified_ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MIN, |d| {
+            i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+        });
+    modified_ms >= created_at_ms - REAP_ASSEMBLED_SKEW_MS
+}
+
 const REAP_ASSEMBLED_GRACE: Duration = Duration::from_secs(7 * 86_400);
 
 type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64, i64);
@@ -533,8 +555,9 @@ type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64, i64);
 ///    row a live request holds is never waited for) and sets `reap_next_at` to a short lease.
 /// 2. **Provider**: `abort_multipart`. `NotFound` / `NoSuchUpload` means either the session
 ///    expired or a `complete` already assembled it. The two are told apart with `HEAD` on the
-///    object key (T77-02): if the object exists the row is left alone for `complete` (or a
-///    later run) and nothing is reset. Any other error (or a failing `HEAD`) records
+///    object key (T77-02): if the object exists with the declared size and is not older than
+///    the upload (`Last-Modified >= created_at - 5 min`; absent header counts as fresh) the row
+///    is left alone for `complete` (or a later run) and nothing is reset. Any other error (or a failing `HEAD`) records
 ///    `reap_attempts` and an exponential `reap_next_at` backoff (15 min doubling, cap 24 h) so
 ///    the row moves behind newer ones.
 /// 3. **Finalize**: a transaction re-locks the row and re-checks that it is still
@@ -603,7 +626,7 @@ pub async fn reap_stale_uploads_within(
                 .store
                 .head(&key)
                 .await
-                .map(|h| h.is_some_and(|h| i64::try_from(h.size_bytes) == Ok(declared))),
+                .map(|h| h.is_some_and(|h| assembled_for_upload(&h, declared, created_at))),
             Err(e) => Err(e),
         };
         match provider {
