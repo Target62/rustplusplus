@@ -19,6 +19,7 @@ use csl_contracts::clip::*;
 use csl_contracts::desktop::*;
 use csl_contracts::highlight::*;
 use csl_contracts::ids::*;
+use csl_contracts::monitoring::*;
 use csl_contracts::realtime::*;
 use csl_contracts::recorder::*;
 use csl_contracts::settings::*;
@@ -1623,6 +1624,85 @@ pub fn all_cases() -> Vec<Case> {
         },
     ));
 
+    // ADR-0016 (F-64, planned): read-only monitoring credentials and the monitor views.
+    c.push(case(
+        "api/monitoring_credential_create_request",
+        MonitoringCredentialCreateRequest {
+            name: "alerts poller (cron on ops-1)".into(),
+            expires_in_days: Some(30),
+        },
+    ));
+    c.push(case(
+        "api/monitoring_credential_create_request_default_lifetime",
+        MonitoringCredentialCreateRequest {
+            name: "uptime".into(),
+            expires_in_days: None,
+        },
+    ));
+    c.push(case(
+        "api/monitoring_credential_created",
+        MonitoringCredentialCreated {
+            credential: sample_monitoring_credential(),
+            token: sample_monitoring_token(),
+        },
+    ));
+    c.push(case(
+        "api/monitoring_credential_summary_active",
+        MonitoringCredentialSummary {
+            last_used_at: Some(T0 + 3_600_000),
+            last_used_ip: Some("203.0.113.7".into()),
+            ..sample_monitoring_credential()
+        },
+    ));
+    c.push(case(
+        "api/monitoring_credential_summary_revoked",
+        MonitoringCredentialSummary {
+            status: MonitoringCredentialStatus::Revoked,
+            created_by: None,
+            created_by_name: None,
+            last_used_at: Some(T0 + 3_600_000),
+            last_used_ip: Some("2001:db8::7".into()),
+            revoked_at: Some(T0 + 7_200_000),
+            ..sample_monitoring_credential()
+        },
+    ));
+    for (n, s) in [
+        ("active", MonitoringCredentialStatus::Active),
+        ("expired", MonitoringCredentialStatus::Expired),
+        ("revoked", MonitoringCredentialStatus::Revoked),
+        ("unknown", MonitoringCredentialStatus::Unknown),
+    ] {
+        c.push(case(&format!("api/monitoring_credential_status_{n}"), s));
+    }
+    c.push(case(
+        "api/monitoring_storage_health",
+        MonitoringStorageHealth {
+            total_clips: 1_204,
+            uploaded_clips: 1_150,
+            total_bytes: 412_316_860_416,
+            verified_clips: 1_098,
+            uploads_in_progress: 3,
+            uploads_aborted: 17,
+            sha256_pending: 2,
+            sha256_oldest_pending_at: Some(T0 - 90_000),
+            maintenance_job_panics: 0,
+        },
+    ));
+    c.push(case(
+        "api/monitoring_storage_health_idle",
+        MonitoringStorageHealth {
+            total_clips: 0,
+            uploaded_clips: 0,
+            total_bytes: 0,
+            verified_clips: 0,
+            uploads_in_progress: 0,
+            uploads_aborted: 0,
+            sha256_pending: 0,
+            sha256_oldest_pending_at: None,
+            maintenance_job_panics: 0,
+        },
+    ));
+
     // ------------------------------------------------------------------ desktop
     c.push(case(
         "desktop/app_status_active",
@@ -1794,6 +1874,30 @@ pub fn all_cases() -> Vec<Case> {
     ));
 
     c
+}
+
+fn sample_monitoring_credential() -> MonitoringCredentialSummary {
+    MonitoringCredentialSummary {
+        id: MonitoringCredentialId(uuid(0x40e)),
+        name: "alerts poller (cron on ops-1)".into(),
+        status: MonitoringCredentialStatus::Active,
+        created_at: T0,
+        created_by: Some(user_id()),
+        created_by_name: Some("Ops Admin".into()),
+        expires_at: T0 + 30 * 86_400_000,
+        last_used_at: None,
+        last_used_ip: None,
+        revoked_at: None,
+    }
+}
+
+/// Fixture token: well-formed, but its secret is a fixed placeholder, not a real credential.
+fn sample_monitoring_token() -> String {
+    MonitoringToken::format(
+        MonitoringCredentialId(uuid(0x40e)),
+        "FIXTURExONLYxNOTxAxREALxSECRETxxxxxxxxxxxxx",
+    )
+    .expect("43 base64url characters")
 }
 
 fn sample_tokens() -> TokenPair {

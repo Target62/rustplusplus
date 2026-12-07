@@ -9,6 +9,7 @@
 //! * desktop/admin <-> backend (REST)                            — [`api`]
 //! * clip & highlight metadata shared by everyone                — [`clip`], [`highlight`]
 //! * MP4 audio track handler names (writer and file readers)     — [`audio_names`]
+//! * read-only monitoring credentials and `/v1/monitor/*` views  — [`monitoring`]
 //!
 //! Rules (see DECISIONS.md ADR-0003):
 //! * All wire formats are JSON, `snake_case` fields, enums tagged with `"type"`.
@@ -32,6 +33,7 @@ pub mod desktop;
 pub mod float;
 pub mod highlight;
 pub mod ids;
+pub mod monitoring;
 pub mod paths;
 pub mod realtime;
 pub mod recorder;
