@@ -174,8 +174,9 @@ pub(crate) fn save(job: &SaveJob) -> Result<RecorderEvent, RecorderError> {
                 sample_rate: c.sample_rate,
                 channels: c.channels,
                 bitrate_kbps: c.bitrate_kbps,
-                // Interim: unknown (fail closed) until the recorder reports what it mixed.
-                sources: None,
+                // SEC-201: what this track carries, from the per-AU stamps (the same value
+                // names the track in the file). `None` only if the muxer reported nothing.
+                sources: summary.audio_sources.get(i).map(|s| s.to_vec()),
             })
             .collect(),
     })

@@ -51,6 +51,10 @@ pub struct EncodedPacket {
     pub duration_us: i64,
     pub keyframe: bool,
     pub data: Bytes,
+    /// Audio: the capture sources this AU may carry (`csl_audio::SourceSet`, stamped by the
+    /// audio engine; SEC-201). The muxer names the Mix track after their union and the clip's
+    /// `AudioTrackInfo.sources` reports it. Empty for video.
+    pub sources: csl_audio::SourceSet,
 }
 
 impl EncodedPacket {
@@ -579,6 +583,7 @@ mod tests {
             duration_us: FRAME,
             keyframe: key,
             data: Bytes::from(vec![0u8; size]),
+            sources: csl_audio::SourceSet::EMPTY,
         }
     }
 
@@ -590,6 +595,7 @@ mod tests {
             duration_us: 21_333,
             keyframe: true,
             data: Bytes::from_static(&[1, 2, 3, 4]),
+            sources: csl_audio::SourceSet::EMPTY,
         }
     }
 
@@ -791,6 +797,7 @@ mod tests {
                 duration_us: FRAME,
                 keyframe: *key,
                 data: Bytes::from_static(b"x"),
+                sources: csl_audio::SourceSet::EMPTY,
             })
             .unwrap();
         }

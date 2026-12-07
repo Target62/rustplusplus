@@ -1,8 +1,9 @@
-//! Track removal for files written by this muxer (ADR-0013): the desktop strips the Voice and
-//! Microphone tracks before uploading unless the user opted in (`upload_voice_tracks`).
+//! Track removal for files written by this muxer (ADR-0013): the desktop strips private audio
+//! before uploading unless the user opted in (`upload_voice_tracks`).
 //!
-//! [`remux_without_roles`] parses the source's `moov`, drops the audio `trak`s whose handler
-//! name is one of the given roles, copies the remaining chunks (in their original interleaved
+//! [`remux_audio`] parses the source's `moov`, decides per audio `trak` from its handler name
+//! (see `super::handler`: role and, for the Mix, the sources mixed into it) whether it may
+//! carry a dropped source, copies the remaining chunks (in their original interleaved
 //! order) into a new `mdat`, rewrites the chunk offsets and writes `ftyp`, `moov`, `mdat`
 //! (faststart) to `<dst>.part`, fsyncs it and renames it to `dst`. Sample data is copied
 //! byte for byte; nothing is re-encoded. Every other box is kept verbatim except: `tkhd`
@@ -10,8 +11,18 @@
 //! and `stco`/`co64` (switched to `co64` when the new file needs 64-bit offsets). Track ids
 //! are kept (gaps are legal), so `esds` ES ids stay consistent. Top-level boxes other than
 //! `ftyp`/`moov`/`mdat` (e.g. `free`) are not copied.
+//!
+//! **Fail closed (SEC-201, SEC-212).** An audio track is dropped when it *may* carry a dropped
+//! role: a Mix whose name lists Voice is dropped with `drop = [Voice]`; a legacy bare `Mix`
+//! (content unknown) is dropped whenever a source is dropped; an audio track whose handler
+//! name this muxer never writes (unidentified) is dropped unless
+//! [`RemuxOptions::keep_unidentified_audio`] is set. [`probe_audio_tracks`] reports the same
+//! classification without writing anything, so an upload gate can decide from the file
+//! rather than from library metadata.
 
+use super::handler::parse_audio_handler_name;
 use super::{MuxError, open_for_write, part_path, sync_parent_dir};
+use csl_audio::SourceSet;
 use csl_contracts::clip::AudioRole;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -20,15 +31,93 @@ use std::path::Path;
 /// Largest `moov` we accept (ours are a few MiB even for 10-minute clips at 240 fps).
 const MAX_MOOV_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Result of [`remux_without_roles`].
+/// One audio track of a clip file, as classified from its handler name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackLayout {
+    /// MP4 track id (`tkhd`).
+    pub track_id: u32,
+    /// `None`: the handler name is not one this muxer writes (unidentified).
+    pub role: Option<AudioRole>,
+    /// Capture sources the track carries, canonical order; `None` = unknown (legacy `Mix`, or
+    /// unidentified). Same meaning as `AudioTrackInfo.sources`.
+    pub sources: Option<Vec<AudioRole>>,
+    /// The raw handler name (lossy UTF-8), for logs.
+    pub handler_name: String,
+}
+
+impl AudioTrackLayout {
+    /// Whether the track may carry audio of `source`. Fail closed: unknown content (legacy Mix,
+    /// unidentified track) may carry anything.
+    pub fn may_contain(&self, source: AudioRole) -> bool {
+        match &self.sources {
+            Some(list) => list.contains(&source),
+            None => true,
+        }
+    }
+
+    /// Whether the track may carry Voice or Microphone audio (ADR-0013).
+    pub fn may_contain_private_audio(&self) -> bool {
+        self.may_contain(AudioRole::Voice) || self.may_contain(AudioRole::Microphone)
+    }
+}
+
+/// What to remove in [`remux_audio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemuxOptions<'a> {
+    /// Remove every audio track whose role is listed **or that may carry** a listed source
+    /// (e.g. `[Voice, Microphone]` also removes a Mix with voice mixed in, and a legacy `Mix`).
+    pub drop: &'a [AudioRole],
+    /// Keep audio tracks with a handler name this muxer never writes. Default `false`: they
+    /// are removed (fail closed, SEC-212). Only for callers that keep every audio source anyway.
+    pub keep_unidentified_audio: bool,
+}
+
+/// Result of [`remux_audio`] / [`remux_without_roles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemuxInfo {
     /// Size of the written file.
     pub size_bytes: u64,
-    /// Roles of the audio tracks in the output, in track order.
+    /// Roles of the identified audio tracks in the output, in track order.
     pub audio_roles: Vec<AudioRole>,
     /// Roles that were present in the source and removed (in source track order).
     pub dropped: Vec<AudioRole>,
+    /// Every audio track in the output, in track order (identified or not).
+    pub audio_tracks: Vec<AudioTrackLayout>,
+    /// Unidentified audio tracks that were removed.
+    pub dropped_unidentified: usize,
+}
+
+/// Classify the audio tracks of the MP4 at `path` (written by [`super::write_mp4`]) without
+/// writing anything. Reads only the box headers, `ftyp` and `moov` (bounded, normally a few
+/// MiB); never the media data. Use it to decide from the file itself whether it may carry
+/// private audio (SEC-212).
+pub fn probe_audio_tracks(path: &Path) -> Result<Vec<AudioTrackLayout>, MuxError> {
+    let mut f = File::open(path)?;
+    let layout = read_layout(&mut f)?;
+    Ok(layout
+        .tracks
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(TrackLayout::audio_layout)
+        .collect())
+}
+
+/// Rewrite the MP4 at `src` without the audio tracks whose role is in `drop` or that may
+/// carry a role in `drop`, and without unidentified audio tracks: [`remux_audio`] with
+/// `keep_unidentified_audio = false` (fail closed).
+pub fn remux_without_roles(
+    src: &Path,
+    dst: &Path,
+    drop: &[AudioRole],
+) -> Result<RemuxInfo, MuxError> {
+    remux_audio(
+        src,
+        dst,
+        &RemuxOptions {
+            drop,
+            keep_unidentified_audio: false,
+        },
+    )
 }
 
 fn invalid(m: impl Into<String>) -> MuxError {
@@ -36,14 +125,10 @@ fn invalid(m: impl Into<String>) -> MuxError {
 }
 
 /// Rewrite the MP4 at `src` (written by [`super::write_mp4`]) to `dst` without the audio
-/// tracks whose role is in `drop`. `dst` may equal `src` (the source is fully read before
-/// the rename). Writes `<dst>.part` and renames it atomically; on error nothing is left
-/// behind and `dst` is untouched.
-pub fn remux_without_roles(
-    src: &Path,
-    dst: &Path,
-    drop: &[AudioRole],
-) -> Result<RemuxInfo, MuxError> {
+/// tracks selected by `opts` (see the module docs). `dst` may equal `src` (the source is
+/// fully read before the rename). Writes `<dst>.part` and renames it atomically; on error
+/// nothing is left behind and `dst` is untouched.
+pub fn remux_audio(src: &Path, dst: &Path, opts: &RemuxOptions<'_>) -> Result<RemuxInfo, MuxError> {
     let part = part_path(dst);
     if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
@@ -51,7 +136,7 @@ pub fn remux_without_roles(
     let result = (|| -> Result<RemuxInfo, MuxError> {
         let mut input = File::open(src)?;
         let layout = read_layout(&mut input)?;
-        let plan = plan_remux(&layout, drop)?;
+        let plan = plan_remux(&layout, opts)?;
         let file = open_for_write(&part)?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let size = write_remux(&mut w, &mut input, &layout, &plan)?;
@@ -65,6 +150,14 @@ pub fn remux_without_roles(
             size_bytes: size,
             audio_roles: plan.kept_audio_roles(&layout),
             dropped: plan.dropped.clone(),
+            audio_tracks: plan
+                .kept
+                .iter()
+                .map(|&i| &layout.tracks[i])
+                .filter(|t| &t.handler == b"soun")
+                .map(TrackLayout::audio_layout)
+                .collect(),
+            dropped_unidentified: plan.dropped_unidentified,
         })
     })();
     if result.is_err() {
@@ -186,8 +279,14 @@ impl<'a> Reader<'a> {
 struct TrackLayout {
     /// Position of the `trak` box in `moov`.
     trak: BoxRef,
+    track_id: u32,
     handler: [u8; 4],
+    /// Raw `hdlr` name up to the first NUL (lossy UTF-8).
+    handler_name: String,
+    /// Audio tracks: role from the handler name (`None`: unidentified).
     role: Option<AudioRole>,
+    /// `None` = unknown content (legacy `Mix`, unidentified).
+    sources: Option<SourceSet>,
     /// Movie-timescale duration from `tkhd`.
     duration: u64,
     /// `(source offset, size)` of every chunk, in chunk order.
@@ -196,22 +295,27 @@ struct TrackLayout {
     co64: bool,
 }
 
+impl TrackLayout {
+    fn audio_layout(&self) -> AudioTrackLayout {
+        AudioTrackLayout {
+            track_id: self.track_id,
+            role: self.role,
+            sources: self.sources.map(SourceSet::to_vec),
+            handler_name: self.handler_name.clone(),
+        }
+    }
+
+    /// May this (audio) track carry `role`'s audio? Unknown content may carry anything.
+    fn may_carry(&self, role: AudioRole) -> bool {
+        self.role == Some(role) || self.sources.is_none_or(|s| s.contains(role))
+    }
+}
+
 #[derive(Debug)]
 struct Layout {
     ftyp: Vec<u8>,
     moov: Vec<u8>,
     tracks: Vec<TrackLayout>,
-}
-
-fn role_from_handler_name(name: &[u8]) -> Option<AudioRole> {
-    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    match &name[..end] {
-        b"Mix" => Some(AudioRole::Mix),
-        b"Game" => Some(AudioRole::Game),
-        b"Voice" => Some(AudioRole::Voice),
-        b"Microphone" => Some(AudioRole::Microphone),
-        _ => None,
-    }
 }
 
 fn read_layout(f: &mut File) -> Result<Layout, MuxError> {
@@ -296,12 +400,16 @@ fn parse_trak(moov: &[u8], trak: BoxRef, mdat: (u64, u64)) -> Result<TrackLayout
     let mut r = Reader::new(moov, tkhd);
     let version = r.u8()?;
     r.take(3)?;
-    let duration = if version == 1 {
-        r.take(16 + 4 + 4)?;
-        r.u64()?
+    let (track_id, duration) = if version == 1 {
+        r.take(16)?;
+        let id = r.u32()?;
+        r.take(4)?;
+        (id, r.u64()?)
     } else {
-        r.take(8 + 4 + 4)?;
-        u64::from(r.u32()?)
+        r.take(8)?;
+        let id = r.u32()?;
+        r.take(4)?;
+        (id, u64::from(r.u32()?))
     };
     let mdia = need(&kids, b"mdia", "trak")?;
     let mdia_kids = children(moov, mdia.payload, mdia.end)?;
@@ -311,9 +419,15 @@ fn parse_trak(moov: &[u8], trak: BoxRef, mdat: (u64, u64)) -> Result<TrackLayout
     let handler: [u8; 4] = r.take(4)?.try_into().unwrap_or([0; 4]);
     r.take(12)?;
     let name = &moov[r.pos..hdlr.end];
-    let role = (&handler == b"soun")
-        .then(|| role_from_handler_name(name))
-        .flatten();
+    let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+    let handler_name = String::from_utf8_lossy(name).into_owned();
+    let (role, sources) = match (&handler == b"soun")
+        .then(|| parse_audio_handler_name(&handler_name))
+        .flatten()
+    {
+        Some((role, sources)) => (Some(role), sources),
+        None => (None, None),
+    };
     let minf = need(&mdia_kids, b"minf", "mdia")?;
     let minf_kids = children(moov, minf.payload, minf.end)?;
     let stbl = need(&minf_kids, b"stbl", "minf")?;
@@ -386,8 +500,11 @@ fn parse_trak(moov: &[u8], trak: BoxRef, mdat: (u64, u64)) -> Result<TrackLayout
     }
     Ok(TrackLayout {
         trak,
+        track_id,
         handler,
+        handler_name,
         role,
+        sources,
         duration,
         chunks,
         co64: find(&stbl_kids, b"stco").is_none(),
@@ -403,6 +520,7 @@ struct RemuxPlan {
     /// Indices into `Layout::tracks` that are kept.
     kept: Vec<usize>,
     dropped: Vec<AudioRole>,
+    dropped_unidentified: usize,
     /// Kept chunks in source file order: (kept-track position, chunk index, offset, size).
     chunks: Vec<(usize, usize, u64, u64)>,
 }
@@ -416,13 +534,27 @@ impl RemuxPlan {
     }
 }
 
-fn plan_remux(layout: &Layout, drop: &[AudioRole]) -> Result<RemuxPlan, MuxError> {
+fn plan_remux(layout: &Layout, opts: &RemuxOptions<'_>) -> Result<RemuxPlan, MuxError> {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
+    let mut dropped_unidentified = 0;
     for (i, t) in layout.tracks.iter().enumerate() {
+        if &t.handler != b"soun" {
+            kept.push(i);
+            continue;
+        }
         match t.role {
-            Some(role) if drop.contains(&role) => dropped.push(role),
-            _ => kept.push(i),
+            None if opts.keep_unidentified_audio => kept.push(i),
+            None => {
+                tracing::warn!(
+                    handler = %t.handler_name,
+                    track = t.track_id,
+                    "unidentified audio track removed"
+                );
+                dropped_unidentified += 1;
+            }
+            Some(role) if opts.drop.iter().any(|d| t.may_carry(*d)) => dropped.push(role),
+            Some(_) => kept.push(i),
         }
     }
     if !kept.iter().any(|&i| &layout.tracks[i].handler == b"vide") {
@@ -438,6 +570,7 @@ fn plan_remux(layout: &Layout, drop: &[AudioRole]) -> Result<RemuxPlan, MuxError
     Ok(RemuxPlan {
         kept,
         dropped,
+        dropped_unidentified,
         chunks,
     })
 }

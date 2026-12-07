@@ -469,7 +469,9 @@ fn audio_pipeline_end_to_end_alignment() {
     louder.audio.game.volume = 0.5;
     let buffered_before = status.buffered_ms;
     assert!(matches!(
-        c.request(RecorderCommand::Configure { config: louder }),
+        c.request(RecorderCommand::Configure {
+            config: louder.clone()
+        }),
         RecorderEvent::Ack { .. }
     ));
     let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
@@ -502,6 +504,18 @@ fn audio_pipeline_end_to_end_alignment() {
     };
     let roles: Vec<AudioRole> = audio_tracks.iter().map(|t| t.role).collect();
     assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+    // SEC-201: each track says what it carries; voice is not in the Mix (ADR-0013 default).
+    let sources: Vec<Option<Vec<AudioRole>>> =
+        audio_tracks.iter().map(|t| t.sources.clone()).collect();
+    assert_eq!(
+        sources,
+        [
+            Some(vec![AudioRole::Game]),
+            Some(vec![AudioRole::Game]),
+            Some(vec![AudioRole::Voice])
+        ]
+    );
+    assert!(!audio_tracks[0].may_contain_private_audio());
     let probe = ffprobe(&out);
     let streams = probe["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 4);
@@ -509,7 +523,7 @@ fn audio_pipeline_end_to_end_alignment() {
         .iter()
         .map(|s| s["tags"]["handler_name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Video", "Mix", "Game", "Voice"]);
+    assert_eq!(names, ["Video", "Mix (Game)", "Game", "Voice"]);
     let v_start = jf(&streams[0]["start_time"]);
     let v_dur = jf(&streams[0]["duration"]);
     let aac_frame = 1024.0 / 48_000.0;
@@ -581,6 +595,60 @@ fn audio_pipeline_end_to_end_alignment() {
     let r = rms(&voice[4_800..voice.len() - 4_800]);
     // 0.2 sine on both channels; the mono downmix sums L+R at −3 dB each → RMS 0.2.
     assert!((0.18..0.22).contains(&r), "voice tone rms {r}");
+
+    // SEC-201: opt in to "voice in the mix" live (no restart). A clip spanning the switch
+    // reports voice in its Mix (metadata and file), and the upload strip removes that Mix.
+    let mut voice_in_mix = louder.clone();
+    voice_in_mix.audio.include_voice_in_mix = true;
+    assert!(matches!(
+        c.request(RecorderCommand::Configure {
+            config: voice_in_mix
+        }),
+        RecorderEvent::Ack { .. }
+    ));
+    std::thread::sleep(Duration::from_millis(1_200));
+    let RecorderEvent::Clock {
+        capture_us: now, ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
+    let out2 = dir.path().join("av-voice-in-mix.mp4");
+    let (_, ev) = save(&mut c, now - 2_400_000, now - 400_000, &out2);
+    let RecorderEvent::ClipSaved { audio_tracks, .. } = ev else {
+        panic!("expected ClipSaved, got {ev:?}")
+    };
+    assert_eq!(
+        audio_tracks[0].sources.as_deref(),
+        Some(&[AudioRole::Game, AudioRole::Voice][..])
+    );
+    assert!(csl_contracts::clip::tracks_may_contain_private_audio(
+        &audio_tracks[..1]
+    ));
+    let probe = ffprobe(&out2);
+    let names: Vec<&str> = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["tags"]["handler_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Video", "Mix (Game + Voice)", "Game", "Voice"]);
+    let probed = crate::mux::probe_audio_tracks(&out2).unwrap();
+    assert!(probed[0].may_contain_private_audio() && !probed[1].may_contain_private_audio());
+    let stripped = dir.path().join("upload.mp4");
+    let info = crate::mux::remux_without_roles(
+        &out2,
+        &stripped,
+        &[AudioRole::Voice, AudioRole::Microphone],
+    )
+    .unwrap();
+    assert_eq!(info.audio_roles, [AudioRole::Game]);
+    assert_eq!(info.dropped, [AudioRole::Mix, AudioRole::Voice]);
+    assert!(
+        info.audio_tracks
+            .iter()
+            .all(|t| !t.may_contain_private_audio())
+    );
 
     // Unplug the Game endpoint: recoverable AudioDeviceLost, video keeps buffering.
     game_lost.store(true, Ordering::Release);

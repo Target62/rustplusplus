@@ -6,7 +6,8 @@
 //!   Annex-B; they are rewritten on the fly to 4-byte length-prefixed NAL units, dropping
 //!   parameter sets (carried in the sample entry) and access unit delimiters.
 //! * Audio: AAC (`mp4a` + `esds`), raw access units plus their AudioSpecificConfig; up to
-//!   four tracks whose handler names carry the role (Mix/Game/Voice/Microphone). The first
+//!   four tracks whose handler names carry the role and, for the Mix, the sources mixed into
+//!   it (`Mix (Game + Voice)`, see `handler`; SEC-201). The first
 //!   audio track is the only enabled one (all audio tracks share alternate group 1).
 //! * Timescales: video 90 kHz (exact for 30/60/120/144/240 fps), audio = sample rate, movie
 //!   1 kHz. `ctts` is written when pts ≠ dts. `stco` switches to `co64` above 4 GiB.
@@ -23,13 +24,17 @@
 //! * Output goes to `<path>.part`, is fsynced and atomically renamed.
 
 pub mod aac;
+mod handler;
 pub mod nal;
 mod remux;
 
-pub use remux::{RemuxInfo, remux_without_roles};
+pub use remux::{
+    AudioTrackLayout, RemuxInfo, RemuxOptions, probe_audio_tracks, remux_audio, remux_without_roles,
+};
 
 use crate::audio::AudioTrackConfig;
 use crate::buffer::EncodedPacket;
+use csl_audio::SourceSet;
 use csl_contracts::clip::{AudioRole, VideoCodec};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -187,6 +192,8 @@ pub struct MuxSummary {
     pub video_bytes: u64,
     /// Frames per audio track, in output order.
     pub audio_frames: Vec<u64>,
+    /// Capture sources per audio track, in output order (SEC-201; also in the `hdlr` names).
+    pub audio_sources: Vec<SourceSet>,
     pub used_co64: bool,
 }
 
@@ -581,13 +588,17 @@ impl BoxWriter {
     }
 }
 
-fn handler_name(role: AudioRole) -> &'static str {
-    match role {
-        AudioRole::Mix => "Mix",
-        AudioRole::Game => "Game",
-        AudioRole::Voice => "Voice",
-        AudioRole::Microphone => "Microphone",
+/// Sources carried by audio track `ti` (plan index, ≥ 1): its own role for a separate track,
+/// for the Mix the union of the stamps of every AU written (pre-roll included).
+fn track_sources(plan: &Plan, audio: &[MuxAudioTrack<'_>], ti: usize) -> SourceSet {
+    let a = &audio[ti - 1];
+    if a.config.role != AudioRole::Mix {
+        return SourceSet::only(a.config.role);
     }
+    plan.tracks[ti]
+        .packet_index
+        .iter()
+        .fold(SourceSet::EMPTY, |s, &i| s.union(a.packets[i].sources))
 }
 
 fn write_ftyp(b: &mut BoxWriter, codec: VideoCodec) {
@@ -751,9 +762,9 @@ fn write_moov(
         b.bytes(if is_video { b"vide" } else { b"soun" });
         b.zeros(12);
         let name = if is_video {
-            "Video"
+            "Video".to_owned()
         } else {
-            handler_name(audio[ti - 1].config.role)
+            handler::audio_handler_name(audio[ti - 1].config.role, track_sources(plan, audio, ti))
         };
         b.bytes(name.as_bytes());
         b.u8(0);
@@ -1201,6 +1212,9 @@ fn write_plan<W: Write>(
         audio_frames: plan.tracks[1..]
             .iter()
             .map(|t| t.samples.len() as u64)
+            .collect(),
+        audio_sources: (1..plan.tracks.len())
+            .map(|ti| track_sources(plan, audio, ti))
             .collect(),
         used_co64: plan.use_co64,
     })

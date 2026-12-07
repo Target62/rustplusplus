@@ -195,6 +195,7 @@ impl VideoEncoder for SyntheticEncoder {
             duration_us,
             keyframe: v.keyframe[self.pos],
             data: v.aus[self.pos].clone(),
+            sources: csl_audio::SourceSet::EMPTY,
         });
         self.pos = (self.pos + 1) % v.aus.len();
         Ok(())
