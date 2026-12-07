@@ -1,0 +1,11 @@
+# loadavg 0.53 0.43 0.84 at 13:09:39 UTC (before H8 run 2)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg 0.53 0.43 0.84
+## route home (/): 4 reps x 20 s per condition, interleaved; CPU % of one core, summed over browser+renderer+gpu(+utility) processes
+animations running                     total n=4 min=0.7 p50=0.8 p95=1.0 max=1.0 mean=0.9 | renderer p50 0.3 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+motion paused (data-motion=paused)     total n=4 min=0.0 p50=0.0 p95=0.1 max=0.1 mean=0.0 | renderer p50 0.0 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+prefers-reduced-motion                 total n=4 min=0.0 p50=0.1 p95=0.1 max=0.1 mean=0.1 | renderer p50 0.0 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+## route tournament-live (/tournament): 4 reps x 20 s per condition, interleaved; CPU % of one core, summed over browser+renderer+gpu(+utility) processes
+animations running                     total n=4 min=0.5 p50=0.6 p95=0.7 max=0.7 mean=0.6 | renderer p50 0.3 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+motion paused (data-motion=paused)     total n=4 min=0.0 p50=0.0 p95=0.1 max=0.1 mean=0.1 | renderer p50 0.0 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+prefers-reduced-motion                 total n=4 min=0.0 p50=0.0 p95=0.3 max=0.3 mean=0.1 | renderer p50 0.0 gpu p50 0.0 browser p50 0.0 | running infinite animations: 0,0,0,0
+# loadavg 0.01 0.09 0.46 at 13:19:19 UTC (after H8 run 2)

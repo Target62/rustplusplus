@@ -1,0 +1,32 @@
+Limit  (cost=125.14..125.15 rows=1 width=851) (actual time=0.071..0.073 rows=0 loops=1)
+  Buffers: shared hit=24
+  ->  Sort  (cost=125.14..125.15 rows=1 width=851) (actual time=0.070..0.071 rows=0 loops=1)
+        Sort Key: c.created_at DESC, c.id DESC
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=24
+        ->  Hash Right Join  (cost=118.48..125.13 rows=1 width=851) (actual time=0.049..0.051 rows=0 loops=1)
+              Hash Cond: (ae.id = c.assigned_editor)
+              Buffers: shared hit=18
+              ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+              ->  Hash  (cost=118.47..118.47 rows=1 width=841) (actual time=0.040..0.041 rows=0 loops=1)
+                    Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                    Buffers: shared hit=18
+                    ->  Hash Join  (cost=111.81..118.47 rows=1 width=841) (actual time=0.040..0.040 rows=0 loops=1)
+                          Hash Cond: (u.id = c.owner_id)
+                          Buffers: shared hit=18
+                          ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (actual time=0.004..0.004 rows=1 loops=1)
+                                Buffers: shared hit=1
+                          ->  Hash  (cost=111.80..111.80 rows=1 width=823) (actual time=0.024..0.024 rows=0 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                                Buffers: shared hit=17
+                                ->  Bitmap Heap Scan on clips c  (cost=107.79..111.80 rows=1 width=823) (actual time=0.024..0.024 rows=0 loops=1)
+                                      Recheck Cond: ((tournament_name ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+                                      Filter: (quarantined_at IS NULL)
+                                      Buffers: shared hit=17
+                                      ->  Bitmap Index Scan on clips_tournament_name_trgm_idx  (cost=0.00..107.79 rows=1 width=0) (actual time=0.022..0.022 rows=0 loops=1)
+                                            Index Cond: (tournament_name ~~* '%zzznomatch%'::text)
+                                            Buffers: shared hit=17
+Planning:
+  Buffers: shared hit=559
+Planning Time: 1.869 ms
+Execution Time: 0.182 ms

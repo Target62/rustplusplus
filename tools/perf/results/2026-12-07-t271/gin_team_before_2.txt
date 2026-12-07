@@ -1,0 +1,33 @@
+Limit  (cost=1086.84..1086.85 rows=4 width=851) (actual time=2.259..2.262 rows=0 loops=1)
+  Buffers: shared hit=252
+  ->  Sort  (cost=1086.84..1086.85 rows=4 width=851) (actual time=2.257..2.260 rows=0 loops=1)
+        Sort Key: c.created_at DESC, c.id DESC
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=252
+        ->  Hash Left Join  (cost=1052.25..1086.80 rows=4 width=851) (actual time=2.239..2.242 rows=0 loops=1)
+              Hash Cond: (c.assigned_editor = ae.id)
+              Buffers: shared hit=246
+              ->  Hash Join  (cost=1043.29..1077.83 rows=4 width=841) (actual time=2.238..2.240 rows=0 loops=1)
+                    Hash Cond: (c.owner_id = u.id)
+                    Buffers: shared hit=246
+                    ->  Bitmap Heap Scan on clips c  (cost=1034.32..1068.86 rows=4 width=823) (actual time=2.170..2.171 rows=0 loops=1)
+                          Recheck Cond: ((csl_team_names_text(team_names) ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+                          Filter: ((quarantined_at IS NULL) AND (SubPlan 1))
+                          Buffers: shared hit=243
+                          ->  Bitmap Index Scan on clips_team_names_trgm_idx  (cost=0.00..1034.32 rows=8 width=0) (actual time=2.166..2.166 rows=0 loops=1)
+                                Index Cond: (csl_team_names_text(team_names) ~~* '%zzznomatch%'::text)
+                                Buffers: shared hit=243
+                          SubPlan 1
+                            ->  Function Scan on unnest tn  (cost=0.00..0.13 rows=1 width=0) (never executed)
+                                  Filter: (tn ~~* '%zzznomatch%'::text)
+                    ->  Hash  (cost=5.65..5.65 rows=265 width=34) (actual time=0.059..0.059 rows=265 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 26kB
+                          Buffers: shared hit=3
+                          ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (actual time=0.005..0.024 rows=265 loops=1)
+                                Buffers: shared hit=3
+              ->  Hash  (cost=5.65..5.65 rows=265 width=26) (never executed)
+                    ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+Planning:
+  Buffers: shared hit=555
+Planning Time: 1.624 ms
+Execution Time: 2.367 ms

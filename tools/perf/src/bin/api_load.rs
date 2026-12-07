@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! api_load seed  --db <url> --out <seed.json> [--clips 100000] [--owners 200] [--presign-users 64]
+//!                [--no-vacuum]
 //! api_load run   --base <url> --seed <seed.json> --scenario telemetry|presign|queue|baseline|all
 //!                [--n <requests per config>]
 //! ```
 //!
 //! `seed` writes users, bearer tokens (dummy, local-only), clips and active uploads straight into
 //! PostgreSQL (SQL, no API calls) so a 100k-clip table exists without 100k uploads. Tokens are
-//! stored as SHA-256 exactly like `csl_api::crypto::hash_token`.
+//! stored as SHA-256 exactly like `csl_api::crypto::hash_token`. It ends with `VACUUM ANALYZE`
+//! (`--no-vacuum`: `ANALYZE` only, leaving the GIN pending lists of the bulk insert in place).
 //!
 //! `run` measures client-side wall-clock latency of every request over a keep-alive reqwest pool
 //! on loopback. The server and the load generator share the same 4 vCPUs, so absolute numbers
@@ -190,6 +192,19 @@ async fn seed(args: &[String]) -> anyhow::Result<()> {
             .execute(&pool).await?;
         uploaders.push(json!({"token": token, "upload_id": upload.to_string(), "part_count": 20}));
     }
+    // Put every seeded table in its post-autovacuum state before any run, so results do not
+    // depend on whether autovacuum got there first (T2.71, BENCHMARKS.md):
+    // - ANALYZE all tables, not only `clips`: without `users` statistics the player-name filter
+    //   took a p50 of ~16 ms instead of ~4 ms until the autoanalyze.
+    // - VACUUM flushes the GIN fast-update pending lists of the trigram indexes (~190-230 pages
+    //   after the bulk insert): no-match tournament/team filters took 2.1-2.8 ms in the database
+    //   with them and 0.16-0.28 ms without. `--no-vacuum` keeps them (scripts/gin_pending.sh).
+    let finish = if args.iter().any(|a| a == "--no-vacuum") {
+        "ANALYZE"
+    } else {
+        "VACUUM ANALYZE"
+    };
+    sqlx::query(finish).execute(&pool).await?;
     pool.close().await;
     let seed = json!({"admin_token": admin_token, "uploaders": uploaders, "clips": n_clips});
     std::fs::write(&out, serde_json::to_vec_pretty(&seed)?)?;
