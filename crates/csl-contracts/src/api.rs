@@ -666,6 +666,15 @@ pub struct StorageAnalytics {
     pub top_users: Vec<StorageByUser>,
     /// Last 30 days, oldest first, only days with uploads.
     pub by_day: Vec<StorageByDay>,
+    /// Uploaded clips whose declared sha256 is still `pending` verification (T2.15, m-4).
+    /// Additive: missing reads as 0.
+    #[serde(default)]
+    pub sha256_pending: u64,
+    /// `uploaded_at` (Unix ms) of the oldest of those clips; absent when there is none. The
+    /// verifier runs every minute by default, so an age of more than a few minutes means it is
+    /// not running (disabled, or failing on every instance): alert on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_oldest_pending_at: Option<i64>,
 }
 
 /// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game
