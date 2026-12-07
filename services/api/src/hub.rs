@@ -225,8 +225,18 @@ impl Hub {
     /// F-31: detach every connection matching `pred` and signal it to say
     /// `Goodbye { reason }` and close. Returns how many were signalled.
     fn revoke_where(&self, reason: GoodbyeReason, pred: impl Fn(&UserId, &Conn) -> bool) -> usize {
+        self.revoke_where_inner(reason, reason == GoodbyeReason::ServerShutdown, pred)
+    }
+
+    /// [`Self::revoke_where`]; `mark_closing` also refuses later upgrades (SEC-308).
+    fn revoke_where_inner(
+        &self,
+        reason: GoodbyeReason,
+        mark_closing: bool,
+        pred: impl Fn(&UserId, &Conn) -> bool,
+    ) -> usize {
         let mut map = self.lock();
-        if reason == GoodbyeReason::ServerShutdown {
+        if mark_closing {
             self.closing.store(true, Ordering::SeqCst);
         }
         let mut n = 0;
@@ -271,6 +281,14 @@ impl Hub {
     /// ([`Self::is_closing`]) and a late `subscribe_*` gets an already-revoked subscription.
     pub fn shutdown_all(&self) -> usize {
         self.revoke_where(GoodbyeReason::ServerShutdown, |_, _| true)
+    }
+
+    /// ADR-0018 listener outage (RE-6): tell every open socket `Goodbye { server_shutdown }` so
+    /// its client reconnects to a ready instance, **without** marking the hub closing: this
+    /// instance keeps serving (and accepts the reconnects of its own clients once its
+    /// listener is back). Returns how many sockets were signalled.
+    pub fn goodbye_all_keep_serving(&self) -> usize {
+        self.revoke_where_inner(GoodbyeReason::ServerShutdown, false, |_, _| true)
     }
 
     /// Whether [`Self::shutdown_all`] has run.

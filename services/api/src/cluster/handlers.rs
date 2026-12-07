@@ -57,7 +57,7 @@ pub const HIGHLIGHT_WINDOW_SQL: &str =
       WHERE status IN ('detected', 'delivered') AND created_at >= $1::bigint
         AND user_id = ANY($2::uuid[]) ORDER BY created_at";
 
-const OUTBOX_ROW_SQL: &str = "SELECT server_id, secret_epoch, seqs, touched, ended,
+const OUTBOX_ROW_SQL: &str = "SELECT server_id, secret_epoch, seqs, touched, ended, event_matches,
              created_at > clock_timestamp() - interval '10 minutes' AS fresh
       FROM realtime_outbox WHERE id = $1";
 
@@ -78,6 +78,12 @@ pub trait Handlers: Send + Sync + 'static {
     async fn catch_up_outbox(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
     /// Catch-up step 3: deliver recent `detected` and `delivered` highlights of local users.
     async fn catch_up_highlights(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
+    /// Listener outage (RE-6, task 17): tell the local sockets `Goodbye { server_shutdown }`
+    /// so their clients reconnect to a ready instance; the instance keeps serving. Returns the
+    /// number of sockets signalled. Default: nothing to close.
+    async fn listener_outage(&self) -> usize {
+        0
+    }
 }
 
 /// Production handlers over an [`AppState`].
@@ -157,8 +163,14 @@ impl StateHandlers {
         let touched: Vec<Uuid> = row.try_get("touched")?;
         let ended: serde_json::Value = row.try_get("ended")?;
 
+        // The resolved match id of each event comes from the outbox row, never from
+        // `telemetry_events.match_id` (T2.93: the two are not provably equal).
+        let matches: Option<Vec<Option<Uuid>>> = row.try_get("event_matches")?;
+        let by_seq: HashMap<i64, Option<Uuid>> = matches
+            .map(|m| seqs.iter().copied().zip(m).collect())
+            .unwrap_or_default();
         let rows = sqlx::query(
-            "SELECT payload, match_id FROM telemetry_events
+            "SELECT payload, seq FROM telemetry_events
               WHERE server_id = $1 AND secret_epoch = $2 AND seq = ANY($3) ORDER BY seq",
         )
         .bind(server)
@@ -172,7 +184,10 @@ impl StateHandlers {
             let Ok(ev) = serde_json::from_value::<TelemetryEvent>(payload) else {
                 continue;
             };
-            outcome.event_matches.push(r.try_get("match_id")?);
+            let seq: i64 = r.try_get("seq")?;
+            outcome
+                .event_matches
+                .push(by_seq.get(&seq).copied().flatten());
             outcome.accepted.push(ev);
         }
         outcome.touched = touched.into_iter().collect::<BTreeSet<_>>();
@@ -316,6 +331,10 @@ impl Handlers for StateHandlers {
             }
         }
         Ok(())
+    }
+
+    async fn listener_outage(&self) -> usize {
+        self.state.hub.goodbye_all_keep_serving()
     }
 
     async fn catch_up_highlights(&self, window_start_us: i64) -> Result<(), sqlx::Error> {

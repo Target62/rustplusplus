@@ -88,6 +88,11 @@ pub struct ClusterConfig {
     pub backoff_start: Duration,
     /// Delay before a supervised task is restarted.
     pub restart_delay: Duration,
+    /// Listener outage (RE-6): the listener must have failed this long (30 s) before the
+    /// sockets are told `Goodbye { server_shutdown }`.
+    pub outage_after: Duration,
+    /// How often the outage condition is evaluated (1 s).
+    pub outage_check: Duration,
 }
 
 impl ClusterConfig {
@@ -109,6 +114,8 @@ impl ClusterConfig {
             instance_upsert: Duration::from_secs(15),
             backoff_start: Duration::from_secs(1),
             restart_delay: Duration::from_secs(1),
+            outage_after: Duration::from_secs(30),
+            outage_check: Duration::from_secs(1),
         }
     }
 
@@ -179,6 +186,16 @@ struct ReadyState {
     last_degraded_log: Option<Instant>,
 }
 
+/// Listener outage bookkeeping (task 17). Kept in the status, not in the task, so a supervised
+/// restart during an outage cannot send a second `Goodbye` for it.
+#[derive(Debug, Default)]
+struct OutageState {
+    /// Since when the listener has not been listening (monotonic clock).
+    down_since: Option<Instant>,
+    /// The `Goodbye` of this outage has been sent.
+    sent: bool,
+}
+
 enum Fifo {
     Hl(Uuid),
     Cq(Uuid),
@@ -196,6 +213,8 @@ pub struct ClusterStatus {
     wake: Notify,
     echo: Mutex<EchoState>,
     ready: Mutex<ReadyState>,
+    outage: Mutex<OutageState>,
+    outage_goodbyes: AtomicU64,
 
     listening: watch::Sender<bool>,
     kill_listener: watch::Sender<u64>,
@@ -349,6 +368,10 @@ impl ClusterStatus {
     /// Startup or background probes that did not pass (full queue, or sent and not arrived).
     pub fn probe_failures(&self) -> u64 {
         self.probe_failures.load(Ordering::Relaxed)
+    }
+    /// Outages in which this instance told its sockets `Goodbye { server_shutdown }` (RE-6).
+    pub fn outage_goodbyes(&self) -> u64 {
+        self.outage_goodbyes.load(Ordering::Relaxed)
     }
     /// `t_lost` in database time (microseconds since the epoch).
     pub fn t_lost(&self) -> i64 {
@@ -1025,6 +1048,79 @@ impl ClusterStatus {
         true
     }
 
+    // ------------------------------------------------------------------ listener outage
+
+    /// One evaluation of the listener-outage rule (Decision 2, "Listener outage", RE-6 in part,
+    /// condition from RE-10). If the listener has not been listening for more than
+    /// `outage_after`, the main pool still answers **and** another live instance's `echo_at`
+    /// is younger than `peer_echo_window` (its bus works, so the fault is local), the local
+    /// sockets get `Goodbye { server_shutdown }` once per outage, so clients reconnect to a
+    /// ready instance (m-5). When the database cannot be reached the sockets are kept (nothing
+    /// reaches them meanwhile and a cluster-wide outage must not cause a reconnect storm); with
+    /// no healthy peer (a cluster-wide bus fault) nobody closes sockets into a cluster without
+    /// a ready instance. The rule is evaluated again on every call, so an outage whose
+    /// conditions only come true later is still answered, once. Returns `true` when this call
+    /// sent the `Goodbye`.
+    pub async fn outage_tick(&self) -> bool {
+        self.outage_tick_at(Instant::now()).await
+    }
+
+    /// [`Self::outage_tick`] with the monotonic time injected (tests cross the 30 s without
+    /// sleeping: the first call that sees the listener down starts the clock at `now`).
+    pub async fn outage_tick_at(&self, now: Instant) -> bool {
+        let due = {
+            let mut o = self.outage.lock().unwrap_or_else(|p| p.into_inner());
+            if self.listening() {
+                *o = OutageState::default();
+                false
+            } else {
+                let since = *o.down_since.get_or_insert(now);
+                !o.sent && now.saturating_duration_since(since) >= self.cfg.outage_after
+            }
+        };
+        if !due {
+            return false;
+        }
+        let pool_answers = timed(self.cfg.op_timeout, async {
+            db_now(&self.pool).await.map(|_| ())
+        })
+        .await
+        .is_ok();
+        if !pool_answers || !self.peer_healthy().await {
+            return false;
+        }
+        {
+            let mut o = self.outage.lock().unwrap_or_else(|p| p.into_inner());
+            // The listener may have come back while the conditions were read.
+            if self.listening() || o.sent {
+                return false;
+            }
+            o.sent = true;
+        }
+        let n = self.handlers.listener_outage().await;
+        self.outage_goodbyes.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            sockets = n,
+            "cluster listener down for over {:?} while another instance is healthy; told local \
+             sockets Goodbye(server_shutdown) so clients reconnect elsewhere",
+            self.cfg.outage_after
+        );
+        true
+    }
+
+    async fn outage_task(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut t = tokio::time::interval(self.cfg.outage_check.max(Duration::from_millis(10)));
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = super::stopped(&mut stop) => return,
+                _ = t.tick() => {}
+            }
+            self.outage_tick().await;
+        }
+    }
+
     // ------------------------------------------------------------------ probe
 
     /// Send one probe over the main pool and wait for it on the listener. `Ok(true)`: arrived;
@@ -1205,6 +1301,8 @@ impl Cluster {
             wake: Notify::new(),
             echo: Mutex::new(EchoState::default()),
             ready: Mutex::new(ReadyState::default()),
+            outage: Mutex::new(OutageState::default()),
+            outage_goodbyes: AtomicU64::new(0),
             listening: watch::channel(false).0,
             kill_listener: watch::channel(0).0,
             probe_seen: watch::channel(None).0,
@@ -1264,6 +1362,10 @@ impl Cluster {
         me.tasks
             .push(supervise(&status, "instance", stop_rx.clone(), |s, st| {
                 s.instance_task(st)
+            }));
+        me.tasks
+            .push(supervise(&status, "outage", stop_rx.clone(), |s, st| {
+                s.outage_task(st)
             }));
 
         // The listener must be listening before the probe is sent.
