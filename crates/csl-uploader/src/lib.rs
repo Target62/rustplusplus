@@ -12,6 +12,17 @@
 //! [`UploadStateStore`] after every step so uploads survive restarts.
 //!
 //! The desktop never holds R2 credentials; it only ever sees presigned URLs.
+//!
+//! # `dev-loopback` guard (review R-08)
+//!
+//! The `dev-loopback` feature (http to loopback storage) is dev/test only. A build is rejected
+//! when the feature is on and EITHER (a) `PROFILE == "release"` in `build.rs` (cargo sets this for
+//! `release` and every custom profile inheriting it, even with debug assertions enabled), OR
+//! (b) `debug_assertions` is off (the `compile_error!` below). Dev-profile builds and `cargo test`
+//! (the self dev-dependency enables the feature) are allowed.
+//!
+//! `cargo test --release -p csl-uploader` is intentionally unsupported (R-13): the tests need the
+//! feature, which a release build must never contain. Run csl-uploader tests in the dev profile.
 
 // SEC-304c: http loopback upload storage is for debug builds against a local backend only
 // (mirrors the desktop's SEC-211 guard). Release builds with the feature must not compile.

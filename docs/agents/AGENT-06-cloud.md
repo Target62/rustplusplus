@@ -288,3 +288,44 @@ None for this task.
 
 ### Recommended next steps
 Agent 08 wires the hook as above; Agent 13 adds the uploader guard to the release-guard script.
+
+## 2026-12-07 T2.44: `dev-loopback` guard hardening (review R-08, R-13)
+
+### Tasks completed
+* R-08: new `crates/csl-uploader/build.rs`. When `CARGO_FEATURE_DEV_LOOPBACK` is set and cargo's `PROFILE` is `release`, it prints the error and exits 1. Cargo sets `PROFILE=release` for `release` and for every custom profile that inherits it, independent of debug assertions (verified with a custom profile below). `PROFILE=debug` for dev/test, so `cargo test` (self dev-dependency) is unaffected. The `cfg(all(feature = "dev-loopback", not(debug_assertions)))` `compile_error!` in `lib.rs` is kept (defence in depth). Rule documented in the `lib.rs` crate docs. `OPT_LEVEL` is deliberately not used: a dev profile with `opt-level > 0` is legitimate for tests.
+* R-13: decision = release tests of csl-uploader are UNSUPPORTED (documented in the crate docs). A `#[cfg(debug_assertions)]` gate on the loopback tests does not help: the self dev-dependency enables the feature for the whole test build, so the guard still fires. Avoiding that would mean dropping the self dev-dependency and passing `--features dev-loopback` explicitly in every test invocation, which is worse (plain `cargo test --workspace` would stop covering the uploader). No CI job runs uploader tests with `--release`.
+
+### Files
+Created `crates/csl-uploader/build.rs`; modified `crates/csl-uploader/src/lib.rs` (docs only).
+
+### Proof
+```
+cargo build --release -p csl-uploader --features dev-loopback                       exit=101 (error: the `dev-loopback` feature of csl-uploader is dev only ...)
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release ... --features dev-loopback   exit=101 (same error)
+CARGO_PROFILE_CUSTOMREL_INHERITS=release CARGO_PROFILE_CUSTOMREL_DEBUG_ASSERTIONS=true cargo build --profile customrel ... --features dev-loopback   exit=101
+cargo build --release -p csl-uploader                                               exit=0 (Finished `release` profile)
+cargo test -p csl-uploader                                                          26+8+10+1+4 passed, 0 failed
+cargo fmt --all --check                                                             clean
+cargo clippy --workspace --all-targets -- -D warnings                               clean
+cargo test --workspace                                                              688 passed, 0 failed
+```
+
+### Outstanding issues
+None. `cargo test --release -p csl-uploader` fails by design (R-13); Agent 12/lead should mention it in TESTING.md.
+
+### Dependencies on other agents
+* Agent 07 (desktop, `apps/desktop/src-tauri`): same hardening. `build.rs` already exists there (`fn main()` calls `ensure_sidecar_placeholder()` then `tauri_build::try_build`). Add at the top of `main()`:
+```rust
+    println!("cargo:rerun-if-env-changed=PROFILE");
+    if std::env::var_os("CARGO_FEATURE_DEV_LOOPBACK").is_some()
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        eprintln!("error: the `dev-loopback` feature is dev only (http loopback upload storage); never build a release (PROFILE=release, including custom profiles inheriting release) with it");
+        std::process::exit(1);
+    }
+```
+  Keep the existing `compile_error!` in `src/lib.rs:10`. Note the desktop feature forwards to `csl-uploader/dev-loopback`, so the uploader build script already blocks the release case; the desktop copy is for the desktop's own guard message and independence. Prove with `cargo check --release -p <desktop crate> --features dev-loopback` (plain and with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`).
+* Agent 13: optionally add `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo check --release -p csl-uploader --features dev-loopback` (must fail) to `assert-release-guard.sh`.
+
+### Recommended next steps
+Agent 07 applies the desktop change above.
