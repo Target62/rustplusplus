@@ -1234,6 +1234,124 @@ async fn rotation_of_r1_versus_replay_of_r0_never_returns_a_used_successor() {
     eprintln!("replayed before the rotation: {replayed}, successor_used: {refused}");
 }
 
+/// Wait until a backend of this test's database is blocked on a lock while running a statement
+/// containing `needle` (`pg_stat_activity.query`). This tells *which* lock it waits on.
+async fn wait_for_waiter_running(app: &TestApp, needle: &str) {
+    for _ in 0..200 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND position($1 in query) > 0",
+        )
+        .bind(needle)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("nobody blocked on a lock while running a statement containing {needle:?}");
+}
+
+async fn hold_family(app: &TestApp, family: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = app.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM token_families WHERE id = $1 FOR UPDATE")
+        .bind(family)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// F-73 / I-01, RC-5 (b), interleaving T1/T2 made deterministic. The rotation of R1 holds R1
+/// exclusively and waits for the family row (held by the test). The replay of R0 then arrives:
+/// it must wait on R1's `FOR SHARE` (not run past it on a stale read), so once the rotation
+/// commits it sees R1 used and refuses (`successor_used`) instead of returning a pair whose R1
+/// is spent. Without the share lock the replay would read R1 as unused, wait for the family and
+/// return the stale pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_waits_on_the_successor_share_lock_behind_a_rotation_of_it() {
+    let app = local_window_app().await;
+    let c = seed(&app, STEAM + 7000, false).await;
+    let family_lock = hold_family(&app, c.family).await;
+
+    let rotation = {
+        let (state, head) = (app.state.clone(), c.head.clone());
+        tokio::spawn(async move { rotate_refresh(&state, &head, "127.0.0.1").await })
+    };
+    // The rotation holds R1 and waits for the family.
+    wait_for_waiter_running(&app, "UPDATE token_families").await;
+    let replay = {
+        let (state, r0) = (app.state.clone(), c.r0.clone());
+        tokio::spawn(async move { rotate_refresh(&state, &r0, "127.0.0.1").await })
+    };
+    // The replay holds R0 and must wait for R1's share lock, not for the family.
+    wait_for_waiter_running(&app, "FOR SHARE").await;
+    assert!(!rotation.is_finished() && !replay.is_finished());
+    family_lock.commit().await.unwrap();
+
+    assert!(matches!(
+        rotation.await.unwrap().unwrap(),
+        RefreshOutcome::Rotated { .. }
+    ));
+    match replay.await.unwrap().unwrap() {
+        RefreshOutcome::Reuse { reason, .. } => assert_eq!(reason, ReuseReason::SuccessorUsed),
+        RefreshOutcome::Replayed { .. } => panic!("replay returned a pair whose R1 is used"),
+        _ => panic!("expected reuse(successor_used)"),
+    }
+    let revoked: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM token_families WHERE id = $1")
+            .bind(c.family)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(revoked.is_some(), "family revoked");
+    assert_eq!(nonce_rows(&app, c.family).await, 0, "no armed row left");
+    assert_eq!(count(&app, "SELECT count(*) FROM access_tokens").await, 0);
+}
+
+/// The mirror order: the replay of R0 holds R0 and R1 (share) and waits for the family; the
+/// rotation of R1 arrives, needs R1 exclusively and waits behind the replay. The replay finishes
+/// first with the identical pair, then the rotation succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_of_the_successor_waits_for_a_replay_that_holds_it_shared() {
+    let app = local_window_app().await;
+    let c = seed(&app, STEAM + 7001, false).await;
+    let family_lock = hold_family(&app, c.family).await;
+
+    let replay = {
+        let (state, r0) = (app.state.clone(), c.r0.clone());
+        tokio::spawn(async move { rotate_refresh(&state, &r0, "127.0.0.1").await })
+    };
+    wait_for_waiter_running(&app, "UPDATE token_families").await;
+    let rotation = {
+        let (state, head) = (app.state.clone(), c.head.clone());
+        tokio::spawn(async move { rotate_refresh(&state, &head, "127.0.0.1").await })
+    };
+    // The rotation's first statement (the presented token's `FOR UPDATE OF t`) waits for the
+    // replay's share lock on R1.
+    wait_for_waiter_running(&app, "FOR UPDATE OF t").await;
+    family_lock.commit().await.unwrap();
+
+    match replay.await.unwrap().unwrap() {
+        RefreshOutcome::Replayed { pair, .. } => assert_eq!(pair, c.pair1),
+        _ => panic!("expected the identical pair"),
+    }
+    assert!(matches!(
+        rotation.await.unwrap().unwrap(),
+        RefreshOutcome::Rotated { .. }
+    ));
+    let revoked: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM token_families WHERE id = $1")
+            .bind(c.family)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(revoked.is_none(), "family stays live");
+}
+
 // ------------------------------------------------------------------ secrecy
 
 #[derive(Clone, Default)]

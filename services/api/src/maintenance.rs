@@ -367,9 +367,10 @@ pub fn spawn(state: AppState) -> Maintenance {
             sha256_s = m.sha256.every.map(|d| d.as_secs()),
             "maintenance scheduled"
         );
-        let mut key_t = ticker((state.cfg.refresh_grace_s > 0).then(|| {
-            Duration::from_secs(state.cfg.refresh_grace_s.div_ceil(2).max(1))
-        }));
+        let mut key_t = ticker(
+            (state.cfg.refresh_grace_s > 0)
+                .then(|| crate::crypto::tick_every(state.cfg.refresh_grace_s)),
+        );
         let (mut prune_t, mut del_t, mut ret_t) = (
             ticker(m.prune_every),
             ticker(m.deletions_every),
