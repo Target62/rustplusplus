@@ -55,6 +55,9 @@ jobs:
       PGHOST: 127.0.0.1
       PGUSER: postgres
       PGPASSWORD: postgres
+      # M-2: S3-dependent tests (services/api r2_storage, e2e_server_pipeline) fail instead of
+      # printing SKIP when the emulator or e2e environment is missing.
+      CSL_REQUIRE_S3: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -84,18 +87,34 @@ jobs:
       - name: Check Windows-only code type-checks (cross target)
         run: cargo check --locked --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio
 
-      - name: Tests (workspace; Postgres from the service container)
-        run: cargo test --workspace --locked
+      # moto must be up BEFORE the workspace tests: services/api/tests/r2_storage.rs reads
+      # CSL_S3_TEST_ENDPOINT and skipped (and passed) here before M-2 was fixed.
+      - name: Cache moto venv
+        uses: actions/cache@v4
+        with:
+          path: tools/.venv
+          key: moto-venv-${{ runner.os }}-${{ hashFiles('tools/qa/s3-emulator.sh') }}
 
       - name: Start S3 emulator (moto)
         run: |
           tools/qa/s3-emulator.sh start >"$RUNNER_TEMP/s3.env"
           grep '^export ' "$RUNNER_TEMP/s3.env" | sed -e "s/^export //" -e "s/'//g" >>"$GITHUB_ENV"
 
-      - name: Storage and uploader emulator tests
-        run: >
-          cargo test --locked -p csl-storage --test s3_emulator -p csl-uploader --tests
-          -- --test-threads=1
+      - name: Tests (workspace; Postgres service container + moto, S3 tests may not skip)
+        run: cargo test --workspace --locked
+
+      # Single-threaded run of the emulator suites that own their buckets, with a log check:
+      # these two crates print `SKIP:` when the endpoint is missing (CSL_REQUIRE_S3 is not read
+      # there), so fail the step if any skip marker appears.
+      - name: Storage and uploader emulator tests (no SKIP allowed)
+        run: |
+          set -o pipefail
+          cargo test --locked -p csl-storage --test s3_emulator -p csl-uploader --tests \
+            -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/emulator-tests.log"
+          if grep -E '(^|[^A-Z])SKIP(PED)?[ :]' "$RUNNER_TEMP/emulator-tests.log"; then
+            echo "::error::an S3 emulator test skipped; the emulator was not reachable"
+            exit 1
+          fi
 
       - name: Stop S3 emulator
         if: always()
@@ -104,6 +123,58 @@ jobs:
       - name: Audio drift simulation (release mode, slow)
         if: github.event_name == 'schedule' || inputs.long_tests || github.ref == 'refs/heads/main'
         run: cargo test --locked --release -p csl-audio -- --include-ignored
+
+  # ------------------------------------------------------------------ Server e2e (F-33)
+  # Real csl-api binary + PostgreSQL 16 + moto: tools/qa/e2e.sh --strict also fails on the open
+  # findings the run reproduces and, through CSL_REQUIRE_S3, if the run would skip.
+  e2e:
+    name: server e2e (strict)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: csl_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      CSL_REQUIRE_S3: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages (postgres client)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-e2e
+
+      # moto[server] + botocore (SigV4 oracle) live in tools/.venv, created by the emulator script.
+      - uses: actions/cache@v4
+        with:
+          path: tools/.venv
+          key: moto-venv-${{ runner.os }}-${{ hashFiles('tools/qa/s3-emulator.sh') }}
+
+      - name: Run e2e (strict)
+        run: tools/qa/e2e.sh --strict
+
+      - name: Emulator log on failure
+        if: failure()
+        run: tail -n 100 tools/.cache/s3-emulator/*.log 2>/dev/null || true
 
   # ------------------------------------------------------------------ Windows: compile + link
   rust-windows:
@@ -140,6 +211,39 @@ jobs:
           path: target/release/csl-recorder.exe
           if-no-files-found: error
           retention-days: 14
+
+      # m-14: the desktop crate (its own workspace and lock) holds #[cfg(windows)] code (recorder
+      # launcher, paths, autostart) that used to be compiled only by release.yml.
+      # tauri-build needs `frontendDist` (../dist) and the externalBin sidecar file
+      # `binaries/csl-recorder-<triple>.exe`: stage the csl-recorder.exe built above (same as
+      # release.yml) and build the frontend. No placeholder is needed on this runner.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build desktop frontend and stage recorder sidecar
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          corepack enable
+          if (-not (Select-String -Path package.json -Pattern '"packageManager"' -Quiet)) { corepack prepare pnpm@10 --activate }
+          pnpm install --frozen-lockfile
+          pnpm build
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item ../../target/release/csl-recorder.exe src-tauri/binaries/csl-recorder-x86_64-pc-windows-msvc.exe
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          prefix-key: v1-windows-desktop
+
+      - name: Check desktop crate (windows target)
+        working-directory: apps/desktop/src-tauri
+        run: cargo check --locked --all-targets --target x86_64-pc-windows-msvc
+
+      - name: Clippy desktop crate (windows)
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
   # ------------------------------------------------------------------ Web apps
   web:
@@ -325,6 +429,11 @@ jobs:
         run: .github/scripts/compile-plugin.sh .plugin-refs plugins/oxide-csl-telemetry/CSLTelemetry.cs
 
   # ------------------------------------------------------------------ Security
+  # Blocking (SEC-203). Both Cargo.lock files are audited: the root lock (server, shared crates)
+  # and apps/desktop/src-tauri/Cargo.lock (what ships to players). The root ignores
+  # (.cargo/audit.toml, deny.toml) do not apply to the desktop lock: it is audited from its own
+  # directory (no .cargo/audit.toml there) and with .github/deny-desktop.toml (no ignores).
+  # A new advisory therefore fails PRs until the lock is updated or an ignore is justified.
   security:
     name: security
     runs-on: ubuntu-latest
@@ -338,24 +447,26 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
 
-      # New advisories can appear without any code change, so these do not block PRs. The
-      # nightly run keeps them visible; remove `continue-on-error` once the baseline is clean.
-      - name: cargo audit
-        continue-on-error: true
+      - name: cargo audit (root lock)
         run: cargo audit --file Cargo.lock
 
-      - name: cargo deny
-        continue-on-error: true
-        run: |
-          if [ -f deny.toml ]; then cfg=deny.toml; else cfg=.github/deny.toml; fi
-          cargo deny --config "$cfg" check advisories bans sources
+      - name: cargo audit (desktop lock, no ignores)
+        working-directory: apps/desktop/src-tauri
+        run: cargo audit --file Cargo.lock
+
+      - name: cargo deny (root workspace)
+        run: cargo deny --config deny.toml check advisories licenses bans sources
+
+      - name: cargo deny (desktop workspace)
+        run: >
+          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml
+          --config .github/deny-desktop.toml check advisories licenses bans sources
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: pnpm audit (production dependencies, non-blocking)
-        continue-on-error: true
+      - name: pnpm audit --prod (desktop, admin)
         run: |
           corepack enable
           corepack prepare pnpm@10 --activate
@@ -363,7 +474,7 @@ jobs:
           for app in apps/desktop apps/admin; do
             if [ -f "$app/pnpm-lock.yaml" ]; then
               echo "::group::$app"
-              (cd "$app" && pnpm audit --prod --audit-level high) || status=1
+              (cd "$app" && pnpm audit --prod) || status=1
               echo "::endgroup::"
             fi
           done
@@ -382,6 +493,8 @@ jobs:
           ./actionlint -color
       - name: Env reference in sync with services/api/src/config.rs
         run: infra/deploy/check-env-reference.sh
+      - name: Updater config guard (SEC-216)
+        run: .github/scripts/check-updater-config.sh
       - name: Versions consistent (workspace, tauri.conf.json, package.json)
         run: .github/scripts/sync-version.sh --check
       - name: hadolint
@@ -393,7 +506,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [rust-linux, rust-windows, web, desktop-check, plugin, security, lint-meta]
+    needs: [rust-linux, e2e, rust-windows, web, desktop-check, plugin, security, lint-meta]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if a job failed or was cancelled
