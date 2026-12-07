@@ -39,6 +39,13 @@
 //!      re-queue with `UPDATE clips SET sha256_verified = 'pending', sha256_attempts = 0 …`);
 //!    * object missing → `error` at once (nothing to retry).
 //!
+//! # File audio recheck (F-67)
+//!
+//! Clips verified before the file audio check existed are given one by [`request_file_audio_recheck`]
+//! (`csl-api recheck-file-audio [LIMIT]`), which only sets `file_audio_recheck_requested`; the verifier
+//! loop then runs [`recheck_once`]: same stream, same scanner, check recorded, flag cleared, and
+//! `sha256_verified` / `upload_status` never touched. See the function docs.
+//!
 //! # Quarantine (mismatch)
 //!
 //! In one transaction: the clip becomes `upload_status = 'not_uploaded'` with
@@ -512,6 +519,302 @@ pub async fn quarantine(
     );
     tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
     Ok(true)
+}
+
+// ------------------------------------------------------------------ F-67: file audio recheck
+
+/// Audit action of an operator request ([`request_file_audio_recheck`]).
+pub const AUDIT_RECHECK_REQUESTED: &str = "clips.file_audio_recheck_requested";
+/// Audit action of a recheck that gave up (object missing or changed, storage kept failing).
+pub const AUDIT_RECHECK_FAILED: &str = "clip.file_audio_recheck_failed";
+
+/// Result of [`request_file_audio_recheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecheckRequest {
+    /// Clips newly marked by this call.
+    pub marked: u64,
+    /// Marked clips (this call or earlier ones) the verifier has not finished yet.
+    pub awaiting: u64,
+    /// Eligible clips still unmarked (run the command again to mark the next batch).
+    pub remaining: u64,
+}
+
+/// F-67: give clips that were verified before the SEC-305 file audio check existed (no
+/// `file_audio_checked_at`) a check, without touching their verification state.
+///
+/// Marks at most `limit` such clips by setting `file_audio_recheck_requested`; the verifier
+/// loop ([`recheck_once`]) picks them up, re-streams each object and records the check. The
+/// clip stays `sha256_verified = 'verified'` and `uploaded` throughout, so players and the
+/// editor queue never see a change. Only `uploaded`, `verified`, not quarantined clips are
+/// marked (a mismatch or a quarantined clip has no object to check). Idempotent and bounded:
+/// already marked or already checked clips are skipped, clips whose last recheck gave up are
+/// tried last, and one `audit_log` row (`clips.file_audio_recheck_requested`, no actor: an
+/// operator action on the database) records each call that marked something.
+pub async fn request_file_audio_recheck(
+    db: &sqlx::PgPool,
+    limit: i64,
+) -> Result<RecheckRequest, sqlx::Error> {
+    let limit = limit.max(0);
+    let marked = sqlx::query(
+        "UPDATE clips SET file_audio_recheck_requested = true,
+                file_audio_recheck_attempts = 0, file_audio_recheck_next_at = 0
+         WHERE id IN (
+             SELECT id FROM clips
+             WHERE upload_status = 'uploaded' AND sha256_verified = 'verified'
+               AND quarantined_at IS NULL AND sha256 IS NOT NULL
+               AND file_audio_checked_at IS NULL AND NOT file_audio_recheck_requested
+             ORDER BY file_audio_recheck_failed_at NULLS FIRST, uploaded_at, id
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(limit)
+    .execute(db)
+    .await?
+    .rows_affected();
+    if marked > 0 {
+        sqlx::query(
+            "INSERT INTO audit_log (at, actor_user_id, action, target_type, target_id, ip, details)
+             VALUES ($1, NULL, $2, 'clip', NULL, NULL, $3)",
+        )
+        .bind(now_ms())
+        .bind(AUDIT_RECHECK_REQUESTED)
+        .bind(json!({ "marked": marked, "limit": limit }))
+        .execute(db)
+        .await?;
+    }
+    let (awaiting, remaining): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE file_audio_recheck_requested),
+                count(*) FILTER (WHERE NOT file_audio_recheck_requested)
+         FROM clips
+         WHERE upload_status = 'uploaded' AND sha256_verified = 'verified'
+           AND quarantined_at IS NULL AND sha256 IS NOT NULL
+           AND file_audio_checked_at IS NULL",
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(RecheckRequest {
+        marked,
+        awaiting: u64::try_from(awaiting).unwrap_or(0),
+        remaining: u64::try_from(remaining).unwrap_or(0),
+    })
+}
+
+/// What one [`recheck_once`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecheckReport {
+    pub claimed: usize,
+    /// Checks recorded.
+    pub checked: usize,
+    /// Transient failures that will be retried.
+    pub retried: usize,
+    /// Clips given up on (flag cleared, audit entry written).
+    pub failed: usize,
+}
+
+/// Claim a bounded batch of marked clips (same lease idea as [`claim`], on the recheck columns,
+/// so it never competes with the `pending` queue). Quarantined or no longer uploaded clips are
+/// never claimed.
+async fn claim_recheck(
+    state: &AppState,
+    cfg: &VerifierConfig,
+) -> Result<Vec<Claimed>, sqlx::Error> {
+    let now = now_ms();
+    let rows = sqlx::query(
+        "WITH cand AS (
+             SELECT id, size_bytes, file_audio_recheck_next_at AS nxt FROM clips
+             WHERE file_audio_recheck_requested AND upload_status = 'uploaded'
+               AND sha256_verified = 'verified' AND quarantined_at IS NULL
+               AND sha256 IS NOT NULL AND file_audio_recheck_next_at <= $1
+             ORDER BY file_audio_recheck_next_at, id
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         ), budget AS (
+             SELECT id, sum(size_bytes) OVER w AS running, row_number() OVER w AS rn
+             FROM cand
+             WINDOW w AS (ORDER BY nxt, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+         )
+         UPDATE clips c
+         SET file_audio_recheck_attempts = c.file_audio_recheck_attempts + 1,
+             file_audio_recheck_next_at = $1 + (
+                 ((b.rn - 1) * $4 + (b.running - c.size_bytes) * 1000 / $5) / $6
+                 + $4 + c.size_bytes::numeric * 1000 / $5
+             )::bigint
+         FROM budget b
+         WHERE c.id = b.id AND (b.rn = 1 OR b.running <= $3)
+         RETURNING c.id, c.owner_id, c.object_key, c.size_bytes, c.sha256,
+                   c.file_audio_recheck_attempts, c.metadata, b.rn",
+    )
+    .bind(now)
+    .bind(cfg.batch.max(1))
+    .bind(i64::try_from(cfg.max_bytes).unwrap_or(i64::MAX))
+    .bind(ms(BASE_TIMEOUT + LEASE_MARGIN))
+    .bind(i64::try_from(MIN_BYTES_PER_S).unwrap_or(i64::MAX))
+    .bind(i64::try_from(cfg.concurrency.max(1)).unwrap_or(1))
+    .fetch_all(&state.db)
+    .await?;
+    let mut claimed = rows
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get::<i64, _>("rn")?,
+                Claimed {
+                    id: r.try_get("id")?,
+                    owner: r.try_get("owner_id")?,
+                    key: r.try_get("object_key")?,
+                    size: u64::try_from(r.try_get::<i64, _>("size_bytes")?).unwrap_or(0),
+                    declared: r
+                        .try_get::<Option<String>, _>("sha256")?
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                    attempts: r.try_get("file_audio_recheck_attempts")?,
+                    declared_private: declared_private(r.try_get("metadata")?),
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    claimed.sort_by_key(|(rn, _)| *rn);
+    Ok(claimed.into_iter().map(|(_, c)| c).collect())
+}
+
+/// Record the check of a rechecked clip. `sha256_verified`, `sha256_checked_at`, `upload_status`
+/// and the review state are not touched. Guarded so a clip quarantined meanwhile is left alone.
+async fn finish_recheck(
+    state: &AppState,
+    id: Uuid,
+    check: &FileAudioCheck,
+) -> Result<bool, sqlx::Error> {
+    let outcome = serde_json::to_value(check.outcome)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    Ok(sqlx::query(
+        "UPDATE clips SET file_audio_outcome = $2, file_private_audio = $3,
+                file_audio_declared_understates = $4, file_audio_unrecognised = $5,
+                file_audio_checked_at = $6, file_audio_recheck_requested = false
+         WHERE id = $1 AND file_audio_recheck_requested AND sha256_verified = 'verified'
+           AND upload_status = 'uploaded' AND quarantined_at IS NULL",
+    )
+    .bind(id)
+    .bind(outcome)
+    .bind(check.contains_private_audio)
+    .bind(check.declared_understates)
+    .bind(i32::try_from(check.unrecognised_tracks).unwrap_or(i32::MAX))
+    .bind(now_ms())
+    .execute(&state.db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Stop rechecking a clip without a check (its verification state stays as it was) and leave an
+/// audit entry saying why.
+async fn give_up_recheck(state: &AppState, c: &Claimed, why: &str) -> Result<(), sqlx::Error> {
+    let now = now_ms();
+    let changed = sqlx::query(
+        "UPDATE clips SET file_audio_recheck_requested = false, file_audio_recheck_failed_at = $2
+         WHERE id = $1 AND file_audio_recheck_requested",
+    )
+    .bind(c.id)
+    .bind(now)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if changed == 1 {
+        sqlx::query(
+            "INSERT INTO audit_log (at, actor_user_id, action, target_type, target_id, ip, details)
+             VALUES ($1, NULL, $2, 'clip', $3, NULL, $4)",
+        )
+        .bind(now)
+        .bind(AUDIT_RECHECK_FAILED)
+        .bind(c.id.to_string())
+        .bind(json!({ "reason": why, "attempts": c.attempts, "size_bytes": c.size }))
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn recheck_one(
+    state: &AppState,
+    cfg: &VerifierConfig,
+    c: Claimed,
+) -> Result<Tally, sqlx::Error> {
+    match hash(state, &c).await {
+        Outcome::Match(check) => {
+            if check.declared_understates {
+                tracing::warn!(
+                    clip = %c.id,
+                    "clip file has audio tracks that may carry voice or microphone audio but the registration declared none"
+                );
+            }
+            finish_recheck(state, c.id, &check).await?;
+            Ok(Tally::Verified)
+        }
+        // The object no longer matches what was verified: do not record a check for other
+        // bytes, and do not change the verification state here (operator follow-up).
+        Outcome::Mismatch(actual) => {
+            tracing::warn!(clip = %c.id, "file audio recheck: stored bytes differ from the verified sha256");
+            give_up_recheck(
+                state,
+                &c,
+                &format!("object changed since verification: {actual}"),
+            )
+            .await?;
+            Ok(Tally::Failed)
+        }
+        Outcome::Missing => {
+            tracing::warn!(clip = %c.id, "file audio recheck: object missing");
+            give_up_recheck(state, &c, "object missing").await?;
+            Ok(Tally::Failed)
+        }
+        Outcome::Transient(why) => {
+            let why: String = why.chars().take(500).collect();
+            if c.attempts >= cfg.max_attempts {
+                give_up_recheck(state, &c, &why).await?;
+                Ok(Tally::Failed)
+            } else {
+                tracing::info!(clip = %c.id, error = %why, attempt = c.attempts, "file audio recheck failed; will retry");
+                sqlx::query(
+                    "UPDATE clips SET file_audio_recheck_next_at = $2
+                     WHERE id = $1 AND file_audio_recheck_requested",
+                )
+                .bind(c.id)
+                .bind(now_ms().saturating_add(ms(retry_delay(c.attempts))))
+                .execute(&state.db)
+                .await?;
+                Ok(Tally::Retried)
+            }
+        }
+    }
+}
+
+/// One pass over clips marked by [`request_file_audio_recheck`] (see there); called by the
+/// verifier loop after [`run_once`], with the same batch, byte, concurrency and attempt limits.
+pub async fn recheck_once(state: &AppState) -> Result<RecheckReport, sqlx::Error> {
+    let cfg = &state.cfg.maintenance.sha256;
+    let claimed = claim_recheck(state, cfg).await?;
+    let mut rep = RecheckReport {
+        claimed: claimed.len(),
+        ..RecheckReport::default()
+    };
+    let mut results = futures_util::stream::iter(claimed)
+        .map(|c| recheck_one(state, cfg, c))
+        .buffer_unordered(cfg.concurrency.max(1));
+    let mut first_err = None;
+    while let Some(r) = results.next().await {
+        match r {
+            Ok(Tally::Verified) => rep.checked += 1,
+            Ok(Tally::Retried) => rep.retried += 1,
+            Ok(Tally::Failed | Tally::Mismatched) => rep.failed += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, "file audio recheck bookkeeping failed");
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) if rep.checked + rep.retried + rep.failed == 0 => Err(e),
+        _ => Ok(rep),
+    }
 }
 
 #[cfg(test)]
