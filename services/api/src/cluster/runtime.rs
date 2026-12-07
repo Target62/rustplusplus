@@ -799,6 +799,18 @@ impl ClusterStatus {
         check_tcp_settings(&mut conn).await;
         *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
         self.leader_connected.store(true, Ordering::Relaxed);
+        // The first `hb` of a session must not be sent before the listener is listening: its
+        // echo would be lost, and the watchdog would read that as a dead listener. Bounded, so
+        // a listener that cannot connect never silences the heartbeat (readiness condition 1
+        // needs sends that succeed while the echo is missing).
+        tokio::select! {
+            biased;
+            () = super::stopped(stop) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
+                return SessionEnd::Stopped;
+            }
+            _ = tokio::time::timeout(self.cfg.connect_timeout, self.until_listening()) => {}
+        }
         let mut tick = tokio::time::interval_at(Instant::now(), self.cfg.hb_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let end = loop {
@@ -864,6 +876,11 @@ impl ClusterStatus {
         // Closing sends Terminate; the server releases the session at once.
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
         end
+    }
+
+    async fn until_listening(&self) {
+        let mut l = self.listening.subscribe();
+        let _ = l.wait_for(|v| *v).await.is_ok();
     }
 
     fn hb_failed(&self, n: u64) {
