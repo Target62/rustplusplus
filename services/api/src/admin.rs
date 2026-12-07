@@ -204,8 +204,13 @@ pub async fn queue(
         qb.push(" AND c.match_id = ").push_bind(m);
     }
     if let Some(t) = q.team.as_deref().filter(|t| !t.is_empty()) {
-        qb.push(" AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE ")
-            .push_bind(like(t))
+        // H2 (T2.15): the joined-names condition uses the trigram index
+        // `clips_team_names_trgm_idx`; the per-element EXISTS keeps the exact semantics.
+        let pattern = like(t);
+        qb.push(" AND csl_team_names_text(c.team_names) ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE ")
+            .push_bind(pattern)
             .push(")");
     }
     if let Some(p) = q.player.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -285,7 +290,10 @@ pub async fn queue(
     });
     qb.push(" LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(&state.db).await?;
+    // H2: unnamed statement, so every run is planned with its actual filter values (a cached
+    // generic plan cannot tell a rare substring from one most clips match, and would pick the
+    // trigram bitmap scan + sort for both).
+    let rows = qb.build().persistent(false).fetch_all(&state.db).await?;
     let take = usize::try_from(limit).unwrap_or(50);
     let mut items = Vec::new();
     for r in rows.iter().take(take) {
