@@ -201,3 +201,14 @@ CSL**. The apps may therefore present themselves as an official CSL partner prod
 CSL artwork supplied by the league. Separation from Medal is unchanged. Features are still only
 described as they actually work: no claim of League Highlights/XP integration until such an
 integration exists, and no CSL API is assumed until CSL provides its documentation.
+
+## ADR-0012a — Staff live view follows the player view (SEC-202) · Accepted (lead, interim) · 2026-12-07
+Context: security round 2 (SEC-202) found editor/admin sockets not on the match roster still get
+live alive counts and the kill feed mid-round. Staff accounts are a leak path (stream sniping,
+a staff member who also plays, a compromised staff token).
+Decision (interim, fail-closed): every realtime subscriber, staff included, gets the ADR-0012
+player view while a round is live: no alive counts, no kill feed until `RoundEnded`. A future
+**caster/observer** role with an explicit broadcast delay may be added only after CSL defines it
+(who gets it, delay length); that is a product decision for the owner/CSL.
+Consequences: the admin dashboard has no live mid-round enemy information; post-round data is
+unchanged. QA's e2e "staff saw 9 live" positive control is inverted to "staff saw 0 mid-round".
