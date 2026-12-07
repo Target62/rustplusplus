@@ -183,3 +183,13 @@ After merging T2.36 (capture vocabulary + latency histogram) and T2.39 (non-fast
 - Known: `cargo check --target x86_64-pc-windows-msvc -p csl-telemetry` (and `-p csl-uploader`) cannot build `aws-lc-sys` in the Linux container (no Windows C toolchain) → F-69.
 
 Note (review R-13, T2.44): `cargo test --release -p csl-uploader` (and `cargo test --release --workspace`) is unsupported: the crate's self dev-dependency enables `dev-loopback` for its tests, and the release guard (`build.rs` + `compile_error!`) refuses that feature in any release-profile build. Run uploader tests in the dev profile only. Release guard re-checked after T2.44: `cargo build --release -p csl-uploader --features dev-loopback` fails with the guard message.
+
+## 2026-12-07 — lead verification after T2.42-T2.54 (review fixes, monitoring credential, refresh fixes)
+
+After merging T2.42/T2.43/T2.44 (review fixes), T2.46 (monitoring credential backend), T2.49 (desktop token store), T2.50 (admin cross-tab refresh):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 717 passed, 0 failed, 12 ignored; Windows-target check OK.
+- e2e --strict in that run: `findings reproduced: 0` but `1 failed` after 13 s. Cause: an agent's e2e run overlapped and both use the default DB `csl_qa_e2e` / moto port 5131 (the agent saw the same once). Rerun alone: `1 passed`, `findings reproduced: 0`. Isolation fix → F-72 (T2.56).
+- Admin `Tests 291 passed (291)`, build OK, a11y 0 violations on every page (incl. telemetry, tournaments). Desktop `Tests 390 passed (390)`, build, a11y OK; core 94 + 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` all ok; updater config OK; `security_round2` 8, `security_round3` 16 passed.
+- `infra/deploy/poll-admin-alerts.sh --self-test`: 8 cases, self-test passed; `shellcheck infra/deploy/*.sh` clean.
+
+After merging T2.48 (family re-read after the token lock; no-store) and T2.53 (admin monitoring page), plus lead `no_store` on the monitoring-credential routes: `cargo test -p csl-api` 225 passed, 0 failed (PG + moto); admin typecheck OK, `Tests 306 passed (306)`.
