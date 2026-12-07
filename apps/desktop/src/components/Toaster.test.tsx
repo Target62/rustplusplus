@@ -4,6 +4,7 @@ import clipList from '../lib/__fixtures__/clip_list.json';
 import { CommandError } from '../lib/api';
 import type { ClipList } from '../lib/contracts';
 import { TOAST_LIMIT, pushToast, toastError, toastStore } from '../state/app';
+import { emitEvent, setupApp } from '../test/harness';
 import { TOAST_MS, Toaster } from './Toaster';
 
 const clip = (clipList as unknown as ClipList).items[0];
@@ -90,5 +91,29 @@ describe('Toaster', () => {
       'toast--warning',
     );
     expect(screen.getByText('Could not delete').closest('li')).toHaveClass('toast--error');
+  });
+});
+
+describe('core notices', () => {
+  it('shows the "sign-in not saved" warning the core sends (D17-09)', async () => {
+    const teardown = await setupApp('live');
+    try {
+      render(<Toaster />);
+      act(() => {
+        emitEvent('app://notification', {
+          level: 'warning',
+          title: "Couldn't save your sign-in",
+          body:
+            "You're still signed in, but Windows couldn't store your sign-in. CSL Capture keeps " +
+            "trying; if it can't, you may need to sign in again after restarting.",
+        });
+      });
+      const region = screen.getByRole('region', { name: 'Notifications' });
+      const toast = within(region).getByText("Couldn't save your sign-in").closest('li');
+      expect(toast).toHaveClass('toast--warning');
+      expect(toast).toHaveTextContent('you may need to sign in again after restarting');
+    } finally {
+      teardown();
+    }
   });
 });
