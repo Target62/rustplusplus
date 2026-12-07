@@ -99,7 +99,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
 - ✅ (T2.15) F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
 - ✅ (docs/reviews/security-2026-12-round3.md: 14/19 round-2 fixed; new SEC-301 Medium blocker, SEC-302/303 Low, SEC-304..313 Info) T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
-- ✅ (T2.15, numbers in AGENT-08a 2026-12-07; Agent 10 to copy into BENCHMARKS.md) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
+- ✅ (T2.15; BENCHMARKS T2.22: H1 re-measured independently ~3× (5.6–12 k ev/s on loaded 4 vCPU, 14–26 % below self-report), H2 self-reported) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
 - ▶ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
@@ -111,7 +111,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.19 + lead) F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
 - ▶ (backend ✅ T2.17, thresholds in services/api/README.md; alert wiring → Agent 13) F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
 - ✅ (T2.17: stored in JSONB; `AdminClipItem.contains_private_audio` flag, server does not reject) F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
-- ✅ (T2.18: post-match snapshot 63.9 KB→3 KB per server; numbers in AGENT-04 → BENCHMARKS by Agent 10) P-H5 Highlights: prune ended-match state (Agent 04)
+- ✅ (T2.18: post-match snapshot 63.9 KB→3 KB per server; reproduced byte-exact by Agent 10 in T2.22) P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
 - ✅ (T2.13c: home 15.7 % → 0.5 % core p50 in headless Chromium; WebView2 confirm → F-36) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
 - ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
@@ -136,10 +136,11 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
 - ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
-- ▶ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
+- ✅ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
 - ▶ (T2.23) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
 - ▶ (T2.20) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
 - ▶ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
 - ▶ (T2.20 SEC-304/312; T2.23 SEC-313) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
 - ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
+- ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)

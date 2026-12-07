@@ -15,7 +15,7 @@ final approval of milestones. Agents work in isolated git worktrees and hand bac
 | 07 | Desktop UI/UX | `apps/desktop` | High (opus) — escalated, see note |
 | 08 | Backend & Database | `services/api`, `crates/csl-localdb` | Balanced (sonnet) |
 | 09 | Admin Dashboard | `apps/admin` | Balanced (sonnet) |
-| 10 | Performance | `tools/bench`, BENCHMARKS.md inputs | High for analysis / balanced for harness |
+| 10 | Performance | `tools/perf`, `docs/perf`, BENCHMARKS.md | High for analysis / balanced for harness |
 | 11 | Security & Anti-Cheat | SECURITY.md inputs, audit reports | High (opus) |
 | 12 | QA & Testing | `tools/qa`, `tests/` (cross-crate), TESTING.md inputs | Balanced (sonnet) |
 | 13 | DevOps & Distribution | `.github/`, `infra/deploy`, installer/updater config | Balanced (sonnet) |
