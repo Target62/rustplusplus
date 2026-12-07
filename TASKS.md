@@ -113,7 +113,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.17: stored in JSONB; `AdminClipItem.contains_private_audio` flag, server does not reject) F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
 - ▶ (T2.18) P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
-- ▶ (T2.13c) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
+- ✅ (T2.13c: home 15.7 % → 0.5 % core p50 in headless Chromium; WebView2 confirm → F-36) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
 - ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
 - ▶ (T2.16 done, merging; desktop wiring → F-59) F-50 Uploader: typed `limit_bytes`/`tier` on UploadFailure; expose capacity-wait next-retry time in QueueEntry; auto-retry honours Retry-After for `daily_upload_cap`; decide auto re-queue of auth-failed uploads after re-login (Agent 06)
 - ✅ (T2.17 backend, T2.19 admin UI) F-51 Backend: optional `sha256_verification=` filter on /v1/admin/highlights (Agent 08)
