@@ -2,6 +2,7 @@
   "api_base_url": "https://api.example.invalid",
   "clips_dir": "C:\\Users\\player\\Videos\\CSL Capture",
   "config_dir": "C:\\Users\\player\\AppData\\Roaming\\gg.csl.capture",
+  "crash_dir": "C:\\Users\\player\\AppData\\Local\\CSL Capture\\crashes",
   "data_dir": "C:\\Users\\player\\AppData\\Roaming\\gg.csl.capture",
   "identifier": "gg.csl.capture",
   "logs_dir": "C:\\Users\\player\\AppData\\Local\\gg.csl.capture\\logs",

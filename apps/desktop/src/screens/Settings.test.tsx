@@ -146,6 +146,23 @@ describe('Settings form', () => {
       expect(within(row).getByRole('definition')).toHaveTextContent('p50 1.8 ms'),
     );
   });
+
+  it('opens the crash folder from About, next to the crash count and under Folders (F-81)', async () => {
+    const user = userEvent.setup();
+    render(<Settings section="about" />);
+    const count = await screen.findByText('0 since the app started');
+    const row = count.closest('div');
+    if (!row) throw new Error('Crashes row not found');
+    await user.click(within(row).getByRole('button', { name: /Open crash folder/ }));
+    await waitFor(() =>
+      expect(toastStore.get().some((t) => /open the crashes folder/.test(t.body))).toBe(true),
+    );
+    // Folders list shows the path the core resolved (csl_capture::crash::crash_dir()).
+    expect(
+      screen.getByText('C:\\Users\\player\\AppData\\Local\\CSL Capture\\crashes'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Crash reports')).toBeInTheDocument();
+  });
 });
 
 /** Push a status as the core does when the recorder reports a new game audio mode. */

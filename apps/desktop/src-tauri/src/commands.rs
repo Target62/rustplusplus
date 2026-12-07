@@ -6,7 +6,7 @@ use crate::contracts_ext::{
     AppInfo, AudioDeviceInfo, ClipThumbnail, CommandError, EncoderInfo, ExportResult,
     FirstRunState, FolderKind, RecorderHealth, UpdateClipRequest, UploadDetail,
 };
-use crate::core::Core;
+use crate::core::{AppPaths, Core};
 use csl_contracts::api::{DeviceAuthStart, Me};
 use csl_contracts::clip::ClipMetadata;
 use csl_contracts::desktop::{AppStatus, ClipList, ClipQuery, NoticeLevel};
@@ -222,17 +222,29 @@ pub fn get_app_info(app: AppHandle, core: CoreState<'_>) -> AppInfo {
         data_dir: p.data_dir.display().to_string(),
         logs_dir: p.logs_dir.display().to_string(),
         clips_dir: p.clips_dir(&core.get_settings()).display().to_string(),
+        crash_dir: folder_dir(FolderKind::Crashes, p, &core.get_settings())
+            .display()
+            .to_string(),
         api_base_url: core.api_base_url(),
+    }
+}
+
+/// The folder `open_folder` opens for `kind`. Every kind maps to a fixed, app-owned location;
+/// nothing here comes from the UI except the enum value.
+pub(crate) fn folder_dir(kind: FolderKind, paths: &AppPaths, settings: &AppSettings) -> PathBuf {
+    match kind {
+        FolderKind::Clips => paths.clips_dir(settings),
+        FolderKind::Logs => paths.logs_dir.clone(),
+        FolderKind::Data => paths.data_dir.clone(),
+        // F-81: the same resolution the recorder uses to write crash reports (it inherits this
+        // process's environment), so both sides agree on the folder.
+        FolderKind::Crashes => csl_capture::crash::crash_dir(),
     }
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_folder(app: AppHandle, core: CoreState<'_>, kind: FolderKind) -> CmdResult<()> {
-    let dir = match kind {
-        FolderKind::Clips => core.paths.clips_dir(&core.get_settings()),
-        FolderKind::Logs => core.paths.logs_dir.clone(),
-        FolderKind::Data => core.paths.data_dir.clone(),
-    };
+    let dir = folder_dir(kind, &core.paths, &core.get_settings());
     std::fs::create_dir_all(&dir).map_err(|e| CommandError::io("Could not create folder", &e))?;
     app.opener()
         .open_path(dir.display().to_string(), None::<&str>)
@@ -281,4 +293,59 @@ pub fn toggle_buffer_from_shortcut(app: &AppHandle) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths() -> AppPaths {
+        AppPaths {
+            config_dir: PathBuf::from("/cfg"),
+            data_dir: PathBuf::from("/data"),
+            logs_dir: PathBuf::from("/logs"),
+            default_clips_dir: PathBuf::from("/videos/CSL Capture"),
+        }
+    }
+
+    /// F-81: the desktop opens the folder the recorder writes to (`csl_capture::crash`), which
+    /// the recorder resolves from the environment it inherits from this process.
+    #[test]
+    fn crash_folder_resolves_like_the_recorder() {
+        let dir = folder_dir(FolderKind::Crashes, &paths(), &AppSettings::default());
+        assert_eq!(dir, csl_capture::crash::crash_dir());
+        assert!(dir.ends_with("crashes"), "{}", dir.display());
+    }
+
+    #[test]
+    fn every_kind_maps_to_a_fixed_app_folder() {
+        let p = paths();
+        let mut s = AppSettings::default();
+        assert_eq!(folder_dir(FolderKind::Logs, &p, &s), p.logs_dir);
+        assert_eq!(folder_dir(FolderKind::Data, &p, &s), p.data_dir);
+        assert_eq!(folder_dir(FolderKind::Clips, &p, &s), p.default_clips_dir);
+        s.clips.output_dir = Some("/elsewhere".into());
+        assert_eq!(
+            folder_dir(FolderKind::Clips, &p, &s),
+            PathBuf::from("/elsewhere")
+        );
+    }
+
+    #[test]
+    fn folder_kind_wire_names_are_fixed() {
+        for (kind, wire) in [
+            (FolderKind::Clips, "clips"),
+            (FolderKind::Logs, "logs"),
+            (FolderKind::Data, "data"),
+            (FolderKind::Crashes, "crashes"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<FolderKind>(wire.into()).unwrap(),
+                kind
+            );
+        }
+        // Only the fixed kinds deserialize: a path never reaches the command.
+        assert!(serde_json::from_value::<FolderKind>("C:\\Windows".into()).is_err());
+    }
 }

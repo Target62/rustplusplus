@@ -1782,3 +1782,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* F-81: "Open crash folder" under the recorder-stopped hero text and next to the crash count. */
+.hero__crash-link {
+  position: relative;
+  margin-top: var(--s-3);
+  margin-left: calc(-1 * var(--s-2));
+}
+
+.about div dd.about__action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-3);
+}

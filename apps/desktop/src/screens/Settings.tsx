@@ -1497,7 +1497,18 @@ function AboutSection() {
           </div>
           <div>
             <dt>Crashes</dt>
-            <dd className="tabular">{health?.crash_count ?? 0} since the app started</dd>
+            <dd className="about__action">
+              <span className="tabular">{health?.crash_count ?? 0} since the app started</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={FolderOpen}
+                title="Crash reports and dumps stay on this PC"
+                onClick={() => void open('crashes')}
+              >
+                Open crash folder
+              </Button>
+            </dd>
           </div>
           <div>
             <dt>Game audio</dt>
@@ -1530,6 +1541,7 @@ function AboutSection() {
             ['clips', 'Clips', info?.clips_dir],
             ['logs', 'Logs', info?.logs_dir],
             ['data', 'App data', info?.data_dir],
+            ['crashes', 'Crash reports', info?.crash_dir],
           ] as const
         ).map(([kind, label, path]) => (
           <Row

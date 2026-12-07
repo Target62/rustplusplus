@@ -409,6 +409,7 @@ export const appInfoS = obj({
   data_dir: str,
   logs_dir: str,
   clips_dir: str,
+  crash_dir: str,
   api_base_url: nullable(str),
 });
 
