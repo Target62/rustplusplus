@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, LAST_MODIFIED};
 use reqwest::{Client, Method, StatusCode};
 use rusty_s3::actions::{
     AbortMultipartUpload, CompleteMultipartUpload, CompleteMultipartUploadResponse,
@@ -527,6 +527,7 @@ impl ObjectStore for R2Store {
             size_bytes,
             etag: text(ETAG),
             content_type: text(CONTENT_TYPE),
+            last_modified: text(LAST_MODIFIED).as_deref().and_then(parse_http_date),
         }))
     }
 
@@ -744,5 +745,42 @@ mod tests {
     fn xml_tag_extracts() {
         assert_eq!(xml_tag("<A><Code>X</Code></A>", "Code"), Some("X"));
         assert_eq!(xml_tag("<A/>", "Code"), None);
+    }
+}
+
+/// Parse an RFC 7231 HTTP-date (IMF-fixdate, e.g. `Tue, 15 Nov 1994 08:12:31 GMT`). `None` on
+/// anything unparseable or out of `SystemTime` range.
+pub(crate) fn parse_http_date(v: &str) -> Option<std::time::SystemTime> {
+    let ts = jiff::fmt::rfc2822::parse(v.trim()).ok()?.timestamp();
+    std::time::SystemTime::try_from(ts).ok()
+}
+
+#[cfg(test)]
+mod http_date_tests {
+    use super::parse_http_date;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn parses_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Tue, 15 Nov 1994 08:12:31 GMT"),
+            Some(UNIX_EPOCH + Duration::from_secs(784_887_151))
+        );
+        assert_eq!(
+            parse_http_date(" Thu, 01 Jan 1970 00:00:00 GMT "),
+            Some(UNIX_EPOCH)
+        );
+    }
+
+    #[test]
+    fn garbage_is_none() {
+        for v in [
+            "",
+            "yesterday",
+            "2026-12-07T10:00:00Z",
+            "Tue, 99 Nov 1994 08:12:31 GMT",
+        ] {
+            assert_eq!(parse_http_date(v), None, "{v:?}");
+        }
     }
 }

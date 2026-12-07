@@ -151,6 +151,12 @@ async fn full_multipart_flow() {
     let head = store.head(&key).await.unwrap().expect("object exists");
     assert_eq!(head.size_bytes, data.len() as u64);
     assert_eq!(head.content_type.as_deref(), Some("video/mp4"));
+    // T2.85: the provider's Last-Modified is parsed, and is recent.
+    let modified = head.last_modified.expect("HEAD returns Last-Modified");
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    assert!(age < std::time::Duration::from_secs(600), "age {age:?}");
 
     let get_url = store.presign_get(&key, TTL).unwrap();
     let downloaded = reqwest::get(&get_url).await.unwrap().bytes().await.unwrap();
