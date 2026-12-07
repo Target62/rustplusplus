@@ -114,3 +114,14 @@ T2.13c merged at 3365081, T2.19 merged, T2.17 merged, plus lead commit 6071b7c (
 - Admin (T2.19 + lead additions): typecheck, lint OK; `Tests 231 passed (231)`; build clean; a11y 0 violations.
 - Workspace after T2.17: fmt and clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` 572 passed, 0 failed, 8 ignored; Windows-target check OK; `e2e.sh --strict` 1 passed, `findings reproduced: 0`; desktop core `cargo check --tests` OK; admin 231 passed and build OK; desktop 339 passed and build OK.
 - Not verified here: NSIS pages, Apps & features publisher, `GetNamedPipeServerProcessId` and local-drive checks (Windows hardware / CI `rust-windows`).
+
+## 2026-12-07 — lead verification T2.16 (uploader) + T2.18 (highlights)
+
+Merged T2.16 (04dd4be..1af5946) plus lead fix (desktop test literals for `next_retry_at` and `UploadFailure` fields) and T2.18 (9435b76..2b3f15b).
+
+- `cargo fmt --all --check`: clean; `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `CSL_REQUIRE_S3=1 cargo test --workspace` (PG 16 + moto): 608 passed, 0 failed, 11 ignored.
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`: OK.
+- `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
+- Desktop core: clippy clean, `cargo test` 70 passed + fixtures 2 passed; `cargo check --tests` OK.
+- Admin `Tests 231 passed (231)`, build OK; desktop `Tests 339 passed (339)`, build OK.
