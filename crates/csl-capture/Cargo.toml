@@ -78,5 +78,10 @@ stats_alloc = "0.1.10"
 name = "latency_no_alloc"
 harness = false
 
+# m-20: `tests/arena_alloc.rs` counts the allocations of the pooled packet copy (same method).
+[[test]]
+name = "arena_alloc"
+harness = false
+
 [lints]
 workspace = true
