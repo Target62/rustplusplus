@@ -46,7 +46,6 @@ pub use app::router;
 pub use config::Config;
 pub use state::AppState;
 
-use anyhow::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -54,12 +53,12 @@ use std::sync::Arc;
 /// tiers, retention periods) would otherwise fall back to defaults on a typo with only a log
 /// line. The binary calls this at startup so an invalid value stops the process with an error
 /// naming the variable.
-pub fn validate_policy_env() -> anyhow::Result<()> {
-    ratelimit::validate_proxy_env()
-        .map_err(|e| anyhow::anyhow!("invalid trusted-proxy configuration: {e}"))?;
-    quota::validate_env().map_err(|e| anyhow::anyhow!("invalid quota configuration: {e}"))?;
+pub fn validate_policy_env() -> config::ConfigResult<()> {
+    use config::Context;
+    ratelimit::validate_proxy_env().context("invalid trusted-proxy configuration")?;
+    quota::validate_env().context("invalid quota configuration")?;
     account::RetentionPolicy::from_lookup(|k| std::env::var(k).ok())
-        .map_err(|e| anyhow::anyhow!("invalid retention configuration: {e}"))?;
+        .context("invalid retention configuration")?;
     Ok(())
 }
 
@@ -69,7 +68,7 @@ pub fn build_state(
     db: sqlx::PgPool,
     store: store::DynStore,
     sink: Arc<dyn highlights::HighlightSink>,
-) -> anyhow::Result<AppState> {
+) -> Result<AppState, state::StateError> {
     AppState::new(cfg, db, store, sink)
 }
 
@@ -78,7 +77,7 @@ pub async fn serve(
     state: AppState,
     listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
+) -> std::io::Result<()> {
     let st = state.clone();
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     // m-5: once the shutdown signal fires, tell every realtime socket `Goodbye
@@ -92,5 +91,4 @@ pub async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
-        .context("server error")
 }

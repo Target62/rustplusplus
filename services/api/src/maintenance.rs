@@ -21,8 +21,8 @@
 //! or every instance down) shows as a growing `sha256_oldest_pending_at` in
 //! `GET /v1/admin/storage`.
 
+use crate::config::{ConfigResult, bail};
 use crate::state::{AppState, now_ms};
-use anyhow::bail;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,9 +59,9 @@ impl Default for MaintenanceConfig {
 
 impl MaintenanceConfig {
     /// Parse `CSL_MAINT_*` (`opt` returns trimmed, non-empty values).
-    pub fn from_lookup(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+    pub fn from_lookup(opt: &impl Fn(&str) -> Option<String>) -> ConfigResult<Self> {
         let d = Self::default();
-        let every = |k: &str, default: Option<Duration>| -> anyhow::Result<Option<Duration>> {
+        let every = |k: &str, default: Option<Duration>| -> ConfigResult<Option<Duration>> {
             match opt(k) {
                 None => Ok(default),
                 Some(v) => match v.parse::<u64>() {
@@ -71,7 +71,7 @@ impl MaintenanceConfig {
                 },
             }
         };
-        let batch = |k: &str, default: i64| -> anyhow::Result<i64> {
+        let batch = |k: &str, default: i64| -> ConfigResult<i64> {
             match opt(k) {
                 None => Ok(default),
                 Some(v) => match v.parse::<i64>() {

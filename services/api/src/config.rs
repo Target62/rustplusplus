@@ -1,9 +1,51 @@
 //! Runtime configuration, read from environment variables and validated at startup.
 
-use anyhow::{Context, bail};
 use base64::Engine;
 use std::net::SocketAddr;
 use std::time::Duration;
+
+/// Invalid or missing configuration (T2.15, m-12: a typed library error; only the binary uses
+/// `anyhow`). The message names the variable and what is wrong with it; it never contains a
+/// secret value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(pub String);
+
+pub type ConfigResult<T> = Result<T, ConfigError>;
+
+/// `format!` into a [`ConfigError`].
+macro_rules! config_err {
+    ($($arg:tt)*) => { $crate::config::ConfigError(format!($($arg)*)) };
+}
+/// Return early with a [`ConfigError`].
+macro_rules! bail {
+    ($($arg:tt)*) => { return Err($crate::config::config_err!($($arg)*)) };
+}
+pub(crate) use {bail, config_err};
+
+/// `anyhow::Context`-like helper for [`ConfigError`]: the message, then the underlying error.
+pub(crate) trait Context<T> {
+    fn context(self, msg: &str) -> ConfigResult<T>;
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T>;
+}
+
+impl<T, E: std::fmt::Display> Context<T> for Result<T, E> {
+    fn context(self, msg: &str) -> ConfigResult<T> {
+        self.map_err(|e| ConfigError(format!("{msg}: {e}")))
+    }
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T> {
+        self.map_err(|e| ConfigError(format!("{}: {e}", msg().into())))
+    }
+}
+
+impl<T> Context<T> for Option<T> {
+    fn context(self, msg: &str) -> ConfigResult<T> {
+        self.ok_or_else(|| ConfigError(msg.to_owned()))
+    }
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T> {
+        self.ok_or_else(|| ConfigError(msg().into()))
+    }
+}
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
@@ -227,12 +269,12 @@ impl Config {
         e
     }
 
-    pub fn from_env() -> anyhow::Result<Self> {
+    pub fn from_env() -> ConfigResult<Self> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
     /// Build from any key lookup (env in production, a map in tests).
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> ConfigResult<Self> {
         let req = |k: &str| {
             get(k)
                 .filter(|v| !v.trim().is_empty())
@@ -243,12 +285,12 @@ impl Config {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
-        fn num<T: std::str::FromStr>(k: &str, v: Option<String>, default: T) -> anyhow::Result<T> {
+        fn num<T: std::str::FromStr>(k: &str, v: Option<String>, default: T) -> ConfigResult<T> {
             match v {
                 None => Ok(default),
                 Some(s) => s
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid value for {k}: {s:?}")),
+                    .map_err(|_| config_err!("invalid value for {k}: {s:?}")),
             }
         }
 
@@ -289,7 +331,7 @@ impl Config {
                         format!("invalid steam id {s:?} in CSL_BOOTSTRAP_ADMIN_STEAM_IDS")
                     })
                 })
-                .collect::<anyhow::Result<_>>()?;
+                .collect::<ConfigResult<_>>()?;
         }
         c.r2 = parse_r2(&opt)?;
         if let Some(v) = opt("CSL_ADMIN_DIR") {
@@ -415,7 +457,7 @@ impl Config {
         Ok(c)
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> ConfigResult<()> {
         let url = url::Url::parse(&self.public_base_url)
             .with_context(|| "CSL_PUBLIC_BASE_URL is not a valid URL")?;
         let host = url.host_str().context("CSL_PUBLIC_BASE_URL has no host")?;
@@ -462,7 +504,7 @@ impl Config {
         }
         self.highlight_engine_config()
             .validate()
-            .map_err(|e| anyhow::anyhow!("invalid highlight engine configuration: {e}"))?;
+            .map_err(|e| config_err!("invalid highlight engine configuration: {e}"))?;
         if self.access_ttl_s == 0 || self.refresh_ttl_s <= self.access_ttl_s {
             bail!("token TTLs invalid: refresh must outlive access");
         }
@@ -476,7 +518,7 @@ impl Config {
     }
 }
 
-fn parse_bool(name: &str, v: &str) -> anyhow::Result<bool> {
+fn parse_bool(name: &str, v: &str) -> ConfigResult<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
@@ -486,7 +528,7 @@ fn parse_bool(name: &str, v: &str) -> anyhow::Result<bool> {
 
 /// `CSL_R2_*`: nothing set -> `None`; anything set -> everything required must be set, with a
 /// message naming each missing variable (fail fast at startup, never a half-configured store).
-fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<R2Config>> {
+fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> ConfigResult<Option<R2Config>> {
     const ALL: [&str; 7] = [
         "CSL_R2_ACCOUNT_ID",
         "CSL_R2_ENDPOINT",
@@ -552,10 +594,10 @@ fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<R2Co
 }
 
 /// 32 bytes as 64 hex chars or base64 (standard or URL-safe, padded or not).
-pub fn parse_secret_key(s: &str) -> anyhow::Result<[u8; 32]> {
+pub fn parse_secret_key(s: &str) -> ConfigResult<[u8; 32]> {
     let s = s.trim();
     let bytes = if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(s)?
+        hex::decode(s).context("CSL_SECRET_KEY is not valid hex")?
     } else {
         let t = s.trim_end_matches('=');
         base64::engine::general_purpose::STANDARD_NO_PAD
@@ -565,7 +607,7 @@ pub fn parse_secret_key(s: &str) -> anyhow::Result<[u8; 32]> {
     };
     bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("CSL_SECRET_KEY must decode to exactly 32 bytes"))
+        .map_err(|_| config_err!("CSL_SECRET_KEY must decode to exactly 32 bytes"))
 }
 
 #[cfg(test)]
