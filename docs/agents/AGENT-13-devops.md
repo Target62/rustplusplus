@@ -62,3 +62,73 @@
 1. Push the branch, watch the first CI run, fix the unavoidable first-run issues listed above.
 2. Make `ci-ok` the required check; flip `security` and `plugin` to blocking after a clean baseline.
 3. Choose hosting and signing path; dry-run `release.yml` with a `v0.1.0-beta.1` tag on an unsigned build.
+
+## 2026-12-07 - T2.14 CI hardening (M-2, m-14, SEC-203 CI part, SEC-216)
+
+### Tasks completed
+* **M-2**: `rust-linux` starts moto before `cargo test --workspace` (venv cached), job env
+  `CSL_REQUIRE_S3=1`; storage/uploader emulator step now tees output and fails on any `SKIP`
+  marker; new job `e2e` runs `tools/qa/e2e.sh --strict` (PG 16 service, moto+botocore venv, cargo
+  cache) and is in `ci-ok`. `e2e.sh --strict` also exports `CSL_REQUIRE_S3=1`.
+* **m-14**: `rust-windows` builds the desktop frontend and runs `cargo check` and `cargo clippy
+  --all-targets --target x86_64-pc-windows-msvc` in `apps/desktop/src-tauri`. externalBin: the real
+  `csl-recorder.exe` built earlier in the same job is staged as
+  `binaries/csl-recorder-x86_64-pc-windows-msvc.exe` (as release.yml does); no placeholder on
+  Windows. Linux `desktop-check` keeps its empty placeholder.
+* **SEC-203 (CI)**: `security` job is blocking and covers both locks: `cargo audit` (desktop run
+  from `apps/desktop/src-tauri` so the root `.cargo/audit.toml` ignores are not applied),
+  `cargo deny ... advisories licenses bans sources` for root and desktop (new
+  `.github/deny-desktop.toml`: no ignores, `licenses` with MPL-2.0 and Apache-2.0 WITH
+  LLVM-exception added), `pnpm audit --prod` for both apps. RUSTSEC-2026-0459 ignore reason in
+  `deny.toml` and `.cargo/audit.toml` corrected to "root lock only".
+* **SEC-216**: new `.github/scripts/check-updater-config.sh` (in `lint-meta`): fails if
+  `tauri-plugin-updater` is linked with an empty pubkey, an endpoint is not https, or
+  `dangerousInsecureTransportProtocol` is set. Negative cases verified in a scratch tree.
+* Docs: `docs/release/ci.md` (new), job map in `docs/release/ci-cd.md` updated.
+
+### Files created / modified
+Created: `.github/deny-desktop.toml`, `.github/scripts/check-updater-config.sh`,
+`docs/release/ci.md`. Modified: `.github/workflows/ci.yml`, `deny.toml`, `.cargo/audit.toml`,
+`tools/qa/e2e.sh` (exports `CSL_REQUIRE_S3=1` under `--strict`), `docs/release/ci-cd.md`.
+Test-side change (outside my paths, minimal, env-gated): `services/api/tests/r2_storage.rs` and
+`tests/integration/tests/e2e_server_pipeline.rs` now fail instead of printing SKIP when
+`CSL_REQUIRE_S3` is set. Unset (default) behaviour is unchanged. Owners 08/12 please review.
+
+### Tests performed
+* `actionlint`: clean (exit 0). `shellcheck .github/scripts/*.sh tools/qa/*.sh
+  crates/csl-storage/tests/run-emulator-tests.sh infra/deploy/*.sh` (the CI step's file set): exit 0.
+* Guard: `CSL_REQUIRE_S3=1` without endpoint: `r2_storage` -> `test result: FAILED. 0 passed; 1
+  failed`. With moto: `cargo test -p csl-api --test r2_storage -p csl-storage --test s3_emulator
+  -p csl-uploader --tests` all `test result: ok` (no SKIP), also with parallel threads.
+* `tools/qa/e2e.sh --strict` (local PG 16 + moto): `findings reproduced: 0`, `test result: ok. 1
+  passed; 0 failed ... finished in 56.52s`, rc=0.
+* `cargo audit --file Cargo.lock` (root): clean. `cargo deny --config deny.toml check advisories
+  licenses bans sources`: `advisories ok, bans ok, licenses ok, sources ok`.
+* Desktop lock (from `apps/desktop/src-tauri`): `error: 4 vulnerabilities found!` (RUSTSEC-2026-0459
+  libsqlite3-sys 0.30.1, -0009 time 0.3.45, -0194/-0195 quick-xml 0.38.4) + 4 unmaintained warnings.
+  `cargo deny --manifest-path ... --config .github/deny-desktop.toml`: `advisories FAILED, bans ok,
+  licenses ok, sources ok`. So the blocking `security` job is **red until T2.13c lands**.
+* `pnpm audit --prod` (desktop, admin): `No known vulnerabilities found` (both).
+* `check-updater-config.sh`: OK on the repo; 3 negative cases exit 1, positive case exit 0.
+* `cargo fmt --all --check`, `cargo clippy -p csl-api -p csl-integration-tests --tests -D warnings`: clean.
+* Not run: the workflow on GitHub; the Windows desktop check (no Windows runner here; the Linux
+  host cannot link/compile the Windows target of the desktop crate without MSVC SDK).
+
+### Outstanding issues
+1. `security` fails until the desktop lock is updated (Agent 07, T2.13c). The desktop lock still
+   resolves rusqlite 0.32.1 / libsqlite3-sys 0.30.1 (the root ignore reason was wrong for it).
+2. First-run risks: `rust-windows` desktop steps (pnpm on Windows, tauri-build), moto venv cache.
+3. MinIO leg of F-33 (signature enforcement) not done.
+4. Release signing secrets are repo-level; a protected `release` environment is recommended.
+
+### Dependencies on other agents
+* **07**: T2.13c desktop lock update (`cargo update -p rusqlite --precise 0.43.x`, `-p time`
+  >= 0.3.47, quick-xml fix); keep `Cargo.lock` committed.
+* **08/12**: review the two `CSL_REQUIRE_S3` test-side checks.
+* **Lead**: update TESTING.md CI section (jobs `e2e`, `security` blocking, `CSL_REQUIRE_S3`, local
+  commands above); mark R-M2, F-33 (partly: MinIO leg open), m-14, SEC-203 CI part, SEC-216 guard
+  done in TASKS.md; create repo environment `release` if desired; branch protection on `ci-ok`.
+
+### Recommended next steps
+Push and watch the first run (Windows desktop steps first); land T2.13c so `security` turns green;
+add the MinIO leg.

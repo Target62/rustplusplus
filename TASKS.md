@@ -73,7 +73,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-30 (T2.10 merged; counter `EngineStats::ignored_stale`) Highlights: matches whose start is > 10 min old are dropped whole on backlog replay — document for plugin authors + stale-drop metric (QA-E2E-03, Agent 04)
 - ✅ F-31 (T2.9 merged; single-instance, see F-08d) Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
 - ☐ F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
-- ☐ F-33 CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
+- ✅ F-33 (e2e job added; MinIO leg open) CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
 - ☐ F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)
 - ✅ F-35 (T2.11 merged; desktop mapping in T2.12) Uploader: carry API `reason` (e.g. `not_mp4`) as typed error; honour `Retry-After` on 429 `upload_capacity`, don't count capacity waits against max_attempts, add a "waiting for capacity" status (Agent 06)
 - ☐ F-36 Benchmarks: idle CPU/GPU of desktop UI with motion paused (hidden/minimised) on Windows (Agent 10)
@@ -89,9 +89,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
 - ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
 - ▶ R-M1 (in T2.13a) Upload create holds global lock + pooled conn across R2 call (Agent 08)
-- ☐ R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
+- ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job red until T2.13c desktop lock update) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
 - ▶ R-M4 (in T2.12) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
 - ☐ R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
+- ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2

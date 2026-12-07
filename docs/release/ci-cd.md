@@ -13,23 +13,22 @@ assets get `contents: write`.
 
 | Job | Runner | What it gates |
 |---|---|---|
-| `rust-linux` | ubuntu-latest + Postgres 16 service | shellcheck, `fmt --check`, `clippy -D warnings` (workspace, all targets), `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`, `cargo test --workspace`, moto S3-emulator tests (`tools/qa/s3-emulator.sh`), release-mode audio drift simulation (main, nightly, or manual) |
-| `rust-windows` | windows-latest | clippy and tests for `csl-capture`, `csl-audio`, `csl-contracts` natively (first time Windows-only code is **linked**), release build of `csl-recorder.exe` uploaded as an artifact |
+| `rust-linux` | ubuntu-latest + Postgres 16 service | shellcheck, `fmt --check`, `clippy -D warnings` (workspace, all targets), `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`, moto S3 emulator started first, then `cargo test --workspace` with `CSL_REQUIRE_S3=1` (S3 tests cannot skip), storage/uploader emulator tests with a SKIP-marker check, release-mode audio drift simulation (main, nightly, or manual). See `ci.md` |
+| `e2e` | ubuntu-latest + Postgres 16 service | `tools/qa/e2e.sh --strict` (real `csl-api` + PG 16 + moto/botocore venv); fails on reproduced findings or a skip (T2.14, F-33). See `ci.md` |
+| `rust-windows` | windows-latest | clippy and tests for `csl-capture`, `csl-audio`, `csl-contracts` natively (first time Windows-only code is **linked**), release build of `csl-recorder.exe` uploaded as an artifact, then `cargo check`/`clippy --target x86_64-pc-windows-msvc` of `apps/desktop/src-tauri` with the real recorder staged as the externalBin sidecar (m-14) |
 | `web` (matrix desktop, admin) | ubuntu-latest | Node 22 + pnpm (store cached): install `--frozen-lockfile`, typecheck, lint (`--if-present`), test, build; skipped with a notice while `apps/<app>/package.json` does not exist; admin `dist` uploaded for the image build |
 | `desktop-check` | ubuntu-latest | webkit2gtk deps, frontend build, placeholder sidecar, `cargo clippy`/`cargo test` in `apps/desktop/src-tauri`; skipped until it exists |
 | `plugin` | ubuntu-latest | compiles `CSLTelemetry.cs` against Rust server + Oxide.Rust assemblies (below) |
-| `security` | ubuntu-latest | `cargo audit`, `cargo deny` (uses `deny.toml` or `.github/deny.toml`), `pnpm audit --prod` - all **non-blocking** |
-| `lint-meta` | ubuntu-latest | actionlint, env-reference drift check, version consistency, hadolint on the Dockerfile |
+| `security` | ubuntu-latest | `cargo audit` and `cargo deny` for the root lock and for the desktop lock (`.github/deny-desktop.toml`, no ignores), `pnpm audit --prod` for both apps - all **blocking** since T2.14 (SEC-203). See `ci.md` |
+| `lint-meta` | ubuntu-latest | actionlint, env-reference drift check, updater-config guard (SEC-216), version consistency, hadolint on the Dockerfile |
 | `ci-ok` | ubuntu-latest | single aggregate check for branch protection (fails if any job failed/cancelled) |
 
 Branch protection should require only `ci-ok`.
 
 ### Why some jobs are advisory
 
-* **security**: advisories appear without code changes, so blocking PRs on them would make
-  unrelated work fail. They run on every PR and nightly; promote to blocking (remove
-  `continue-on-error`) after the first clean baseline. `.github/deny.toml` is untested (cargo-deny
-  was not installable offline); expect to fix it on first run.
+* **security**: now blocking (T2.14, SEC-203); the notes below on advisory behaviour are
+  historical. A new advisory fails PRs until the lock is updated or an ignore is justified.
 * **plugin**: `continue-on-error` unless the repository variable `CSL_PLUGIN_JOB_BLOCKING` is
   `true`. Reason: the job has never executed and depends on third-party downloads (SteamCMD
   anonymous login, Oxide.Rust release asset names) whose exact layout could not be verified
