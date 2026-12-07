@@ -2083,3 +2083,114 @@ Settings → About, and the Home `crashed` scenario.
   with measured figures. Cite the BENCHMARKS line in the module doc.
 - Optionally use the machine's total RAM (it would need a status field) to warn when the
   suggested limit is a large share of system memory.
+
+## 2026-12-07 — T2.82: T2.81 ring overhead in the replay estimate; T77-11 RAM check
+
+### Tasks completed
+- **T2.81 constant (review T77-05).** `RING_OVERHEAD` in `src/lib/replayEstimate.ts` is now
+  `{ low: 1.02, high: 1.12 }` (lead decision). 1.02–1.06× is the measured Linux resident ratio
+  with the production `PacketArena`. 1.12× is the measured allocated worst case (1.117×, unused
+  chunk tails). Windows may count those tails toward the commit charge; that is not measured. The
+  header's MEASURED bullet, the constant's doc and the `residentBytes` doc say exactly this and
+  cite BENCHMARKS.md §T2.81 "Linux, glibc, synthetic packet sizes". The arithmetic in
+  `estimateReplayMemory` is unchanged.
+  - Settings copy: "(estimate: bitrate × length, plus 2–12 % buffer overhead from a synthetic
+    benchmark)".
+  - Effect at the defaults: none of the derived UI strings changed. The 2:30 guide still
+    suggests 1.0 / 3.5 / 3.3 GB. 1440p144 now "needs about" 3.4 GB instead of 3.3 GB. The default
+    VBR profile still fits the 1 GiB cap: 920 MiB at peak × 1.12.
+- **T77-11 (the "Use N GB" button did not check installed RAM).**
+  - Rust: new `src-tauri/src/sysmem.rs` with `total_physical_memory()`.
+    - Windows: `GlobalMemoryStatusEx().ullTotalPhys`, through a `kernel32` declaration in the
+      same style as `launcher.rs::pipe_peer`, with a `// SAFETY:` comment. No new crate:
+      `sysinfo` is not a dependency.
+    - Linux dev builds: `MemTotal` from `/proc/meminfo`. The parser is pure and unit-tested.
+    - Other OSes: `None`.
+  - Wire: `AppInfo.total_memory_bytes: Option<u64>` (`#[serde(default)]`), set in
+    `get_app_info`. This is the path Settings → About already uses. `AppInfo` is desktop-local,
+    not in the golden set, so `NOT_MIRRORED` is unchanged. The sample (16 GiB), `contracts.ts`,
+    `contractSchemas.ts` and `app_info.json` were updated together; the JSON was regenerated with
+    `pnpm fixtures`.
+  - `checkAgainstRam(s, capture, totalBytes)` in `replayEstimate.ts`. `RAM_WARN_FRACTION = 0.25`
+    is a judgement, not a measurement; it is commented as such. It returns `null` when RAM is
+    unknown. Otherwise it returns:
+    - `overBudget`: suggested cap > 25 % of RAM.
+    - `exceedsRam`: suggested cap ≥ all of RAM.
+    - `shorter`: the longest buffer length below the current one, on the 10 s slider step, whose
+      suggested cap fits the 25 % budget, with that cap. `null` if not even 10 s fits.
+  - Settings → Replay. This only applies when the limit is below the estimate, which is the only
+    time a suggestion is shown:
+    - The warning adds "That is more than a quarter of this PC's 16 GB of memory, which the game
+      needs too. A 3:00 buffer fits in 4.0 GB." When the suggestion is at least all of the RAM,
+      it says "That is more than this PC's 8 GB of memory." When nothing fits, it says "Even the
+      shortest buffer needs more: lower the bitrate or resolution."
+    - Buttons:
+      - "Use a 3:00 buffer" changes only the buffer length.
+      - "Use 12.8 GB" is still offered unless it is at least all of the RAM.
+      - Both are in a right-aligned, wrapping `.memory-limit__actions` row.
+      - Nothing is applied without a click. After shortening, the smaller "Use 4.0 GB" suggestion
+        is one more click.
+    - `useAppInfo()` (one `get_app_info` per mount, no polling) is shared with the About section.
+  - Dev fixtures: `?ram_gb=<n>|unknown` overrides `total_memory_bytes`. This is DEV ONLY; the
+    prod-bundle check passes.
+
+### Files
+- Created: `apps/desktop/src-tauri/src/sysmem.rs` (3 tests)
+- Modified:
+  - `apps/desktop/src/lib/replayEstimate.ts`
+  - `apps/desktop/src/lib/replayEstimate.test.ts` (+7 tests)
+  - `apps/desktop/src/screens/Settings.tsx`
+  - `apps/desktop/src/screens/Settings.test.tsx` (+3 tests)
+  - `apps/desktop/src/styles/screens.css`
+  - `apps/desktop/src/dev/fixtureTransport.ts`
+  - `apps/desktop/src/lib/contracts.ts`
+  - `apps/desktop/src/test/contractSchemas.ts`
+  - `apps/desktop/src/lib/__fixtures__/app_info.json` (regenerated)
+  - `apps/desktop/src-tauri/src/contracts_ext.rs`
+  - `apps/desktop/src-tauri/src/commands.rs`
+  - `apps/desktop/src-tauri/src/lib.rs`
+  - `apps/desktop/src-tauri/fixtures/samples.rs`
+
+### Tests
+```
+pnpm install --frozen-lockfile                      Done
+pnpm typecheck                                      tsc -b --noEmit (clean)
+pnpm lint                                           exit 0; All matched files use Prettier code style!
+pnpm test                                           Test Files 23 passed (23)  Tests 415 passed (415) (was 405)
+pnpm build                                          OK: no dev fixture data in the production bundle.
+pnpm a11y                                           OK: no serious or critical axe violations (settings-replay 28 rules passed)
+src-tauri: cargo fmt --check                        clean
+cargo clippy --all-targets -- -D warnings           Finished `dev` profile (no warnings)
+cargo test                                          lib: ok. 100 passed; 0 failed (was 97)
+                                                    fixtures_up_to_date: ok. 2 passed
+scripts/check-windows.sh --all-targets              Finished `dev` profile (x86_64-pc-windows-msvc)
+cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings (win-check-cc env)
+                                                    Finished, no warnings
+```
+The first commit (constant and copy only) was also checked on its own:
+`replayEstimate.test.ts` + `Settings.test.tsx` gave 27 passed, and Prettier was clean.
+
+### Outstanding issues
+- `GlobalMemoryStatusEx` was type-checked and clippy-checked for Windows, but not run (no
+  Windows host). `ullTotalPhys` is the physical memory Windows can use. That is a little less
+  than the installed size, which is the safe direction for this check.
+- The check only covers suggestions. A limit the player drags up by hand, for example to 16 GB on
+  an 8 GB PC, gets no RAM warning. The limit is a ceiling, and the buffer only grows to it when
+  the bitrate × length needs it. The sizing-guide rows are not flagged either.
+- 25 % is a judgement. Windows recorder memory against the cap is still P-WIN.
+- The a11y run covers the default replay page, not the warning state: the state needs settings
+  the URL scenarios cannot set.
+
+### Dependencies on other agents
+- None required. Lead: BENCHMARKS.md H6 can mark "update the factor to the T2.81 figure" as done
+  (T2.82). The review tracker can close T77-05 (desktop part) and T77-11.
+
+### Recommended next steps
+- When P-WIN measures recorder commit charge against `replay.max_memory_mb`, replace 1.12 with the
+  Windows figure, and the CQP bits-per-pixel with measured encoder bitrates.
+- Optional: warn on a hand-set limit above 25 % of RAM as well, and mark guide rows whose
+  suggested limit is over budget.
+
+Commits (worktree branch, not pushed):
+- `5397c7e` desktop: replay estimate uses the T2.81 arena overhead, 1.02-1.12x (T2.82)
+- `a417bab` desktop: check replay memory suggestions against installed RAM (T77-11)
