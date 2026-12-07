@@ -174,6 +174,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ (needs live CSL data; split from F-04b) F-04c Recalibrate highlight scoring weights on real telemetry
 - ⛔ (needs the human-held updater key F-13d; split from F-13b) F-13e Updater `pubkey` and `tauri-plugin-updater` dependency
 - ☐ F-77 F-08c remainder: maintenance reaper for uploads stuck in `created`/`uploading` past the bucket multipart lifecycle (abort multipart, reset clip upload status, audit); decide/document realtime 400 vs 401 on missing upgrade headers (Agent 08)
-- ☐ F-78 Crash folders: in-process handler writes `crashes`, WER LocalDumps writes `crashdumps`; pick one folder, align installer hook and docs/release/crash-reporting.md (F-23) (Agents 13/02)
+- ✅ (T2.65 03402fd/2334383; installer hook unverified on Windows) F-78 Crash folders: in-process handler writes `crashes`, WER LocalDumps writes `crashdumps`; pick one folder, align installer hook and docs/release/crash-reporting.md (F-23) (Agents 13/02)
 - ☐ F-79 m-15: remove or port the four `#[ignore]` placeholder tests in `tests/integration/tests/e2e_pipeline.rs` (Agent 12)
 - ☐ F-80 n-1: `#![forbid(unsafe_code)]` in crates without FFI (csl-contracts, csl-highlights, csl-telemetry, csl-storage, csl-uploader, desktop crate if feasible) (crate owners; lead batch)
+- ☐ F-81 Desktop: `FolderKind::Crashes` (resolved via `csl_capture::crash::crash_dir()`), "Open crash folder" in Settings, optional link from the recorder-stopped notice (Agent 07)
