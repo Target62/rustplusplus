@@ -250,3 +250,5 @@ After merging T2.101 (cluster health contract), T2.102 (review), T2.103 (ADR ame
 After merging T2.107 (R105 fixes; release build fixed) and T2.108 (CI release gate): full verification. fmt/clippy clean; `cargo test --workspace` **981 passed, 0 failed, 8 ignored**; `cargo build --release -p csl-api` OK (R105-01 closed); e2e findings reproduced: 0; admin **318 passed**, desktop **416 passed**, both build; `adr0018_phase2b_fenced` 3/3 runs 8 passed. **Found:** `cargo check --release --workspace --all-targets --locked` (the new CI step) fails: csl-uploader's self dev-dependency enables the dev-only `dev-loopback` feature, whose build guard refuses release; CI step fix ▶ T2.111.
 
 After merging T2.111: the CI release steps run clean locally: `cargo check --release --workspace --locked` and `cargo check --release --locked -p csl-api --all-targets` (no errors).
+
+After merging T2.109 (fenced row-error test log capture made process-wide): `adr0018_phase2b_fenced` 3/3 runs 8 passed (agent: 10/10 loop, 2 full csl-api runs 444 passed).
