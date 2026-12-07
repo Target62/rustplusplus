@@ -72,6 +72,12 @@ impl ApiErr {
         e.retry_after_s = Some(retry_after_s.max(1));
         e
     }
+    /// 503 with `Retry-After` (SEC-308: realtime upgrade refused while shutting down).
+    pub fn unavailable(message: impl Into<String>, retry_after_s: u64) -> Self {
+        let mut e = Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message);
+        e.retry_after_s = Some(retry_after_s.max(1));
+        e
+    }
     // Device-flow `slow_down` is a 200 `DeviceTokenResponse::SlowDown` since ADR-0011.
     pub fn internal() -> Self {
         Self::new(

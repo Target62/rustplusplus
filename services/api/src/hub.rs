@@ -37,7 +37,7 @@
 use csl_contracts::ids::UserId;
 use csl_contracts::realtime::{GoodbyeReason, ServerMessage};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -61,6 +61,8 @@ pub struct Hub {
     queue: usize,
     dropped_slow: AtomicU64,
     sockets: Arc<Mutex<SocketCounts>>,
+    /// SEC-308: set by [`Hub::shutdown_all`] (under the connection lock); never cleared.
+    closing: AtomicBool,
 }
 
 /// SEC-021: maximum concurrent sockets per user and per client IP bucket.
@@ -130,6 +132,7 @@ impl Hub {
             queue: queue.max(1),
             dropped_slow: AtomicU64::new(0),
             sockets: Arc::new(Mutex::new(SocketCounts::default())),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -191,7 +194,20 @@ impl Hub {
         let (tx, rx) = mpsc::channel(self.queue);
         let (revoke, revoked) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().entry(user).or_default().push(Conn {
+        let mut map = self.lock();
+        // SEC-308: the flag is set under this same lock, so a subscription is either registered
+        // before `shutdown_all` (and told goodbye by it) or sees `closing` here.
+        if self.closing.load(Ordering::SeqCst) {
+            drop(map);
+            let _ = revoke.send(GoodbyeReason::ServerShutdown);
+            return Subscription {
+                id,
+                user,
+                rx,
+                revoked,
+            };
+        }
+        map.entry(user).or_default().push(Conn {
             id,
             staff,
             family,
@@ -210,6 +226,9 @@ impl Hub {
     /// `Goodbye { reason }` and close. Returns how many were signalled.
     fn revoke_where(&self, reason: GoodbyeReason, pred: impl Fn(&UserId, &Conn) -> bool) -> usize {
         let mut map = self.lock();
+        if reason == GoodbyeReason::ServerShutdown {
+            self.closing.store(true, Ordering::SeqCst);
+        }
         let mut n = 0;
         map.retain(|user, conns| {
             conns.retain_mut(|c| {
@@ -247,8 +266,16 @@ impl Hub {
 
     /// m-5: graceful shutdown. Tell every open socket `Goodbye { server_shutdown }` so clients
     /// reconnect (to another instance) at once instead of waiting for a dropped TCP connection.
+    ///
+    /// SEC-308: also marks the hub closing, so later upgrades are refused
+    /// ([`Self::is_closing`]) and a late `subscribe_*` gets an already-revoked subscription.
     pub fn shutdown_all(&self) -> usize {
         self.revoke_where(GoodbyeReason::ServerShutdown, |_, _| true)
+    }
+
+    /// Whether [`Self::shutdown_all`] has run.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
     }
 
     pub fn unsubscribe(&self, user: UserId, id: u64) {

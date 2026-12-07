@@ -127,6 +127,13 @@ async fn socket_closes_with_token_expired_when_its_access_token_expires() {
 const ADMIN: u64 = 76561198000000099;
 
 async fn engine_app(max_age_ms: i64) -> (TestApp, std::sync::Arc<EngineSink>) {
+    engine_app_delayed(max_age_ms, Duration::ZERO).await
+}
+
+async fn engine_app_delayed(
+    max_age_ms: i64,
+    stats_delay: Duration,
+) -> (TestApp, std::sync::Arc<EngineSink>) {
     let cell: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<EngineSink>>>> =
         Default::default();
     let c2 = cell.clone();
@@ -136,7 +143,11 @@ async fn engine_app(max_age_ms: i64) -> (TestApp, std::sync::Arc<EngineSink>) {
         Some(Box::new(move |db| {
             let mut cfg = csl_highlights::EngineConfig::default();
             cfg.ingest.max_event_age_ms = max_age_ms;
-            let sink = std::sync::Arc::new(EngineSink::new(db.clone(), cfg).unwrap());
+            let sink = std::sync::Arc::new(
+                EngineSink::new(db.clone(), cfg)
+                    .unwrap()
+                    .with_stats_delay(stats_delay),
+            );
             *c2.lock().unwrap() = Some(sink.clone());
             sink
         })),
@@ -246,7 +257,7 @@ async fn restored_engine_uses_the_configured_max_event_age() {
             now_ms: now_ms(),
         })
         .await;
-    let s = sink_b.stats().unwrap();
+    let s = sink_b.live_stats().unwrap();
     assert_eq!(s.max_event_age_ms, 60_000);
     assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
 }
@@ -286,7 +297,7 @@ async fn old_snapshot_restores_under_the_deployment_config() {
         now_ms: now_ms(),
     })
     .await;
-    let s = sink.stats().unwrap();
+    let s = sink.live_stats().unwrap();
     assert_eq!(s.max_event_age_ms, 60_000);
     assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
     assert_eq!(s.expired_matches, Some(0));
@@ -778,4 +789,135 @@ async fn account_deletion_answers_within_its_budget_on_a_slow_store() {
     for k in &keys {
         assert!(app.store.object_size(k).is_none(), "{k} deleted");
     }
+}
+
+// ------------------------------------------------------------------ SEC-308
+
+#[tokio::test]
+async fn upgrades_after_shutdown_began_are_refused_with_503_retry_after() {
+    let app = TestApp::spawn_with(|c| {
+        c.ws_revalidate = Duration::from_secs(3600);
+        c.ws_idle_timeout = Duration::from_secs(3600);
+    })
+    .await;
+    let a = app.login(P1).await;
+    let b = app.login(P2).await;
+    let mut open = ws_at(&app.ws_base, &a.bearer()).await;
+    assert!(!app.state.hub.is_closing());
+
+    // What the graceful-shutdown signal does (lib.rs `serve`).
+    assert_eq!(app.state.hub.shutdown_all(), 1);
+    assert!(app.state.hub.is_closing());
+    match next_msg(&mut open, Duration::from_secs(3)).await {
+        Some(ServerMessage::Goodbye {
+            reason: GoodbyeReason::ServerShutdown,
+        }) => {}
+        other => panic!("expected Goodbye(server_shutdown), got {other:?}"),
+    }
+
+    // A socket connecting in the gap before the listener stops: 503 + Retry-After, no socket.
+    let mut req = format!("{}/v1/realtime", app.ws_base)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("csl.v1, bearer.{}", b.bearer()).parse().unwrap(),
+    );
+    match connect_async(req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+            assert_eq!(r.status(), 503);
+            assert!(r.headers().contains_key("retry-after"), "{:?}", r.headers());
+        }
+        other => panic!("expected 503, got {:?}", other.map(|_| ())),
+    }
+    assert!(!app.state.hub.is_connected(b.user_id));
+}
+
+#[tokio::test]
+async fn subscribing_after_shutdown_returns_an_already_revoked_subscription() {
+    let hub = csl_api::hub::Hub::new(8);
+    let user = csl_contracts::ids::UserId(uuid::Uuid::from_u128(1));
+    assert_eq!(hub.shutdown_all(), 0);
+    let mut sub = hub.subscribe_as(user, true);
+    assert!(
+        !hub.is_connected(user),
+        "a late subscription is not registered"
+    );
+    assert_eq!(
+        sub.revoked.try_recv().ok(),
+        Some(GoodbyeReason::ServerShutdown)
+    );
+    assert_eq!(
+        hub.send(
+            user,
+            &ServerMessage::Goodbye {
+                reason: GoodbyeReason::ServerShutdown
+            }
+        ),
+        0
+    );
+}
+
+// ------------------------------------------------------------------ SEC-307
+
+#[tokio::test]
+async fn admin_telemetry_counters_are_delayed_so_they_do_not_show_live_round_activity() {
+    let delay = Duration::from_secs(2);
+    let (app, _sink) = engine_app_delayed(600_000, delay).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let (sid, secret) = app.register_server(&admin, "s1").await;
+
+    // First poll: nothing is old enough yet -> empty (not live) view.
+    let s = telemetry_stats(&app, &admin).await;
+    assert_eq!(s.totals, HighlightEngineCounters::default());
+    assert!(s.servers.is_empty());
+    assert_eq!(s.max_event_age_ms, 600_000);
+
+    let events = vec![
+        match_started(1, "m1", &[("a", "A", &[P1]), ("b", "B", &[P2])]),
+        kill(2, Some("m1"), P1, P2),
+    ];
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, events))
+            .await
+            .status(),
+        200
+    );
+    // The engine has the events, but polling does not show them while they are younger than
+    // the delay, however often we ask (time-based, so robust under a loaded CI machine).
+    let sent = Instant::now();
+    let margin = Duration::from_millis(500);
+    while sent.elapsed() + margin < delay {
+        let s = telemetry_stats(&app, &admin).await;
+        if sent.elapsed() + margin < delay {
+            assert_eq!(
+                s.totals.received,
+                0,
+                "live data leaked after {:?}",
+                sent.elapsed()
+            );
+            assert!(s.servers.is_empty());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Keep polling past the delay (snapshots are taken at most every delay / 4); then the data
+    // is served (alerting still works, late).
+    while sent.elapsed() < delay + delay / 4 + Duration::from_millis(800) {
+        telemetry_stats(&app, &admin).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let s = telemetry_stats(&app, &admin).await;
+    assert_eq!(s.totals.received, 2);
+    assert_eq!(s.servers.len(), 1);
+    assert_eq!(s.servers[0].counters.received, 2);
+
+    // New activity stays hidden for the delay again.
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, vec![kill(3, Some("m1"), P2, P1)]))
+            .await
+            .status(),
+        200
+    );
+    let s = telemetry_stats(&app, &admin).await;
+    assert_eq!(s.totals.received, 2, "the third event is not visible yet");
 }
