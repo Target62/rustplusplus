@@ -338,3 +338,183 @@ export interface AdminClipItem {
    outcome in the clip detail.
 4. Agent 02: wire the P-H4 histogram. Agent 10: record encoder p95/p99 in BENCHMARKS.md once
    it reports.
+
+## 2026-12-07 — T2.40 ADR-0016 (F-64 monitoring credential) and ADR-0017 (F-54/m-9 refresh retry window)
+
+Base `280d7da`. Both ADRs are **Accepted (lead approval required before implementation)**.
+Contracts are additive (ADR-0003/0011 rules); `PROTOCOL_VERSION` stays 1; no existing fixture
+changed.
+
+### Tasks completed
+1. **Code check for F-64.** I read `services/api/src/admin.rs` (`storage`,
+   `telemetry_stats`), `auth/mod.rs`, `auth/routes.rs` (refresh, logout), `audit.rs`,
+   `crypto.rs`, `ratelimit.rs` (`client_ip`, `ip_bucket`), `maintenance.rs` (`prune`),
+   `app.rs` routes and the migrations for `token_families`, `refresh_tokens`, `access_tokens`
+   and `audit_log`.
+   * **`GET /v1/admin/storage` contains personal data:** `StorageAnalytics.top_users[]` holds
+     `user_id`, `display_name` and per-user clip count/bytes (top 10 by volume).
+   * **`GET /v1/admin/stats/telemetry` has no per-user data:** it holds game-server ids and
+     counters, and `state.players` is a count. It is served from the ≥ 60 s delayed snapshot.
+   * The ADR therefore gives the monitor its own allow-list type, `MonitoringStorageHealth`
+     (no `top_users`, no `by_day`). It is served at `/v1/monitor/storage`; the admin path does
+     not empty fields for a monitor.
+2. **ADR-0016** (DECISIONS.md). Monitoring credential, 7 decision points:
+   * Principal, namespace `/v1/monitor/{storage,telemetry}`, prefix refusal in
+     `authenticate_token`. That function covers every bearer route and the realtime upgrade, so
+     a route added later is closed to the credential by default.
+   * Token format and SHA-256 hashing; lifetime of 1–90 days with rotation and revocation; a
+     rate limit of 30/min per credential; audit actions `create`/`revoke`/`use`/`rejected`.
+   * Alternatives: a static env token (rejected, with reasons), a service account, principal
+     dispatch on the same path, and public or IP-allow-listed access.
+   * Checklists: Agent 08 (migration SQL, extractor, exact routes, admin endpoints, 8 test
+     groups including a route sweep that fails when `app.rs` gains an unlisted route),
+     Agent 09 (UI) and Agent 13 (runbook and script).
+3. **ADR-0017** (DECISIONS.md). Refresh rotation:
+   * **m-9** is code-review-2026-12 m-9 (a lost refresh response revokes the family).
+     **Concurrency:** the desktop already single-flights in-process and the tray is the same
+     process, so it is not affected. A duplicated admin tab copies `sessionStorage` and is
+     affected.
+   * **Decision:** keep reuse detection and add an **idempotent** retry window (default 60 s,
+     `0` = today's behaviour). The replay returns the *same* pair, under six conditions,
+     including the same IP bucket, an unused successor and no window use on the previous
+     rotation.
+   * **Hashed-only storage** is kept by HMAC-deriving successors from `(K_r, nonce, R0)`. The
+     nonce is erased after the window, so no fork is created and nothing stored can recreate a
+     token later.
+   * The ADR includes the decision table, threats with the accepted residual, rejected
+     alternatives ("no window", sibling pairs, "supersede" kept as the fallback, encrypted
+     successor), Agent 08 migration, steps and 9 test groups, and Agent 07/09 client rules (a
+     10 s refresh timeout and a 30 s retry budget with the same token).
+4. **Contracts** (`crates/csl-contracts/src/monitoring.rs`, new; `ids.rs`
+   `MonitoringCredentialId`; `lib.rs` module list):
+   * Token helpers: `MONITORING_TOKEN_PREFIX`, `is_monitoring_token` and
+     `MonitoringToken::{parse, format}`. Parsing is strict (lowercase hex id, 43-char base64url
+     secret, 84 characters) and `Debug` redacts the secret.
+   * Request and response types: `MonitoringCredentialCreateRequest` (`validate`,
+     `effective_days`), `MonitoringCredentialStatus` (`at`, `#[serde(other)] unknown`),
+     `MonitoringCredentialSummary`, `MonitoringCredentialCreated` (`Debug` redacts the token),
+     and `MonitoringStorageHealth` with `From<&StorageAnalytics>`.
+   * Limits: `MONITORING_CREDENTIAL_{DEFAULT,MAX}_DAYS` = 90,
+     `MAX_MONITORING_CREDENTIAL_NAME_CHARS` = 64, `MAX_ACTIVE_MONITORING_CREDENTIALS` = 5.
+   * 6 unit tests.
+   * ADR-0017 needs no contract change.
+5. **Fixtures:** 13 new golden fixtures `tests/integration/fixtures/contracts/api/monitoring_*`,
+   built from new cases in `tests/integration/src/contract_cases.rs` (new cases, two sample
+   helpers and one `use` line only). The fixture token's secret is the literal placeholder
+   `FIXTURExONLYxNOTxAxREALxSECRETxxxxxxxxxxxxx`.
+6. **API.md:** the refresh row notes the planned ADR-0017 behaviour; rows for
+   `/v1/monitor/{storage,telemetry}` and the three `/v1/admin/monitoring-credentials` endpoints
+   are all marked **planned (ADR-0016)**; there is a "Monitoring credentials" paragraph.
+   **ARCHITECTURE.md §8:** one planned-auth note.
+
+### Commits
+| Commit | Summary |
+|---|---|
+| c8713f0 | contracts: monitoring credential DTOs and monitor storage view (ADR-0016, planned) |
+| 2ba3869 | docs: ADR-0016 monitoring credential and ADR-0017 refresh retry window |
+| (this report) | docs: AGENT-01 T2.40 report |
+
+### Files
+* Created: `crates/csl-contracts/src/monitoring.rs`, and 13 files
+  `tests/integration/fixtures/contracts/api/monitoring_*.json`.
+* Modified: `crates/csl-contracts/src/{ids,lib}.rs`, `tests/integration/src/contract_cases.rs`,
+  `DECISIONS.md`, `API.md`, `ARCHITECTURE.md`, this report.
+
+### Tests
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: `Finished`, no warnings.
+* `cargo test -p csl-contracts monitoring`: 6 passed.
+* `cargo test -p csl-integration-tests --test contract_fixtures` (after
+  `UPDATE_FIXTURES=1`): 15 passed. The update run itself reports `no_orphan_fixture_files`
+  failed: the check runs in parallel with the fixture writes, and it passes on the normal run.
+* `cargo test --workspace --no-fail-fast` (PG 16 `main` running, no moto, so the S3 emulator
+  tests skip): **694 passed, 0 failed, 12 ignored**, exit 0.
+* Not run: the pnpm suites (not my paths). From reading the code, two of them **will fail until
+  the one-liners below are applied**: the desktop `goldenContracts.node.test.ts` (unclassified
+  golden files) and the admin `fixturesSync.test.ts` (copies missing).
+
+### Outstanding issues
+* Nothing is implemented server-side. Both ADRs wait for lead approval.
+* ADR-0017's derived successors depend on `CSL_SECRET_KEY`, so a key change inside a 60 s window
+  revokes the affected sessions (fail closed, rare).
+* The ADR-0017 window helps a duplicated admin tab only once (rule (f)); a full fix is the
+  admin `BroadcastChannel` item.
+* Two consecutive lost refresh responses still sign the user out (rule (f)). This is
+  intentional: it bounds how long an attacker on the same network can share a session
+  undetected.
+* `TokenPair` derives `Debug` with raw tokens (existing). The new monitoring types redact. I
+  could change `TokenPair` to a manual `Debug` later without a wire change, if the lead wants.
+
+### Dependencies on other agents
+* **Agent 07 (needed for green CI with this merge):** in
+  `apps/desktop/src/lib/goldenContracts.node.test.ts` `NOT_MIRRORED`, add `monitoring_\w+` to the
+  staff-API rule, e.g. `/^api\/(admin_clip_item_\w+|sha256_verification_\w+|file_audio_check_\w+|monitoring_\w+)\.json$/`.
+  ADR-0017 client rules (after lead approval): a refresh-specific timeout, a retry budget with
+  the same token, and never dropping a received pair (checklist in the ADR).
+* **Agent 09 (needed for green CI with this merge):** `pnpm fixtures:sync`. After approval:
+  the monitoring credentials page (ADR-0016 checklist) and the refresh retry budget (ADR-0017).
+* **Agent 08 (after approval):** the ADR-0016 phase 1 and ADR-0017 checklists. Request API.md
+  "planned" removal from Agent 01 when done.
+* **Agent 13 (after ADR-0016 phase 1 is deployed):** rewrite the ops-alerting.md Credential
+  section and `poll-admin-alerts.sh` (checklist in the ADR); add a secret-scanning pattern.
+* **Agent 11:**
+  * SECURITY.md threat-model rows: the monitoring credential (no-oracle 401, prefix refusal,
+    allow-list view) and the ADR-0017 accepted residual.
+  * Privacy inventory: `monitoring_credentials.last_used_ip`, `created_by` and the display name
+    (admin-only); `refresh_tokens.used_ip_mac` is an HMAC, erased after the window.
+* **Lead:** approve or reject both ADRs. For ADR-0017, explicitly accept the derived-token
+  amendment to ADR-0010 and the same-network residual, or choose the "supersede" fallback.
+
+### TypeScript shapes for Agent 09 (apps/admin)
+```ts
+export type MonitoringCredentialStatus = 'active' | 'expired' | 'revoked' | 'unknown';
+
+/** POST /v1/admin/monitoring-credentials (admin, recent login; 403 reauth_required). */
+export interface MonitoringCredentialCreateRequest {
+  /** 1..=64 chars after trim, no control characters. */
+  name: string;
+  /** 1..=90; omit for the default 90. */
+  expires_in_days?: number;
+}
+
+/** GET /v1/admin/monitoring-credentials → MonitoringCredentialSummary[] (newest first). */
+export interface MonitoringCredentialSummary {
+  id: string; // uuid
+  name: string;
+  status: MonitoringCredentialStatus; // unknown strings → 'unknown'
+  created_at: number; // Unix ms
+  created_by: string | null; // user uuid; null after the creator's account was deleted
+  created_by_name?: string;
+  expires_at: number;
+  last_used_at?: number;
+  last_used_ip?: string;
+  revoked_at?: number;
+}
+
+/** 201 response. `token` is shown once: keep it in component state only, never in storage. */
+export interface MonitoringCredentialCreated {
+  credential: MonitoringCredentialSummary;
+  token: string; // csl_mon_<32 hex>.<43 base64url>
+}
+// DELETE /v1/admin/monitoring-credentials/{id} → 204 (idempotent), 404 unknown.
+
+/** GET /v1/monitor/storage (also readable with an admin token). */
+export interface MonitoringStorageHealth {
+  total_clips: number;
+  uploaded_clips: number;
+  total_bytes: number;
+  verified_clips: number;
+  uploads_in_progress: number;
+  uploads_aborted: number;
+  sha256_pending: number;
+  sha256_oldest_pending_at?: number;
+  maintenance_job_panics: number;
+}
+```
+
+### Recommended next steps
+1. Lead: decide on both ADRs. Merge this branch together with the Agent 07 regex and the
+   Agent 09 fixture sync.
+2. Agent 08: ADR-0016 phase 1, so ops can use `curl` to replace the weekly staff re-login.
+   Then ADR-0017 together with Agent 07's client retry rules.
+3. Agent 09: the credentials page. Agent 13: the runbook switch.
