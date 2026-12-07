@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import defaults from './__fixtures__/app_settings.default.json';
 import type { AppSettings, RateControl } from './contracts';
 import {
+  RAM_WARN_FRACTION,
   RING_OVERHEAD,
   SIZING_PRESETS,
+  checkAgainstRam,
   cqpKbpsEstimate,
   estimateReplayMemory,
   presetEstimate,
@@ -112,5 +114,80 @@ describe('replay memory estimate (P-H6)', () => {
     expect(e.seconds).toBe(601);
     expect(e.suggestedCapMb).toBe(Math.ceil(e.residentBytes.high / MIB / 256) * 256);
     expect(e.suggestedCapMb).toBeLessThanOrEqual(16_384);
+  });
+});
+
+describe('memory limit vs installed RAM (T77-11)', () => {
+  const GIB = 1024 * MIB;
+  /** 4K60 at CQP 20 (160 Mbps estimate) with a 600 s buffer: the review's example. */
+  const big = () => {
+    const s = withRc(
+      { type: 'cqp', qp: 20 },
+      { fps: 60, resolution: { type: 'fit', width: 3840, height: 2160 } },
+    );
+    s.replay = { ...s.replay, buffer_seconds: 600 };
+    return s;
+  };
+
+  it('needs a known, positive size', () => {
+    expect(checkAgainstRam(base(), null, null)).toBeNull();
+    expect(checkAgainstRam(base(), null, undefined)).toBeNull();
+    expect(checkAgainstRam(base(), null, 0)).toBeNull();
+    expect(checkAgainstRam(base(), null, Number.NaN)).toBeNull();
+  });
+
+  it('defaults on a 16 GiB PC: well within a quarter, nothing to suggest', () => {
+    expect(RAM_WARN_FRACTION).toBe(0.25);
+    expect(checkAgainstRam(base(), null, 16 * GIB)).toEqual({
+      totalBytes: 16 * GIB,
+      budgetBytes: 4 * GIB,
+      overBudget: false,
+      exceedsRam: false,
+      shorter: null,
+    });
+  });
+
+  it('4K60 for 10 minutes on 16 GiB: over a quarter; 3:00 is the longest length that fits', () => {
+    const s = big();
+    // 160.64 Mbps × 601 s × 1.12 = 12.6 GiB → 13 056 MiB suggested.
+    expect(estimateReplayMemory(s).suggestedCapMb).toBe(13_056);
+    const r = checkAgainstRam(s, null, 16 * GIB);
+    expect(r?.overBudget).toBe(true);
+    expect(r?.exceedsRam).toBe(false);
+    expect(r?.shorter).toEqual({ seconds: 180, capMb: 4096 });
+    // The next step up would not fit.
+    const at190 = { ...s, replay: { ...s.replay, buffer_seconds: 190 } };
+    expect(estimateReplayMemory(at190).suggestedCapMb * MIB).toBeGreaterThan(4 * GIB);
+  });
+
+  it('flags a suggestion that is at least all of the RAM', () => {
+    const r = checkAgainstRam(big(), null, 8 * GIB);
+    expect(r?.exceedsRam).toBe(true);
+    expect(r?.shorter).toEqual({ seconds: 90, capMb: 2048 });
+  });
+
+  it('suggests only lengths below the current one, on the 10 s slider step', () => {
+    const s = big();
+    s.replay = { ...s.replay, buffer_seconds: 195 };
+    expect(checkAgainstRam(s, null, 16 * GIB)?.shorter).toEqual({ seconds: 180, capMb: 4096 });
+    s.replay = { ...s.replay, buffer_seconds: 185 };
+    // 185 s itself fits (4096 MiB): not over budget, so no shorter length.
+    expect(checkAgainstRam(s, null, 16 * GIB)).toMatchObject({ overBudget: false, shorter: null });
+  });
+
+  it('no shorter length when even 10 s needs more than the budget', () => {
+    const r = checkAgainstRam(big(), null, 0.5 * GIB);
+    expect(r).toMatchObject({ overBudget: true, exceedsRam: true, shorter: null });
+  });
+
+  it('uses the capture size for Native, like the estimate', () => {
+    const s = withRc({ type: 'cqp', qp: 20 }, { fps: 60, resolution: { type: 'native' } });
+    s.replay = { ...s.replay, buffer_seconds: 600 };
+    // 1080p assumed: 40.64 Mbps × 601 s × 1.12 → 3.2 GiB, inside a quarter of 16 GiB.
+    expect(checkAgainstRam(s, null, 16 * GIB)?.overBudget).toBe(false);
+    expect(checkAgainstRam(s, { width: 3840, height: 2160 }, 16 * GIB)?.shorter).toEqual({
+      seconds: 180,
+      capMb: 4096,
+    });
   });
 });

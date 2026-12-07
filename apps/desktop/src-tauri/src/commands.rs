@@ -226,6 +226,7 @@ pub fn get_app_info(app: AppHandle, core: CoreState<'_>) -> AppInfo {
             .display()
             .to_string(),
         api_base_url: core.api_base_url(),
+        total_memory_bytes: crate::sysmem::total_physical_memory(),
     }
 }
 

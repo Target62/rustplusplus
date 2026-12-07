@@ -22,6 +22,9 @@
  * manual dev use); `manual` never ends on its own (tests emit the outcome with
  * {@link FixtureTransport.emit}); `deny_now` reports `denied` before `sign_in` even resolves (the
  * fastest outcome the core can produce).
+ *
+ * `?ram_gb=<n>|unknown`: overrides `get_app_info().total_memory_bytes` (T77-11 memory-limit
+ * warning): `n` GiB, or `null` for an OS that does not report it.
  */
 import {
   CommandError,
@@ -159,6 +162,7 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
   const deviceAuth = params.get('device_auth') ?? 'approve';
   // `?delete_reauth=1`: the first `delete_account` answers `reauth_required` (SEC-204).
   let deleteNeedsReauth = params.get('delete_reauth') === '1';
+  const ramGb = params.get('ram_gb');
   const details = new Map<string, UploadDetail>(
     fixture<UploadDetail[]>(uploadDetailsJson)
       .filter((d) => clips.some((c) => c.id === d.clip_id))
@@ -451,7 +455,12 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
       requireRecorder();
       return fixture<EncoderInfo[]>(encodersJson);
     },
-    get_app_info: () => fixture<AppInfo>(appInfoJson),
+    get_app_info: () => {
+      const info = fixture<AppInfo>(appInfoJson);
+      if (ramGb === null) return info;
+      const total = ramGb === 'unknown' ? null : Number(ramGb) * 1024 ** 3;
+      return { ...info, total_memory_bytes: total };
+    },
     get_recorder_health: () =>
       recorderHealth ?? fail('internal', 'Dev fixtures: no recorder health sample.'),
     set_clip_thumbnail: ({ thumbnail }) => {

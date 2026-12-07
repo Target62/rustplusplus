@@ -25,6 +25,7 @@ mod realtime;
 mod recorder;
 mod round_gate;
 mod settings_store;
+mod sysmem;
 mod timesync;
 mod token_store;
 mod tray;

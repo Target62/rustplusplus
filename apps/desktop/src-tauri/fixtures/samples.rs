@@ -802,6 +802,8 @@ pub fn all() -> Vec<(&'static str, Value)> {
                 clips_dir: "C:\\Users\\player\\Videos\\CSL Capture".into(),
                 crash_dir: "C:\\Users\\player\\AppData\\Local\\CSL Capture\\crashes".into(),
                 api_base_url: Some("https://api.example.invalid".into()),
+                // 16 GiB, the size of a common gaming PC.
+                total_memory_bytes: Some(16 * 1024 * 1024 * 1024),
             })),
         ),
         ("feed_items", to(to_value(feed()))),

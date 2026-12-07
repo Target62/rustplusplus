@@ -125,6 +125,11 @@ pub struct AppInfo {
     /// Backend origin this build talks to (`None`: cloud features unavailable).
     #[serde(default)]
     pub api_base_url: Option<String>,
+    /// T77-11: installed physical memory in bytes (Windows `GlobalMemoryStatusEx`; Linux dev
+    /// builds `/proc/meminfo`). Settings warns when a suggested replay memory limit is a large
+    /// share of it. `None` when the OS does not report it.
+    #[serde(default)]
+    pub total_memory_bytes: Option<u64>,
 }
 
 /// `open_folder` argument (desktop addition). Only these fixed folders can be opened; the

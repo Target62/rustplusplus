@@ -595,6 +595,11 @@ export interface AppInfo {
   crash_dir: string;
   /** CSL Capture cloud origin; `null` when this build has no endpoint configured. */
   api_base_url: string | null;
+  /**
+   * T77-11: installed physical memory, bytes (Windows `GlobalMemoryStatusEx`); `null` when the
+   * OS does not report it. Settings → Replay compares memory-limit suggestions against it.
+   */
+  total_memory_bytes: number | null;
 }
 
 export type FolderKind = 'clips' | 'logs' | 'data' | 'crashes';

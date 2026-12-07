@@ -152,3 +152,59 @@ export function presetEstimate(s: AppSettings, p: SizingPreset): ReplayEstimate 
     },
   });
 }
+
+/**
+ * Share of installed RAM above which a suggested memory limit gets a warning (review T77-11).
+ * A judgement, not a measurement: the game, Windows and everything else need the rest, and the
+ * buffer holds up to its limit for as long as it runs.
+ */
+export const RAM_WARN_FRACTION = 0.25;
+
+/** Buffer-length slider step, seconds (shorter-length suggestions land on it). */
+export const BUFFER_STEP_S = 10;
+
+export interface RamCheck {
+  /** Installed physical memory, bytes. */
+  totalBytes: number;
+  /** {@link RAM_WARN_FRACTION} of it, bytes. */
+  budgetBytes: number;
+  /** The suggested limit is more than the budget. */
+  overBudget: boolean;
+  /** The suggested limit is at least all of the installed memory. */
+  exceedsRam: boolean;
+  /**
+   * When over budget: the longest shorter buffer length (slider step) whose suggested limit fits
+   * the budget, with that limit; `null` when not over budget or not even the shortest fits.
+   */
+  shorter: { seconds: number; capMb: number } | null;
+}
+
+/**
+ * T77-11: compare the suggested limit for `s` against installed memory. `null` when the size is
+ * unknown. Advice for the UI only: nothing here changes a setting.
+ */
+export function checkAgainstRam(
+  s: AppSettings,
+  capture: FrameSize | null | undefined,
+  totalBytes: number | null | undefined,
+): RamCheck | null {
+  if (totalBytes == null || !Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+  const budgetBytes = totalBytes * RAM_WARN_FRACTION;
+  const capBytes = estimateReplayMemory(s, capture).suggestedCapMb * MIB;
+  const overBudget = capBytes > budgetBytes;
+  let shorter: RamCheck['shorter'] = null;
+  if (overBudget) {
+    // Largest slider step below the current length first: the estimate grows with length, so
+    // the first one that fits is the longest.
+    const start = Math.ceil(s.replay.buffer_seconds / BUFFER_STEP_S) * BUFFER_STEP_S;
+    for (let t = start - BUFFER_STEP_S; t >= LIMITS.bufferSeconds[0]; t -= BUFFER_STEP_S) {
+      const at = { ...s, replay: { ...s.replay, buffer_seconds: t } };
+      const capMb = estimateReplayMemory(at, capture).suggestedCapMb;
+      if (capMb * MIB <= budgetBytes) {
+        shorter = { seconds: t, capMb };
+        break;
+      }
+    }
+  }
+  return { totalBytes, budgetBytes, overBudget, exceedsRam: capBytes >= totalBytes, shorter };
+}
