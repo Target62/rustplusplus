@@ -249,7 +249,11 @@ fn sec3_ok_211_dev_loopback_is_never_a_normal_dependency_feature() {
             if l.starts_with('#') || !l.contains("dev-loopback") {
                 continue;
             }
-            let declares_feature = m.ends_with("crates/csl-uploader/Cargo.toml")
+            // The uploader declares the feature; the desktop may forward it as its own opt-in
+            // feature (T2.20) only because `lib.rs` refuses to compile it without
+            // `debug_assertions` (checked below).
+            let declares_feature = (m.ends_with("crates/csl-uploader/Cargo.toml")
+                || m.ends_with("apps/desktop/src-tauri/Cargo.toml"))
                 && section == "[features]"
                 && l.starts_with("dev-loopback");
             let dev_only = section.contains("dev-dependencies");
@@ -260,13 +264,31 @@ fn sec3_ok_211_dev_loopback_is_never_a_normal_dependency_feature() {
             );
         }
     }
+    // The desktop's own `dev-loopback` feature must be a compile error in release builds.
+    let lib = std::fs::read_to_string(repo().join("apps/desktop/src-tauri/src/lib.rs")).unwrap();
+    assert!(
+        lib.contains(r#"#[cfg(all(feature = "dev-loopback", not(debug_assertions)))]"#)
+            && lib.contains("compile_error!"),
+        "apps/desktop/src-tauri/src/lib.rs must refuse `dev-loopback` without debug_assertions"
+    );
+    // Every desktop call that enables http-loopback storage URLs sits behind that feature.
     for f in rust_files("apps/desktop/src-tauri/src") {
         let text = std::fs::read_to_string(&f).unwrap();
-        assert!(
-            !text.contains("allow_loopback_http"),
-            "{}: the desktop must not enable http-loopback storage URLs",
-            f.display()
-        );
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim_start().starts_with("//") || !l.contains("allow_loopback_http") {
+                continue;
+            }
+            let gated = lines[i.saturating_sub(4)..i]
+                .iter()
+                .any(|p| p.contains(r#"#[cfg(feature = "dev-loopback")]"#));
+            assert!(
+                gated,
+                "{}:{}: `allow_loopback_http` outside `#[cfg(feature = \"dev-loopback\")]`",
+                f.display(),
+                i + 1
+            );
+        }
     }
 }
 
