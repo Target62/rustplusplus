@@ -17,9 +17,10 @@ use axum::http::StatusCode;
 use csl_contracts::api::{
     AddCollectionItemRequest, AdminClipItem, AdminMatch, AdminMatchTeam, AdminTournament,
     AdminUser, AssignRequest, Collection, CollectionDetail, CreateCollectionRequest, DownloadUrl,
-    GameServerInfo, Page, PageQuery, RegisterServerRequest, ReorderCollectionRequest,
-    ReviewRequest, ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification,
-    StorageAnalytics, StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
+    FileAudioCheck, FileAudioCheckOutcome, GameServerInfo, Page, PageQuery, RegisterServerRequest,
+    ReorderCollectionRequest, ReviewRequest, ReviewStatus, Role, ServerSecret, SetRolesRequest,
+    Sha256Verification, StorageAnalytics, StorageByDay, StorageByStatus, StorageByUser,
+    UpdateCollectionRequest,
 };
 use csl_contracts::ids::{ClipId, MatchId, ServerId, SteamId, TournamentId, UserId};
 use serde::Deserialize;
@@ -62,7 +63,9 @@ pub(crate) fn parse_sha256_state(s: &str) -> Sha256Verification {
 
 const ITEM_COLS: &str = "c.created_at, c.highlight_score, c.review_status, c.review_note, \
     c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, \
-    c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at";
+    c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, \
+    c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, \
+    c.file_audio_unrecognised";
 
 /// Joins required by [`ITEM_COLS`] (clips aliased `c`).
 const ITEM_JOINS: &str =
@@ -88,14 +91,35 @@ fn thumbnail_url(state: &AppState, row: &PgRow) -> ApiResult<Option<String>> {
     }
 }
 
+/// SEC-305: the stored server file check; `None` when the clip was never checked. An outcome
+/// string this build does not know reads back as `Unknown`. Staff-only: only [`item_from_row`]
+/// reads these columns.
+fn file_audio_check_from_row(row: &PgRow) -> ApiResult<Option<FileAudioCheck>> {
+    let Some(outcome) = row.try_get::<Option<String>, _>("file_audio_outcome")? else {
+        return Ok(None);
+    };
+    let outcome = serde_json::from_value(serde_json::Value::String(outcome))
+        .unwrap_or(FileAudioCheckOutcome::Unknown);
+    Ok(Some(FileAudioCheck {
+        outcome,
+        contains_private_audio: row.try_get("file_private_audio")?,
+        declared_understates: row.try_get("file_audio_declared_understates")?,
+        unrecognised_tracks: u32::try_from(row.try_get::<i32, _>("file_audio_unrecognised")?)
+            .unwrap_or(0),
+    }))
+}
+
 fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
     let clip = clip_from_row(row)?;
     let steam: i64 = row.try_get("owner_steam")?;
+    let file_audio_check = file_audio_check_from_row(row)?;
     Ok(AdminClipItem {
         // F-53: derived from the stored metadata (JSONB), so it covers clips registered
         // before this field existed; an absent `sources` fails closed (ADR-0013 amendment).
-        contains_private_audio: csl_contracts::clip::tracks_may_contain_private_audio(
-            &clip.audio_tracks,
+        // SEC-305: effective flag = declared OR found in the file.
+        contains_private_audio: FileAudioCheck::effective_contains_private_audio(
+            csl_contracts::clip::tracks_may_contain_private_audio(&clip.audio_tracks),
+            file_audio_check.as_ref(),
         ),
         thumbnail_url: thumbnail_url(state, row)?,
         assigned_editor_name: row.try_get("assigned_editor_name")?,
@@ -111,8 +135,7 @@ fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
         tournament_name: row.try_get("tournament_name")?,
         sha256_verification: parse_sha256_state(&row.try_get::<String, _>("sha256_verified")?),
         quarantined_at: row.try_get("quarantined_at")?,
-        // SEC-305: the server file check is not persisted yet (Agent 08).
-        file_audio_check: None,
+        file_audio_check,
     })
 }
 

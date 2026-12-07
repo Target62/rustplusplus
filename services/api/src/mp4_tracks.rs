@@ -19,14 +19,13 @@
 //! `moov > trak > mdia > hdlr`, track count is capped ([`MAX_TRACKS`]) and every length is
 //! checked against its parent, so hostile input cannot cause unbounded work or memory.
 //!
-//! # Status
+//! # Use
 //!
-//! Parser, classifier and reconciliation are implemented and tested here. The verifier does not
-//! call them yet: `Store::hash_object` returns only the digest, and persisting the result needs
-//! a forward-only migration (a `file_private_audio` column) plus the admin read path. See the
-//! T2.30 report.
+//! The verifier taps the SHA-256 stream into an [`Mp4Scanner`] and turns the result into a
+//! [`FileAudioCheck`] with [`file_audio_check`]; it is persisted on the clip and shown to staff
+//! only. It never rejects or quarantines a clip (ADR-0013 amendment 3).
 
-use csl_contracts::clip::AudioRole;
+use csl_contracts::api::{FileAudioCheck, FileAudioCheckOutcome};
 
 /// Default number of leading object bytes in which `moov` must end (faststart files).
 pub const DEFAULT_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
@@ -299,120 +298,25 @@ fn parse_moov(moov: &[u8]) -> Layout {
     Layout::Tracks(tracks)
 }
 
-/// What an audio track's handler name says about private audio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NamePrivacy {
-    /// Recognised and carries no voice/microphone.
-    Clean,
-    /// Recognised: carries (or, bare `Mix`, may carry) voice or microphone audio.
-    Private,
-    /// Not a name the recorder writes: unknown content, treated as private (fail closed).
-    Unrecognised,
-}
-
-fn role_of(label: &str) -> Option<AudioRole> {
-    match label {
-        "Mix" => Some(AudioRole::Mix),
-        "Game" => Some(AudioRole::Game),
-        "Voice" => Some(AudioRole::Voice),
-        "Microphone" => Some(AudioRole::Microphone),
-        _ => None,
-    }
-}
-
-/// Classify an audio `hdlr` name written by the csl-capture muxer (`mux/handler.rs`):
-/// `Mix`, `Game`, `Voice`, `Microphone`, `Game (system loopback)` and `<Role> (<A + B>)` /
-/// `Mix (none)`. A track is private when its own role is Voice or Microphone, or its list names
-/// one. Kept in step with the muxer by `tests::names_match_the_recorder_vocabulary`.
-pub fn classify_audio_name(name: &str) -> NamePrivacy {
-    match name {
-        "Mix" => return NamePrivacy::Private, // pre-SEC-201: content unknown
-        "Game" => return NamePrivacy::Clean,
-        "Voice" | "Microphone" => return NamePrivacy::Private,
-        "Game (system loopback)" => return NamePrivacy::Private,
-        _ => {}
-    }
-    let Some((head, inner)) = name.strip_suffix(')').and_then(|n| n.split_once(" (")) else {
-        return NamePrivacy::Unrecognised;
-    };
-    let Some(role) = role_of(head) else {
-        return NamePrivacy::Unrecognised;
-    };
-    let mut any_private = role.is_private();
-    if inner != "none" {
-        for part in inner.split(" + ") {
-            match role_of(part) {
-                Some(r) if r != AudioRole::Mix => any_private |= r.is_private(),
-                _ => return NamePrivacy::Unrecognised,
-            }
-        }
-    }
-    if any_private {
-        NamePrivacy::Private
-    } else {
-        NamePrivacy::Clean
-    }
-}
-
-/// Verdict for a file's layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileAudioVerdict {
-    /// Some audio track may carry voice or microphone audio (unrecognised names count).
-    pub may_contain_private: bool,
-    pub audio_tracks: usize,
-    /// Audio tracks whose name the recorder never writes.
-    pub unrecognised: usize,
-}
-
-/// `None` when the layout is unknown (caller keeps the declared value).
-pub fn file_verdict(layout: &Layout) -> Option<FileAudioVerdict> {
-    let Layout::Tracks(tracks) = layout else {
-        return None;
-    };
-    let mut v = FileAudioVerdict {
-        may_contain_private: false,
-        audio_tracks: 0,
-        unrecognised: 0,
-    };
-    for t in tracks.iter().filter(|t| t.is_audio()) {
-        v.audio_tracks += 1;
-        match classify_audio_name(&t.name) {
-            NamePrivacy::Clean => {}
-            NamePrivacy::Private => v.may_contain_private = true,
-            NamePrivacy::Unrecognised => {
-                v.unrecognised += 1;
-                v.may_contain_private = true;
-            }
-        }
-    }
-    Some(v)
-}
-
-/// Declared (client metadata) versus found (file) private-audio flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reconciled {
-    /// The value to store: private when either says so; the declared value when the file could
-    /// not be read.
-    pub contains_private_audio: bool,
-    /// The file may carry private audio but the declaration said it does not: log a warning and
-    /// show "declared vs found" to staff.
-    pub declared_understates: bool,
-    /// The layout could not be read.
-    pub unknown: bool,
-}
-
-pub fn reconcile(declared_private: bool, found: Option<FileAudioVerdict>) -> Reconciled {
-    match found {
-        None => Reconciled {
-            contains_private_audio: declared_private,
-            declared_understates: false,
-            unknown: true,
-        },
-        Some(v) => Reconciled {
-            contains_private_audio: declared_private || v.may_contain_private,
-            declared_understates: v.may_contain_private && !declared_private,
-            unknown: false,
-        },
+/// The server's own check of a scanned file (SEC-305): `declared_private` is the client's
+/// declaration ([`csl_contracts::clip::tracks_may_contain_private_audio`] on the registered
+/// tracks). Names are classified with [`csl_contracts::audio_names`] (fail closed); a layout that
+/// could not be read yields [`FileAudioCheck::unreadable`], which keeps the declared value.
+pub fn file_audio_check(layout: &Layout, declared_private: bool) -> FileAudioCheck {
+    match layout {
+        Layout::Tracks(tracks) => FileAudioCheck::from_audio_track_names(
+            declared_private,
+            tracks
+                .iter()
+                .filter(|t| t.is_audio())
+                .map(|t| t.name.as_str()),
+        ),
+        Layout::Unknown(reason) => FileAudioCheck::unreadable(match reason {
+            UnknownReason::BeyondLimit => FileAudioCheckOutcome::BeyondScanLimit,
+            UnknownReason::NoMoov => FileAudioCheckOutcome::NoMoov,
+            UnknownReason::Truncated => FileAudioCheckOutcome::Truncated,
+            UnknownReason::Malformed => FileAudioCheckOutcome::Malformed,
+        }),
     }
 }
 
@@ -481,8 +385,8 @@ mod tests {
         let f = file(true, 1000, LAYOUT);
         let l = scan(&f, DEFAULT_SCAN_LIMIT);
         assert_eq!(names(&l), ["Video", "Mix (Game)", "Game"]);
-        let v = file_verdict(&l).unwrap();
-        assert_eq!((v.audio_tracks, v.may_contain_private), (2, false));
+        let c = file_audio_check(&l, false);
+        assert_eq!(c.contains_private_audio, Some(false));
     }
 
     #[test]
@@ -514,16 +418,6 @@ mod tests {
         assert_eq!(
             scan(&f, 50_000),
             Layout::Unknown(UnknownReason::BeyondLimit)
-        );
-        // Unknown keeps the declared value.
-        let r = reconcile(false, file_verdict(&scan(&f, 50_000)));
-        assert_eq!(
-            r,
-            Reconciled {
-                contains_private_audio: false,
-                declared_understates: false,
-                unknown: true
-            }
         );
     }
 
@@ -589,33 +483,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn names_match_the_recorder_vocabulary() {
-        use NamePrivacy::*;
-        // The names documented in crates/csl-capture/src/mux/handler.rs.
-        for (n, want) in [
-            ("Mix (Game)", Clean),
-            ("Mix (none)", Clean),
-            ("Mix (Game + Voice)", Private),
-            ("Mix (Game + Voice + Microphone)", Private),
-            ("Mix (Game + Microphone)", Private),
-            ("Mix", Private),
-            ("Game", Clean),
-            ("Voice", Private),
-            ("Microphone", Private),
-            ("Game (system loopback)", Private),
-            ("Voice (Game + Voice)", Private),
-            ("Voice (Game)", Private),
-            ("Game (Game + Voice)", Private),
-            ("SoundHandler", Unrecognised),
-            ("", Unrecognised),
-            ("Mix (Game + Bogus)", Unrecognised),
-            ("Mix (Mix)", Unrecognised),
-            ("Bogus (Game)", Unrecognised),
-            ("Mix (Game", Unrecognised),
-        ] {
-            assert_eq!(classify_audio_name(n), want, "{n:?}");
-        }
+    fn check(f: &[u8], declared: bool) -> FileAudioCheck {
+        file_audio_check(&scan(f, DEFAULT_SCAN_LIMIT), declared)
     }
 
     #[test]
@@ -625,32 +494,61 @@ mod tests {
             10,
             &[(b"vide", "Video"), (b"soun", "Mix (Game + Voice)")],
         );
-        let v = file_verdict(&scan(&f, DEFAULT_SCAN_LIMIT));
+        let c = check(&f, false);
+        assert_eq!(c.outcome, FileAudioCheckOutcome::Checked);
+        assert_eq!(c.contains_private_audio, Some(true));
+        assert!(c.declared_understates);
+        assert!(FileAudioCheck::effective_contains_private_audio(
+            false,
+            Some(&c)
+        ));
+        // Declared private is not understated, even if the file looks clean.
+        let c = check(&file(true, 10, LAYOUT), true);
+        assert_eq!(c.contains_private_audio, Some(false));
+        assert!(!c.declared_understates);
+        // An unrecognised audio handler fails closed and is counted.
+        let c = check(&file(true, 10, &[(b"soun", "SoundHandler")]), false);
+        assert_eq!(c.contains_private_audio, Some(true));
+        assert_eq!(c.unrecognised_tracks, 1);
+        // Names the writer never produces are unrecognised (exact matching), still private.
+        for odd in ["Voice (Game)", "Game (none)", "mix (game)", "Mix "] {
+            let c = check(&file(true, 10, &[(b"soun", odd)]), false);
+            assert_eq!(c.unrecognised_tracks, 1, "{odd:?}");
+            assert_eq!(c.contains_private_audio, Some(true), "{odd:?}");
+        }
+        // Video handler names are not classified; a file without audio carries none.
+        let c = check(&file(true, 10, &[(b"vide", "Video")]), false);
+        assert_eq!(c.contains_private_audio, Some(false));
+        assert_eq!(c.unrecognised_tracks, 0);
+    }
+
+    #[test]
+    fn unreadable_layouts_map_to_outcomes_and_keep_the_declared_value() {
+        let f = file(false, 100_000, LAYOUT);
+        let c = file_audio_check(&scan(&f, 50_000), false);
         assert_eq!(
-            reconcile(false, v),
-            Reconciled {
-                contains_private_audio: true,
-                declared_understates: true,
-                unknown: false
-            }
+            c,
+            FileAudioCheck::unreadable(FileAudioCheckOutcome::BeyondScanLimit)
         );
-        // Declared private stays private even if the file looks clean.
-        let clean = file_verdict(&scan(&file(true, 10, LAYOUT), DEFAULT_SCAN_LIMIT));
+        assert!(!FileAudioCheck::effective_contains_private_audio(
+            false,
+            Some(&c)
+        ));
+        assert!(FileAudioCheck::effective_contains_private_audio(
+            true,
+            Some(&c)
+        ));
+        let ftyp = bx(b"ftyp", b"isom");
+        assert_eq!(check(&ftyp, false).outcome, FileAudioCheckOutcome::NoMoov);
+        let m = moov(LAYOUT);
         assert_eq!(
-            reconcile(true, clean),
-            Reconciled {
-                contains_private_audio: true,
-                declared_understates: false,
-                unknown: false
-            }
+            check(&m[..m.len() - 3], false).outcome,
+            FileAudioCheckOutcome::Truncated
         );
-        // An unrecognised audio handler fails closed.
-        let odd = file(true, 10, &[(b"soun", "SoundHandler")]);
-        let v = file_verdict(&scan(&odd, DEFAULT_SCAN_LIMIT)).unwrap();
-        assert!(v.may_contain_private && v.unrecognised == 1);
-        // A file without audio carries none.
-        let none = file(true, 10, &[(b"vide", "Video")]);
-        let v = file_verdict(&scan(&none, DEFAULT_SCAN_LIMIT)).unwrap();
-        assert!(!v.may_contain_private);
+        let no_mdia = bx(b"moov", &bx(b"trak", &bx(b"tkhd", &[0; 4])));
+        assert_eq!(
+            check(&no_mdia, false).outcome,
+            FileAudioCheckOutcome::Malformed
+        );
     }
 }

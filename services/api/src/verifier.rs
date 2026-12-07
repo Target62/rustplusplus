@@ -23,9 +23,13 @@
 //!    clip got only its own budget and the last ones of a slow batch could be re-claimed by
 //!    another instance before they started.
 //! 2. **Hashes** the claimed objects, at most `CSL_MAINT_SHA256_CONCURRENCY` (2) at a time,
-//!    with [`crate::store::Store::hash_object`]: one presigned `GET` streamed chunk by chunk
-//!    into SHA-256 (constant memory, never the whole object; at most `size + 1` bytes are
-//!    read). Each object has a timeout of 120 s + size / 4 MiB/s.
+//!    with [`crate::store::Store::hash_object_with`]: one presigned `GET` streamed chunk by
+//!    chunk into SHA-256 (constant memory, never the whole object; at most `size + 1` bytes
+//!    are read). SEC-305: the same chunks feed a fresh [`crate::mp4_tracks::Mp4Scanner`] per
+//!    attempt (it buffers only the `moov` box, within the first 16 MiB); on a hash match the
+//!    resulting [`FileAudioCheck`] is stored with the verdict (`file_audio_*` columns, staff-only
+//!    on the admin item). It never rejects or quarantines (ADR-0013 amendment 3): a warning is
+//!    logged when the declaration understates what the file carries. Each object has a timeout of 120 s + size / 4 MiB/s.
 //! 3. **Records** the outcome, guarded by `sha256_verified = 'pending'` (idempotent):
 //!    * equal → `verified`;
 //!    * different → `mismatch` + **quarantine** ([`quarantine`]);
@@ -67,7 +71,9 @@
 //! that lies can only make *its own* later registration collide, and the lie is undone once
 //! the verifier quarantines the clip (the hash stops counting).
 
+use crate::mp4_tracks::{DEFAULT_SCAN_LIMIT, Layout, Mp4Scanner, UnknownReason, file_audio_check};
 use crate::state::{AppState, now_ms};
+use csl_contracts::api::FileAudioCheck;
 use csl_contracts::ids::{ClipId, UserId};
 use csl_contracts::realtime::ServerMessage;
 use futures_util::StreamExt;
@@ -150,10 +156,15 @@ struct Claimed {
     size: u64,
     declared: String,
     attempts: i32,
+    /// The client-declared flag: any registered audio track may carry voice or microphone
+    /// (unreadable metadata fails closed).
+    declared_private: bool,
 }
 
 enum Outcome {
-    Match,
+    /// The bytes hash to the declared value; the SEC-305 file audio check came from the same
+    /// stream.
+    Match(FileAudioCheck),
     Mismatch(String),
     Transient(String),
     Missing,
@@ -192,7 +203,7 @@ async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, s
          FROM budget b
          WHERE c.id = b.id AND (b.rn = 1 OR b.running <= $3)
          RETURNING c.id, c.owner_id, c.object_key, c.size_bytes, c.sha256, c.sha256_attempts,
-                   b.rn",
+                   c.metadata, b.rn",
     )
     .bind(now)
     .bind(cfg.batch.max(1))
@@ -217,6 +228,7 @@ async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, s
                         .unwrap_or_default()
                         .to_ascii_lowercase(),
                     attempts: r.try_get("sha256_attempts")?,
+                    declared_private: declared_private(r.try_get("metadata")?),
                 },
             ))
         })
@@ -226,8 +238,25 @@ async fn claim(state: &AppState, cfg: &VerifierConfig) -> Result<Vec<Claimed>, s
     Ok(claimed.into_iter().map(|(_, c)| c).collect())
 }
 
+/// The declared private-audio flag of stored clip metadata. Fails closed: metadata that does
+/// not parse counts as declared private, so a clip is never reported as "understated" because of
+/// a read problem here.
+fn declared_private(metadata: serde_json::Value) -> bool {
+    serde_json::from_value::<csl_contracts::clip::ClipMetadata>(metadata).map_or(true, |m| {
+        csl_contracts::clip::tracks_may_contain_private_audio(&m.audio_tracks)
+    })
+}
+
 async fn hash(state: &AppState, c: &Claimed) -> Outcome {
-    let fut = state.store.hash_object(&c.key, c.size);
+    // SEC-305: a fresh scanner per attempt (a retry restarts at byte 0). It sees the same
+    // stream as the hash and stops buffering once `moov` has been read.
+    let mut scanner = Some(Mp4Scanner::new(DEFAULT_SCAN_LIMIT));
+    let mut tap = |chunk: &[u8]| {
+        if let Some(s) = scanner.as_mut() {
+            s.push(chunk);
+        }
+    };
+    let fut = state.store.hash_object_with(&c.key, c.size, &mut tap);
     match tokio::time::timeout(object_timeout(c.size), fut).await {
         Err(_) => Outcome::Transient("timed out".into()),
         Ok(Err(e)) => Outcome::Transient(e.to_string()),
@@ -238,7 +267,10 @@ async fn hash(state: &AppState, c: &Claimed) -> Outcome {
         Ok(Ok(Some(d))) => {
             let actual = d.sha256_hex();
             if actual == c.declared {
-                Outcome::Match
+                let layout = scanner
+                    .take()
+                    .map_or(Layout::Unknown(UnknownReason::NoMoov), Mp4Scanner::finish);
+                Outcome::Match(file_audio_check(&layout, c.declared_private))
             } else {
                 Outcome::Mismatch(actual)
             }
@@ -252,15 +284,31 @@ async fn finish(
     id: Uuid,
     verdict: &str,
     error: Option<&str>,
+    file_audio: Option<&FileAudioCheck>,
 ) -> Result<bool, sqlx::Error> {
+    let outcome = file_audio.and_then(|f| {
+        serde_json::to_value(f.outcome)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+    });
+    let now = now_ms();
     Ok(sqlx::query(
-        "UPDATE clips SET sha256_verified = $2, sha256_checked_at = $3, sha256_last_error = $4
+        "UPDATE clips SET sha256_verified = $2, sha256_checked_at = $3, sha256_last_error = $4,
+                file_audio_outcome = $5, file_private_audio = $6,
+                file_audio_declared_understates = $7, file_audio_unrecognised = $8,
+                file_audio_checked_at = CASE WHEN $5::text IS NULL THEN NULL ELSE $3 END
          WHERE id = $1 AND sha256_verified = 'pending'",
     )
     .bind(id)
     .bind(verdict)
-    .bind(now_ms())
+    .bind(now)
     .bind(error)
+    .bind(outcome)
+    .bind(file_audio.and_then(|f| f.contains_private_audio))
+    .bind(file_audio.is_some_and(|f| f.declared_understates))
+    .bind(file_audio.map_or(0, |f| {
+        i32::try_from(f.unrecognised_tracks).unwrap_or(i32::MAX)
+    }))
     .execute(&state.db)
     .await?
     .rows_affected()
@@ -282,8 +330,15 @@ async fn verify_one(
     c: Claimed,
 ) -> Result<Tally, sqlx::Error> {
     match hash(state, &c).await {
-        Outcome::Match => {
-            finish(state, c.id, "verified", None).await?;
+        Outcome::Match(check) => {
+            // ADR-0013 amendment 3: record and warn, never reject or quarantine on it.
+            if check.declared_understates {
+                tracing::warn!(
+                    clip = %c.id,
+                    "clip file has audio tracks that may carry voice or microphone audio but the registration declared none"
+                );
+            }
+            finish(state, c.id, "verified", None, Some(&check)).await?;
             Ok(Tally::Verified)
         }
         Outcome::Mismatch(actual) => {
@@ -302,14 +357,14 @@ async fn verify_one(
         }
         Outcome::Missing => {
             tracing::warn!(clip = %c.id, "sha256 verification: object missing");
-            finish(state, c.id, "error", Some("object missing")).await?;
+            finish(state, c.id, "error", Some("object missing"), None).await?;
             Ok(Tally::Failed)
         }
         Outcome::Transient(why) => {
             let why: String = why.chars().take(500).collect();
             if c.attempts >= cfg.max_attempts {
                 tracing::warn!(clip = %c.id, error = %why, "sha256 verification failed; giving up");
-                finish(state, c.id, "error", Some(&why)).await?;
+                finish(state, c.id, "error", Some(&why), None).await?;
                 Ok(Tally::Failed)
             } else {
                 tracing::info!(clip = %c.id, error = %why, attempt = c.attempts, "sha256 verification failed; will retry");

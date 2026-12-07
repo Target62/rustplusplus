@@ -12,7 +12,9 @@
 //! The macro expands to a concrete (non-generic) impl, which lets the compiler see that the
 //! implementor's futures are `Send`.
 
-use csl_storage::{ObjectHead, PartEtag, PartInfo, StorageError, ranged_get, streaming_sha256};
+use csl_storage::{
+    ObjectHead, PartEtag, PartInfo, StorageError, ranged_get, streaming_sha256_with,
+};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,8 +105,24 @@ pub trait Store: Send + Sync {
         max_bytes: u64,
     ) -> BoxFuture<'a, StoreResult<Option<ObjectDigest>>> {
         Box::pin(async move {
+            let mut noop = |_: &[u8]| {};
+            self.hash_object_with(key, max_bytes, &mut noop).await
+        })
+    }
+
+    /// [`Store::hash_object`] that also hands every body byte (up to `max_bytes`, in order,
+    /// exactly once per call) to `on_chunk` (SEC-305: the file audio check reads the MP4 header
+    /// boxes from the same single `GET`). A retry starts again at byte 0, so callers build their
+    /// consumer state inside each attempt.
+    fn hash_object_with<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: u64,
+        on_chunk: &'a mut (dyn FnMut(&[u8]) + Send),
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectDigest>>> {
+        Box::pin(async move {
             let url = self.presign_get(key, Duration::from_secs(900))?;
-            match streaming_sha256(&url, max_bytes).await {
+            match streaming_sha256_with(&url, max_bytes, on_chunk).await {
                 Err(
                     e @ StorageError::Backend {
                         status: Some(403), ..
