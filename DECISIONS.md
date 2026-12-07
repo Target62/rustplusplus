@@ -175,6 +175,26 @@ track** unless the user enables "include voice in mix". Uploads strip Voice/Mic 
 the user explicitly opts in per clip or globally ("upload voice tracks", default off).
 Consequences: contract default change (non-wire) + recorder/uploader behaviour; first-run UI
 explains the options.
+Amendment (Agent 02, SEC-201/SEC-212, 2026-12-07): the Mix is **self-describing** and every
+consumer fails closed.
+* Contract (additive, non-breaking): `AudioTrackInfo.sources: Option<Vec<AudioRole>>` lists the
+  source roles a track may contain (canonical order Game, Voice, Microphone). **Absent / `null`
+  means unknown**: a Mix with no `sources` *may contain voice and microphone* and is treated as
+  private; a separate track with none is its own role. `AudioTrackInfo::may_contain_private_audio`
+  and `tracks_may_contain_private_audio` implement this; nothing else may decide from `role` alone.
+* Recorder truthfulness: every encoded AAC frame carries the sources mixed into it (a 1-byte set,
+  covering encoder delay/overlap), so a live "include voice in mix" toggle is reflected in the
+  clip that spans it; the saved clip's `sources` is the union over the clip. The MP4 `hdlr` name
+  records the same thing: `Mix (Game)`, `Mix (Game + Voice)`, `Mix (Game + Voice + Microphone)`,
+  `Mix (none)`; separate tracks `Game` / `Voice` / `Microphone`. A bare `Mix` (pre-amendment
+  files) is a Mix of unknown content; any other audio handler name is unidentified.
+* Remux (`csl_capture::mux::remux_audio`, `remux_without_roles`): dropping Voice/Microphone also
+  drops every track that *may* carry them (a voice-carrying, legacy or unknown Mix) and drops
+  unidentified audio tracks unless the caller explicitly keeps them. `probe_audio_tracks` reads a
+  file's audio layout for upload gates; `RemuxInfo.audio_tracks` describes what was kept and is
+  the source for the uploaded clip's metadata.
+* Uploader: with "upload voice tracks" off, an upload is allowed only if no kept track may
+  contain private audio (checked on the remuxed file, not on stored metadata).
 
 ## ADR-0014 — Verified highlights are server-authored · Accepted · 2026-12-06
 Context: SEC-002 — clients could cite real events while supplying forged kinds/score.

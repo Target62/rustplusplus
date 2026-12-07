@@ -7,6 +7,7 @@ use crate::testutil::{decode_errors, ffprobe, jf, require_ffmpeg};
 use csl_contracts::clip::AudioRole;
 use csl_contracts::ids::ClipId;
 use csl_contracts::settings::{AudioSettings, VideoSettings};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -314,6 +315,29 @@ fn end_to_end_buffer_and_save() {
         },
     });
     assert_eq!(nack_code(&rel), RecorderErrorCode::InvalidRequest);
+    // SEC-206 / SEC-011: network, device and non-mp4 targets, and existing files, are refused
+    // before anything is written.
+    for bad in [
+        r"\\attacker.example\share\clip.mp4".to_owned(),
+        "//attacker.example/share/clip.mp4".to_owned(),
+        r"\\?\C:\clip.mp4".to_owned(),
+        dir.path().join("clip.exe").to_string_lossy().into_owned(),
+        out2.to_string_lossy().into_owned(),
+    ] {
+        let ev = c.request(RecorderCommand::SaveClip {
+            request: SaveClipRequest {
+                clip_id: ClipId::new(),
+                start_us: now - 1_000_000,
+                end_us: now,
+                output_path: bad.clone(),
+            },
+        });
+        assert_eq!(nack_code(&ev), RecorderErrorCode::InvalidRequest, "{bad}");
+    }
+    assert!(
+        decode_errors(&out2).trim().is_empty(),
+        "existing clip untouched"
+    );
     let (_, ev) = save(
         &mut c,
         now - 1_000_000_000,
@@ -415,11 +439,43 @@ fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
 }
 
+/// `(pts, duration)` in seconds of every packet of stream `index`, in presentation time (edit
+/// lists applied, so an AAC pre-roll frame has a negative pts), from `ffprobe -show_packets`.
+fn packet_spans(path: &Path, index: usize) -> Vec<(f64, f64)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", &index.to_string()])
+        .args([
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe");
+    assert!(out.status.success(), "ffprobe packets failed");
+    let mut spans: Vec<(f64, f64)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(',').map(str::trim).filter(|f| !f.is_empty());
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    spans
+}
+
 /// F-02a end to end: csl-audio → AudioFeed → replay buffer → muxer. Proves track layout
-/// (Mix, Game, Voice; ADR-0013: Voice not in the Mix), A/V alignment in the saved MP4
-/// (ffprobe start/duration per track, and capture-clock clicks decoding at their exact
-/// time), live volume updates without a restart, status meters, and a lost audio device
-/// reported as a recoverable error while video keeps buffering.
+/// (Mix, Game, Voice; ADR-0013: Voice not in the Mix), A/V alignment in the saved MP4 (each
+/// audio track is one gap-free run of AAC frames that covers the video from its first to its
+/// last frame to within one AAC frame, from the file's packet timestamps; capture-clock clicks
+/// decode at their exact time), live volume updates without a restart, status meters, and a
+/// lost audio device reported as a recoverable error while video keeps buffering.
+///
+/// Load-robust (lead, T2.13b): no fixed sleeps decide what is in the clip. The clip range is
+/// chosen after the audio meters show every source flowing, one GOP later so even the
+/// keyframe the clip snaps back to has audio, and the saver waits for audio delivery
+/// (`saver::wait_for_range`); every assertion is on timestamps read from the file.
 #[test]
 fn audio_pipeline_end_to_end_alignment() {
     require_ffmpeg!();
@@ -445,31 +501,49 @@ fn audio_pipeline_end_to_end_alignment() {
         RecorderEvent::Ack { .. }
     ));
     c.wait_state(RecorderState::Buffering);
-    std::thread::sleep(Duration::from_millis(3_500));
 
-    // Status meters (~4 Hz from csl-audio).
-    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
-        panic!("status")
+    // Status meters (~4 Hz from csl-audio): wait until every source is flowing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+            panic!("status")
+        };
+        let voice_ok = status
+            .audio
+            .get(2)
+            .is_some_and(|v| (-21.0..-13.0).contains(&v.peak_db));
+        if status.audio.len() == 3 && status.audio.iter().all(|a| a.connected) && voice_ok {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "audio never flowed: {:?}",
+            status.audio
+        );
+        std::thread::sleep(Duration::from_millis(20));
     };
     let roles: Vec<AudioRole> = status.audio.iter().map(|a| a.role).collect();
     assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
-    assert!(
-        status.audio.iter().all(|a| a.connected),
-        "{:?}",
-        status.audio
-    );
-    let voice = &status.audio[2];
-    assert!(
-        (-21.0..-13.0).contains(&voice.peak_db),
-        "voice peak {voice:?}"
-    );
+    let RecorderEvent::Clock {
+        capture_us: audio_flowing,
+        ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
+    // The synthetic stream has a keyframe every 60 frames (1 s); the clip starts at the
+    // keyframe before `clip_start`, which is then after audio started.
+    let clip_start = audio_flowing + 1_200_000;
+    let clip_end = clip_start + 2_000_000;
 
     // Live volume change: acknowledged without restarting video or audio.
     let mut louder = cfg.clone();
     louder.audio.game.volume = 0.5;
     let buffered_before = status.buffered_ms;
     assert!(matches!(
-        c.request(RecorderCommand::Configure { config: louder }),
+        c.request(RecorderCommand::Configure {
+            config: louder.clone()
+        }),
         RecorderEvent::Ack { .. }
     ));
     let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
@@ -483,15 +557,18 @@ fn audio_pipeline_end_to_end_alignment() {
     });
     assert!(!restarted, "no restart: {:?}", c.unsolicited);
 
-    // Save a clip from the past (the audio deadline is 150 ms; leave margin).
-    let RecorderEvent::Clock {
-        capture_us: now, ..
-    } = c.request(RecorderCommand::GetClock)
-    else {
-        panic!("clock")
-    };
+    // Save the clip once its range is in the past (the saver waits for late video/audio).
+    loop {
+        let RecorderEvent::Clock { capture_us, .. } = c.request(RecorderCommand::GetClock) else {
+            panic!("clock")
+        };
+        if capture_us >= clip_end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out = dir.path().join("av.mp4");
-    let (_, ev) = save(&mut c, now - 2_600_000, now - 600_000, &out);
+    let (_, ev) = save(&mut c, clip_start, clip_end, &out);
     let RecorderEvent::ClipSaved {
         start_us,
         audio_tracks,
@@ -502,6 +579,18 @@ fn audio_pipeline_end_to_end_alignment() {
     };
     let roles: Vec<AudioRole> = audio_tracks.iter().map(|t| t.role).collect();
     assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+    // SEC-201: each track says what it carries; voice is not in the Mix (ADR-0013 default).
+    let sources: Vec<Option<Vec<AudioRole>>> =
+        audio_tracks.iter().map(|t| t.sources.clone()).collect();
+    assert_eq!(
+        sources,
+        [
+            Some(vec![AudioRole::Game]),
+            Some(vec![AudioRole::Game]),
+            Some(vec![AudioRole::Voice])
+        ]
+    );
+    assert!(!audio_tracks[0].may_contain_private_audio());
     let probe = ffprobe(&out);
     let streams = probe["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 4);
@@ -509,27 +598,43 @@ fn audio_pipeline_end_to_end_alignment() {
         .iter()
         .map(|s| s["tags"]["handler_name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Video", "Mix", "Game", "Voice"]);
-    let v_start = jf(&streams[0]["start_time"]);
-    let v_dur = jf(&streams[0]["duration"]);
+    assert_eq!(names, ["Video", "Mix (Game)", "Game", "Voice"]);
+    // Alignment from the file's own packet timestamps (not ffprobe's per-stream start +
+    // duration, which double-counts an edit-list offset).
     let aac_frame = 1024.0 / 48_000.0;
-    let video_frame = 1.0 / 60.0;
-    assert!(v_start.abs() < 1e-3);
-    for s in &streams[1..] {
+    let tick = 1e-4; // ffprobe prints 6 decimals; one 48 kHz sample is 2.1e-5 s
+    let video = packet_spans(&out, 0);
+    let v_start = video.first().expect("video packets").0;
+    let v_end = video.iter().map(|&(p, d)| p + d).fold(f64::MIN, f64::max);
+    assert!(v_start.abs() < 1e-3, "video starts at {v_start}");
+    assert!(v_end - v_start > 1.9, "video spans {v_start}..{v_end}");
+    for (index, s) in streams.iter().enumerate().skip(1) {
         let name = &s["tags"]["handler_name"];
-        let a_start = jf(&s["start_time"]);
-        let a_dur = jf(&s["duration"]);
-        assert!(
-            (a_start - v_start).abs() <= aac_frame,
-            "{name}: start {a_start} vs video {v_start}"
-        );
-        assert!(
-            (a_start + a_dur - (v_start + v_dur)).abs() <= aac_frame + video_frame,
-            "{name}: end {} vs video {}",
-            a_start + a_dur,
-            v_start + v_dur
-        );
         assert_eq!(s["codec_name"], "aac");
+        let aus = packet_spans(&out, index);
+        for w in aus.windows(2) {
+            let gap = w[1].0 - (w[0].0 + w[0].1);
+            assert!(gap.abs() < tick, "{name}: gap of {gap} s at {}", w[1].0);
+        }
+        // The frame that covers the first video frame, with one pre-roll frame before it.
+        let first = aus
+            .iter()
+            .position(|&(p, d)| p + d > v_start + tick)
+            .expect("audio reaches the video");
+        assert!(
+            aus[first].0 <= v_start + tick,
+            "{name}: audio starts at {} after video {v_start}",
+            aus[first].0
+        );
+        assert!(first >= 1, "{name}: no AAC pre-roll frame");
+        // The last frame starts before the video ends and reaches it: the audio ends within
+        // one AAC frame after the video.
+        let (last_pts, last_dur) = *aus.last().expect("audio packets");
+        let a_end = last_pts + last_dur;
+        assert!(
+            last_pts < v_end && a_end >= v_end - tick && a_end - v_end < aac_frame + tick,
+            "{name}: audio ends at {a_end}, video at {v_end}"
+        );
     }
     let errs = decode_errors(&out);
     assert!(errs.trim().is_empty(), "{errs}");
@@ -582,6 +687,71 @@ fn audio_pipeline_end_to_end_alignment() {
     // 0.2 sine on both channels; the mono downmix sums L+R at −3 dB each → RMS 0.2.
     assert!((0.18..0.22).contains(&r), "voice tone rms {r}");
 
+    // SEC-201: opt in to "voice in the mix" live (no restart). A clip spanning the switch
+    // reports voice in its Mix (metadata and file), and the upload strip removes that Mix.
+    let mut voice_in_mix = louder.clone();
+    voice_in_mix.audio.include_voice_in_mix = true;
+    let RecorderEvent::Clock {
+        capture_us: toggled,
+        ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
+    assert!(matches!(
+        c.request(RecorderCommand::Configure {
+            config: voice_in_mix
+        }),
+        RecorderEvent::Ack { .. }
+    ));
+    // A range from before the switch to 1.5 s after it (the saver waits for the audio).
+    let (from, to) = (toggled - 500_000, toggled + 1_500_000);
+    loop {
+        let RecorderEvent::Clock { capture_us, .. } = c.request(RecorderCommand::GetClock) else {
+            panic!("clock")
+        };
+        if capture_us >= to {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out2 = dir.path().join("av-voice-in-mix.mp4");
+    let (_, ev) = save(&mut c, from, to, &out2);
+    let RecorderEvent::ClipSaved { audio_tracks, .. } = ev else {
+        panic!("expected ClipSaved, got {ev:?}")
+    };
+    assert_eq!(
+        audio_tracks[0].sources.as_deref(),
+        Some(&[AudioRole::Game, AudioRole::Voice][..])
+    );
+    assert!(csl_contracts::clip::tracks_may_contain_private_audio(
+        &audio_tracks[..1]
+    ));
+    let probe = ffprobe(&out2);
+    let names: Vec<&str> = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["tags"]["handler_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Video", "Mix (Game + Voice)", "Game", "Voice"]);
+    let probed = crate::mux::probe_audio_tracks(&out2).unwrap();
+    assert!(probed[0].may_contain_private_audio() && !probed[1].may_contain_private_audio());
+    let stripped = dir.path().join("upload.mp4");
+    let info = crate::mux::remux_without_roles(
+        &out2,
+        &stripped,
+        &[AudioRole::Voice, AudioRole::Microphone],
+    )
+    .unwrap();
+    assert_eq!(info.audio_roles, [AudioRole::Game]);
+    assert_eq!(info.dropped, [AudioRole::Mix, AudioRole::Voice]);
+    assert!(
+        info.audio_tracks
+            .iter()
+            .all(|t| !t.may_contain_private_audio())
+    );
+
     // Unplug the Game endpoint: recoverable AudioDeviceLost, video keeps buffering.
     game_lost.store(true, Ordering::Release);
     let ev = c.wait_for("AudioDeviceLost", |e| {
@@ -597,7 +767,8 @@ fn audio_pipeline_end_to_end_alignment() {
         panic!("status")
     };
     assert_eq!(status.state, RecorderState::Buffering);
-    assert!(status.fps_actual > 30.0, "video continues: {status:?}");
+    // Video continues (a rate, not a wall-clock threshold: CPU load lowers fps_actual).
+    assert!(status.fps_actual > 0.0, "video continues: {status:?}");
     let game = status
         .audio
         .iter()
@@ -650,6 +821,50 @@ fn waits_for_target_and_recovers() {
     c.shutdown();
 }
 
+/// SEC-206: with a clips root (`csl-recorder --clips-root`), `SaveClip` targets outside it are
+/// refused before the buffer state is even looked at; targets inside pass the path check.
+#[test]
+fn clips_root_confines_save_clip_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("clips");
+    let policy = output::OutputPolicy::with_clips_root(&root.to_string_lossy()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut c = Client {
+        handle: Some(spawn_engine_with(UnsupportedBackend, tx, policy).unwrap()),
+        events: rx,
+        unsolicited: Vec::new(),
+        next_id: 1,
+    };
+    let mut save_to = |p: &Path| {
+        c.request(RecorderCommand::SaveClip {
+            request: SaveClipRequest {
+                clip_id: ClipId::new(),
+                start_us: 0,
+                end_us: 1,
+                output_path: p.to_string_lossy().into_owned(),
+            },
+        })
+    };
+    for outside in [
+        dir.path().join("x.mp4"),
+        dir.path().join("clips2").join("x.mp4"),
+        root.join("..").join("x.mp4"),
+    ] {
+        assert_eq!(
+            nack_code(&save_to(&outside)),
+            RecorderErrorCode::InvalidRequest,
+            "{}",
+            outside.display()
+        );
+    }
+    // Inside the root the path is accepted; the request then fails for the real reason.
+    assert_eq!(
+        nack_code(&save_to(&root.join("x.mp4"))),
+        RecorderErrorCode::NotBuffering
+    );
+    c.shutdown();
+}
+
 #[test]
 fn unsupported_backend_reports_encoder_unavailable() {
     let mut c = Client::new(UnsupportedBackend);
@@ -665,15 +880,13 @@ fn unsupported_backend_reports_encoder_unavailable() {
         panic!()
     };
     assert_eq!(status.state, RecorderState::Error);
+    let tmp = tempfile::tempdir().unwrap();
     let ev = c.request(RecorderCommand::SaveClip {
         request: SaveClipRequest {
             clip_id: ClipId::new(),
             start_us: 0,
             end_us: 1,
-            output_path: std::env::temp_dir()
-                .join("x.mp4")
-                .to_string_lossy()
-                .into_owned(),
+            output_path: tmp.path().join("x.mp4").to_string_lossy().into_owned(),
         },
     });
     assert_eq!(nack_code(&ev), RecorderErrorCode::NotBuffering);

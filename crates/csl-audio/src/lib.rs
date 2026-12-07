@@ -24,6 +24,7 @@ pub mod format;
 pub mod mixer;
 pub mod procs;
 pub mod resampler;
+pub mod sources;
 pub mod sync;
 pub mod timeline;
 
@@ -39,6 +40,7 @@ pub use engine::{
     SourceEvent, SourceStats, enabled_source_roles, requires_restart, role_in_mix,
 };
 pub use error::{AudioError, Result};
+pub use sources::SourceSet;
 pub use sync::SourcePacket;
 
 use csl_contracts::desktop::{AudioDeviceInfo, AudioDeviceKind};

@@ -8,7 +8,11 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game",
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -16,7 +20,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 64,

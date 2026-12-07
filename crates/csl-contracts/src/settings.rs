@@ -442,6 +442,18 @@ impl AppSettings {
         }
         if let Some(dir) = &c.output_dir {
             e.text("clips.output_dir", dir);
+            // SEC-206: a local, absolute folder only (no UNC/device/relative paths). The
+            // desktop additionally requires a fixed local drive (needs the file system).
+            // Windows (the product) applies the Windows rules only; dev hosts also accept a
+            // Windows path so settings files and tests are portable.
+            use crate::paths::{PathFlavor, check_local_dir};
+            let host = check_local_dir(dir, PathFlavor::host());
+            let portable = cfg!(not(windows)) && check_local_dir(dir, PathFlavor::Windows).is_ok();
+            if let Err(why) = host
+                && !portable
+            {
+                e.push("clips.output_dir", why.to_string());
+            }
         }
 
         let h = &self.hotkeys;
@@ -472,6 +484,33 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.validate(), Ok(()));
         assert_eq!(s.replay.buffer_seconds, 150);
+    }
+
+    #[test]
+    fn clips_folder_must_be_local_and_absolute() {
+        let mut s = AppSettings::default();
+        for ok in [r"D:\Clips", r"C:\Users\p\Videos\CSL Capture"] {
+            s.clips.output_dir = Some(ok.into());
+            assert_eq!(s.validate(), Ok(()), "{ok}");
+        }
+        for bad in [
+            r"\\attacker.example\share\clips",
+            r"\\?\UNC\attacker.example\share",
+            r"\\.\pipe\csl",
+            "//attacker.example/share",
+            "relative/clips",
+            r"C:\clips\..\..\Windows",
+            r"C:\clips\CON",
+        ] {
+            s.clips.output_dir = Some(bad.into());
+            let fields: Vec<String> = s
+                .validate()
+                .unwrap_err()
+                .into_iter()
+                .map(|e| e.field)
+                .collect();
+            assert_eq!(fields, ["clips.output_dir"], "{bad}");
+        }
     }
 
     #[test]
