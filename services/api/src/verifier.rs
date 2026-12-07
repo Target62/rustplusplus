@@ -36,7 +36,8 @@
 //! In one transaction: the clip becomes `upload_status = 'not_uploaded'` with
 //! `quarantined_at`, which hides it from the editor queue, review/assign, downloads, storage
 //! analytics and match clip counts (all of them require `uploaded`); it is removed from every
-//! collection (positions compacted); its objects (clip and `approved/` copy) are queued in
+//! collection (positions compacted); its objects (clip, `approved/` copy and, SEC-209, the
+//! thumbnail, with `has_thumbnail` cleared) are queued in
 //! `pending_object_deletions`; an `audit_log` row `clip.quarantine` records the declared and
 //! the actual hash. After the commit the objects are deleted right away (failures stay queued
 //! for the pending-deletions job) and the owner's open sockets get
@@ -365,7 +366,8 @@ pub async fn quarantine(
     let changed = sqlx::query(
         "UPDATE clips SET sha256_verified = 'mismatch', sha256_checked_at = $2,
                 quarantined_at = $2, sha256_last_error = NULL,
-                upload_status = 'not_uploaded', uploaded_at = NULL
+                upload_status = 'not_uploaded', uploaded_at = NULL,
+                has_thumbnail = false, thumbnail_updated_at = NULL
          WHERE id = $1 AND sha256_verified = 'pending' AND upload_status = 'uploaded'",
     )
     .bind(clip.0)
@@ -384,9 +386,11 @@ pub async fn quarantine(
     for c in &collections {
         crate::admin::compact_positions(&mut tx, *c).await?;
     }
+    // SEC-209: the uploader-supplied thumbnail goes with the bytes it claimed to depict.
     let keys = vec![
         key.to_owned(),
         csl_storage::approved_object_key(&owner, &clip),
+        csl_storage::thumbnail_object_key(&owner, &clip),
     ];
     sqlx::query(
         "INSERT INTO pending_object_deletions (object_key, reason, created_at)
@@ -412,6 +416,7 @@ pub async fn quarantine(
         "actual_sha256": actual,
         "size_bytes": size,
         "object_deleted": true,
+        "thumbnail_deleted": true,
         "collections_removed": collections.iter().map(Uuid::to_string).collect::<Vec<_>>(),
     }))
     .execute(&mut *tx)

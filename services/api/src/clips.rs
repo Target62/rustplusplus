@@ -513,16 +513,28 @@ pub async fn delete(
 
 // ------------------------------------------------------------------ thumbnails
 
+/// SEC-209: smallest accepted thumbnail. A real 640×360 JPEG is tens of KiB; anything below
+/// this cannot be a usable image (the JFIF/Exif header alone is 20 bytes).
+pub const MIN_THUMBNAIL_BYTES: u64 = 128;
+
 /// The owner of `id` (404 for everybody else, including staff: thumbnails come from the
-/// recording desktop).
+/// recording desktop). `409` for a quarantined clip (SEC-209: its thumbnail was removed with
+/// the mismatching bytes and must not come back).
 async fn owned_clip_owner(state: &AppState, user: &AuthUser, id: ClipId) -> ApiResult<Uuid> {
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM clips WHERE id = $1")
-        .bind(id.0)
-        .fetch_optional(&state.db)
-        .await?;
-    owner
-        .filter(|o| *o == user.user_id.0)
-        .ok_or_else(|| ApiErr::not_found("clip not found"))
+    let row: Option<(Uuid, Option<i64>)> =
+        sqlx::query_as("SELECT owner_id, quarantined_at FROM clips WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(&state.db)
+            .await?;
+    let (owner, quarantined) = row
+        .filter(|(o, _)| *o == user.user_id.0)
+        .ok_or_else(|| ApiErr::not_found("clip not found"))?;
+    if quarantined.is_some() {
+        return Err(ApiErr::conflict(
+            "this clip was quarantined (its upload did not match its sha256); delete it",
+        ));
+    }
+    Ok(owner)
 }
 
 /// `POST /v1/clips/{id}/thumbnail` — owner only. Returns a presigned PUT for
@@ -541,8 +553,10 @@ pub async fn thumbnail_upload(
     if req.content_type != THUMBNAIL_CONTENT_TYPE {
         return Err(ApiErr::validation("content_type must be image/jpeg"));
     }
-    if req.size_bytes == 0 {
-        return Err(ApiErr::validation("size_bytes must be positive"));
+    if req.size_bytes < MIN_THUMBNAIL_BYTES {
+        return Err(ApiErr::validation(format!(
+            "size_bytes must be at least {MIN_THUMBNAIL_BYTES}"
+        )));
     }
     if req.size_bytes > MAX_THUMBNAIL_BYTES {
         return Err(ApiErr::too_large(format!(
@@ -571,8 +585,10 @@ pub async fn thumbnail_upload(
 }
 
 /// `POST /v1/clips/{id}/thumbnail/complete` — owner only. Checks the stored object (HEAD:
-/// present, `image/jpeg`, at most [`MAX_THUMBNAIL_BYTES`]) and sets `has_thumbnail`. An object
-/// that fails the check is deleted. `204`.
+/// present, `image/jpeg`, [`MIN_THUMBNAIL_BYTES`]..=[`MAX_THUMBNAIL_BYTES`]; SEC-209: a ranged
+/// read of the first 16 bytes must be a JPEG SOI with a JFIF or Exif header,
+/// [`crate::integrity::sniff_jpeg`]) and sets `has_thumbnail`. An object that fails a check is
+/// deleted. `204`.
 pub async fn thumbnail_complete(
     State(state): State<AppState>,
     user: AuthUser,
@@ -591,10 +607,26 @@ pub async fn thumbnail_complete(
         .content_type
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case(THUMBNAIL_CONTENT_TYPE));
-    if !type_ok || head.size_bytes == 0 || head.size_bytes > MAX_THUMBNAIL_BYTES {
+    let size_ok = (MIN_THUMBNAIL_BYTES..=MAX_THUMBNAIL_BYTES).contains(&head.size_bytes);
+    if !type_ok || !size_ok {
         let _ = state.store.delete(&key).await;
         return Err(ApiErr::validation(
-            "the uploaded thumbnail is not an image/jpeg of at most 524288 bytes; discarded",
+            "the uploaded thumbnail is not an image/jpeg of 128 to 524288 bytes; discarded",
+        ));
+    }
+    let prefix = state
+        .store
+        .read_prefix(&key, crate::integrity::JPEG_SNIFF_BYTES)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "thumbnail read failed");
+            ApiErr::bad_gateway("object storage error")
+        })?
+        .ok_or_else(|| ApiErr::conflict("the thumbnail has not been uploaded"))?;
+    if !crate::integrity::sniff_jpeg(&prefix) {
+        let _ = state.store.delete(&key).await;
+        return Err(ApiErr::validation(
+            "the uploaded thumbnail is not a JPEG (JFIF or Exif) image; discarded",
         ));
     }
     sqlx::query("UPDATE clips SET has_thumbnail = true, thumbnail_updated_at = $2 WHERE id = $1")

@@ -186,6 +186,33 @@ pub async fn check_object(
     })
 }
 
+// ------------------------------------------------------------------ thumbnails (SEC-209)
+
+/// Bytes fetched to sniff a thumbnail.
+pub const JPEG_SNIFF_BYTES: u32 = 16;
+
+/// Whether `prefix` starts like a JPEG/JFIF or JPEG/Exif file: SOI (`FF D8`) immediately
+/// followed by an APP0 segment with the `JFIF\0` identifier or an APP1 segment with
+/// `Exif\0\0`, each with a plausible segment length. Browsers' canvas encoders (the desktop's
+/// thumbnail renderer) write JFIF; cameras and some tools write Exif. Anything else (PNG, GIF,
+/// WebP, SVG, HTML, bare SOI without a header) is rejected.
+pub fn sniff_jpeg(prefix: &[u8]) -> bool {
+    let Some(head) = prefix.get(..11) else {
+        return false;
+    };
+    if head[..3] != [0xFF, 0xD8, 0xFF] {
+        return false;
+    }
+    let seg_len = u16::from_be_bytes([head[4], head[5]]);
+    match head[3] {
+        // APP0 JFIF: length >= 16 (2 length + 5 id + 2 version + 1 units + 4 density + 2 thumb)
+        0xE0 => seg_len >= 16 && &head[6..11] == b"JFIF\0",
+        // APP1 Exif: identifier `Exif\0\0`, then a TIFF header (8 bytes) at least.
+        0xE1 => seg_len >= 16 && prefix.get(6..12) == Some(b"Exif\0\0".as_slice()),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,4 +328,29 @@ mod tests {
             Err(SniffError::BadFtyp)
         );
     }
+
+    #[test]
+    fn jpeg_sniff_accepts_jfif_and_exif_only() {
+        let jfif = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01";
+        assert!(sniff_jpeg(jfif));
+        let exif = b"\xFF\xD8\xFF\xE1\x1F\xFEExif\x00\x00MM\x00\x2A";
+        assert!(sniff_jpeg(exif));
+        for bad in [
+            &b""[..],
+            b"\xFF\xD8\xFF",
+            b"\xFF\xD8\xFF\xDB\x00\x43\x00\x01\x01\x01\x01\x01",
+            b"\xFF\xD8\xFF\xE0\x00\x02JFIF\x00\x01\x01\x00\x00\x01",
+            b"\xFF\xD8\xFF\xE0\x00\x10JFXX\x00\x01\x01\x00\x00\x01",
+            b"\xFF\xD8\xFF\xE1\x1F\xFEExif\x00",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x00\x00",
+            b"RIFF\x00\x00\x00\x00WEBPVP8 ",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            &SYNTHETIC_ZERO[..],
+        ] {
+            assert!(!sniff_jpeg(bad), "{bad:?}");
+        }
+    }
+
+    const SYNTHETIC_ZERO: [u8; 16] = [0; 16];
 }

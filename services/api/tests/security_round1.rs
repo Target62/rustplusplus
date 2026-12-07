@@ -735,7 +735,7 @@ async fn thumbnail_upload_flow() {
         413
     );
     assert_eq!(
-        app.post_json(&stranger, &path, &req("image/jpeg", 100))
+        app.post_json(&stranger, &path, &req("image/jpeg", 200))
             .await
             .status(),
         404
@@ -770,6 +770,9 @@ async fn thumbnail_upload_flow() {
     assert!(!app.store.object_keys().contains(&key));
 
     app.store.put_object_typed(&key, 1000, "image/jpeg");
+    // SEC-209: the stored bytes must really be a JPEG (JFIF/Exif header).
+    app.store
+        .set_object_head(&key, b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01");
     assert_eq!(
         app.post_json(&owner, &complete, &json!({})).await.status(),
         204
