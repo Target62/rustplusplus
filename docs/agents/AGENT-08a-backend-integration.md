@@ -1631,3 +1631,48 @@ Modified: `services/api/src/{cluster,state,app,hub,realtime,config,maintenance}.
 
 ### Recommended next steps
 Phase 1b (tasks 8-10, 17: producers on `Bus::transact`, outbox writes, `Goodbye`), then phase 2 (election, fencing, step 4 of catch-up, full `api_instances` upsert).
+
+## 2026-12-07 - T2.93 (ADR-0018 phase 1b: producers, outage Goodbye)
+
+Scope: `services/api` only. No wire/contract change, no new environment variable, no infra change.
+
+### Task -> code -> tests
+| Task | Code | Tests (`tests/adr0018_phase1b.rs`) |
+|---|---|---|
+| 8 `rf` at every revocation site | `auth/mod.rs` (`revoke_family`, `revoke_user_families`), `auth/refresh.rs` (reuse branch; `Effect` applied after commit); direct `hub.revoke_families` after commit stays | logout on A closes B's socket and a forged `rf` closes nothing; `rf` for a missing row closes the socket (fail-closed); rolled-back revocation sends nothing; 400 families chunk 150/150/100 and the origin's sockets close with no listener; origin closes with its listener stopped; trigger-forced 54000 on all three sites commits and closes; handled-while-pool-failing closes by catch-up |
+| 9 `cq` in the quarantine transaction | `verifier.rs` (`quarantine_tx`, `Cq` last in the body, local delivery only after commit and only in `single` mode); `hl`/`cq` handlers take the owner from the row (1a), horizons 300000/600000 ms | forged `hl` reaches only the owner and an old `hl` is ignored; quarantine on A notifies the owner on B; rolled-back quarantine sends nothing; trigger-forced 54000 commits |
+| 10 ingest outbox row + `in` | `telemetry.rs` (`persist_batch` -> `transact_owned(persist_in)`, outbox row is the last statement, after the seq-guard row lock); `ingest()` skips the direct `realtime::publish_ingest` in `postgres` mode | golden sequence identical in `single` and `postgres`; concurrent batches get ascending outbox ids; repeated `in` processed once; trigger-forced 54000 commits the batch and the plugin gets its ack |
+| 10 `event_matches` decision | migration `20261220100001_adr0018_outbox_event_matches.sql` (expand-only, nullable `uuid[]`); `cluster/handlers.rs` `fan_out` reads it by seq | `the_stored_match_id_equals_event_matches_for_every_kind`: the outbox column equals `IngestOutcome.event_matches` for every kind and match-resolution path; `adr0018_phase0` column pin updated |
+| 17 listener outage `Goodbye{server_shutdown}` | `cluster/runtime.rs` (`outage_tick`, `outage_tick_at`, supervised `outage` task, `outage_goodbyes`), `Handlers::listener_outage`, `Hub::goodbye_all_keep_serving` | once per outage with a healthy peer (injected clock); the task does it by itself; none without a live peer; none when every listener is down; none when the DB is unreachable |
+| R94-06 (lead addendum) | `cluster/txn.rs`, `cluster/bus.rs`: `Rf` chunked in `BusTx::send` and `Notifier::send`; `PgBus::send_on` logs error, counts (`encode_failures`), raises the RE-18 flag, returns `Ok` | `an_encoder_error_never_aborts_the_fact`: 1,000-id `rf` through `send` commits as 7 chunks; a 300-id `Rf` standalone is `Ok`, counted once, flag raised, nothing on the wire |
+| single-mode invariance | all producers check `Bus::is_cluster`/`BusTx::enabled` | `single_mode_producers_send_no_notify_and_write_no_cluster_rows` covers logout, user-wide revoke, refresh reuse, quarantine and ingest |
+
+### Files
+Created: `services/api/src/cluster/txn.rs`, `services/api/migrations/20261220100001_adr0018_outbox_event_matches.sql`, `services/api/tests/adr0018_phase1b.rs`.
+Modified: `src/auth/mod.rs`, `src/auth/refresh.rs`, `src/verifier.rs`, `src/telemetry.rs`, `src/hub.rs`, `src/cluster.rs`, `src/cluster/bus.rs`, `src/cluster/handlers.rs`, `src/cluster/runtime.rs`, `tests/adr0018_phase0.rs` (column pin), `tests/adr0018_phase1a.rs` (outbox helper reads the producer's row).
+1a internals touched, minimally: `flag_raise` and `full_queue_reruns` became `pub(super)`; `send_on` encode handling; `Notifier::send` chunking; runtime gained `outage_after`/`outage_check`, `OutageState`, `outage_tick(_at)`, the `outage` task. R94-01..05 and 07..14 untouched.
+
+### Tests performed
+* `cargo fmt --all --check`: ok. `cargo clippy --workspace --all-targets -- -D warnings`: ok.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:37793 cargo test -p csl-api`: all suites ok (lib 78, phase0 11, phase1a 29, phase1b 23, auth 17, t28 6, telemetry_realtime 18, and the rest unchanged, 0 failed).
+* `adr0018_phase1b` looped 6 times: 6 of 6 passes (23 tests, ~19.5 s each). Clocks are injected (`outage_tick_at`, test hook plus the deferred 54000 trigger); no real 30 s sleeps.
+* `CSL_QA_E2E_DB=csl_qa_t293 CSL_QA_E2E_PORT=18793 tools/qa/e2e.sh --strict`: ok, findings reproduced 0.
+
+### Ambiguities and decisions for Agent 01
+* `Bus::transact` (`AsyncFnMut`) cannot be used inside axum handlers (rustc "Send is not general enough"); `Bus::transact_owned` with an owned `BusTx` has the same RE-9 policy. Consider amending the ADR text to name it.
+* `rotate_refresh` early read-only returns (invalid/replayed token) now commit an empty transaction instead of rolling back; harmless, same observable result.
+* `cq` has no direct local delivery in `postgres` mode, so after a 54000 re-run the clip owner learns from the clips list (the ADR gives `cq` no catch-up).
+* `run_highlights` and direct `hl` delivery are unchanged until phase 2: in `postgres` mode every instance still feeds its own engine.
+* Match ids: `telemetry_events.match_id` (pre-conflict lookup plus fix-up) is not provably equal to the resolved id, hence the `event_matches` column; the handler never reads the former.
+* Outage rule is polled (1 s) rather than event-driven; `Goodbye` is sent once per outage and the instance keeps serving (hub not marked closing).
+
+### Outstanding issues
+* `serve` still refuses `CSL_CLUSTER_MODE=postgres` (phase 2).
+* Intermediate commits: the handlers/hub/runtime commit follows the telemetry commit that depends on it at runtime only; the branch head is green.
+
+### Dependencies on other agents
+* None new: no `env.example` or infra lines are needed (the T2.86 lines remain pending).
+* Agent 11: the phase-0/1a review is parallel; this task changed 1a internals only as listed above.
+
+### Recommended next steps
+Phase 2: serve wiring, election and fencing, `hl` delivery and `run_highlights` per instance, step 4 of catch-up.
