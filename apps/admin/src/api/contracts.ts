@@ -254,6 +254,37 @@ export function sha256Verification(v: string): Sha256Verification {
     : 'unknown';
 }
 
+/** SEC-305: how the server's own read of the uploaded MP4's audio track names ended. */
+export const FILE_AUDIO_CHECK_OUTCOMES = [
+  'checked',
+  'beyond_scan_limit',
+  'no_moov',
+  'truncated',
+  'malformed',
+  'unknown',
+] as const;
+export type FileAudioCheckOutcome = (typeof FILE_AUDIO_CHECK_OUTCOMES)[number];
+/** Maps any wire value onto the known union; a newer backend's outcome becomes `unknown`. */
+export function fileAudioCheckOutcome(v: string): FileAudioCheckOutcome {
+  return (FILE_AUDIO_CHECK_OUTCOMES as readonly string[]).includes(v)
+    ? (v as FileAudioCheckOutcome)
+    : 'unknown';
+}
+
+/**
+ * SEC-305 (T2.32, additive, staff-only): the server's own check of an uploaded clip's audio
+ * tracks, read from the stored MP4, as opposed to what the desktop declared.
+ */
+export interface FileAudioCheck {
+  outcome: FileAudioCheckOutcome;
+  /** What the file says; `null` = could not tell (any outcome other than `checked`). */
+  contains_private_audio: boolean | null;
+  /** The file may carry private audio but the declaration said it does not. */
+  declared_understates: boolean;
+  /** Audio tracks whose name is not in the recorder's vocabulary (each counts as private). */
+  unrecognised_tracks: number;
+}
+
 export interface AdminClipItem {
   clip: ClipMetadata;
   owner_steam_id: SteamId;
@@ -276,6 +307,8 @@ export interface AdminClipItem {
    * server from stored metadata; omitted when false and on older backends.
    */
   contains_private_audio?: boolean;
+  /** T2.32 (SEC-305, additive): absent = not checked (not uploaded, pending, or older backend). */
+  file_audio_check?: FileAudioCheck | null;
 }
 
 export interface ReviewRequest {

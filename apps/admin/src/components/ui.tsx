@@ -254,6 +254,22 @@ export function VoiceBadge() {
   );
 }
 
+/**
+ * SEC-305: the server's read of the file found voice audio the app did not declare. Calm but
+ * explicit; the icon and the words carry the meaning, not the colour.
+ */
+export function AudioUnderstatedBadge({ compact = false }: { compact?: boolean }) {
+  return (
+    <span
+      className="voice-badge audio-understated"
+      title="The server read this file's audio tracks and found voice or mic audio the app did not declare. Review before sharing."
+    >
+      <ShieldAlert size={12} aria-hidden />
+      {compact ? 'Undeclared voice' : "File has voice audio the app didn't declare"}
+    </span>
+  );
+}
+
 export function CopyButton({
   value,
   label = 'Copy',
