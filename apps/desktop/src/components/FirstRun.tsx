@@ -74,7 +74,7 @@ export function FirstRun() {
     <Dialog
       open={open && settings !== null}
       title="Your voice stays private"
-      description="CSL Capture records Rust's game audio only. Choose whether your comms are recorded too. You can change this any time in Settings."
+      description="By default, CSL Capture records Rust's game audio only. Choose whether your comms are recorded too. You can change this any time in Settings."
       // Closing keeps the private defaults; the step is shown again on the next launch.
       onClose={() => setOpen(false)}
       brand

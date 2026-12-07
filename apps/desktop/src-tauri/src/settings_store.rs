@@ -524,6 +524,34 @@ mod tests {
         assert_eq!(SettingsStore::load(db, None).get(), s);
     }
 
+    /// SEC-301: the whole-PC game audio fallback is off by default, survives a save and a
+    /// reload, and settings stored before the field existed load with it off.
+    #[test]
+    fn sec_301_system_loopback_fallback_round_trip() {
+        let db = db();
+        let store = SettingsStore::load(db.clone(), None);
+        assert!(!store.get().audio.allow_system_loopback_fallback);
+        let mut s = store.get();
+        s.audio.allow_system_loopback_fallback = true;
+        assert_eq!(store.save(s.clone()).unwrap(), s);
+        let reloaded = SettingsStore::load(db.clone(), None).get();
+        assert!(reloaded.audio.allow_system_loopback_fallback);
+        assert_eq!(reloaded, s);
+
+        // A value stored by an older build: no `allow_system_loopback_fallback` key.
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old["audio"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_system_loopback_fallback")
+            .unwrap();
+        old["audio"]["include_voice_in_mix"] = true.into();
+        db.set_json(SETTINGS_KEY, &old).unwrap();
+        let loaded = SettingsStore::load(db, None).get();
+        assert!(!loaded.audio.allow_system_loopback_fallback);
+        assert!(loaded.audio.include_voice_in_mix, "other values are kept");
+    }
+
     #[test]
     fn invalid_save_is_rejected_and_not_persisted() {
         let db = db();

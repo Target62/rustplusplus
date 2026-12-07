@@ -12,6 +12,9 @@
  * `empty` (disconnected + empty library), `crashed` (live, but the recorder is restarting after
  * a crash). `?first_run=1` shows the first-run privacy step.
  *
+ * `?game_audio=system_loopback|unavailable|unknown`: overrides `recorder.game_audio_mode` while
+ * the recorder is connected (SEC-301 notices).
+ *
  * `?device_auth=`: how the simulated browser sign-in ends. Default `approve` (after 4 s, for
  * manual dev use); `manual` never ends on its own (tests emit the outcome with
  * {@link FixtureTransport.emit}); `deny_now` reports `denied` before `sign_in` even resolves (the
@@ -136,6 +139,13 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
     };
   }
   if (status.live_match) status.live_match.started_at = now - 52 * 60_000;
+  const gameAudio = params.get('game_audio');
+  if (
+    status.recorder_connected &&
+    (gameAudio === 'system_loopback' || gameAudio === 'unavailable' || gameAudio === 'unknown')
+  ) {
+    status = { ...status, recorder: { ...status.recorder, game_audio_mode: gameAudio } };
+  }
   let settings: AppSettings = fixture(settingsJson);
   const fixtureClips = fixture<ClipList>(clipListJson).items;
   let clips: ClipMetadata[] = scenario === 'empty' ? [] : rebaseClips(fixtureClips, now);

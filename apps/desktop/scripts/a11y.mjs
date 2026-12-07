@@ -28,6 +28,9 @@ const PAGES = [
   // F-41: rejected upload note (danger tone) and the disabled Retry.
   { name: 'clip-viewer-quarantined', hash: '/clips/0193a5f0-0000-7005-8000-00000000000c' },
   { name: 'settings-about', hash: '/settings/about' },
+  // SEC-301: whole-PC game audio warning (Home hero) and the fallback toggle + info notice.
+  { name: 'home-whole-pc', query: { game_audio: 'system_loopback' }, hash: '/' },
+  { name: 'settings-audio', query: { game_audio: 'unavailable' }, hash: '/settings/audio' },
   { name: 'first-run', query: { first_run: '1' }, hash: '/' },
 ];
 

@@ -1,6 +1,7 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { AppSettings, AppStatus, GameAudioMode } from '../lib/contracts';
 import { settingsStore, statusStore, toastStore } from '../state/app';
 import { emitEvent, setupApp } from '../test/harness';
 import { Settings } from './Settings';
@@ -117,6 +118,102 @@ describe('Settings form', () => {
     expect(await screen.findByText('https://api.example.invalid')).toBeInTheDocument();
     expect(screen.getByText('Running')).toBeInTheDocument();
     expect(screen.getByText('0 since the app started')).toBeInTheDocument();
+  });
+});
+
+/** Push a status as the core does when the recorder reports a new game audio mode. */
+function pushGameAudioMode(mode: GameAudioMode | null, connected = true): void {
+  const s = statusStore.get();
+  if (!s) throw new Error('status not loaded');
+  const next: AppStatus = {
+    ...s,
+    recorder_connected: connected,
+    recorder: { ...s.recorder, game_audio_mode: mode },
+  };
+  emitEvent('app://status', next);
+}
+
+describe('Game audio fallback (SEC-301)', () => {
+  beforeEach(async () => {
+    teardown = await setupApp('live');
+  });
+
+  const LABEL = 'Record all system audio if game-only capture is unavailable';
+
+  it('is off by default, sits under the Game audio source and says what it records', async () => {
+    render(<Settings section="audio" />);
+    const fallback = await screen.findByRole('switch', { name: LABEL });
+    expect(fallback).toHaveAttribute('aria-checked', 'false');
+    expect(settingsStore.get()?.audio.allow_system_loopback_fallback).toBe(false);
+    // Under the Game source: same source block as the Game audio switch, after it.
+    const game = screen.getByRole('switch', { name: 'Game audio' });
+    const block = game.closest('.audio-src');
+    expect(block).not.toBeNull();
+    expect(block).toContainElement(fallback);
+    expect(game.compareDocumentPosition(fallback) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The help text is the switch's accessible description.
+    expect(fallback).toHaveAccessibleDescription(
+      /captures every app's sound, including voice chat/,
+    );
+    expect(fallback).toHaveAccessibleDescription(
+      /treated like voice clips: their game audio is removed from uploads unless “Upload voice tracks” is on/,
+    );
+  });
+
+  it('round-trips through save_settings and keeps every other field, known or not', async () => {
+    const user = userEvent.setup();
+    // A field from a newer core that this UI does not know must survive a save.
+    const loaded = settingsStore.get();
+    if (!loaded) throw new Error('settings not loaded');
+    const withFuture = { ...loaded, future_section: { keep: true } } as AppSettings;
+    settingsStore.set(withFuture);
+    render(<Settings section="audio" />);
+    await user.click(await screen.findByRole('switch', { name: LABEL }));
+    await user.click(screen.getByRole('button', { name: /Save changes/ }));
+    await waitFor(() =>
+      expect(settingsStore.get()?.audio.allow_system_loopback_fallback).toBe(true),
+    );
+    expect(settingsStore.get()).toEqual({
+      ...withFuture,
+      audio: { ...withFuture.audio, allow_system_loopback_fallback: true },
+    });
+    // After the save the form shows the stored value.
+    expect(screen.getByRole('switch', { name: LABEL })).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('is disabled while Game audio is off', async () => {
+    const user = userEvent.setup();
+    render(<Settings section="audio" />);
+    await user.click(await screen.findByRole('switch', { name: 'Game audio' }));
+    expect(screen.getByRole('switch', { name: LABEL })).toBeDisabled();
+  });
+
+  it('shows the live game audio mode under the setting and in About', async () => {
+    const { unmount } = render(<Settings section="audio" />);
+    await screen.findByRole('switch', { name: LABEL });
+    // process_loopback (fixture): nothing.
+    expect(screen.queryByText(/recorded from your whole PC/)).not.toBeInTheDocument();
+
+    act(() => pushGameAudioMode('system_loopback'));
+    expect(
+      await screen.findByText(
+        "Game audio is being recorded from your whole PC, including voice chat. It won't be uploaded unless you allow voice uploads.",
+      ),
+    ).toBeInTheDocument();
+
+    act(() => pushGameAudioMode('unavailable'));
+    expect(await screen.findByText("Game audio isn't being recorded")).toBeInTheDocument();
+    expect(screen.queryByText(/recorded from your whole PC/)).not.toBeInTheDocument();
+    unmount();
+
+    render(<Settings section="about" />);
+    expect(await screen.findByText('Not recorded (unsupported on this PC)')).toBeInTheDocument();
+    act(() => pushGameAudioMode('system_loopback'));
+    expect(await screen.findByText('Whole PC, including voice chat')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Audio settings' })).toHaveAttribute(
+      'href',
+      '#/settings/audio',
+    );
   });
 });
 

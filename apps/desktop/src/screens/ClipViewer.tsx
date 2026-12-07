@@ -34,7 +34,7 @@ import {
   formatLabel,
   isManual,
   kindLabel,
-  mixVoiceNote,
+  trackVoiceNote,
   peakOffsetSeconds,
   hubLabel,
   uploadLabel,
@@ -407,7 +407,7 @@ export function ClipViewer({ id }: { id: string }) {
               {clip.audio_tracks.length > 0 ? (
                 <ul className="tracks">
                   {clip.audio_tracks.map((t) => {
-                    const note = mixVoiceNote(t);
+                    const note = trackVoiceNote(t);
                     return (
                       <li key={t.index}>
                         <span className="tracks__idx tabular">{t.index + 1}</span>

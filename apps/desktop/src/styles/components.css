@@ -415,8 +415,14 @@
   gap: var(--s-4);
 }
 
-.toggle-row.is-disabled {
+/* Only the switch fades; the label and help text stay readable (WCAG 1.4.3). */
+.toggle-row.is-disabled .switch {
   opacity: 0.5;
+}
+
+.toggle-row.is-disabled .toggle-row__label {
+  color: var(--text-2);
+  cursor: default;
 }
 
 .toggle-row__label {
@@ -492,8 +498,13 @@
   min-width: 200px;
 }
 
-.slider.is-disabled {
+/* Only the track fades; the value text keeps readable contrast (WCAG 1.4.3). */
+.slider.is-disabled input[type='range'] {
   opacity: 0.45;
+}
+
+.slider.is-disabled .slider__value {
+  color: var(--text-3);
 }
 
 .slider input[type='range'],

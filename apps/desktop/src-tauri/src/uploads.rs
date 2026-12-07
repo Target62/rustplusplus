@@ -31,7 +31,8 @@ use crate::media::{AudioTrackLayout, MediaTools, PRIVATE_ROLES};
 use async_trait::async_trait;
 use csl_contracts::api::CompletedPart;
 use csl_contracts::clip::{
-    AudioCodec, AudioTrackInfo, ClipMetadata, UploadStatus, tracks_may_contain_private_audio,
+    AudioCodec, AudioRole, AudioTrackInfo, ClipMetadata, UploadStatus,
+    tracks_may_contain_private_audio,
 };
 use csl_contracts::desktop::NoticeLevel;
 use csl_contracts::ids::{ClipId, UploadId};
@@ -397,16 +398,28 @@ pub fn private_tracks(clip: &ClipMetadata) -> bool {
 
 /// SEC-201: why a clip whose audio may carry voice cannot be uploaded while "Upload voice
 /// tracks" is off. Shown as is in the UI.
-pub const VOICE_IN_MIX_REFUSED: &str = "This clip was not uploaded: its game-audio mix contains \
-     voice chat or your microphone (\"Voice in the mix\" was on when it was recorded), and \
-     \"Upload voice tracks\" is off. Turn on \"Upload voice tracks\" in Settings → Uploads to \
-     upload it with voices.";
+pub const VOICE_IN_MIX_REFUSED: &str = "This clip was not uploaded: its game-audio mix may \
+     contain voice chat or your microphone (\"Voice in the mix\" was on, or game audio was \
+     recorded from your whole PC), and \"Upload voice tracks\" is off. Turn on \"Upload voice \
+     tracks\" in Settings → Uploads to upload it with voices.";
+/// SEC-301: the clip's game audio came from the opt-in whole-PC fallback (`Game (system
+/// loopback)`), so every audio track may carry voice chat.
+pub const WHOLE_PC_AUDIO_REFUSED: &str = "This clip was not uploaded: its game audio was \
+     recorded from your whole PC (game-only capture was unavailable), so it may contain voice \
+     chat, and \"Upload voice tracks\" is off. Turn on \"Upload voice tracks\" in Settings → \
+     Uploads to upload it with that audio.";
 pub const UNKNOWN_MIX_REFUSED: &str = "This clip was not uploaded: it was recorded by an older \
      version of CSL Capture, which did not record whether its game-audio mix contains voice \
      chat, and \"Upload voice tracks\" is off. Turn on \"Upload voice tracks\" in Settings → \
      Uploads to upload it anyway.";
 pub const VOICE_NOT_REMOVED: &str =
     "Voice could not be removed from this clip, so it was not uploaded.";
+
+/// SEC-301: a Game track that may carry more than the game: the opt-in whole-PC fallback
+/// (`Game (system loopback)`, read back as `[game, voice]`).
+fn whole_pc_game_track(t: &AudioTrackLayout) -> bool {
+    t.role == Some(AudioRole::Game) && t.may_contain_private_audio()
+}
 
 fn layout_may_contain_voice(tracks: &[AudioTrackLayout]) -> bool {
     tracks
@@ -488,7 +501,9 @@ pub fn prepare_for_upload(
     // uploading a clip without sound.
     if out.audio_tracks.is_empty() {
         let unknown = layout.iter().any(|t| t.sources.is_none());
-        return refuse(if unknown {
+        return refuse(if layout.iter().any(whole_pc_game_track) {
+            WHOLE_PC_AUDIO_REFUSED
+        } else if unknown {
             UNKNOWN_MIX_REFUSED
         } else {
             VOICE_IN_MIX_REFUSED
@@ -1442,7 +1457,6 @@ mod tests {
     use super::*;
     use crate::library::tests::clip;
     use crate::media::Remuxed;
-    use csl_contracts::clip::AudioRole;
 
     /// A track as the recorder writes it with ADR-0013 defaults (Mix = game only).
     fn track(role: AudioRole) -> AudioTrackInfo {
@@ -1757,6 +1771,225 @@ mod tests {
             prepare_for_upload(&c, false, &media(vec![]), &staging).unwrap(),
             c
         );
+    }
+
+    /// SEC-301: a clip recorded with the opt-in whole-PC fallback. Its Game track is
+    /// `Game (system loopback)` (`[game, voice]`) and its Mix carries the same, so with
+    /// "Upload voice tracks" off both are stripped, nothing audible is left and the upload is
+    /// refused. Same gate as SEC-201: decided from the file, not from the stored roles.
+    #[test]
+    fn sec_301_whole_pc_game_audio_is_never_uploaded_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let loopback = |role| {
+            let mut t = track(role);
+            t.sources = Some(GAME_VOICE.to_vec());
+            t
+        };
+
+        // Separate tracks: Mix and Game both carry voice → both dropped → refused.
+        let c = clip_file(
+            dir.path(),
+            vec![loopback(AudioRole::Mix), loopback(AudioRole::Game)],
+        );
+        assert!(private_tracks(&c));
+        let file = media(vec![
+            layout(Some(AudioRole::Mix), Some(GAME_VOICE)),
+            layout(Some(AudioRole::Game), Some(GAME_VOICE)),
+        ]);
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert_eq!(err.message, WHOLE_PC_AUDIO_REFUSED);
+        assert!(!staging.join(format!("{}.mp4", c.id)).exists());
+        // Opted in: the original goes up unchanged.
+        assert_eq!(prepare_for_upload(&c, true, &file, &staging).unwrap(), c);
+
+        // Stored metadata from before SEC-301 says "game only"; the file decides.
+        let c = clip_file(
+            dir.path(),
+            vec![track(AudioRole::Mix), track(AudioRole::Game)],
+        );
+        assert!(!private_tracks(&c));
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, WHOLE_PC_AUDIO_REFUSED);
+
+        // Voice chat recorded on its own track as well: Mix, Game and Voice all go.
+        let c = clip_file(
+            dir.path(),
+            vec![
+                loopback(AudioRole::Mix),
+                loopback(AudioRole::Game),
+                track(AudioRole::Voice),
+            ],
+        );
+        let file = media(vec![
+            layout(Some(AudioRole::Mix), Some(GAME_VOICE)),
+            layout(Some(AudioRole::Game), Some(GAME_VOICE)),
+            layout(Some(AudioRole::Voice), Some(VOICE)),
+        ]);
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, WHOLE_PC_AUDIO_REFUSED);
+
+        // Fallback without separate tracks: the file holds only `Mix (Game + Voice)`, which
+        // reads like "Voice in the mix"; the refusal names both causes.
+        let c = clip_file(dir.path(), vec![loopback(AudioRole::Mix)]);
+        let file = media(vec![layout(Some(AudioRole::Mix), Some(GAME_VOICE))]);
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, VOICE_IN_MIX_REFUSED);
+        assert!(err.message.contains("recorded from your whole PC"));
+
+        // Defence in depth: a strip that kept the whole-PC Game track is refused.
+        let c = clip_file(dir.path(), vec![loopback(AudioRole::Game)]);
+        let file = FakeMedia {
+            layout: vec![layout(Some(AudioRole::Game), Some(GAME_VOICE))],
+            broken: true,
+        };
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, VOICE_NOT_REMOVED);
+    }
+
+    /// SEC-301 end to end on a real file: csl-capture's muxer writes a clip whose Game audio
+    /// came from the system-loopback fallback (`Game (system loopback)`, `Mix (Game + Voice)`),
+    /// and the desktop gate with the real probe/remux (`NativeMedia`) refuses it, while a
+    /// process-loopback clip of the same shape is uploaded as it is.
+    #[test]
+    fn sec_301_system_loopback_file_is_refused_by_the_real_gate() {
+        use crate::media::NativeMedia;
+        use csl_audio::{SourceRoute, SourceSet};
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let roles = [AudioRole::Mix, AudioRole::Game];
+
+        let src = dir.path().join("fallback.mp4");
+        write_tiny_clip(
+            &src,
+            &roles,
+            SourceRoute::SystemLoopback.sources(AudioRole::Game),
+        );
+        let probed = NativeMedia.probe_audio_tracks(&src).unwrap();
+        let names: Vec<&str> = probed.iter().map(|t| t.handler_name.as_str()).collect();
+        assert_eq!(names, ["Mix (Game + Voice)", "Game (system loopback)"]);
+        for t in &probed {
+            assert_eq!(t.sources.as_deref(), Some(GAME_VOICE), "{}", t.handler_name);
+        }
+        let mut c = clip_file(dir.path(), vec![]);
+        c.local_path = Some(src.display().to_string());
+        c.audio_tracks = vec![track(AudioRole::Mix), track(AudioRole::Game)];
+        let err = prepare_for_upload(&c, false, &NativeMedia, &staging).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert_eq!(err.message, WHOLE_PC_AUDIO_REFUSED);
+        assert!(!staging.join(format!("{}.mp4", c.id)).exists());
+        assert_eq!(
+            prepare_for_upload(&c, true, &NativeMedia, &staging).unwrap(),
+            c
+        );
+
+        // Game-only capture: nothing to strip, the original is uploaded.
+        let src = dir.path().join("process.mp4");
+        write_tiny_clip(&src, &roles, SourceSet::only(AudioRole::Game));
+        c.local_path = Some(src.display().to_string());
+        let out = prepare_for_upload(&c, false, &NativeMedia, &staging).unwrap();
+        assert_eq!(out.local_path, c.local_path);
+        let kept: Vec<AudioRole> = out.audio_tracks.iter().map(|t| t.role).collect();
+        assert_eq!(kept, roles);
+        assert!(!private_tracks(&out));
+    }
+
+    /// A tiny H.264 + AAC clip written by csl-capture's muxer; every audio AU of every track
+    /// is stamped with `sources` (as csl-audio stamps them).
+    fn write_tiny_clip(path: &Path, roles: &[AudioRole], sources: csl_audio::SourceSet) {
+        use csl_capture::buffer::EncodedPacket;
+        use csl_capture::mux::{
+            MuxAudioTrack, MuxOptions, MuxVideoTrack, VideoCodecConfig, aac, write_mp4,
+        };
+        let pps = vec![0x68, 0xce, 0x3c, 0x80];
+        let cfg = VideoCodecConfig::from_parameter_sets(
+            csl_contracts::clip::VideoCodec::H264,
+            vec![baseline_sps(4, 3), pps],
+        )
+        .unwrap();
+        let video: Vec<EncodedPacket> = (0..10i64)
+            .map(|i| EncodedPacket {
+                track: 0,
+                pts_us: i * 16_667,
+                dts_us: i * 16_667,
+                duration_us: 16_667,
+                keyframe: i == 0,
+                data: vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 0x88, 1].into(),
+                sources: csl_audio::SourceSet::EMPTY,
+            })
+            .collect();
+        let configs: Vec<csl_audio::AudioTrackConfig> = roles
+            .iter()
+            .map(|&role| csl_audio::AudioTrackConfig {
+                role,
+                sample_rate: 48_000,
+                channels: 2,
+                bitrate_kbps: 128,
+                audio_specific_config: aac::aac_lc_asc(48_000, 2),
+                priming_samples: 1024,
+            })
+            .collect();
+        let packets: Vec<Vec<EncodedPacket>> = (0..roles.len())
+            .map(|t| {
+                (0..9i64)
+                    .map(|k| EncodedPacket {
+                        track: t as u32 + 1,
+                        pts_us: k * 21_333 - 21_333,
+                        dts_us: k * 21_333 - 21_333,
+                        duration_us: 21_333,
+                        keyframe: true,
+                        data: vec![0x21, 0x10, 0x04, k as u8].into(),
+                        sources,
+                    })
+                    .collect()
+            })
+            .collect();
+        let audio: Vec<MuxAudioTrack<'_>> = configs
+            .iter()
+            .zip(&packets)
+            .map(|(config, packets)| MuxAudioTrack { config, packets })
+            .collect();
+        write_mp4(
+            path,
+            MuxVideoTrack {
+                config: &cfg,
+                packets: &video,
+            },
+            &audio,
+            &MuxOptions::default(),
+        )
+        .unwrap();
+    }
+
+    /// Minimal baseline-profile SPS (`w_mbs` × `h_mbs` macroblocks), as csl-capture's mux tests.
+    fn baseline_sps(w_mbs: u32, h_mbs: u32) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let ue = |bits: &mut Vec<bool>, v: u32| {
+            let v = v + 1;
+            let n = 32 - v.leading_zeros();
+            bits.extend(std::iter::repeat_n(false, n as usize - 1));
+            for i in (0..n).rev() {
+                bits.push((v >> i) & 1 == 1);
+            }
+        };
+        ue(&mut bits, 0); // sps id
+        ue(&mut bits, 0); // log2_max_frame_num_minus4
+        ue(&mut bits, 2); // poc type
+        ue(&mut bits, 1); // max_num_ref_frames
+        bits.push(false); // gaps
+        ue(&mut bits, w_mbs - 1);
+        ue(&mut bits, h_mbs - 1);
+        bits.extend([true, true, false, false]); // frame_mbs_only, direct_8x8, cropping, vui
+        bits.push(true); // rbsp stop bit
+        while !bits.len().is_multiple_of(8) {
+            bits.push(false);
+        }
+        let mut out = vec![0x67, 66, 0xc0, 10];
+        for chunk in bits.chunks(8) {
+            out.push(chunk.iter().fold(0u8, |acc, &b| (acc << 1) | u8::from(b)));
+        }
+        out
     }
 
     #[test]

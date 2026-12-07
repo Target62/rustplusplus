@@ -185,19 +185,25 @@ export interface ToggleProps {
 export function Toggle({ checked, onChange, label, description, disabled, id }: ToggleProps) {
   const autoId = useId();
   const tid = id ?? autoId;
+  const descId = `${tid}-desc`;
   return (
     <div className={cx('toggle-row', disabled && 'is-disabled')}>
       <div className="toggle-row__text">
         <label htmlFor={tid} className="toggle-row__label">
           {label}
         </label>
-        {description && <p className="toggle-row__desc">{description}</p>}
+        {description && (
+          <p className="toggle-row__desc" id={descId}>
+            {description}
+          </p>
+        )}
       </div>
       <button
         id={tid}
         type="button"
         role="switch"
         aria-checked={checked}
+        aria-describedby={description ? descId : undefined}
         disabled={disabled}
         className="switch"
         onClick={() => onChange(!checked)}
