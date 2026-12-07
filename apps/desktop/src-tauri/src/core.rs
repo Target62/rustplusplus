@@ -29,12 +29,14 @@ use crate::util::{file_stamp, now_ms};
 use base64::Engine;
 use csl_contracts::api::{DeviceAuthStart, Me};
 use csl_contracts::clip::{ClipMetadata, MatchContext};
-use csl_contracts::desktop::{AppStatus, ClipList, ClipQuery, ClipSavedNotice, NoticeLevel};
+use csl_contracts::desktop::{
+    AppStatus, ClipList, ClipQuery, ClipSavedNotice, Notice, NoticeLevel,
+};
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource, TimeWindow};
 use csl_contracts::ids::{ClipId, EventId, HighlightId};
 use csl_contracts::realtime::{ClientMessage, LiveMatch, ServerMessage};
 use csl_contracts::recorder::{
-    RecorderCommand, RecorderConfig, RecorderError, RecorderStatus, SaveClipRequest,
+    GameAudioMode, RecorderCommand, RecorderConfig, RecorderError, RecorderStatus, SaveClipRequest,
 };
 use csl_contracts::settings::{AppSettings, ClipSettings};
 use csl_contracts::time::UnixMillis;
@@ -133,6 +135,22 @@ pub struct Core {
     me: Mutex<Option<Me>>,
     live: Mutex<Option<LiveMatch>>,
     match_updates: AtomicU64,
+    /// SEC-301: whether the last game audio mode the recorder reported was whole-PC capture
+    /// (`None` until one is reported). Kept across recorder restarts, so the warning is raised
+    /// once per change, not once per (re)connection.
+    game_audio_whole_pc: Mutex<Option<bool>>,
+}
+
+/// SEC-301 (ADR-0013 amendment 2): the Game track records the whole PC, voice chat included.
+/// Same wording as the UI's persistent warning (`src/lib/gameAudio.ts`).
+pub const WHOLE_PC_GAME_AUDIO_TITLE: &str = "Game audio includes voice chat";
+pub const WHOLE_PC_GAME_AUDIO: &str = "Game audio is being recorded from your whole PC, including \
+     voice chat. It won't be uploaded unless you allow voice uploads.";
+
+/// Whether `mode` means the Game track may carry every app's sound. A mode from a newer
+/// recorder (`Unknown`) is treated the same way (fail closed).
+fn game_audio_is_whole_pc(mode: GameAudioMode) -> bool {
+    matches!(mode, GameAudioMode::SystemLoopback | GameAudioMode::Unknown)
 }
 
 /// A `SaveClip` this desktop sent and is still waiting for. SEC-205: a `ClipSaved` is accepted
@@ -313,6 +331,7 @@ impl Core {
             me: Mutex::new(None),
             live: Mutex::new(None),
             match_updates: AtomicU64::new(0),
+            game_audio_whole_pc: Mutex::new(None),
         });
 
         // Recorder.
@@ -529,6 +548,22 @@ impl Core {
                 ));
             }
         });
+    }
+
+    /// SEC-301: the toast / native notification for a new game audio mode, raised once each
+    /// time capture switches to the whole PC. `None` (no Game source running) changes nothing,
+    /// so a recorder restart that comes back in the same mode stays quiet. The persistent
+    /// warning in the UI follows `RecorderStatus.game_audio_mode` itself.
+    fn game_audio_changed(&self, mode: Option<GameAudioMode>) -> Option<Notice> {
+        let whole_pc = game_audio_is_whole_pc(mode?);
+        let previous = lock(&self.game_audio_whole_pc).replace(whole_pc);
+        (whole_pc && previous != Some(true)).then(|| {
+            notice(
+                NoticeLevel::Warning,
+                WHOLE_PC_GAME_AUDIO_TITLE,
+                WHOLE_PC_GAME_AUDIO,
+            )
+        })
     }
 
     pub fn first_run(&self) -> FirstRunState {
@@ -956,7 +991,11 @@ impl RecorderObserver for Core {
     }
 
     fn status(&self, status: RecorderStatus) {
+        let mode = status.game_audio_mode;
         self.set_status(|s| s.recorder = status);
+        if let Some(n) = self.game_audio_changed(mode) {
+            self.sink.notice(&n);
+        }
     }
 
     fn clip_saved(&self, ev: ClipSavedEvent) {
@@ -1847,6 +1886,61 @@ mod tests {
             &out,
         );
         assert!(sink.take().is_empty());
+        core.shutdown().await;
+    }
+
+    /// SEC-301: whole-PC game audio is announced once per change through the notice channel
+    /// (toast, and a native notification while the window is hidden); the status carries the
+    /// mode for the persistent warning.
+    #[tokio::test]
+    async fn sec_301_whole_pc_game_audio_is_announced_once_per_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, sink) = core_without_recorder(dir.path()).await;
+        sink.take();
+        let report = |mode: Option<GameAudioMode>, buffered_ms: u64| {
+            RecorderObserver::status(
+                core.as_ref(),
+                RecorderStatus {
+                    state: csl_contracts::recorder::RecorderState::Buffering,
+                    buffered_ms,
+                    game_audio_mode: mode,
+                    ..RecorderStatus::default()
+                },
+            );
+            sink.take()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Ev::Notice(n) => Some(n),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let warned = |n: &[Notice]| {
+            matches!(n, [n] if n.level == NoticeLevel::Warning
+                && n.title == WHOLE_PC_GAME_AUDIO_TITLE
+                && n.body.contains("including voice chat")
+                && n.body.contains("won't be uploaded unless you allow voice uploads"))
+        };
+
+        assert!(report(Some(GameAudioMode::ProcessLoopback), 1).is_empty());
+        assert!(report(None, 2).is_empty());
+        let n = report(Some(GameAudioMode::SystemLoopback), 3);
+        assert!(warned(&n), "{n:?}");
+        assert_eq!(
+            core.status().recorder.game_audio_mode,
+            Some(GameAudioMode::SystemLoopback)
+        );
+        // Further status frames in the same mode, a gap without a Game source (restart) and a
+        // newer recorder's unknown mode (also whole PC) do not repeat it.
+        assert!(report(Some(GameAudioMode::SystemLoopback), 4).is_empty());
+        assert!(report(None, 5).is_empty());
+        assert!(report(Some(GameAudioMode::SystemLoopback), 6).is_empty());
+        assert!(report(Some(GameAudioMode::Unknown), 7).is_empty());
+        // Unavailable is shown in the UI only; switching back to whole PC warns again.
+        assert!(report(Some(GameAudioMode::Unavailable), 8).is_empty());
+        assert!(warned(&report(Some(GameAudioMode::Unknown), 9)));
+        assert!(report(Some(GameAudioMode::ProcessLoopback), 10).is_empty());
+        assert!(warned(&report(Some(GameAudioMode::SystemLoopback), 11)));
         core.shutdown().await;
     }
 
