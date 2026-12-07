@@ -69,6 +69,8 @@ the same device flow.
 | `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` | no | 600000 | F-34: the highlight engine ignores events older than this at receive time (60000..=259200000, i.e. 1 min..72 h; also applied to restored snapshots). Drops are logged at warn and counted in `ignored_stale` (`GET /v1/admin/stats/telemetry`) |
 | `CSL_TRUST_PROXY` | no | false | Use the last `X-Forwarded-For` entry as client IP (only behind your own proxy) |
 | `CSL_ACCESS_TTL_S` / `CSL_REFRESH_TTL_S` | no | 900 / 5184000 | Token lifetimes (15 min / 60 days) |
+| `CSL_REFRESH_GRACE_S` | no | 0 | ADR-0017 refresh retry window G: `0` (off, the default; a replayed refresh token revokes its family) or `30..=120` and below `CSL_ACCESS_TTL_S` (recommended 60). Inside G, a refresh token that was just rotated gets the **same** pair again (lost response) when the client IP bucket (IPv4 /32, IPv6 /64) is the first caller's, the successor and its access token are unused, and the window was not used on the previous rotation. **Turn it on only after the deployment's client-IP resolution was verified** (an audit row shows the operator's real public IP; see the runbook). The derivation key is memory-only: a restart or another instance makes a retry reuse (`key_unavailable`), as without the window |
+| `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` | no | false | Arm the window for private/loopback/CGNAT client addresses too. Tests and LAN deployments only (`warn!` at startup); production leaves it off |
 | `CSL_MAX_CLIP_BYTES` | no | 4 GiB | Max clip size |
 | `CSL_USER_QUOTA_BYTES` | no | 50 GiB | Per-user storage quota (uploaded + in-flight) |
 | `CSL_PART_SIZE_BYTES` | no | 16 MiB | Preferred multipart part size (5 MiB..=5 GiB, rounded up to whole MiB; raised automatically to stay <= 10 000 parts) |

@@ -450,9 +450,120 @@ pub fn resolve_client_ip(
     peer.to_string()
 }
 
+/// ADR-0017 (c): may a rotation from this resolved client address arm the refresh retry window?
+/// Only when `ip` parses, is global unicast (IPv4-mapped IPv6 is folded to IPv4 first, as in
+/// [`ip_bucket`]) and is not itself inside the trusted-proxy set (a proxy address means the
+/// client address was not resolved). Loopback, private, link-local, CGNAT, ULA, documentation,
+/// multicast, unspecified, 6to4 and the IETF-reserved `2001::/23` block (includes Teredo
+/// `2001::/32`, whose clients of one server share a /64) are not vouched.
+/// `allow_local` (`CSL_REFRESH_GRACE_ALLOW_LOCAL_IP`, tests and LAN deployments) lifts only the
+/// address-class rule.
+pub fn vouched_ip(ip: &str, proxies: &ProxyConfig, allow_local: bool) -> bool {
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    let ip = canonical(ip);
+    if proxies.is_trusted(ip) {
+        return false;
+    }
+    allow_local || is_global_unicast(ip)
+}
+
+/// [`vouched_ip`] with the process-wide proxy configuration.
+pub fn vouched_client_ip(ip: &str, allow_local: bool) -> bool {
+    vouched_ip(ip, &PROXY, allow_local)
+}
+
+fn is_global_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)) // 198.18.0.0/15 benchmarking
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // Global unicast is 2000::/3; carve out what is not routable to one subscriber.
+            (s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x0200) // 2001::/23 IETF protocol assignments, Teredo
+                && !(s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                && s[0] != 0x2002 // 6to4
+                && !(s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 documentation
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vouched_ip_rules() {
+        let none = ProxyConfig::default();
+        let v = |s: &str| vouched_ip(s, &none, false);
+        for ok in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700::1",
+            "::ffff:8.8.8.8",
+            "2a00:1450::1",
+        ] {
+            assert!(v(ok), "{ok} is global unicast");
+        }
+        for bad in [
+            "unknown",
+            "",
+            "10.0.0.5",
+            "::ffff:10.0.0.5",
+            "127.0.0.1",
+            "::1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::",
+            "255.255.255.255",
+            "224.0.0.1",
+            "240.0.0.1",
+            "203.0.113.7",
+            "198.51.100.7",
+            "192.0.2.7",
+            "198.18.0.1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+            "2002:808:808::1",                      // 6to4
+            "ff02::1",
+        ] {
+            assert!(!v(bad), "{bad} must not be vouched");
+        }
+        // the override lifts only the address class; garbage is still refused
+        assert!(vouched_ip("10.0.0.5", &none, true));
+        assert!(vouched_ip("127.0.0.1", &none, true));
+        assert!(!vouched_ip("unknown", &none, true));
+        // an address inside the trusted-proxy set is a proxy, not a client
+        let proxies = ProxyConfig {
+            trusted: vec![IpNet::parse("8.8.8.0/24").unwrap()],
+            client_ip_header: None,
+        };
+        assert!(!vouched_ip("8.8.8.8", &proxies, false));
+        assert!(!vouched_ip("8.8.8.8", &proxies, true));
+        assert!(vouched_ip("1.1.1.1", &proxies, false));
+    }
 
     #[test]
     fn limit_classes_have_distinct_keys_and_the_documented_budgets() {

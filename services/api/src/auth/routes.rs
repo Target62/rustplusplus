@@ -683,11 +683,41 @@ pub async fn refresh(
     AppJson(req): AppJson<RefreshRequest>,
 ) -> ApiResult<Json<TokenPair>> {
     state.limit(Limit::AuthIp, &ip)?;
-    match rotate_refresh(&state, &req.refresh_token).await? {
+    match rotate_refresh(&state, &req.refresh_token, &ip).await? {
         RefreshOutcome::Rotated { pair, .. } => Ok(Json(pair)),
         RefreshOutcome::Invalid => Err(ApiErr::unauthorized("invalid refresh token")),
-        RefreshOutcome::Reuse { user_id, family_id } => {
-            tracing::warn!(user = %user_id, family = %family_id, "refresh token reuse detected; family revoked");
+        // ADR-0017: the same pair again, without new rows. Audited once per token.
+        RefreshOutcome::Replayed {
+            pair,
+            user_id,
+            family_id,
+            first_replay_after_s,
+        } => {
+            if let Some(seconds_since_use) = first_replay_after_s {
+                audit::record(
+                    &state,
+                    Some(user_id),
+                    "auth.refresh_grace",
+                    Some("token_family"),
+                    Some(family_id.to_string()),
+                    Some(&ip),
+                    json!({ "seconds_since_use": seconds_since_use }),
+                )
+                .await;
+            }
+            Ok(Json(pair))
+        }
+        RefreshOutcome::Reuse {
+            user_id,
+            family_id,
+            reason,
+        } => {
+            tracing::warn!(
+                user = %user_id,
+                family = %family_id,
+                reason = reason.as_str(),
+                "refresh token reuse detected; family revoked"
+            );
             audit::record(
                 &state,
                 Some(user_id),
@@ -695,7 +725,7 @@ pub async fn refresh(
                 Some("token_family"),
                 Some(family_id.to_string()),
                 Some(&ip),
-                json!({}),
+                json!({ "reason": reason.as_str() }),
             )
             .await;
             Err(ApiErr::unauthorized(

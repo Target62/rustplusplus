@@ -516,3 +516,120 @@ review).**
 The three ADR-0017 rows were updated in this commit (still "planned"): the reason codes, the
 `SKIP LOCKED` erasure with holder-side erasure (RE-1, RE-2) and the cost of (g). Re-verify them
 against the implementation in the next audit round.
+
+## T2.57 implementation review (2026-12-07)
+
+Reviewer: Agent 11. Reviewed Agent 08's T2.55 branch `worktree-agent-acd8f6cfb064fc2a5`
+(`0de94dd`, `80b0864`, `01c5854`, `3e84473`, `10f940a`). It was merged `--no-ff` on top of the
+integration branch at `337d94a` (merge `da46929`, no conflicts). Checked against ADR-0017 as
+amended (Decisions 1–7, checklist 1–9, RE-1..RE-4) and the §7 checklist above.
+
+Read: `services/api/src/auth/refresh.rs` (new), `auth/mod.rs`, `auth/routes.rs`, `crypto.rs`,
+`ratelimit.rs`, `config.rs`, `maintenance.rs`, `state.rs`, `main.rs`, migration
+`20261216100001_adr0017_refresh_retry_window.sql`, `tests/t255_refresh_window.rs`,
+`services/api/README.md`, and the T2.55 section of `docs/agents/AGENT-08a-backend-integration.md`.
+
+### Verdict
+
+**Approve to merge.** No fix is required before merge. The implementation follows the ADR. Lock
+order, every erasure, the reason order, conditions (a)–(g), the key ring, the derivation
+encoding, the arming rule and the `first_used_at` write all match the ADR text. With `G = 0` (the
+default) the wire behaviour is unchanged. The suite passes, and all seven mutations I tried are
+caught. One test gap (I-01, Low) and five Info items are follow-ups. None of them is a security
+defect in the code.
+
+### Conformance
+
+| Item | Where | Result |
+|---|---|---|
+| Lock order: `R0 FOR UPDATE OF t`, then successor `FOR SHARE`, then family | `refresh.rs:215-262` | OK. Successor locked only for a used token with a link; the family is re-read via `clamp_staff_family_opt` after both locks (D17-04 (i)). |
+| (d) before every reuse reason; 401 without revocation; RE-2 erase and **commit** | `refresh.rs:266-271` | OK. See I-03 for the clamp that is committed with it. |
+| Erasures in `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)` form (RE-1) | `auth/mod.rs:416-447` (`erase_family_nonces`, `erase_predecessor_nonce`), `maintenance.rs` prune | OK in all five places: predecessor on rotation (`refresh.rs:416`), reuse branch (`:321`), (d) branch (`:267`), `revoke_family_in`, `revoke_user_families`, plus the prune backstop (`used_at < now − G`). Rows locked by the same transaction are not skipped (verified: the replay's own erasure clears R0 and R1). |
+| Reason order 1–9 | `refresh.rs:448-523` | OK, exactly the ADR table. `NoLink` (RE-4c) falls through (b) and ends in `not_armed`; `Gone` is `successor_used` (fail closed). |
+| (a) | `refresh.rs:449` | `now − used_at > G` is reuse. A backwards wall-clock step can only lengthen (a), and the monotonic key ring still bounds it (`key_unavailable`). |
+| (b) under the share lock | `refresh.rs:237-254, 454-463` | OK. A concurrent rotation of R1 either commits first (`successor_used`) or waits for the replay. |
+| (c) MAC compare | `refresh.rs:479-482` | `ct_eq` (`subtle`). An unparsable replay address is `ip_mismatch`. |
+| (e) derivation, hashes compared in constant time, `A1` an unexpired token of a live family | `refresh.rs:494-519` | OK. Returns the stored `access_expires_at`; the body is byte-identical (tested). |
+| (f) plain read of the predecessor's `replayed_at`, no lock (RE-4a) | `refresh.rs:485-492` | OK. A concurrent replay of R0 and of R1 cannot both succeed: R1's replay needs R1 used, and R0's replay needs R1 unused under the share lock. |
+| (g) `first_used_at` written before serving, errors fail closed (RE-4b) | `auth/mod.rs:120-132` | OK. Awaited inline on the request path, `?` propagates (500). The realtime upgrade uses the same function, and `authenticate_token` is the only reader of `access_tokens`. |
+| `replayed_at` set once; `auth.refresh_grace` once per token with `{seconds_since_use}` | `refresh.rs:290-306`, `routes.rs:690-709` | OK. Conditional `UPDATE … AND replayed_at IS NULL` under the R0 row lock. 12 concurrent replays gave one audit row (throwaway test). |
+| `auth.refresh_reuse` with `{reason}`; no token material in logs or audit | `routes.rs:710-730` | OK. The log carries user, family and reason only; the test greps TRACE logs and audit rows for tokens, hashes, nonce, MAC (hex and base64url) and epoch. |
+| Key ring: OsRng 32-byte key, random 63-bit epoch, redraw on equality with the previous (RE-4e), current + previous, lazy and timer rotation, both dropped after ≥ 2 periods | `crypto.rs:63-243` | OK. `Zeroizing<[u8; 32]>`, `Debug` redacted for `EpochKey`, `DerivedPair` and `EpochKeyRing`. Never persisted, logged or derived from `CSL_SECRET_KEY`. See I-02 (lifetime) and I-04 (temporaries). |
+| Key kept for at least G after its last derivation | `crypto.rs:185-200` | OK. A key derives only while current (`current()` rotates first), and is demoted no earlier than that; it is dropped at the next rotation, at least one period later. Probed with random use times and P = 80 ms: never missing before G. |
+| RC-7 encoding | `crypto.rs:101-131` | `HMAC(K, "csl/refresh-successor/v2" ‖ 0x00 ‖ label ‖ epoch_be64 ‖ N ‖ R0)`, R0 checked to be 43 base64url bytes; IP MAC `"csl/refresh-ip/v2" ‖ 0x00 ‖ bucket`. Matches. |
+| `vouched_ip` | `ratelimit.rs:461-506` | Folds v4-mapped to IPv4 first; excludes trusted proxies (also with the override); global unicast only: v4 private, loopback, link-local, CGNAT, 0/8, 240/4, 192.0.0/24, 192.88.99/24, 198.18/15, documentation, multicast, broadcast; v6 only `2000::/3` minus `2001::/23` (Teredo and the other IETF blocks), `2001:db8::/32`, `2002::/16`, `3fff::/20`. NAT64 and v4-compatible forms fall outside `2000::/3` and are not vouched. |
+| Arming only when G > 0, vouched and a 43-byte R0; otherwise no nonce, epoch or MAC and `successor_armed = false` | `refresh.rs:349-414` | OK. Counters per unarmed cause. |
+| Config: default 0; 0 or 30..=120 and below `CSL_ACCESS_TTL_S`; override default false with a startup `warn!` | `config.rs`, `main.rs:170-181` | OK (unit-tested: 1, 29, 121, 900, −5, abc, G ≥ access TTL rejected). |
+| Migration: columns, CHECKs, all-or-none tied to `successor_armed`, both indexes, `first_used_at` | `20261216100001_…sql` | Verbatim from checklist 1. |
+| `Cache-Control: no-store` on refresh 200 and 401 | `app.rs:186` (T2.48) | OK, asserted on 200 replays and on every reuse 401. |
+| RE-4f `fetch_optional` on the refresh path | `auth/mod.rs:239-263`, `refresh.rs:259` | OK (untested, see the agent's note; acceptable). |
+| Dependencies | `services/api/Cargo.toml` | `hmac 0.12.1` (already in the lock file via sqlx; matches `sha2 0.10`), `zeroize 1.9.2`. No new crate in the tree. `cargo deny check`: advisories ok, bans ok, licenses ok, sources ok. |
+
+**G = 0 versus the previous code.** Same status codes, same revocations, same sockets closed and
+same rows inserted. The reuse audit row gains `{reason: "outside_window"}`; with G = 0 condition
+(a) fails first, so every reuse has that label. Differences with no wire effect:
+* the reuse path takes the successor's share lock;
+* each rotation stores `successor_id`;
+* every first use of an access token costs one conditional `UPDATE`;
+* the (d) branch commits instead of rolling back (I-03);
+* a family deleted under a refresh is 401 instead of 500.
+`window_off_is_todays_behaviour` and the pre-existing auth suites pass unchanged.
+
+### Findings
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| I-01 | Low (test adequacy) | The RC-5 (b) guarantee (no pair whose R1 is used) is protected by its own test only statistically. **Mutation M1** removes `FOR SHARE` at `refresh.rs:240`. Under it, `rotation_of_r1_versus_replay_of_r0_never_returns_a_used_successor` (40 random rounds) still passes. Only `prune_never_waits_for_rows_a_replay_holds` fails, and only because its lock-waiter probe times out. A deterministic test fails under M1 with "replay returned a pair whose R1 is used". In that test a transaction holds the family row, the rotation of R1 runs (holds R1, waits for the family), the replay of R0 is queued, and the family is released. This confirms the agent's own observation that the random matrix is a smoke test. | Agent 08, follow-up (not blocking): add that deterministic T1/T2 test to `t255_refresh_window.rs`. Assert `Rotated` plus `Reuse(SuccessorUsed)` with no armed row left, and the mirror order (the replay holds R0 + R1 share, then the rotation arrives) giving `Replayed` then `Rotated`. |
+| I-02 | Info | Key lifetime. ADR Decision 3 and SECURITY.md say a key lives at most 2G. In an idle process the timer ticks every `ceil(G/2)` (`maintenance.rs:370-371`), and demotion and drop both run at the first tick after the period has elapsed (`crypto.rs:185-200`). A key can therefore stay in memory up to about 3G (2.5G after its last use). The demotion instant stored in `Ring.previous` (`crypto.rs:149, 197`) is never read. No security effect: replays are bounded by (a) and the erasures, and a process-memory read is already full compromise. | Optional: record each key's draw time, drop `previous` once `now ≥ born + 2G`, and tick every `min(G/4, 5 s)`. Or the lead changes "2G" to "about 3G" in the ADR text. |
+| I-03 | Info | The (d) branch commits the staff clamp `UPDATE` of `clamp_staff_family_opt` together with the erasure. RE-2 said "nothing else is written". The clamp only shortens, is idempotent and is the SEC-005 policy. | None. Recorded. |
+| I-04 | Info | `EpochKey::duplicate` (`crypto.rs:88-93`) copies the key through a stack temporary. The `Hmac<Sha256>` states (key-derived pads) are not zeroized when dropped. | None. Covered by "process memory read = full compromise" (ADR Threats). |
+| I-05 | Info (ops) | The counters are logged only on the prune tick (`maintenance.rs:388`). With `CSL_MAINT_PRUNE_INTERVAL_S=0` there is no counter line and no prune backstop. The synchronous erasures still run. | Agent 13 runbook: keep prune enabled while the window is on. |
+| I-06 | Info (ops) | Under legacy `CSL_TRUST_PROXY=1` the client address is the right-most `X-Forwarded-For` entry. If the origin is reachable around the proxy, a caller chooses its own bucket and (c) means nothing. `docker-compose.prod.yml` keeps the API reachable only from Caddy, and Fly routes through its edge. | Agent 13 runbook gate: in addition to the audit-IP check, confirm that the API port is not reachable except through the proxy, for Caddy and Fly too, not only for Cloudflare. |
+
+### Tests (PostgreSQL 16, per-test databases)
+
+* `cargo test -p csl-api --test t255_refresh_window`: `test result: ok. 29 passed; 0 failed`.
+* `cargo test -p csl-api` (every target, no S3 emulator): 261 passed, 0 failed, 1 ignored.
+  This includes lib `68`, `auth` `17`, `security_round1` `16`, `security_round2` `12`,
+  `t246_monitoring` `15`, `t248_backend` `2` and `telemetry_realtime` `18`.
+* `cargo fmt --all --check` exit 0; `cargo clippy -p csl-api --all-targets -- -D warnings` clean;
+  `cargo deny check`: advisories ok, bans ok, licenses ok, sources ok.
+* Throwaway adversarial tests (`tests/zz_a11_t257_throwaway.rs`, not committed), 9 passed:
+  * replay after a sequential logout and after revoke-all: 401 for R0 and R1, A1 401, no new
+    rows, no reuse audit;
+  * replay from another bucket: revoked, and a later replay from the right bucket does not revive;
+  * `::ffff:8.8.8.8` is the same bucket as `8.8.8.8` (200, same pair);
+  * `::ffff:10.0.0.5` does not arm, and its replay is reuse;
+  * deterministic rotation-holds-R1-then-replay, 5 rounds: always `successor_used`, nothing armed;
+  * 12 concurrent replays: identical pairs, one `auth.refresh_grace` row, no new access token;
+  * restart, then the row's epoch is forged to the new ring's epoch: fails closed (`ip_mismatch`);
+  * concurrent first use of one unused R0 from two buckets, 8 rounds: one 200, one 401, the family
+    revoked;
+  * key ring with random use times and lazy rotation (P = 80 ms): the key is always held G after
+    its use.
+* Mutations, each applied alone, then reverted:
+
+  | # | Mutation | Caught by |
+  |---|---|---|
+  | M1 | successor read without `FOR SHARE` | only incidentally by `prune_never_waits…` (lock probe); my deterministic test (I-01) |
+  | M2 | (f) disabled | `reason_consecutive_replay` |
+  | M3 | (d) branch rolls back without erasure (pre-RE-2) | `logout_during_a_replay…`, race matrix |
+  | M6 | family erasure without `SKIP LOCKED` | `logout_during_a_replay…`, race matrix |
+  | M7 | reuse branch without erasure | 10 tests |
+  | M8 | `first_used_at` write spawned (fire and forget) | `a_failing_first_use_write…`, `reason_access_used` |
+  | M9 | predecessor erasure without `SKIP LOCKED` | race matrix, `rotation_of_r1_versus_replay…`, my deterministic test |
+
+  Note for re-runs: a restored file keeps an older mtime than the mutated build, so cargo reuses
+  the stale binary. `touch` the file after reverting. One full run here failed for that reason
+  alone, and passed after `touch`.
+
+**Test adequacy.** Adequate for merge. Every condition, every reason, the erasure paths, T3, T4
+and T7, the revocation seen after a lock wait, fail-closed `first_used_at`, the realtime upgrade
+and secrecy have deterministic tests. The random matrix catches deadlocks and missing
+`SKIP LOCKED` (M6, M9) but not lost locks that only change an outcome (M1, and the agent's prune
+mutation). I-01 closes the one property that relies on it.
+
+### SECURITY.md
+
+The three ADR-0017 rows now say "implemented (T2.55), default off". Each row was re-checked
+against the code above. The derivation-secret row states the ≈ 3G worst case of I-02.

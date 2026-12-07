@@ -542,6 +542,7 @@ dependencies = [
  "csl-telemetry",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
  "http-body-util",
  "rand 0.8.8",
  "regex",
@@ -559,6 +560,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
