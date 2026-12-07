@@ -388,3 +388,376 @@ fn sec3_313_voice_role_track_is_private_whatever_its_sources_say() {
         );
     }
 }
+
+// ------------------------------------------------------------------ 2026-12-07 status update
+//
+// Pins for the round-3 fixes verified in the "2026-12-07 status update" of
+// `docs/reviews/security-2026-12-round3.md` (T2.27). csl-audio, csl-capture and the desktop
+// crate are not dependencies of this package, so their rules are pinned with narrow scans of
+// the exact lines that implement them (whitespace-normalised); the contract side is exercised
+// for real.
+
+/// `text` with every run of whitespace collapsed to one space, for multi-line source pins.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn assert_has(rel: &str, needle: &str, why: &str) {
+    let text = squash(&read(rel));
+    assert!(
+        text.contains(&squash(needle)),
+        "{rel}: missing `{needle}` ({why})"
+    );
+}
+
+/// SEC-301 (fixed on the recorder side in T2.23): a Game track captured with the opt-in
+/// system-loopback fallback is written as `Game (system loopback)`, which reads back as
+/// `[game, voice]`, and that layout counts as private everywhere the contract decides
+/// (desktop gate, server `contains_private_audio`, admin badge). A plain `Game` track does not.
+#[test]
+fn sec3_301_game_system_loopback_track_parses_as_game_and_voice_and_is_private() {
+    // csl-audio: what system loopback may carry.
+    assert_has(
+        "crates/csl-audio/src/route.rs",
+        "pub const SYSTEM_LOOPBACK_SOURCES: SourceSet = \
+         SourceSet::only(AudioRole::Game).union(SourceSet::only(AudioRole::Voice));",
+        "system loopback carries game and voice",
+    );
+    // csl-capture: the handler name is written for that set and parsed back to it.
+    let handler = "crates/csl-capture/src/mux/handler.rs";
+    assert_has(
+        handler,
+        r#"pub(crate) const GAME_SYSTEM_LOOPBACK: &str = "Game (system loopback)";"#,
+        "handler name",
+    );
+    assert_has(
+        handler,
+        "} else if role == AudioRole::Game && set == SYSTEM_LOOPBACK_SOURCES { \
+         GAME_SYSTEM_LOOPBACK.to_owned()",
+        "writer",
+    );
+    assert_has(
+        handler,
+        "GAME_SYSTEM_LOOPBACK => Some((AudioRole::Game, Some(SYSTEM_LOOPBACK_SOURCES))),",
+        "parser: `Game (system loopback)` reads as [game, voice]",
+    );
+    // The same layout as contract metadata (golden fixture written by the recorder side).
+    let fixture: AudioTrackInfo = serde_json::from_str(&read(
+        "tests/integration/fixtures/contracts/clip/audio_track_info_game_system_loopback.json",
+    ))
+    .unwrap();
+    assert_eq!(fixture.role, AudioRole::Game);
+    assert_eq!(
+        fixture.sources.as_deref(),
+        Some(&[AudioRole::Game, AudioRole::Voice][..])
+    );
+    assert!(fixture.may_contain(AudioRole::Voice));
+    assert!(fixture.may_contain_private_audio());
+    // A clip of Game + Mix, both on system loopback: private as a whole, so the upload gate
+    // strips both and refuses ("no audio left") unless voice uploads are allowed.
+    let both = [
+        track(
+            AudioRole::Mix,
+            Some(vec![AudioRole::Game, AudioRole::Voice]),
+        ),
+        track(
+            AudioRole::Game,
+            Some(vec![AudioRole::Game, AudioRole::Voice]),
+        ),
+    ];
+    assert!(both.iter().all(AudioTrackInfo::may_contain_private_audio));
+    // Control: process-loopback Game audio is not private.
+    assert!(!tracks_may_contain_private_audio(&[
+        track(AudioRole::Game, Some(vec![AudioRole::Game])),
+        track(AudioRole::Mix, Some(vec![AudioRole::Game])),
+    ]));
+}
+
+/// SEC-301: the system-loopback fallback is opt-in. `AudioSettings` defaults it off, settings
+/// files written before the field existed read as off, only the Game source may use it, and
+/// nothing in csl-audio hard-codes `fallback_to_system: true` again (the round-3 bug).
+#[test]
+fn sec3_301_system_loopback_fallback_is_off_by_default() {
+    use csl_contracts::settings::{AppSettings, AudioSettings};
+    assert!(!AudioSettings::default().allow_system_loopback_fallback);
+    assert!(!AppSettings::default().audio.allow_system_loopback_fallback);
+    // Older settings file: the key is absent.
+    let mut old = serde_json::to_value(AudioSettings::default()).unwrap();
+    old.as_object_mut()
+        .unwrap()
+        .remove("allow_system_loopback_fallback")
+        .expect("field is serialised");
+    let old: AudioSettings = serde_json::from_value(old).unwrap();
+    assert!(!old.allow_system_loopback_fallback);
+    // Golden default fixture (what every client reads as the default).
+    let fixture: serde_json::Value = serde_json::from_str(&read(
+        "tests/integration/fixtures/contracts/settings/audio_settings_default.json",
+    ))
+    .unwrap();
+    assert_eq!(fixture["allow_system_loopback_fallback"], false);
+    // Voice and microphone defaults (ADR-0013) are unchanged.
+    let d = AudioSettings::default();
+    assert!(d.game.enabled && !d.voice.enabled && !d.microphone.enabled);
+    assert!(!d.include_voice_in_mix);
+
+    assert_has(
+        "crates/csl-audio/src/route.rs",
+        "pub fn system_fallback_allowed(role: AudioRole, settings: &AudioSettings) -> bool { \
+         role == AudioRole::Game && settings.allow_system_loopback_fallback }",
+        "Game only, and only when opted in",
+    );
+    assert_has(
+        "crates/csl-audio/src/win/mod.rs",
+        "let fallback_to_system = crate::route::system_fallback_allowed(*role, settings);",
+        "capture targets take the fallback from the setting",
+    );
+    for f in rust_files("crates/csl-audio/src") {
+        let text = squash(&std::fs::read_to_string(&f).unwrap());
+        assert!(
+            !text.contains("fallback_to_system: true"),
+            "{}: hard-coded system-loopback fallback (SEC-301)",
+            f.display()
+        );
+    }
+}
+
+/// SEC-301: only "not implemented" and "class not registered" mean process loopback is
+/// missing; every other activation error is transient and never switches the route (the
+/// round-3 code mapped every error to `Unsupported`, which was sticky).
+#[test]
+fn sec3_301_only_not_supported_activation_errors_change_the_route() {
+    let route = "crates/csl-audio/src/route.rs";
+    assert_has(
+        route,
+        "pub const HRESULT_E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;",
+        "E_NOTIMPL",
+    );
+    assert_has(
+        route,
+        "pub const HRESULT_REGDB_E_CLASSNOTREG: i32 = 0x8004_0154_u32 as i32;",
+        "REGDB_E_CLASSNOTREG",
+    );
+    assert_has(
+        route,
+        "match hresult { HRESULT_E_NOTIMPL | HRESULT_REGDB_E_CLASSNOTREG => \
+         ActivationFailure::Unsupported, _ => ActivationFailure::Failed, }",
+        "classifier",
+    );
+    assert_has(
+        route,
+        "ActivationFailure::Failed => false,",
+        "a transient failure never changes the route",
+    );
+}
+
+/// SEC-301: the recorder reports how Game audio is captured, and a mode from a newer recorder
+/// is read as `unknown` (which the desktop must treat like system loopback) instead of failing
+/// the status frame.
+#[test]
+fn sec3_301_recorder_reports_the_game_audio_mode() {
+    use csl_contracts::recorder::{GameAudioMode, RecorderStatus};
+    let st: RecorderStatus = serde_json::from_str(&read(
+        "tests/integration/fixtures/contracts/recorder/status_game_audio_system_loopback.json",
+    ))
+    .unwrap();
+    assert_eq!(st.game_audio_mode, Some(GameAudioMode::SystemLoopback));
+    let newer: RecorderStatus =
+        serde_json::from_str(r#"{"state":"buffering","game_audio_mode":"virtual_cable"}"#).unwrap();
+    assert_eq!(newer.game_audio_mode, Some(GameAudioMode::Unknown));
+    let older: RecorderStatus = serde_json::from_str(r#"{"state":"buffering"}"#).unwrap();
+    assert_eq!(older.game_audio_mode, None);
+}
+
+/// SEC-302, SEC-303, SEC-312 (fixed in T2.20, desktop crate, its own workspace): the
+/// controls and their regression tests stay in place. The tests themselves run in the desktop
+/// crate (`cargo test` in `apps/desktop/src-tauri`); this pin fails if one is removed or
+/// ignored, or if the gates that stop cross-account uploads are taken out.
+#[test]
+fn sec3_302_303_312_desktop_controls_and_tests_stay_in_place() {
+    let desktop_tests = [
+        (
+            "apps/desktop/src-tauri/src/uploads.rs",
+            "sec_302_queue_as_a_sign_out_sign_in_as_b_nothing_uploads",
+        ),
+        (
+            "apps/desktop/src-tauri/src/uploads.rs",
+            "sec_302_startup_holds_uploads_of_anyone_but_the_confirmed_account",
+        ),
+        (
+            "apps/desktop/src-tauri/src/uploads.rs",
+            "sec_303_turning_voice_off_reaches_queued_uploads",
+        ),
+        (
+            "apps/desktop/src-tauri/src/auth.rs",
+            "relogin_revokes_the_replaced_session_on_the_server",
+        ),
+        (
+            "apps/desktop/src-tauri/src/realtime.rs",
+            "revocation_of_a_replaced_session_reconnects_with_the_new_one",
+        ),
+    ];
+    for (rel, name) in desktop_tests {
+        let text = read(rel);
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains(&format!("fn {name}(")))
+            .unwrap_or_else(|| panic!("{rel}: test `{name}` is gone"));
+        let attrs = &lines[at.saturating_sub(3)..at];
+        assert!(
+            attrs.iter().any(|l| l.contains("test]")),
+            "{rel}: `{name}` is not a test"
+        );
+        assert!(
+            !attrs.iter().any(|l| l.contains("#[ignore")),
+            "{rel}: `{name}` is ignored"
+        );
+    }
+    // SEC-302: no token for a session whose account the upload queue has not confirmed …
+    assert_has(
+        "apps/desktop/src-tauri/src/auth.rs",
+        "if confirmed != Some(generation) { return Err(csl_uploader::BackendError::Auth(",
+        "token gate",
+    );
+    // … and never a resume or retry into another account's library.
+    assert_has(
+        "apps/desktop/src-tauri/src/uploads.rs",
+        "Some(owner) if owner != account => return Err(other_account_error()),",
+        "owner check on resume/retry",
+    );
+    // SEC-303: withdrawing voice consent reaches queued uploads.
+    assert_has(
+        "apps/desktop/src-tauri/src/uploads.rs",
+        "if was_voice_on && !s.upload_voice_tracks {",
+        "consent withdrawal",
+    );
+    // SEC-312: the replaced session is revoked after the re-login completes.
+    assert_has(
+        "apps/desktop/src-tauri/src/core.rs",
+        "poller.revoke_replaced().await;",
+        "re-login revoke",
+    );
+}
+
+/// SEC-306 (fixed, lead 868c4f4): the admin per-track badge mirrors
+/// `AudioTrackInfo::may_contain_private_audio`, so a `Game (system loopback)` track
+/// (`sources: ["game","voice"]`) gets the voice badge and a Voice/Mic track always does.
+#[test]
+fn sec3_306_admin_badge_mirrors_the_contract() {
+    let audio = "apps/admin/src/lib/audio.ts";
+    assert_has(
+        audio,
+        "if (isPersonal(t.role)) return true;",
+        "SEC-313 rule",
+    );
+    assert_has(
+        audio,
+        "if (t.sources != null) return t.sources.some(isPersonal);",
+        "sources decide for every role",
+    );
+    assert_has(
+        audio,
+        "return t.role === 'mix';",
+        "unknown Mix fails closed",
+    );
+    assert_has(
+        "apps/admin/src/lib/__tests__/audio.test.ts",
+        "expect(mayContainVoice({ role: 'game', sources: ['game', 'voice'] })).toBe(true);",
+        "admin test for the SEC-301 layout",
+    );
+}
+
+/// SEC-309 (fixed in T2.23, type-checked only): the activation parameters live on the heap,
+/// owned by the completion handler, so an activation timeout no longer frees memory the
+/// pending operation may still read.
+#[test]
+fn sec3_309_activation_params_are_owned_by_the_completion_handler() {
+    let capture = "crates/csl-audio/src/win/capture.rs";
+    assert_has(
+        capture,
+        "struct ActivationHandler { done: Arc<(Mutex<bool>, Condvar)>, _blob: ActivationBlob, }",
+        "handler owns the blob",
+    );
+    assert_has(
+        capture,
+        "_blob: blob, } .into();",
+        "the blob is moved into the handler before activation",
+    );
+}
+
+// ------------------------------------------------------------------ still open (2026-12-07)
+
+/// SEC-301, desktop part (T2.24, Agent 07, in progress): a Settings toggle for
+/// `allow_system_loopback_fallback` (with "captures every app's sound, including voice chat")
+/// and a warning while `game_audio_mode` is `system_loopback` or `unknown`. Today only the TS
+/// contract mirrors carry the names.
+#[test]
+#[ignore = "SEC-301 desktop UI open (T2.24): no fallback toggle or system-loopback warning yet"]
+fn sec3_301_desktop_shows_the_fallback_toggle_and_warning() {
+    let mut toggle = false;
+    let mut warning = false;
+    let mut stack = vec![repo().join("apps/desktop/src")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            let n = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if !n.starts_with("__") && n != "test" && n != "dev" {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let source = n.ends_with(".tsx") || n.ends_with(".ts");
+            if !source || n.contains(".test.") || n == "contracts.ts" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            toggle |= n.ends_with(".tsx")
+                && text.contains("allow_system_loopback_fallback")
+                && text.contains("including voice chat");
+            warning |= text.contains("'system_loopback'") || text.contains("\"system_loopback\"");
+        }
+    }
+    assert!(
+        toggle,
+        "no Settings toggle for the system-loopback fallback"
+    );
+    assert!(warning, "no warning while game audio is on system loopback");
+}
+
+/// SEC-304(b): `*.r2.cloudflarestorage.com` accepts any Cloudflare account's bucket. Pin the
+/// account host at build time instead of the wildcard, in both URL policies.
+#[test]
+#[ignore = "SEC-304(b) open: R2 wildcard host still accepted (needs a pinned account host)"]
+fn sec3_304_storage_urls_are_pinned_to_our_r2_account() {
+    for rel in [
+        "crates/csl-uploader/src/url_policy.rs",
+        "apps/desktop/src-tauri/src/url_policy.rs",
+    ] {
+        assert!(
+            !read(rel).contains("host.ends_with(R2_SUFFIX)"),
+            "{rel}: any *.r2.cloudflarestorage.com host is accepted"
+        );
+    }
+}
+
+/// SEC-310: the brand-art copy writes `public/brand/<name>` with `writeFileSync`, which follows
+/// a symlink already at the destination. Remove or `lstat` the destination first.
+#[test]
+#[ignore = "SEC-310 open: brand-art destination may be a symlink (both vite configs)"]
+fn sec3_310_brand_copy_never_writes_through_a_destination_link() {
+    for rel in ["apps/desktop/vite.config.ts", "apps/admin/vite.config.ts"] {
+        let text = read(rel);
+        let start = text
+            .find("function cslBrandAssets")
+            .unwrap_or_else(|| panic!("{rel}: cslBrandAssets not found"));
+        let body = &text[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        assert!(
+            ["rmSync(", "unlinkSync(", "lstatSync("]
+                .iter()
+                .any(|f| body.contains(f)),
+            "{rel}: destination is written without removing or checking an existing link"
+        );
+    }
+}

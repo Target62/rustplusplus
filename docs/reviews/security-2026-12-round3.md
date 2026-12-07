@@ -187,3 +187,87 @@ reported both clean, and CI runs both.
     handle to `RustClient.exe` (SEC-019), and the game runs without any warning, kick or ban.
     This does not mean EAC approval; written confirmation from CSL/Facepunch is still an external
     dependency.
+
+## 2026-12-07 status update (T2.27)
+
+Auditor: Agent 11. Code: `claude/csl-capture-multi-agent-9c4sq9` @ `fc382d4` (includes T2.20,
+T2.23, the lead's integration `868c4f4` and T2.25). Method as above: every verdict comes from
+reading the code at that commit, not from the agent reports, and the tests named below were run
+here (see "Tests"). Windows-only code was type-checked, not run.
+
+### Verdicts
+
+| ID | Verdict | Evidence (file:line at `fc382d4`) | Tests (run here) |
+|---|---|---|---|
+| **SEC-301** recorder and audio | **Fixed.** The fallback is opt-in, off by default, and labelled as voice when on. Runtime on Windows is **not verified** (checklist 31/33-35) | **Classification:** `crates/csl-audio/src/route.rs:61-64` (`E_NOTIMPL`, `REGDB_E_CLASSNOTREG`), `:79-84` (only those two are `Unsupported`, every other HRESULT is `Failed`); `win/mod.rs:77-81` pins both constants to the `windows` crate at compile time; `win/capture.rs:346-354` applies it to the synchronous error and to the activation result (`:734`, `:754`). **Not sticky:** `route.rs:124-129` (a transient failure never changes the route), `win/capture.rs:249-275` (retry with `Backoff`, 250 ms to 5 s, reset on success `:223`). **Opt-in:** `crates/csl-contracts/src/settings.rs:137-145` (`allow_system_loopback_fallback`, `#[serde(default)]`), `:159` (default `false`); `route.rs:89-91` (Game only, and only when opted in); `win/mod.rs:35` (the round-3 hard-coded `fallback_to_system: true` is gone); fallback off gives `SourceRoute::Unavailable`, which opens nothing (`win/capture.rs:310-314`). **Labels:** `route.rs:39-49` (`SYSTEM_LOOPBACK_SOURCES = {Game, Voice}`); the route is sent before the first packet of that route (`win/capture.rs:209-216`) and applied in `engine.rs:961-965` → `set_route` `:463-473` (the wide label stays on until the buffered samples are out); every track keeps an 8-block source history (`engine.rs:300-308`); `crates/csl-capture/src/mux/mod.rs:582-590` (`track_sources`: union of AU stamps plus own role), `:754` (handler name from it); `mux/handler.rs:22,52-53` (`Game (system loopback)` written), `:69` (parsed back as `[game, voice]`). **Gate:** the desktop gate is unchanged and decides from the file (`apps/desktop/src-tauri/src/uploads.rs:455-499`): Game and Mix both may carry voice, so both are stripped, no audio is left, and the upload is refused (`:483-497`). **Status:** `crates/csl-contracts/src/recorder.rs:124-141` (`GameAudioMode`, `#[serde(other)] Unknown`), `:174`; `crates/csl-capture/src/engine/mod.rs:293-300` pushes a status when the mode changes | csl-audio `route::tests` 5 (incl. `only_not_implemented_and_class_not_registered_are_unsupported`, `transient_failures_are_not_sticky_and_unsupported_falls_back_only_when_allowed`), `engine::tests::system_loopback_frames_are_stamped_as_voice_and_not_sticky`, `threaded_engine_labels_a_system_loopback_source_and_reports_the_mode`; csl-capture `mux::tests::system_loopback_game_track_is_labelled_and_stripped_like_voice`, `engine::tests::system_loopback_game_audio_is_reported_labelled_and_stripped`, `mux::handler::tests::names_round_trip_and_unknown_names_are_rejected`; csl-contracts `system_loopback_fallback_is_opt_in`, `game_audio_mode_wire_and_compat`; new `security_round3::sec3_301_*` (3 pins) |
+| **SEC-301** desktop UI | **Open, in progress (T2.24, Agent 07).** Only the TS contract mirrors exist (`apps/desktop/src/lib/contracts.ts:179-186,403`, `src/test/contractSchemas.ts:188-189,233`). There is no Settings toggle and no warning while `game_audio_mode` is `system_loopback`/`unknown`, and no notice for `unavailable`. **Privacy impact today: none**, because the fallback cannot be switched on from the app, so it stays off. The toggle must not ship without the warning | `rg allow_system_loopback_fallback apps/desktop/src` finds only the two mirror files | `security_round3::sec3_301_desktop_shows_the_fallback_toggle_and_warning` (`#[ignore]`, **fails today**) |
+| **SEC-302** upload queue bound to the account | **Fixed** (desktop; csl-uploader unchanged). Info residuals: SEC-315 | **Owner record:** `uploads.rs:145-159` (`UploadLocal {owner, held, voice_opt_in}`), written before the item can start (`:1132-1141`). **Session end:** `core.rs:450-467` (`on_signed_in(false)` → `session_ended(true)` for sign-out, revocation, expiry and deletion), `uploads.rs:814-832` (clears the confirmed account, holds every item that would run on its own, including retryable failures (`runs_on_its_own`, `:170-178`), deletes staging copies); `delete_account` cancels the deleted account's items (`core.rs:899-905`, `uploads.rs:836-846`). **Sign-in:** `core.rs:818` (`sign_in_started` clears the stored account), `:835-844` (hold, then `GET /v1/me`, then `account_confirmed`); `uploads.rs:853-900` (only the confirmed account's held items resume; others are held; `auth_restored()` only on a newly confirmed generation, after the holds, `:890-896`). Paused items are skipped by `auth_restored` (`crates/csl-uploader/src/worker.rs:394-400`) and `pause` turns a failed item into `Paused` (`worker.rs:305-312`), so no other account's auth failure can be re-queued. **Token gate:** `auth.rs:615-640` (no token unless the session generation is confirmed, `:629`). **Start-up:** `uploads.rs:313-324` (foreign or unknown owners load as paused + held). **Manual resume/retry:** `uploads.rs:1073-1077` (another owner → `validation_failed`), UI reason `other_account` (`:1277-1284`; `src/lib/uploadIssue.ts:138`) | desktop `sec_302_queue_as_a_sign_out_sign_in_as_b_nothing_uploads`, `sec_302_startup_holds_uploads_of_anyone_but_the_confirmed_account` (**run here: pass**); new pin `sec3_302_303_312_desktop_controls_and_tests_stay_in_place` |
+| **SEC-303** withdrawn voice consent | **Fixed.** Info residual: an upload already sending its last part can still complete before the pause takes effect; after that, withdrawing consent means deleting the clip | `uploads.rs:724-737` (`upload_voice_tracks` true → false spawns `voice_consent_withdrawn`), `:742-766` (runnable items of the signed-in account are re-prepared; others are paused, held and their staging copies deleted), `:927-946` (`voice_needs_reprepare`: prepared with voice, or stored tracks may carry voice), `:968-991` (`reprepare`: pause, wait for the run to stop, cancel (aborts the multipart session), re-run the SEC-201 gate through `enqueue_new`); paused/failed items are re-prepared on Resume/Retry (`:1088-1090`); start-up holds items prepared with voice while it is off (`:318`) | desktop `sec_303_turning_voice_off_reaches_queued_uploads` (**run here: pass**) |
+| **SEC-304** desktop part | **(a) Fixed:** the uploader is built with the desktop's allow-list (`uploads.rs:662-665` → `url_policy.rs:115-123`, `UrlPolicy::for_api(api_base, parse_host_list(CSL_UPLOAD_HOSTS))`); `auth_restored()` is called only after SEC-302's account confirmation (see SEC-302). **(c) Mitigated:** the desktop's `dev-loopback` feature is a compile error without `debug_assertions` (`apps/desktop/src-tauri/src/lib.rs:10-13`), and its only `allow_loopback_http` call is behind that feature (`url_policy.rs:118-121`); `sec3_ok_211` was updated for this in `938e1b2`. csl-uploader itself has no such guard, but in a release build nothing calls `allow_loopback_http`. **(b) Open:** see below. Info: two implementations of the same host rules remain (`apps/desktop/src-tauri/src/url_policy.rs:76-91` for thumbnails, `crates/csl-uploader/src/url_policy.rs:107-120` for parts) | desktop `sec_211_uploader_policy_uses_the_same_allow_list`, `sec_211_uploader_policy_refuses_http_without_the_dev_feature` (**run here: pass**); `security_round3::sec3_ok_211_*` |
+| **SEC-306** admin per-track badge | **Fixed** (lead `868c4f4`) | `apps/admin/src/lib/audio.ts:20-24` (a private role is always private; otherwise `sources` decide for every role; a Mix without `sources` fails closed) | admin `src/lib/__tests__/audio.test.ts:38` (`game` + `["game","voice"]` → badge; not run here); new pin `sec3_306_admin_badge_mirrors_the_contract` |
+| **SEC-309** activation params lifetime | **Fixed** (static; type-checked for `x86_64-pc-windows-msvc`, not run) | `crates/csl-audio/src/win/capture.rs:641-681` (`ActivationBlob`: params and `PROPVARIANT` on the heap, freed once in `Drop`), `:683-687` (owned by the completion handler), `:706-735` (the blob moves into the handler before `ActivateAudioInterfaceAsync`; the operation holds the handler until `ActivateCompleted`, so a timeout at `:743-746` no longer frees memory the operation may read) | new pin `sec3_309_activation_params_are_owned_by_the_completion_handler` |
+| **SEC-312** old session after re-login | **Fixed.** Info residual: if the revoke request fails (offline), the old tokens are dropped from memory and the family expires on its own (≤ 60 d), which is logged | `apps/desktop/src-tauri/src/auth.rs:375-393` (the replaced pair is kept **in memory only**, the generation is bumped), `:469-484` (`revoke_replaced`), `:487-527` (`POST /v1/auth/logout` with the old access token, refreshed once from the old refresh token if needed; 401 means already gone), `core.rs:848` (after the re-login completes) and `auth.rs:431` (sign-out); `:449-460` (a `session_revoked` for a replaced generation keeps the new session). Server: `services/api/src/auth/routes.rs:708-725` → `auth/mod.rs:267-287` (family revoked, its access tokens deleted, sockets closed) | desktop `relogin_revokes_the_replaced_session_on_the_server`, `realtime::tests::revocation_of_a_replaced_session_reconnects_with_the_new_one` (**run here: pass**) |
+| **SEC-313** own role always private | **Fixed** | `crates/csl-contracts/src/clip.rs:92-100` (`self.role == source` → true); csl-capture's file view agrees (`crates/csl-capture/src/mux/remux.rs:52-61`); admin mirror `audio.ts:21` | `security_round3::sec3_313_*` (un-ignored in T2.23, passes); csl-capture `mux::tests::layout_own_private_role_is_always_private` |
+
+### New Info items
+
+| ID | Sev | Owner | Location | Description | Fix |
+|---|---|---|---|---|---|
+| SEC-314 | Info | Agent 07 | `apps/desktop/src-tauri/src/uploads.rs:400-403`, `:489-497` | A clip recorded with the system-loopback fallback is refused correctly, but the message blames "Voice in the mix" ("…\"Voice in the mix\" was on when it was recorded"). That is wrong for this case and sends the player to the wrong setting. The desktop also has no gate test with a `Game (system loopback)` file (Agent 02 T2.23 request 6). The csl-capture remux test covers the strip itself. | When a stripped layout had a Game track carrying `voice`, use a separate text ("game audio was recorded from your whole PC, including voice chat"). Add a `sec_301_*` desktop test with a fake layout of `Game (system loopback)` + `Mix (Game + Voice)`: refused without opt-in, uploaded unchanged with it. |
+| SEC-315 | Info | Agent 07 | `uploads.rs:1073-1077`; `:1163-1172` | SEC-302 residuals. (a) Items queued by an older build have no owner (`owner_unknown`). They stay held, but whoever is signed in can press Resume and adopt them (`None => local.owner = Some(account)`). On a shared PC updated with uploads pending, player B can upload player A's clip into B's account by one explicit click on an item labelled as of unknown owner. (b) `upload_local` (owner UUID) is removed only when the clip is deleted, not when the upload is cancelled or finishes, or when the owner's account is deleted. | (a) Ask before adopting: "This upload was queued before accounts were recorded. Upload it to *your* account?", or cancel `owner_unknown` items once and let the player re-upload. (b) Delete `upload_local` in `account_deleted` for the cancelled items and when an item is cancelled or uploaded (keep `voice_opt_in` only while queued). |
+
+### Still open
+
+* **SEC-301 desktop UI** (T2.24, above). Recorder side closed.
+* **SEC-305** (Agent 08): `contains_private_audio` is still derived from client-declared
+  `sources` (`services/api/src/admin.rs:94-99`; `verifier.rs` does not read `hdlr`). It is a hint
+  for staff, not a control (privacy inventory row 25).
+* **SEC-307** (Agent 08, lead): the per-server `received`/`pending` counters are still live
+  (`services/api/src/highlights.rs:119-128`).
+* **SEC-308** (Agent 08): the hub has no closing state; `subscribe_*` after `shutdown_all()`
+  (`services/api/src/hub.rs:174-190,250`) is unchanged.
+* **SEC-310** (Agents 07, 09): both brand-copy plugins still `writeFileSync` the destination
+  without removing or checking a link (`apps/desktop/vite.config.ts:91`,
+  `apps/admin/vite.config.ts:82`). Reproduced by `sec3_310_*` (`#[ignore]`, fails today).
+* **SEC-311** (lead, human): "written CSL partner confirmation on file" is not yet in
+  `docs/release/release-checklist.md`.
+* **R2 wildcard, SEC-304(b)** (Agents 06, 07, 13): both policies accept any
+  `*.r2.cloudflarestorage.com` host (`crates/csl-uploader/src/url_policy.rs:112`,
+  `apps/desktop/src-tauri/src/url_policy.rs:81`). Pin the account host at build time. Reproduced
+  by `sec3_304_*` (`#[ignore]`, fails today).
+* **Windows hardware run:** §6 steps 28-32 and Agent 02's 33-35 (SEC-301 fallback off/on,
+  transient errors not sticky). It is needed for SEC-205, SEC-206, SEC-301 and SEC-309, which are
+  only type-checked here. Run it before the pilot.
+
+**Release blockers (revised proposal):** SEC-301 no longer blocks the pilot on the code side,
+because with default settings voice can no longer reach Game or Mix unlabelled. Before the pilot:
+(1) the Windows hardware run (steps 28-35); (2) if T2.24 lands before the pilot, the toggle ships
+only together with the warning. SEC-302 and SEC-303 are closed for the first public build.
+
+### Tests (2026-12-07, Linux dev container)
+
+* `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`:
+  `Finished`, no warnings.
+* `cargo test -p csl-integration-tests --test security_round3 --test security_round2`:
+  `security_round2` **ok. 8 passed**; `security_round3` **ok. 13 passed; 0 failed; 3 ignored**.
+  `-- --ignored`: **3 failed** (SEC-301 desktop UI, SEC-304(b), SEC-310), as intended.
+* New pins (passing): `sec3_301_game_system_loopback_track_parses_as_game_and_voice_and_is_private`,
+  `sec3_301_system_loopback_fallback_is_off_by_default`,
+  `sec3_301_only_not_supported_activation_errors_change_the_route`,
+  `sec3_301_recorder_reports_the_game_audio_mode`,
+  `sec3_302_303_312_desktop_controls_and_tests_stay_in_place`,
+  `sec3_306_admin_badge_mirrors_the_contract`,
+  `sec3_309_activation_params_are_owned_by_the_completion_handler`. csl-audio, csl-capture and
+  the desktop crate are not dependencies of the integration package (Agent 12's manifest), so
+  their rules are pinned with narrow source scans, and the behaviour is tested in their own
+  crates (below).
+* Run in the owning crates: csl-audio (`route::tests`, the two `system_loopback` engine tests):
+  **7 passed**; csl-capture with `dev-synthetic` (the handler, layout and end-to-end
+  system-loopback tests): **4 passed**; csl-contracts (`system_loopback_fallback_is_opt_in`,
+  `game_audio_mode_wire_and_compat`): **2 passed**; desktop `apps/desktop/src-tauri`
+  (`cargo test --lib` filtered to `sec_201`, `sec_302`, `sec_303`, `sec_211_uploader`,
+  `relogin_revokes`, `revocation_of_a_replaced`): **ok. 8 passed; 0 failed**.
+* `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`: exit 0 (covers the
+  SEC-301 capture loop and the SEC-309 `ActivationBlob`; type-check only).
+* Not run here: the admin and desktop TypeScript suites (SEC-306 test, SEC-302 UI tests);
+  T2.20/T2.25 reported them passing.
