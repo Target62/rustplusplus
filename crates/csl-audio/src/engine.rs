@@ -1286,9 +1286,11 @@ mod tests {
 
     /// Poll `cond` every few ms until it holds; panics with `what` after a generous deadline.
     /// F-44: the threaded test waits for observable conditions instead of sleeping a fixed
-    /// time and counting frames, so CPU starvation only slows it down.
+    /// time and counting frames, so CPU starvation only slows it down. The deadline only
+    /// bounds a genuine hang: the slowest of 30 runs on 4 cores with 4 busy-loop hogs, the
+    /// rest of the suite and other workspace builds running took 54 s.
     fn wait_for<T>(what: &str, mut cond: impl FnMut() -> Option<T>) -> T {
-        const DEADLINE: Duration = Duration::from_secs(60);
+        const DEADLINE: Duration = Duration::from_secs(180);
         let start = std::time::Instant::now();
         loop {
             if let Some(v) = cond() {
