@@ -24,6 +24,7 @@ async fn ready(axum::extract::State(state): axum::extract::State<AppState>) -> R
         Ok(_) => Json(json!({ "status": "ok" })).into_response(),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "5")],
             Json(json!({ "code": "unavailable", "message": "database unavailable" })),
         )
             .into_response(),

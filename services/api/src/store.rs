@@ -12,7 +12,7 @@
 //! The macro expands to a concrete (non-generic) impl, which lets the compiler see that the
 //! implementor's futures are `Send`.
 
-use csl_storage::{ObjectHead, PartEtag, PartInfo, StorageError};
+use csl_storage::{ObjectHead, PartEtag, PartInfo, StorageError, ranged_get, streaming_sha256};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,128 +119,7 @@ pub trait Store: Send + Sync {
     }
 }
 
-/// SHA-256 of an object as streamed by [`Store::hash_object`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectDigest {
-    pub sha256: [u8; 32],
-    /// Bytes hashed (`max_bytes + 1` when the object was longer than allowed).
-    pub bytes: u64,
-}
-
-impl ObjectDigest {
-    pub fn sha256_hex(&self) -> String {
-        hex::encode(self.sha256)
-    }
-}
-
-/// HTTP client for [`Store::hash_object`]'s default implementation (no total timeout: objects
-/// are multi-GB; inactivity is bounded by `read_timeout`).
-static STREAM_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
-    std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("csl-api/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| e.to_string())
-    });
-
-/// `GET url`, hashing the body chunk by chunk; stops after `max_bytes + 1` bytes.
-async fn streaming_sha256(url: &str, max_bytes: u64) -> StoreResult<Option<ObjectDigest>> {
-    use sha2::Digest;
-    let http = STREAM_HTTP
-        .as_ref()
-        .map_err(|e| StorageError::Transport(e.clone()))?;
-    let mut resp = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| StorageError::Transport(e.without_url().to_string()))?;
-    match resp.status().as_u16() {
-        200 => {}
-        404 => return Ok(None),
-        s => {
-            return Err(StorageError::Backend {
-                status: Some(s),
-                message: "GET failed".into(),
-            });
-        }
-    }
-    let limit = max_bytes.saturating_add(1);
-    let mut hasher = sha2::Sha256::new();
-    let mut bytes: u64 = 0;
-    while bytes < limit {
-        let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| StorageError::Transport(e.without_url().to_string()))?
-        else {
-            break;
-        };
-        let room = usize::try_from(limit - bytes).unwrap_or(usize::MAX);
-        let take = &chunk[..chunk.len().min(room)];
-        hasher.update(take);
-        bytes += u64::try_from(take.len()).unwrap_or(u64::MAX);
-    }
-    Ok(Some(ObjectDigest {
-        sha256: hasher.finalize().into(),
-        bytes,
-    }))
-}
-
-/// HTTP client for [`Store::read_prefix`]'s default implementation.
-static RANGE_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
-    std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("csl-api/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| e.to_string())
-    });
-
-/// `GET url` with `Range: bytes=0-{len-1}`; at most `len` bytes are buffered.
-async fn ranged_get(url: &str, len: u32) -> StoreResult<Option<Vec<u8>>> {
-    let http = RANGE_HTTP
-        .as_ref()
-        .map_err(|e| StorageError::Transport(e.clone()))?;
-    let want = usize::try_from(len).unwrap_or(usize::MAX);
-    let mut resp = http
-        .get(url)
-        .header(
-            reqwest::header::RANGE,
-            format!("bytes=0-{}", len.saturating_sub(1)),
-        )
-        .send()
-        .await
-        .map_err(|e| StorageError::Transport(e.without_url().to_string()))?;
-    match resp.status().as_u16() {
-        200 | 206 => {}
-        404 => return Ok(None),
-        // Range not satisfiable: the object is empty.
-        416 => return Ok(Some(Vec::new())),
-        s => {
-            return Err(StorageError::Backend {
-                status: Some(s),
-                message: "ranged GET failed".into(),
-            });
-        }
-    }
-    let mut out = Vec::with_capacity(want.min(64 * 1024));
-    while out.len() < want {
-        match resp
-            .chunk()
-            .await
-            .map_err(|e| StorageError::Transport(e.without_url().to_string()))?
-        {
-            Some(c) => out.extend_from_slice(&c[..c.len().min(want - out.len())]),
-            None => break,
-        }
-    }
-    Ok(Some(out))
-}
+pub use csl_storage::ObjectDigest;
 
 pub type DynStore = Arc<dyn Store>;
 

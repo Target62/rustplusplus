@@ -738,6 +738,30 @@ pub struct TelemetryEngineStats {
     /// Ordered by server id.
     #[serde(default)]
     pub servers: Vec<ServerEngineCounters>,
+    /// T2.21 (additive): matches / scrim sessions closed after `match_idle_timeout_ms` without
+    /// an event, summed over all engines. Absent from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_matches: Option<u64>,
+    /// T2.21 (additive): sizes of the state the engines retain, summed over all engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<EngineStateSummary>,
+}
+
+/// Retained highlight-engine state, summed over all engines (`TelemetryEngineStats::state`).
+/// A steadily growing value with no traffic indicates a state leak.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineStateSummary {
+    pub servers: u64,
+    pub matches: u64,
+    pub ended_matches: u64,
+    pub scrims: u64,
+    pub players: u64,
+    pub pending: u64,
+    pub buffered: u64,
+    pub dedupe_ids: u64,
+    pub bound_match_ids: u64,
+    pub floors: u64,
 }
 
 /// `POST /v1/admin/servers`
@@ -1352,6 +1376,8 @@ mod tests {
                     ..Default::default()
                 },
             }],
+            expired_matches: None,
+            state: None,
         };
         let golden = serde_json::json!({
             "max_event_age_ms": 600000,
