@@ -19,8 +19,8 @@ const withRc = (rate_control: RateControl, patch: Partial<AppSettings['video']> 
 };
 
 describe('replay memory estimate (P-H6)', () => {
-  it('uses the measured 1.06–1.09× ring overhead from BENCHMARKS.md', () => {
-    expect(RING_OVERHEAD).toEqual({ low: 1.06, high: 1.09 });
+  it('uses the T2.81 ring overhead: 1.02× resident low end, 1.12× allocated worst case', () => {
+    expect(RING_OVERHEAD).toEqual({ low: 1.02, high: 1.12 });
   });
 
   it('CBR: bitrate × (length + one keyframe interval) × overhead, not an estimate', () => {
@@ -32,15 +32,15 @@ describe('replay memory estimate (P-H6)', () => {
     expect(e.audioKbps).toBe(640);
     expect(e.seconds).toBe(151);
     expect(e.payloadBytes).toEqual({ low: payload, high: payload });
-    expect(e.residentBytes.low).toBeCloseTo(payload * 1.06);
-    expect(e.residentBytes.high).toBeCloseTo(payload * 1.09);
+    expect(e.residentBytes.low).toBeCloseTo(payload * 1.02);
+    expect(e.residentBytes.high).toBeCloseTo(payload * 1.12);
   });
 
   it('VBR: target bitrate for the low end, peak bitrate for the high end and the suggestion', () => {
     const e = estimateReplayMemory(base()); // VBR 30 / 45 Mbps, 150 s
     expect(e.videoKbps).toEqual({ avg: 30_000, peak: 45_000 });
-    expect(e.residentBytes.low).toBeCloseTo((((30_000 + 640) * 1000 * 151) / 8) * 1.06);
-    expect(e.residentBytes.high).toBeCloseTo((((45_000 + 640) * 1000 * 151) / 8) * 1.09);
+    expect(e.residentBytes.low).toBeCloseTo((((30_000 + 640) * 1000 * 151) / 8) * 1.02);
+    expect(e.residentBytes.high).toBeCloseTo((((45_000 + 640) * 1000 * 151) / 8) * 1.12);
     // The default 1 GiB cap holds the default profile even at its peak.
     expect(e.residentBytes.high).toBeLessThan(1024 * MIB);
     expect(e.suggestedCapMb).toBe(1024);

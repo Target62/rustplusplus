@@ -841,7 +841,7 @@ function MemoryEstimate({ est, s }: { est: ReplayEstimate; s: AppSettings }) {
       <strong className="tabular">
         {formatByteRange(est.residentBytes.low, est.residentBytes.high)}
       </strong>{' '}
-      (estimate: bitrate × length, plus the measured 1.06–1.09× buffer overhead).
+      (estimate: bitrate × length, plus 2–12 % buffer overhead from a synthetic benchmark).
       {est.bitrateIsEstimate && (
         <>
           {' '}

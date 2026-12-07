@@ -3,8 +3,12 @@
  * pick a memory limit that actually holds their buffer length.
  *
  * What is measured and what is not:
- * - MEASURED: the ring keeps 1.06–1.09× the encoded payload resident (BENCHMARKS.md §1 "Replay
- *   ring", synthetic H.264 at 60/144/240 fps, Linux container). That is {@link RING_OVERHEAD}.
+ * - MEASURED (BENCHMARKS.md §T2.81; Linux, glibc, synthetic packet sizes; not measured on
+ *   Windows): with the production `PacketArena` the ring keeps 1.02–1.06× the encoded payload
+ *   resident. In a synthetic worst case (unused chunk tails) it allocates up to 1.12×; Linux does
+ *   not count those never-written tails as resident, but Windows may count them toward the commit
+ *   charge (not measured). {@link RING_OVERHEAD} spans 1.02 to that 1.12 worst case (lead
+ *   decision, T2.82), so the high end and the suggested limit lean to the safe side.
  * - SETTING: with CBR/VBR the video bitrate is what the player chose.
  * - ESTIMATE (not measured): with CQP the bitrate depends on the picture. We scale a fixed
  *   bits-per-pixel figure with width × height × fps, anchored at 40 Mbps for 1080p60 at QP 20
@@ -15,8 +19,15 @@
 import type { AppSettings } from './contracts';
 import { LIMITS } from './settingsValidation';
 
-/** Measured resident memory / encoded payload of the replay ring (BENCHMARKS.md §1). */
-export const RING_OVERHEAD = { low: 1.06, high: 1.09 } as const;
+/**
+ * Replay-ring memory / encoded payload with the T2.75 packet arena (BENCHMARKS.md §T2.81:
+ * Linux, glibc, synthetic packet sizes; 3 runs per profile, deterministic).
+ * - `low` 1.02: the bottom of the measured Linux resident range (1.02–1.06×).
+ * - `high` 1.12: the measured allocated worst case (synthetic packet sizes that leave chunk tails
+ *   unused, 1.117×). Those tails are not resident on Linux; Windows may count them toward the
+ *   commit charge (not measured), so the high end uses it.
+ */
+export const RING_OVERHEAD = { low: 1.02, high: 1.12 } as const;
 
 /** The QP the CQP estimate is anchored at (also the UI's default when switching to CQP). */
 export const CQP_REFERENCE_QP = 20;
@@ -47,7 +58,7 @@ export interface ReplayEstimate {
   seconds: number;
   /** Encoded payload, bytes, at the average and the peak bitrate. */
   payloadBytes: { low: number; high: number };
-  /** Resident memory, bytes: payload × measured ring overhead (avg × 1.06 … peak × 1.09). */
+  /** Buffer memory, bytes: payload × ring overhead (avg × 1.02 … peak × 1.12, §T2.81). */
   residentBytes: { low: number; high: number };
   /** Smallest memory limit (MiB, slider step) that holds the high figure. */
   suggestedCapMb: number;

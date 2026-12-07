@@ -179,7 +179,9 @@ describe('Replay memory sizing (P-H6)', () => {
   it('defaults: estimate with the measured overhead, no warning, and the 1440p144 / 4K60 guide', async () => {
     render(<Settings section="replay" />);
     const slider = await screen.findByRole('slider', { name: 'Memory limit' });
-    expect(slider).toHaveAccessibleDescription(/measured 1\.06–1\.09× buffer overhead/);
+    expect(slider).toHaveAccessibleDescription(
+      /plus 2–12 % buffer overhead from a synthetic benchmark\)/,
+    );
     expect(slider).not.toHaveAccessibleDescription(/limit is lower/);
     expect(screen.queryByRole('button', { name: /^Use / })).not.toBeInTheDocument();
 
@@ -190,7 +192,7 @@ describe('Replay memory sizing (P-H6)', () => {
       if (!r) throw new Error(`${label} row missing`);
       return r;
     };
-    // Estimates (CQP 20, 150 s + 1 s keyframe, 4 × 160 kbps audio, × 1.09).
+    // Estimates (CQP 20, 150 s + 1 s keyframe, 4 × 160 kbps audio, × 1.12).
     expect(row('1440p144')).toHaveTextContent('170.7 Mbps');
     expect(row('1440p144')).toHaveTextContent('3.5 GB');
     expect(row('4K60')).toHaveTextContent('160 Mbps');
@@ -205,7 +207,7 @@ describe('Replay memory sizing (P-H6)', () => {
     render(<Settings section="replay" />);
     const slider = await screen.findByRole('slider', { name: 'Memory limit' });
     // Native resolution: the live recorder reports a 2560×1440 capture at 60 fps.
-    // 71.1 Mbps + 4 × 160 kbps over 151 s = 1.26 GiB payload; × 1.06 … × 1.09.
+    // 71.1 Mbps + 4 × 160 kbps over 151 s = 1.26 GiB payload; × 1.02 … × 1.12.
     expect(slider).toHaveAccessibleDescription(/needs about 1\.3–1\.4 GB \(estimate/);
     expect(slider).toHaveAccessibleDescription(
       /assumes about 71\.1 Mbps for 2560×1440 at 60 fps \(current capture size\) — an estimate, not a measurement/,
