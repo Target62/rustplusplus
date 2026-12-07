@@ -98,11 +98,19 @@ Back it up in a password manager / secret manager that is separate from the data
 
 ## Connection sizing (ADR-0018)
 
-PostgreSQL `max_connections` must cover, per API instance: the sqlx pool (`CSL_DB_MAX_CONNECTIONS`
-in `env.example`) plus the cluster guard session. ADR-0018 phase 0 adds **+1 idle session
-connection per instance** (it holds the advisory locks `CSLSINGL`, `CSLLDENG`, `CSLLDMNT` and
-checks them every 60 s). Later phases add a LISTEN connection and a leader session per instance;
-size for phase 0 as `instances * (pool + 1)` plus headroom for backups, `psql` and migrations.
+PostgreSQL `max_connections` must cover, per API instance, the sqlx pool
+(`CSL_DB_MAX_CONNECTIONS` in `env.example`) plus the cluster sessions:
+
+* **single mode:** pool + 1 (the idle guard session; it holds the advisory locks `CSLSINGL`,
+  `CSLLDENG`, `CSLLDMNT` and checks them every 60 s).
+* **postgres mode:** pool + 2 (the LISTEN connection and the leader session); no guard (R94-07).
+
+Size as `instances * (pool + extra)` plus headroom for backups, `psql` and migrations. Until
+ADR-0018 phase 3 the deploy files run exactly ONE instance (multi-instance is unsupported).
+
+**Phase 3 note (not active; do not change the live Caddy/Fly config yet):** with N > 1 the load
+balancer must probe `/health/ready` at least every 10 s with a timeout of at least 5 s
+(T2.99/T2.103).
 
 `CSL_DATABASE_SESSION_URL` (defaults to `CSL_DATABASE_URL`) must be a **direct connection or a
 session-mode pooler**. Never point it at a transaction-mode pooler (PgBouncer `pool_mode =

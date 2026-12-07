@@ -386,3 +386,22 @@ The README had no existing pool-size text; `CSL_DB_MAX_CONNECTIONS` is reference
 None.
 ### Recommended next steps
 Update the sizing note when ADR-0018 phases 1-2 add LISTEN and leader connections.
+
+## 2026-12-07 - T2.106 ADR-0018 phase 2 ops docs
+
+### Tasks completed
+* `docs/release/ops-alerting.md`: replaced the stale "refuses to start until phases 1-2" text;
+  added "Cluster alerts (ADR-0018 phase 3, not active)" from `ClusterHealth` fields plus literal
+  cluster log strings. Thresholds only from the ADR/field docs, else "TBD with Agent 10's budget".
+* `infra/deploy/README.md`: connection sizing now single = pool+1, postgres = pool+2 (no guard,
+  R94-07); phase-3 note: probe `/health/ready` every >=10 s, timeout >=5 s. Live configs untouched.
+* grep of infra/deploy and docs/release found no other stale phase statements.
+### Tests performed
+`bash infra/deploy/check-env-reference.sh` (result in commit run).
+### Outstanding issues
+Duration thresholds for listener/leader-session/bus-degraded logs are TBD.
+### Dependencies on other agents
+* Agent 08: `services/api/README.md` line ~67 still says postgres is "not implemented yet".
+* Agent 10: budget for the TBD thresholds.
+### Recommended next steps
+Make the phase-3 alerts live and validate Caddy with several upstreams before allowing N = 2.
