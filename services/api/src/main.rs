@@ -210,7 +210,8 @@ async fn serve_api() -> anyhow::Result<()> {
     // ADR-0018 Decision 1: the mixed-mode guard (one dedicated idle connection holding the
     //`single`-mode locks). Started only here, never by `build_state`; a failure to connect
     // logs a warning and never affects serving.
-    let guard = csl_api::cluster::Guard::spawn(csl_api::cluster::GuardConfig::from_config(&cfg));
+    // In `postgres` mode there is none (R94-07): the check runs on the leader session.
+    let guard = csl_api::cluster::start_guard(&cfg);
 
     let sink = Arc::new(
         EngineSink::new(pool.clone(), cfg.highlight_engine_config())
@@ -239,7 +240,9 @@ async fn serve_api() -> anyhow::Result<()> {
         .await;
     sink.flush().await;
     // Closing the guard's session releases its locks at once, so a successor starts cleanly.
-    guard.shutdown(std::time::Duration::from_secs(5)).await;
+    if let Some(guard) = guard {
+        guard.shutdown(std::time::Duration::from_secs(5)).await;
+    }
     tracing::info!("csl-api stopped");
     Ok(())
 }

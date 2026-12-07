@@ -50,6 +50,7 @@ fn guard_cfg(app: &TestApp, mode: ClusterMode) -> GuardConfig {
         mode,
         url: app.cfg.session_url().to_owned(),
         interval: Duration::from_millis(100),
+        after_connect_sql: None,
     }
 }
 
@@ -529,6 +530,7 @@ async fn an_unreachable_guard_database_is_retried_quietly() {
         mode: ClusterMode::Single,
         url: "postgres://postgres:postgres@127.0.0.1:1/none".into(),
         interval: Duration::from_millis(50),
+        after_connect_sql: None,
     });
     let st = g.status();
     tokio::time::sleep(Duration::from_millis(400)).await;
