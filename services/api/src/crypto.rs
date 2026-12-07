@@ -145,14 +145,18 @@ impl std::fmt::Debug for DerivedPair {
 
 struct Ring {
     current: EpochKey,
+    /// When `current` was drawn.
     born: std::time::Instant,
+    /// The demoted key and when *it* was drawn (its lifetime runs from then, not from demotion).
     previous: Option<(EpochKey, std::time::Instant)>,
 }
 
 /// ADR-0017 Decision 3: ephemeral random derivation keys, in process memory only (never
 /// persisted, logged or derived from configuration). Holds the current and the previous key and
-/// rotates every `period` (= G): a key is used for derivation only while current, so each key
-/// lives at most 2G. Rotation is lazy (on access) and also driven by [`Self::tick`].
+/// rotates every `period` (= G): a key is used for derivation only while current, and every key
+/// is unusable 2G after it was drawn (checked on each access, so the bound does not depend on a
+/// timer). [`Self::tick`] (every [`tick_every`]) erases expired keys from an idle process, so a
+/// key is held in memory at most 2G + one tick interval.
 pub struct EpochKeyRing {
     period: std::time::Duration,
     ring: std::sync::Mutex<Ring>,
@@ -183,6 +187,12 @@ impl EpochKeyRing {
     }
 
     fn rotate_locked(&self, r: &mut Ring, now: std::time::Instant) {
+        // F-74: the previous key goes 2G after it was drawn, however late the demotion ran.
+        if let Some((_, drawn)) = &r.previous
+            && now.saturating_duration_since(*drawn) >= self.period.saturating_mul(2)
+        {
+            r.previous = None;
+        }
         let age = now.saturating_duration_since(r.born);
         if age < self.period {
             return;
@@ -194,7 +204,7 @@ impl EpochKeyRing {
         } else {
             let new = EpochKey::draw(Some(r.current.epoch));
             let old = std::mem::replace(&mut r.current, new);
-            r.previous = Some((old, now));
+            r.previous = Some((old, r.born));
         }
         r.born = now;
     }
@@ -238,9 +248,41 @@ impl EpochKeyRing {
         let mut r = self.lock();
         let new = EpochKey::draw(Some(r.current.epoch));
         let old = std::mem::replace(&mut r.current, new);
-        r.previous = Some((old, std::time::Instant::now()));
+        r.previous = Some((old, r.born));
         r.born = std::time::Instant::now();
     }
+
+    /// Whether the ring still holds `epoch` in memory (no rotation).
+    #[cfg(test)]
+    fn holds(&self, epoch: i64) -> bool {
+        let r = self.lock();
+        r.current.epoch == epoch || r.previous.as_ref().is_some_and(|(k, _)| k.epoch == epoch)
+    }
+
+    #[cfg(test)]
+    fn tick_at(&self, now: std::time::Instant) {
+        let mut r = self.lock();
+        self.rotate_locked(&mut r, now);
+    }
+
+    #[cfg(test)]
+    fn get_at(&self, epoch: i64, now: std::time::Instant) -> Option<EpochKey> {
+        let mut r = self.lock();
+        self.rotate_locked(&mut r, now);
+        if r.current.epoch == epoch {
+            return Some(r.current.duplicate());
+        }
+        match &r.previous {
+            Some((k, _)) if k.epoch == epoch => Some(k.duplicate()),
+            _ => None,
+        }
+    }
+}
+
+/// Interval of the idle-process key timer for a window of `grace_s` seconds: a quarter of G,
+/// at most 5 s, at least 1 s (F-74).
+pub fn tick_every(grace_s: u64) -> std::time::Duration {
+    std::time::Duration::from_secs((grace_s / 4).clamp(1, 5))
 }
 
 /// Constant-time equality of two byte strings (a length mismatch is `false`).
@@ -432,6 +474,42 @@ mod tests {
         ring.reset();
         assert!(ring.get(second.epoch()).is_none() && ring.get(third.epoch()).is_none());
         assert_eq!(format!("{first:?}"), "EpochKey(<redacted>)");
+    }
+
+    /// F-74: whatever the timer granularity, no key is usable or held later than 2G after it was
+    /// drawn (plus one tick for the idle erase).
+    #[test]
+    fn key_lifetime_is_bounded_by_two_periods_from_its_draw() {
+        use std::time::Duration;
+        let g = Duration::from_secs(30);
+        let ring = EpochKeyRing::new(g);
+        let t0 = std::time::Instant::now();
+        let first = ring.current().epoch();
+        // A late demotion (the timer fired at 1.9 G) must not extend the key's life.
+        ring.tick_at(t0 + g.mul_f64(1.9));
+        assert!(ring.get_at(first, t0 + g.mul_f64(1.9)).is_some());
+        assert!(ring.get_at(first, t0 + g.mul_f64(1.99)).is_some());
+        assert!(ring.get_at(first, t0 + g * 2).is_none(), "gone at 2G");
+        // Idle: the tick erases the key at 2G + one tick interval at the latest.
+        let ring = EpochKeyRing::new(g);
+        let t0 = std::time::Instant::now();
+        let first = ring.current().epoch();
+        let tick = tick_every(30);
+        assert_eq!(tick, Duration::from_secs(5));
+        let mut t = Duration::ZERO;
+        let mut gone_at = None;
+        while t <= g * 3 {
+            ring.tick_at(t0 + t);
+            if gone_at.is_none() && !ring.holds(first) {
+                gone_at = Some(t);
+            }
+            t += tick;
+        }
+        let gone_at = gone_at.expect("dropped");
+        assert!(gone_at >= g * 2 && gone_at <= g * 2 + tick, "{gone_at:?}");
+        assert_eq!(tick_every(0), Duration::from_secs(1));
+        assert_eq!(tick_every(3), Duration::from_secs(1));
+        assert_eq!(tick_every(600), Duration::from_secs(5));
     }
 
     #[test]

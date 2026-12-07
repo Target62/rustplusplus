@@ -1330,3 +1330,67 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 1. Lead merges and applies the API.md edits; Agent 13 adds the runbook gate and env vars.
 2. Keep G=0 in every deployment until the gate has passed; then turn it on in staging first.
 3. Follow-up: expose the refresh counters in admin stats or the monitor view.
+
+## 2026-12-07 — T2.58: ADR-0017 follow-ups F-73 and F-74
+
+### Tasks completed
+* **F-73 (I-01).** Two deterministic tests in `services/api/tests/t255_refresh_window.rs`. Both
+  hold the family row from a separate connection and use `pg_stat_activity.query` of the blocked
+  backends (`wait_event_type = 'Lock'`) to prove *which* lock each refresh waits on, then release.
+  * `replay_waits_on_the_successor_share_lock_behind_a_rotation_of_it` (T1/T2): the rotation of R1
+    holds R1 and waits for the family; the replay of R0 must block on `... FOR SHARE`; after
+    release the rotation is `Rotated` and the replay is `Reuse(SuccessorUsed)` (never a pair with a
+    used R1), family revoked, no armed row, no access tokens.
+  * `rotation_of_the_successor_waits_for_a_replay_that_holds_it_shared` (mirror): the replay holds
+    R0 and R1 (share) and waits for the family; the rotation of R1 blocks on `FOR UPDATE OF t`;
+    after release the replay returns the identical pair and the rotation succeeds.
+* **Mutation check (done).** Removed `FOR SHARE` from the successor select in
+  `auth/refresh.rs`: both new tests failed (the wait for a `FOR SHARE` waiter times out, and the
+  mirror test never sees the rotation queue). Restored; the tree is unchanged
+  (`git diff` empty for `refresh.rs`).
+* **`clamp_staff_family_opt` with a deleted family: no test added.** The `None` arm cannot be
+  reached with a non-deadlocking setup. `refresh_tokens.family_id` is `ON DELETE CASCADE`, so
+  deleting a family must lock/delete every token row. The refresh holds the presented token row
+  `FOR UPDATE` before it touches the family, so a concurrent `DELETE` either (1) ran earlier, in
+  which case the token row is gone and the first query returns `Invalid` (a different arm), or (2)
+  runs later and waits for the refresh's token-row lock while the refresh needs the family row the
+  delete already holds, a lock cycle PostgreSQL breaks with `40P01` (an error, not `None`). The arm
+  stays as defence in depth (D17-04 (i), RE-4f).
+* **F-74 (I-02): fixed in code.** `EpochKeyRing` (`services/api/src/crypto.rs`) now stores the
+  draw time of the demoted key and drops it 2G after it was *drawn*, checked on every access, so a
+  late demotion (idle timer) no longer extends its life. Usable lifetime is exactly 2G from draw,
+  independent of any timer; memory residency is at most 2G plus one tick. The idle timer now runs
+  every `crypto::tick_every(G) = clamp(G/4, 1, 5)` s (was `ceil(G/2)`), used by `maintenance.rs`.
+  Unit test `key_lifetime_is_bounded_by_two_periods_from_its_draw` (injected clock) covers a late
+  demotion at 1.9G, the 2G cut-off, the idle tick bound (`2G <= gone <= 2G + tick`) and
+  `tick_every`. Default G stays 0 (window off, no ring activity). ADR text "2G" is now accurate;
+  no DECISIONS.md edit is needed.
+* **Flake fixed on the way.** `no_token_material_in_logs_or_audit_rows` failed intermittently
+  (about 1 run in 4 at the base commit, more often with 31 tests): other tests run without a
+  subscriber and can leave the `reuse detected` callsite cached as disabled. Added
+  a process-wide (`OnceLock` + `set_global_default`) log capture instead of a thread-local one
+  (a first attempt with `rebuild_interest_cache()` still flaked). 8/8 consecutive runs pass.
+
+### Files modified
+* `services/api/tests/t255_refresh_window.rs` (new tests, helpers `wait_for_waiter_running`,
+  `hold_family`; flake fix)
+* `services/api/src/crypto.rs` (ring drop rule, `tick_every`, unit test)
+* `services/api/src/maintenance.rs` (timer interval)
+* this report
+
+### Tests performed + results
+* `cargo test -p csl-api --test t255_refresh_window`: `test result: ok. 31 passed; 0 failed`
+  (8 consecutive runs).
+* `cargo test -p csl-api --lib crypto`: `test result: ok. 9 passed; 0 failed`.
+* `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `cargo test -p csl-api` (all targets): 264 passed, 0 failed.
+
+### Outstanding issues
+* None for F-73 / F-74. The `clamp_staff_family_opt` `None` arm remains untested (reason above).
+
+### Dependencies on other agents
+* Lead: mark F-73 and F-74 done in TASKS.md. SECURITY.md's derivation-secret row may drop the
+  "about 3G" caveat (key now at most 2G usable, 2G + <=5 s resident).
+
+### Recommended next steps
+* None required; keep `CSL_REFRESH_GRACE_S=0` until the deployment gate passes.
