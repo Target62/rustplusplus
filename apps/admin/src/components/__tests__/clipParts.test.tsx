@@ -1,10 +1,17 @@
 import type { ReactElement } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider, type Query } from '@tanstack/react-query';
+import { act, fireEvent, render } from '@testing-library/react';
 import type { AdminClipItem } from '../../api/contracts';
 import itemJson from '../../api/__fixtures__/admin/admin_clip_item.json';
-import { ClipThumb, HoverPreview, previewPlacement, resetThumbRefetchGuard } from '../clipParts';
+import {
+  ClipThumb,
+  HoverPreview,
+  THUMB_REFETCH_COOLDOWN_MS,
+  previewPlacement,
+  refetchExpiredThumb,
+  resetThumbRefetchGuard,
+} from '../clipParts';
 
 function withThumb(url: string): AdminClipItem {
   const i = structuredClone(itemJson) as AdminClipItem;
@@ -27,56 +34,140 @@ function setup(ui: (item: AdminClipItem) => ReactElement, item: AdminClipItem) {
 
 beforeEach(() => {
   resetThumbRefetchGuard();
+  vi.useFakeTimers({ toFake: ['Date'] });
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const flush = () => act(() => Promise.resolve());
+
 describe('thumbnail expiry refetch', () => {
-  it('refetches the owning queries once on error, then shows the glyph', () => {
+  it('refetches the queries holding the clip once on error, without cancelling, then shows the glyph', async () => {
     const item = withThumb('https://cdn.example.test/a.jpg?X-Amz-Expires=600');
     const { container, spy } = setup((i) => <ClipThumb item={i} />, item);
     fireEvent.error(container.querySelector('.thumb-img') as Element);
-    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([
-      ['queue'],
-      ['collection'],
-      ['clip', item.clip.id],
-    ]);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[1]).toEqual({ cancelRefetch: false });
+    const pred = spy.mock.calls[0]?.[0]?.predicate;
+    expect(pred).toBeDefined();
+    const q = (key: unknown[], data: unknown) =>
+      ({ queryKey: key, state: { data } }) as unknown as Query;
+    expect(pred?.(q(['clip', item.clip.id], undefined))).toBe(true);
+    expect(pred?.(q(['clip', 'other'], undefined))).toBe(false);
+    expect(pred?.(q(['queue', 1], { items: [item] }))).toBe(true);
+    expect(pred?.(q(['collection', 'c'], { collection: {}, items: [item] }))).toBe(true);
+    expect(pred?.(q(['queue', 1], { items: [] }))).toBe(false);
+    expect(pred?.(q(['servers'], { items: [item] }))).toBe(false);
     expect(container.querySelector('.thumb-img')).toBeNull();
     expect(container.querySelector('.thumb-art')).not.toBeNull();
   });
 
-  it('swaps the image back in for a fresh URL; each URL is refetched for at most once', () => {
+  it('a fresh URL that also fails does not refetch again within the cooldown', async () => {
     const item = withThumb('https://cdn.example.test/a.jpg?sig=1');
-    const { container, calls, rerender, qc, ui } = setup((i) => <ClipThumb item={i} />, item);
+    const { container, spy, rerender, qc, ui } = setup((i) => <ClipThumb item={i} />, item);
     fireEvent.error(container.querySelector('.thumb-img') as Element);
-    expect(calls).toHaveLength(3);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
+    // the refetch presigned a new URL; it fails as well
     const fresh = { ...item, thumbnail_url: 'https://cdn.example.test/a.jpg?sig=2' };
     rerender(<QueryClientProvider client={qc}>{ui(fresh)}</QueryClientProvider>);
-    const img = container.querySelector('.thumb-img');
-    expect(img?.getAttribute('src')).toContain('sig=2');
-    fireEvent.error(img as Element);
-    expect(calls).toHaveLength(6);
-    rerender(<QueryClientProvider client={qc}>{ui(item)}</QueryClientProvider>);
-    // sig=1 was already refetched for; remounting it and failing again must not loop
     fireEvent.error(container.querySelector('.thumb-img') as Element);
-    expect(calls).toHaveLength(6);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.thumb-art')).not.toBeNull();
+    // and a third URL later, still inside the cooldown
+    vi.setSystemTime(Date.now() + THUMB_REFETCH_COOLDOWN_MS - 1000);
+    const third = { ...item, thumbnail_url: 'https://cdn.example.test/a.jpg?sig=3' };
+    rerender(<QueryClientProvider client={qc}>{ui(third)}</QueryClientProvider>);
+    fireEvent.error(container.querySelector('.thumb-img') as Element);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('does not loop when the same URL comes back after a remount', () => {
+  it('refetches again once the cooldown has passed', async () => {
+    const item = withThumb('https://cdn.example.test/a.jpg?sig=1');
+    const { container, spy, rerender, qc, ui } = setup((i) => <ClipThumb item={i} />, item);
+    fireEvent.error(container.querySelector('.thumb-img') as Element);
+    await flush();
+    vi.setSystemTime(Date.now() + THUMB_REFETCH_COOLDOWN_MS + 1);
+    const fresh = { ...item, thumbnail_url: 'https://cdn.example.test/a.jpg?sig=2' };
+    rerender(<QueryClientProvider client={qc}>{ui(fresh)}</QueryClientProvider>);
+    fireEvent.error(container.querySelector('.thumb-img') as Element);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not loop when the same URL comes back after a remount', async () => {
     const item = withThumb('https://cdn.example.test/same.jpg');
     const first = setup((i) => <ClipThumb item={i} />, item);
     fireEvent.error(first.container.querySelector('.thumb-img') as Element);
-    expect(first.calls).toHaveLength(3);
+    await flush();
+    expect(first.spy).toHaveBeenCalledTimes(1);
     first.unmount();
     const second = setup((i) => <ClipThumb item={i} />, item);
     fireEvent.error(second.container.querySelector('.thumb-img') as Element);
-    expect(second.calls).toHaveLength(0);
+    await flush();
+    expect(second.spy).toHaveBeenCalledTimes(0);
   });
 
-  it('the hover preview shares the guard with the thumbnail', () => {
+  it('coalesces 20 failing thumbnails into one invalidation', async () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries').mockImplementation(() => Promise.resolve());
+    const items = Array.from({ length: 20 }, (_, n) => {
+      const i = withThumb(`https://cdn.example.test/${n}.jpg`);
+      i.clip.id = `clip-${n}`;
+      return i;
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        {items.map((i) => (
+          <ClipThumb key={i.clip.id} item={i} />
+        ))}
+      </QueryClientProvider>,
+    );
+    for (const img of container.querySelectorAll('.thumb-img')) fireEvent.error(img);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
+    const pred = spy.mock.calls[0]?.[0]?.predicate;
+    expect(pred?.({ queryKey: ['clip', 'clip-19'], state: {} } as unknown as Query)).toBe(true);
+  });
+
+  it('does not cancel an in-flight list fetch', async () => {
+    const item = withThumb('https://cdn.example.test/f.jpg');
+    const qc = new QueryClient();
+    let started = 0;
+    let cancelled = 0;
+    let release: (v: { items: AdminClipItem[] }) => void = () => undefined;
+    const fetchPage = ({ signal }: { signal: AbortSignal }) => {
+      started += 1;
+      signal.addEventListener('abort', () => {
+        cancelled += 1;
+      });
+      return new Promise<{ items: AdminClipItem[] }>((r) => {
+        release = r;
+      });
+    };
+    const inflight = qc.query({ queryKey: ['queue', 1], queryFn: fetchPage });
+    await flush();
+    expect(started).toBe(1);
+    qc.setQueryData(['queue', 'seed'], { items: [item] });
+    refetchExpiredThumb(qc, item.clip.id);
+    await flush();
+    expect(started).toBe(1);
+    expect(cancelled).toBe(0);
+    release({ items: [item] });
+    await inflight;
+  });
+
+  it('the hover preview shares the guard with the thumbnail', async () => {
     const item = withThumb('https://cdn.example.test/h.jpg');
-    const { container, calls } = setup((i) => <HoverPreview item={i} />, item);
+    const { container, spy } = setup((i) => <HoverPreview item={i} />, item);
     fireEvent.error(container.querySelector('.hover-preview img') as Element);
-    expect(calls).toHaveLength(3);
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.hover-preview')).toBeNull();
   });
 });

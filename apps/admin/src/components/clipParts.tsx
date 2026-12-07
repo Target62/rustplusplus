@@ -51,26 +51,80 @@ export function KindChips({ kinds, max = 3 }: { kinds: HighlightKind[]; max?: nu
 
 /**
  * Presigned thumbnail URLs are short-lived (API.md: <= 10 min) and the API sends no expiry for
- * them, so a load error on a presigned URL is treated as "likely expired". We refetch the owning
- * queries once per clip and URL; if the refreshed URL is the same (or fails again) we stop and the
- * glyph stays. Bounded so a long session cannot grow it without limit.
+ * them, so a load error on a presigned URL is treated as "likely expired". Every list response
+ * re-presigns with a new URL, so the guard cannot be keyed by URL: it is a per-clip cooldown. A
+ * clip triggers at most one refetch per `THUMB_REFETCH_COOLDOWN_MS`; if the refreshed URL fails
+ * too, the glyph stays and nothing more is requested until the cooldown ends. Failures that
+ * arrive in the same tick (a page of broken thumbnails) are coalesced into one invalidation of
+ * only the queries that hold those clips, and it never cancels a fetch already in flight.
  */
-const refetchedThumbs = new Set<string>();
+export const THUMB_REFETCH_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_TRACKED_CLIPS = 500;
 
-/** Test hook: forget which thumbnails were already refetched. */
+const lastRefetchAt = new Map<string, number>();
+const pendingClips = new Map<QueryClient, Set<string>>();
+
+/** Test hook: forget cooldowns and pending batches. */
 export function resetThumbRefetchGuard(): void {
-  refetchedThumbs.clear();
+  lastRefetchAt.clear();
+  pendingClips.clear();
 }
 
-/** Returns true when a refetch was triggered (first error for this clip and URL). */
-export function refetchExpiredThumb(qc: QueryClient, clipId: string, url: string): boolean {
-  const key = `${clipId}\n${url}`;
-  if (refetchedThumbs.has(key)) return false;
-  if (refetchedThumbs.size >= 500) refetchedThumbs.clear();
-  refetchedThumbs.add(key);
-  void qc.invalidateQueries({ queryKey: ['queue'] });
-  void qc.invalidateQueries({ queryKey: ['collection'] });
-  void qc.invalidateQueries({ queryKey: ['clip', clipId] });
+/** True when `data` holds an item whose `clip.id` is in `ids` (queue/collection page shapes). */
+function holdsClip(data: unknown, ids: ReadonlySet<string>, depth = 0): boolean {
+  if (depth > 6 || typeof data !== 'object' || data === null) return false;
+  if (Array.isArray(data)) return data.some((d) => holdsClip(d, ids, depth + 1));
+  if ('clip' in data) {
+    const c = data.clip;
+    if (typeof c === 'object' && c !== null && 'id' in c && typeof c.id === 'string') {
+      if (ids.has(c.id)) return true;
+    }
+  }
+  return Object.values(data).some((d) => holdsClip(d, ids, depth + 1));
+}
+
+function flushThumbRefetch(qc: QueryClient): void {
+  const ids = pendingClips.get(qc);
+  pendingClips.delete(qc);
+  if (!ids || ids.size === 0) return;
+  void qc.invalidateQueries(
+    {
+      predicate: (q) => {
+        const head = q.queryKey[0];
+        if (head === 'clip') return typeof q.queryKey[1] === 'string' && ids.has(q.queryKey[1]);
+        if (head === 'queue' || head === 'collection') return holdsClip(q.state.data, ids);
+        return false;
+      },
+    },
+    { cancelRefetch: false },
+  );
+}
+
+/** Returns true when a refetch was scheduled (first error for this clip within the cooldown). */
+export function refetchExpiredThumb(qc: QueryClient, clipId: string): boolean {
+  const now = Date.now();
+  const last = lastRefetchAt.get(clipId);
+  if (last !== undefined && now - last < THUMB_REFETCH_COOLDOWN_MS) return false;
+  if (lastRefetchAt.size >= MAX_TRACKED_CLIPS) {
+    for (const [id, t] of lastRefetchAt) {
+      if (now - t >= THUMB_REFETCH_COOLDOWN_MS) lastRefetchAt.delete(id);
+    }
+    // Still full of live cooldowns: drop the oldest insertion rather than grow.
+    if (lastRefetchAt.size >= MAX_TRACKED_CLIPS) {
+      const oldest = lastRefetchAt.keys().next();
+      if (!oldest.done) lastRefetchAt.delete(oldest.value);
+    }
+  }
+  lastRefetchAt.set(clipId, now);
+  let ids = pendingClips.get(qc);
+  if (!ids) {
+    ids = new Set();
+    pendingClips.set(qc, ids);
+    queueMicrotask(() => {
+      flushThumbRefetch(qc);
+    });
+  }
+  ids.add(clipId);
   return true;
 }
 
@@ -97,7 +151,7 @@ export function ClipThumb({ item, children }: { item: AdminClipItem; children?: 
           referrerPolicy="no-referrer"
           onError={() => {
             // Glyph for this URL now; a refetch that yields a new URL swaps the image back in.
-            refetchExpiredThumb(qc, item.clip.id, url);
+            refetchExpiredThumb(qc, item.clip.id);
             setFailed(url);
           }}
         />
@@ -194,7 +248,7 @@ export function HoverPreview({ item }: { item: AdminClipItem }) {
         decoding="async"
         referrerPolicy="no-referrer"
         onError={() => {
-          refetchExpiredThumb(qc, item.clip.id, url);
+          refetchExpiredThumb(qc, item.clip.id);
           setFailed(url);
         }}
       />

@@ -677,3 +677,17 @@ Optional queue filter for `declared_understates` once the backend exposes a quer
 **Outstanding issues**: placement uses a fixed preview height (135 px + 8 px) matching the CSS width; jsdom has no layout, so flipping was tested with a mocked rect, not in a real browser. If an expired thumbnail comes from a view not backed by the three invalidated keys, only the glyph shows.
 **Dependencies on other agents**: optional, Agent 08: an `thumbnail_expires_at` field would allow proactive refresh; not assumed here.
 **Next steps**: check the flip in a real browser on the last queue rows.
+
+## 2026-12-07 T2.79: review T77-01 (Medium) and T77-12 (Nit)
+
+**Tasks completed**
+* T77-01: the thumbnail "refetch once" guard is now a per-clip cooldown (`THUMB_REFETCH_COOLDOWN_MS`, 5 min, module-level Map keyed by clip id, capped at 500, pruned of expired entries). The URL no longer matters, so a re-presigned URL that also fails cannot trigger another refetch within the cooldown; the second failure shows the glyph and stops (doc comment now true). Failures in the same tick are batched per `QueryClient` in a microtask into ONE `invalidateQueries` call with a predicate that matches only `['clip', id]` for failing ids and `['queue']`/`['collection']` queries whose cached data holds one of those clips; it passes `cancelRefetch: false`, so an in-flight list fetch is never cancelled. `refetchExpiredThumb(qc, clipId)` lost its `url` parameter.
+* T77-12: `useUpdateCollection` treats a `decode` ApiRequestError on the PATCH as success (resolves, no error UI), `onSettled` refetches `['collection', id]` and `['collections']` so the UI shows server truth, and logs `console.warn` only when `import.meta.env.DEV`.
+
+**Files modified** (apps/admin): src/components/clipParts.tsx, src/api/queries.ts, src/components/__tests__/clipParts.test.tsx, src/features/collections/__tests__/CollectionDetailPage.test.tsx.
+
+**Tests**: typecheck clean; lint clean; `Test Files  29 passed (29)`, `Tests  318 passed (318)` (new/replaced: new URL after refetch also fails -> no second refetch within cooldown; refetch again after cooldown; 20 failing thumbnails -> one invalidation; in-flight fetch not cancelled; predicate scope; malformed-but-successful PATCH is success, refetches and warns); build ok (`check-no-fixtures: dist/ is clean`); `pnpm a11y` 0 violations on all screens.
+
+**Outstanding issues**: the vitest `TimeoutOverflowWarning` noise exists on the baseline too (not from this change). A clip whose thumbnail is still broken after the cooldown gets one more refetch per 5 minutes while the page is open (intended).
+**Dependencies on other agents**: Agent 08, optional: server-side thumbnail decode check or `thumbnail_expires_at`, so broken posters are not served at all.
+**Next steps**: none required.

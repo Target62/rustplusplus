@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Route, Routes } from 'react-router-dom';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -188,19 +188,26 @@ describe('collection rename / delete / remove', () => {
     });
   });
 
-  it('rejects a PATCH response that does not match the contract and keeps the old cache', async () => {
-    const { qc } = renderPage(
-      backend((c) => (c.method === 'PATCH' ? jsonResponse(200, { id: CID, name: 42 }) : undefined))
-        .handler,
-    );
-    await rename('Garbage');
-    // the dialog stays open on failure and the cache never takes the malformed value
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toBeInTheDocument();
+  it('treats a PATCH response that does not decode as success and refetches server truth', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const be = backend();
+    // the stateful backend applies the write, but the response body is from a newer contract
+    const { qc, calls } = renderPage((c) => {
+      const real = be.handler(c);
+      return c.method === 'PATCH' ? jsonResponse(200, { id: CID, name: 42 }) : real;
     });
-    expect(qc.getQueryData<CollectionDetail>(['collection', CID])?.collection.name).toBe(
-      'Week 3 recap',
-    );
+    await rename('Garbage');
+    await waitFor(() => {
+      expect(qc.getQueryData<CollectionDetail>(['collection', CID])?.collection.name).toBe(
+        'Garbage',
+      );
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(
+      calls.filter((c) => c.method === 'GET' && c.path === `/v1/admin/collections/${CID}`).length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('renames through PATCH with only the changed fields set', async () => {
