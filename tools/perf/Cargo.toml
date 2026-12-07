@@ -1,0 +1,35 @@
+[package]
+name = "csl-perf"
+description = "Linux-measurable performance harness (Agent 10). Dev tooling only; never shipped."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "LicenseRef-CSL-Proprietary"
+publish = false
+
+# Standalone workspace on purpose: tools/perf is not a member of the product workspace, so
+# `cargo test --workspace` and release builds never compile it. Cargo.lock is a copy of the
+# root lock (same dependency versions as the code under test).
+[workspace]
+
+[dependencies]
+csl-capture = { path = "../../crates/csl-capture", features = ["dev-synthetic"] }
+csl-audio = { path = "../../crates/csl-audio" }
+csl-contracts = { path = "../../crates/csl-contracts" }
+csl-highlights = { path = "../../crates/csl-highlights", features = ["sim"] }
+csl-telemetry = { path = "../../crates/csl-telemetry" }
+bytes = "1"
+serde_json = "1"
+tempfile = "3"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json"] }
+sha2 = "0.10"
+hex = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

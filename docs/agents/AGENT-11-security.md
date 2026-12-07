@@ -235,3 +235,46 @@ Flaky test observed (not in my area): the first `cargo test --workspace` run fai
 2. Run the Windows-only checks on a Windows host (pipe ACL/peer, Credential Manager, WGC/WASAPI
    handle rights).
 3. Round 3 after these fixes and after the updater/signing work lands.
+
+## 2026-12-07 — F-48 documentation update after T2.13a
+
+### Tasks completed
+* Verified against code (`d738d1f`) with file:line evidence: SEC-202, 204, 207, 208, 209, 219,
+  013, 021. Result: fixed = 202, 208, 209, 219, 013; partly fixed = 204 (desktop has an error
+  message only), 207 (roster/results retention pending CSL, F-46; desktop delete copy), 021
+  (socket outlives the 15-min token; per-process caps; no desktop 429 backoff).
+* Added "Status update 2026-12-07" to `docs/reviews/security-2026-12-round2.md` (original text
+  untouched).
+* Updated `docs/security/privacy-data-inventory.md`: highlight erasure, `clip.assign` editor
+  anonymised, export v2 contents, kept data (telemetry 90 d; rosters/results no rule, F-46),
+  WebSocket token no longer accepted in the URL, thumbnail checks.
+* Updated `SECURITY.md` with an accurate open-findings summary.
+* Updated `docs/security/anti-cheat-analysis.md` for ADR-0012a (staff get the player view). No EAC
+  approval claim; formal confirmation is still an external dependency.
+
+### Files modified
+`docs/reviews/security-2026-12-round2.md`, `docs/security/privacy-data-inventory.md`,
+`docs/security/anti-cheat-analysis.md`, `SECURITY.md`, `docs/agents/AGENT-11-security.md`.
+
+### Tests performed
+* `cargo test -p csl-api --test security_round1 --test security_round2 --test telemetry_realtime`:
+  16 passed / 12 passed / 17 passed, 0 failed.
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: 1 passed, "findings reproduced: 0".
+* Documentation only; no code changed.
+
+### Outstanding issues
+* SEC-202 has no in-crate test with a staff socket; only the e2e covers it.
+* Not re-checked this task (status as of 2026-12-06): SEC-201, 203, 205, 206, 210-218, 005, 017,
+  019, 027, 029.
+* Thumbnail check validates 11 header bytes only (type check, not content validation).
+
+### Dependencies on other agents
+* Agent 07: delete-account dialog copy (`apps/desktop/src/screens/Settings.tsx:1318`), re-sign-in
+  flow on `reauth_required`, back off on WebSocket 429 with Retry-After, thumbnails >= 128 B with
+  JFIF/Exif.
+* Agent 08/12: add a staff-observer case to `telemetry_realtime.rs`.
+* Lead/CSL: match roster/result retention (F-46); decision on sockets outliving the access token;
+  caster view (new ADR) only if CSL wants it.
+
+### Recommended next steps
+Fix SEC-201 and SEC-203 (release blockers), then a round 3 after the desktop changes.

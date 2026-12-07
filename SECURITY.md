@@ -1,7 +1,7 @@
 # Security & Anti-Cheat
 
-Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06); open items in
-`docs/reviews/security-2026-12-round2.md`. Companion documents:
+Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06), status update after T2.13a
+2026-12-07; open items below and in `docs/reviews/security-2026-12-round2.md`. Companion documents:
 `docs/security/anti-cheat-analysis.md`, `docs/security/privacy-data-inventory.md`.
 
 ## Anti-cheat compatibility (Easy Anti-Cheat)
@@ -53,5 +53,27 @@ keyed by SteamID, not by the account: raw `telemetry_events` (deleted by the tel
 default 90 d) and the `matches`/`match_teams`/`match_players`/`rounds` rosters and results (no
 retention rule yet: lead/CSL decision, see privacy-data-inventory rows 7/10/21). The export
 (`GET /v1/me/export`, format 2, SEC-208) lists those matches and the number of telemetry events.
+
+## Open findings summary (2026-12-07, after T2.13a at `d738d1f`)
+
+Detail and evidence: `docs/reviews/security-2026-12-round2.md` (see "Status update 2026-12-07").
+Re-verified with tests on 2026-12-07 (security_round1/round2, telemetry_realtime, e2e strict):
+SEC-013, 202, 208, 209, 219 **fixed**; SEC-204, 207, 021 **partly fixed**. Items marked "not
+re-checked" below are as reported on 2026-12-06 and have not changed in this task.
+
+| Status | Findings | What is left |
+|---|---|---|
+| Open, Medium | SEC-201 (voice in the Mix reaches uploads; desktop, Agent 07), SEC-203 (desktop lockfile with known advisories, CI audits only the root lock; Agents 07/13) | not re-checked; SEC-201 and SEC-203 are the release blockers listed in the round-2 report |
+| Partly fixed | SEC-204 (server step-up done; desktop has an error message only, no re-sign-in flow) | Agent 07 |
+| Partly fixed | SEC-207 (highlights erased, editor anonymised; telemetry 90 d and match rosters/results kept on purpose; **no retention rule for rosters/results, CSL decision pending, F-46**; desktop delete copy `Settings.tsx:1318` does not mention kept match records) | CSL decision; Agent 07 copy |
+| Partly fixed | SEC-021 (rate limits and per-user/per-IP socket caps in place; a socket outlives the 15-min access token until the session is revoked or expires; caps are per process, F-08d; desktop does not back off on 429) | decision for the lead; Agents 08/07 |
+| Partly fixed (round 1) | SEC-005 (device-code phishing), SEC-017 (uploader URL checks), SEC-029 (tfstate) | not re-checked |
+| Open, Low/Info | SEC-205 (named-pipe peer PID), SEC-206 (UNC save paths), SEC-210 … SEC-218, SEC-019, SEC-027 | not re-checked |
+| Fixed since round 2 | SEC-013, SEC-202, SEC-208, SEC-209, SEC-219 | covered by `services/api/tests/security_round2.rs`, `telemetry_realtime.rs`, e2e |
+
+Residual notes: the thumbnail check reads the first 11 bytes only (JPEG SOI + JFIF/Exif), so it is
+a type check, not content validation (the bytes are served as `image/jpeg` only, SEC-014); only the
+QA e2e exercises a staff WebSocket (no in-crate test yet); the export lists the number of telemetry
+events, not the events.
 
 Findings log: `docs/reviews/security-*.md`.

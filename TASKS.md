@@ -32,7 +32,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P3 Hardening (queued)
 - ✅ T3.1b Security audit round 2 (Agent 11) — 0C/0H/3M/9L/7I, docs/reviews/security-2026-12-round2.md; round-1: 20 fixed, 5 partial, 5 open
-- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ▶ T3.2 Benchmarks (Agent 10) · ✅ T3.3 Independent review (Agent 14) — 0 Blocker/4 Major/25 Minor/7 Nit, conditional GO for single-instance pilot, docs/reviews/code-review-2026-12.md
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ✅ T3.2 Benchmarks (Agent 10) — Linux measured (BENCHMARKS.md 2026-12-07), Windows plan docs/perf/windows-benchmark-plan.md (needs hardware) · ✅ T3.3 Independent review (Agent 14) — 0 Blocker/4 Major/25 Minor/7 Nit, conditional GO for single-instance pilot, docs/reviews/code-review-2026-12.md
 
 ## Follow-ups from P1 reports
 - ✅ F-06a (done; confirmed by T3.3 review) Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
@@ -74,7 +74,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-31 (T2.9 merged; single-instance, see F-08d) Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
 - ☐ F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
 - ✅ F-33 (e2e job added; MinIO leg open) CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
-- ☐ F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)
+- ▶ (T2.15) F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)
 - ✅ F-35 (T2.11 merged; desktop mapping in T2.12) Uploader: carry API `reason` (e.g. `not_mp4`) as typed error; honour `Retry-After` on 429 `upload_capacity`, don't count capacity waits against max_attempts, add a "waiting for capacity" status (Agent 06)
 - ☐ F-36 Benchmarks: idle CPU/GPU of desktop UI with motion paused (hidden/minimised) on Windows (Agent 10)
 - ⛔ F-37 Brand assets: smaller crops of format banners for the clip-viewer side card (CSL art owner)
@@ -91,12 +91,20 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ R-M1 (T2.13a merged) Upload create holds global lock + pooled conn across R2 call (Agent 08)
 - ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job red until T2.13c desktop lock update) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
 - ▶ R-M4 (in T2.12) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
-- ☐ R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
+- ▶ (T2.15 backend part) R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
 - ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
-- ☐ F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
+- ▶ (T2.15) F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
 - ⛔ F-46 Retention rule for match rosters/results kept after account deletion (CSL / owner decision)
-- ☐ F-47 Desktop: delete-dialog wording (SEC-207), `reauth_required` on delete-account, WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
-- ☐ F-48 Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
+- ☐ F-47 Desktop: delete-dialog wording incl. kept match records (SEC-207), re-sign-in flow on `reauth_required` (SEC-204), WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
+- ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
+- ☐ F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
+- ☐ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
+- ▶ (T2.15) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
+- ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02)
+- ☐ P-H5 Highlights: prune ended-match state (Agent 04)
+- ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
+- ☐ P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
+- ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
