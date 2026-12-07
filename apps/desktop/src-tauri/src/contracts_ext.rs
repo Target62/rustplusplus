@@ -222,6 +222,14 @@ pub const MAX_THUMBNAIL_BYTES: usize = csl_contracts::api::MAX_THUMBNAIL_BYTES a
 /// (`clip_quarantined`, F-41). Same string as the 409 `reason: quarantined` (API.md §1).
 pub const REASON_QUARANTINED: &str = "quarantined";
 
+/// SEC-302 (desktop-recorded `UploadDetail.reason`): the upload was queued by another account
+/// than the one signed in now. It stays paused and never uploads into this account.
+pub const REASON_OTHER_ACCOUNT: &str = "other_account";
+
+/// SEC-302 (desktop-recorded): an upload queued by an older build, so the account that queued
+/// it is not known. It stays paused until the signed-in player resumes it.
+pub const REASON_OWNER_UNKNOWN: &str = "owner_unknown";
+
 /// `app://upload-detail` / `get_upload_details` (F-35, F-41; desktop addition, lead decision
 /// T2.12: `UploadStatus` in csl-contracts stays unchanged). What the upload queue knows about a
 /// clip beyond its `UploadStatus`: the typed API `reason` of the last failure and whether the
@@ -235,6 +243,8 @@ pub struct UploadDetail {
     /// The API error body's `reason` of the last failure, verbatim (`not_mp4`,
     /// `quota_exceeded`, `daily_upload_cap`, `upload_capacity`, `quarantined`, or a reason this
     /// build does not know). `None` while nothing failed or when the failure had no reason.
+    /// SEC-302: the desktop sets `other_account` / `owner_unknown` on uploads held because
+    /// they were not queued by the signed-in account.
     #[serde(default)]
     pub reason: Option<String>,
     /// HTTP status of the failing backend call, when it was a backend answer.

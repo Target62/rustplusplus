@@ -152,6 +152,11 @@ impl Auth {
         &self.base
     }
 
+    /// The current session generation (bumped by every completed sign-in).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     pub fn is_signed_in(&self) -> bool {
         *self.signed_in.borrow()
     }
@@ -597,20 +602,39 @@ async fn api_error(status: StatusCode, resp: reqwest::Response) -> AuthError {
     }
 }
 
+/// The session generation whose account the upload queue has confirmed (SEC-302). `None`:
+/// no account is confirmed, so the queue gets no token at all.
+pub type ConfirmedSession = Arc<std::sync::Mutex<Option<u64>>>;
+
 /// [`csl_uploader::TokenProvider`] over the shared session.
-pub struct UploaderTokens(pub Arc<Auth>);
+///
+/// SEC-302: a token is handed out only for the session generation the upload service has
+/// matched to an account ([`ConfirmedSession`]). Between a sign-in and that confirmation (or
+/// after a sign-out) every upload request fails as an authentication error instead of running
+/// with a token of an account the queued item may not belong to.
+pub struct UploaderTokens {
+    pub auth: Arc<Auth>,
+    pub confirmed: ConfirmedSession,
+}
 
 #[async_trait::async_trait]
 impl csl_uploader::TokenProvider for UploaderTokens {
     async fn access_token(&self) -> Result<String, csl_uploader::BackendError> {
-        self.0.access_token().await.map_err(|e| match e {
+        let (token, generation) = self.auth.session_token().await.map_err(|e| match e {
             AuthError::Transport(m) => csl_uploader::BackendError::Transport(m),
             AuthError::SessionExpired => csl_uploader::BackendError::Unauthorized,
             other => csl_uploader::BackendError::Auth(other.to_string()),
-        })
+        })?;
+        let confirmed = *self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+        if confirmed != Some(generation) {
+            return Err(csl_uploader::BackendError::Auth(
+                "the signed-in account is not confirmed for uploads yet".into(),
+            ));
+        }
+        Ok(token)
     }
     async fn invalidate(&self) {
-        self.0.invalidate_access().await;
+        self.auth.invalidate_access().await;
     }
 }
 

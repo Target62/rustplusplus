@@ -460,6 +460,9 @@ impl Core {
         } else {
             *lock(&self.me) = None;
             self.end_live_match();
+            // SEC-302: sign-out, revocation, expired session or account deletion.
+            let uploads = Arc::clone(&self.uploads);
+            tokio::spawn(async move { uploads.session_ended(true).await });
         }
     }
 
@@ -811,6 +814,8 @@ impl Core {
     pub async fn sign_in(&self) -> CmdResult<DeviceAuthStart> {
         let auth = Arc::clone(self.auth()?);
         let start = auth.start_device().await?;
+        // SEC-302: the stored session may change under a restart from here on.
+        self.uploads.sign_in_started();
         self.sink.auth(&AuthEvent::Pending {
             user_code: start.user_code.clone(),
         });
@@ -824,9 +829,22 @@ impl Core {
             if ev == AuthEvent::Complete {
                 // Not part of the poll task (a new sign-in or a sign-out aborts that).
                 tokio::spawn(async move {
-                    // F-50: uploads that failed for lack of a session go again (once).
-                    uploads.auth_restored().await;
-                    // F-59: a re-login replaced a session; revoke it on the server.
+                    // SEC-302: the new session may be another account. Hold the queue until
+                    // `GET /v1/me` names it; then only its own uploads go on, and the ones
+                    // that failed for lack of a session are re-queued (F-50, auth_restored).
+                    uploads.session_ended(false).await;
+                    let generation = poller.generation();
+                    match poller.me().await {
+                        Ok(me) => {
+                            uploads
+                                .account_confirmed(me.user_id.to_string(), generation)
+                                .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "account not confirmed; uploads stay paused");
+                        }
+                    }
+                    // SEC-312: a re-login replaced a session; revoke it on the server.
                     poller.revoke_replaced().await;
                 });
             }
@@ -846,9 +864,14 @@ impl Core {
         if !auth.is_signed_in() {
             return Ok(None);
         }
+        let generation = auth.generation();
         match auth.me().await {
             Ok(me) => {
                 *lock(&self.me) = Some(me.clone());
+                // SEC-302: the queue may now run this account's uploads (and only those).
+                self.uploads
+                    .account_confirmed(me.user_id.to_string(), generation)
+                    .await;
                 Ok(Some(me))
             }
             Err(crate::auth::AuthError::NotSignedIn | crate::auth::AuthError::SessionExpired) => {
@@ -874,7 +897,10 @@ impl Core {
 
     /// `DELETE /v1/me`. Local clips stay on this PC.
     pub async fn delete_account(&self) -> CmdResult<()> {
+        let account = self.uploads.current_account();
         self.auth()?.delete_account().await?;
+        // SEC-302: nothing of the deleted account uploads later, into any account.
+        self.uploads.account_deleted(account).await;
         Ok(())
     }
 
