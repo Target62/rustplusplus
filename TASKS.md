@@ -105,7 +105,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
 - ✅ (T2.21; admin display of `expired_matches`/`state` → F-62) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
 - ▶ (docs T2.26: docs/release/installer-open-inputs.md; human inputs open) F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
-- ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
+- ▶ (ADR-0017 accepted in principle; Agent 11 design review before Agent 08 implements) F-54 m-9 refresh-token grace window (hashed tokens; reuse detection) (Agents 08/07)
 - ✅ (T2.16 helpers; store.rs switch → F-60) F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
 - ✅ (F-56 telemetry 49be8da; lead moved tests/integration + tools/perf; one reqwest) F-56 Agent 05: csl-telemetry (and tests/integration, tools/perf) → reqwest 0.13
 - ✅ (T2.19 + lead) F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
@@ -148,7 +148,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.27) SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
 - ✅ (T2.26: docs/release/dev-loopback.md, CI check-release-features.sh + assert-release-guard.sh) R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
 - ✅ (T2.28 desktop, T2.29 uploader; pinned by sec3_304) F-63 SEC-304 residual: drop the `*.r2.cloudflarestorage.com` wildcard when `CSL_UPLOAD_HOSTS` is set at build time (desktop url_policy + csl-uploader) (Agents 07/06)
-- ☐ (design proposed in AGENT-08a T2.30; needs ADR) F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
+- ▶ (ADR-0016 approved; contracts DTOs + fixtures in T2.40; implementation next: Agent 08 then 09/13) F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
 - ☐ (human) Set repository variable `CSL_UPLOAD_HOSTS` before the first release
 - ✅ (T2.24) SEC-314 System-loopback refusal message blamed "Voice in the mix"; desktop gate test with a `Game (system loopback)` file
 - ✅ (T2.28) SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)

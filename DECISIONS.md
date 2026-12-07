@@ -285,7 +285,7 @@ Addendum (lead, SEC-307, 2026-12-07): admin telemetry engine stats (`GET /v1/adm
 are served from a snapshot at least 60 s old (60–75 s for a steady poller), so per-server
 counters cannot signal live round activity. Alert thresholds tolerate the lag.
 
-## ADR-0016 — Read-only monitoring credential (F-64) · Accepted (lead approval required before implementation) · 2026-12-07
+## ADR-0016 — Read-only monitoring credential (F-64) · Accepted (lead approved for implementation 2026-12-07) · 2026-12-07
 Context: the alert poller (`docs/release/ops-alerting.md`, `infra/deploy/poll-admin-alerts.sh`)
 reads `GET /v1/admin/storage` and `GET /v1/admin/stats/telemetry`. These are admin routes, and
 the only credentials are 15 min access tokens and rotating refresh tokens (ADR-0010). Today the
@@ -469,7 +469,11 @@ counters, delayed engine counters and the credential's own expiry, nothing else.
   `audit_log` actions `monitoring_credential.use` and `.rejected` for unknown IPs.
 * Add a secret-scanning custom pattern: `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`.
 
-## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted (lead approval required before implementation) · 2026-12-07
+## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted in principle; implementation gated on an Agent 11 review of the derived-token design (lead, 2026-12-07) · 2026-12-07
+
+Lead note: the derived refresh tokens amend ADR-0010 and add a server key. Before Agent 08 implements
+this, Agent 11 reviews the derivation, key handling and rotation, the six window conditions and the
+accepted same-network residual. If that review rejects the design, the "supersede" alternative applies.
 Context (code at `280d7da`):
 * **Current behaviour.** `auth::rotate_refresh` locks the presented token's row
   (`FOR UPDATE OF t`). An unused token is marked used and a new random pair is issued. A token

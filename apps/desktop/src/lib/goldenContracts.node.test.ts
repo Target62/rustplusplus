@@ -106,8 +106,8 @@ const NOT_MIRRORED: [RegExp, string][] = [
     'upload / auth / paging plumbing used only by the Rust core (csl-uploader, csl-api-client)',
   ],
   [
-    /^api\/(admin_clip_item_\w+|sha256_verification_\w+|file_audio_check_\w+)\.json$/,
-    'staff API: apps/admin only (file_audio_check is staff-only, SEC-305)',
+    /^api\/(admin_clip_item_\w+|sha256_verification_\w+|file_audio_check_\w+|monitoring_\w+)\.json$/,
+    'staff / ops API: apps/admin and monitoring only (file_audio_check SEC-305; monitoring ADR-0016)',
   ],
   [/^realtime\/client_unknown\.json$/, 'the desktop never receives client messages'],
 ];
