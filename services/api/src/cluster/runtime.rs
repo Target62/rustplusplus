@@ -385,6 +385,8 @@ pub struct ClusterStatus {
     flagged_hb_seen: AtomicU64,
     #[cfg(debug_assertions)]
     inject_listener_panic: AtomicBool,
+    #[cfg(debug_assertions)]
+    inject_leader_panic: AtomicBool,
 }
 
 /// `clock_timestamp()` of the database in microseconds since the Unix epoch.
@@ -693,6 +695,12 @@ impl ClusterStatus {
         self.submit(OpKind::TestSql(sql.to_owned()))
             .await
             .map(|_| ())
+    }
+
+    /// DEV/TEST ONLY: make the leader task panic at its next heartbeat tick.
+    #[cfg(debug_assertions)]
+    pub fn inject_leader_panic(&self) {
+        self.inject_leader_panic.store(true, Ordering::SeqCst);
     }
 
     /// DEV/TEST ONLY: make the listener task panic when it next receives a notification.
@@ -1251,6 +1259,12 @@ impl ClusterStatus {
         ops: Arc<tokio::sync::Mutex<mpsc::Receiver<LeaderOp>>>,
     ) {
         let mut ops = ops.lock().await;
+        // R102-01: whatever way this task ends (return, panic, abort) and whenever it starts,
+        // the roles are dropped; a restarted task never inherits a "leader" watch.
+        let _demote_on_exit = DemoteOnDrop(self.clone());
+        self.demote_all("leader task (re)started");
+        self.leader_connected.store(false, Ordering::Relaxed);
+        *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let mut backoff = self.cfg.backoff_start;
         loop {
             let app = format!("{LEADER_APPLICATION_NAME}-{}", short(self.bus.instance()));
@@ -1375,14 +1389,18 @@ impl ClusterStatus {
                 biased;
                 () = super::stopped(stop) => break SessionEnd::Stopped,
                 _ = demote_rx.changed() => break SessionEnd::Failed("demotion requested".into()),
+                // R102-02: a due tick runs between two writes; a write waits at most one tick.
+                _ = tick.tick() => {
+                    if let Err(end) = self
+                        .leader_tick(&mut conn, &mut periodic, pid, &demote_rx)
+                        .await
+                    {
+                        break end;
+                    }
+                }
                 Some(next) = ops.recv() => {
                     if let Some(why) = self.run_op(&mut conn, next).await {
                         break SessionEnd::Failed(why);
-                    }
-                }
-                _ = tick.tick() => {
-                    if let Err(end) = self.leader_tick(&mut conn, &mut periodic).await {
-                        break end;
                     }
                 }
             }
@@ -1423,19 +1441,42 @@ impl ClusterStatus {
         &self,
         conn: &mut PgConnection,
         periodic: &mut Periodic,
+        pid: i32,
+        demote_rx: &watch::Receiver<u64>,
     ) -> Result<(), SessionEnd> {
         let op = self.cfg.op_timeout;
-        // 1. The lease statement: its result is the database time of the `hb` send.
-        let t = match timed(
+        #[cfg(debug_assertions)]
+        if self.inject_leader_panic.swap(false, Ordering::SeqCst) {
+            panic!("injected leader task panic (test)");
+        }
+        // R102-03: a demotion requested from outside ends the session; nothing more runs on it.
+        if demote_rx.has_changed().unwrap_or(true) {
+            return Err(SessionEnd::Failed("demotion requested".into()));
+        }
+        // 1. The lease statement: the database time of the `hb` send, and proof that this very
+        // backend still owns each role the instance believes it holds (R102-06).
+        // R102-09: stamped before the send (conservative by the statement's latency).
+        let sent_at = self.mono_now();
+        let (t, backend, owns_engine, owns_maintenance) = match timed(
             op,
-            sqlx::query_scalar::<_, i64>(NOW_US_SQL).fetch_one(&mut *conn),
+            sqlx::query_as::<_, leader::LeaseRow>(leader::LEASE_SQL).fetch_one(&mut *conn),
         )
         .await
         {
-            Ok(t) => t,
+            Ok(r) => r,
             Err(e) => return Err(SessionEnd::Failed(format!("lease statement failed: {e}"))),
         };
-        *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mono_now());
+        let held = self.roles();
+        if backend != pid
+            || (held.engine && !owns_engine)
+            || (held.maintenance && !owns_maintenance)
+        {
+            return Err(SessionEnd::Failed(format!(
+                "the leader session no longer owns its roles (pid {backend} vs {pid}, \
+                 engine {owns_engine}, maintenance {owns_maintenance})"
+            )));
+        }
+        *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(sent_at);
         // Task 19: the database time of this lease statement anchors the age of a flag raised
         // from now on, and is `T_L` of the `hb` below.
         self.bus.set_lease_db_us(t);
@@ -1492,8 +1533,16 @@ impl ClusterStatus {
             if self.holds(role) {
                 continue;
             }
+            if demote_rx.has_changed().unwrap_or(true) {
+                return Err(SessionEnd::Failed("demotion requested".into()));
+            }
             match timed(op, leader::try_lock(&mut *conn, role)).await {
                 Ok(true) => {
+                    // A demotion that landed during the statement: this session closes, it
+                    // never reports a role (Decision 4).
+                    if demote_rx.has_changed().unwrap_or(true) {
+                        return Err(SessionEnd::Failed("demotion requested".into()));
+                    }
                     if role == Role::Maintenance {
                         *self
                             .maintenance_since_us
@@ -2175,6 +2224,17 @@ enum SessionEnd {
     Failed(String),
 }
 
+/// R102-01: empties the `Roles` watch when the leader task is dropped.
+struct DemoteOnDrop(Arc<ClusterStatus>);
+
+impl Drop for DemoteOnDrop {
+    fn drop(&mut self) {
+        self.0.demote_all("leader task ended");
+        self.0.leader_connected.store(false, Ordering::Relaxed);
+        *self.0.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// Timestamps of the 60 s checks of one leader session.
 #[derive(Default)]
 struct Periodic {
@@ -2343,6 +2403,7 @@ impl Cluster {
             flagged_hb_seen: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             inject_listener_panic: AtomicBool::new(false),
+            inject_leader_panic: AtomicBool::new(false),
         });
         let (stop, stop_rx) = watch::channel(false);
         let prio_rx = Arc::new(tokio::sync::Mutex::new(prio_rx));

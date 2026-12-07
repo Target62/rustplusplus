@@ -132,6 +132,28 @@ macro_rules! engine_owned {
     };
 }
 
+/// The same predicate for `CSLLDMNT` (`"DMNT"` = `x'444D4E54'`).
+macro_rules! maintenance_owned {
+    () => {
+        "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() \
+         AND classid = x'43534C4C'::bigint::oid AND objid = x'444D4E54'::bigint::oid \
+         AND objsubid = 1 AND granted)"
+    };
+}
+
+/// The lease statement (R102-06): the database time in microseconds, this backend's pid and
+/// whether it owns each role lock, in one round trip. A mismatch with what the instance
+/// believes demotes it.
+pub const LEASE_SQL: &str = concat!(
+    "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint, pg_backend_pid(), ",
+    engine_owned!(),
+    ", ",
+    maintenance_owned!()
+);
+
+/// What [`LEASE_SQL`] returns.
+pub type LeaseRow = (i64, i32, bool, bool);
+
 /// `SELECT <ownership predicate>`: does this very backend hold `CSLLDENG`?
 pub const OWNS_ENGINE_SQL: &str = concat!("SELECT ", engine_owned!());
 

@@ -142,7 +142,6 @@ fn hl_row(id: Uuid, user_id: Option<Uuid>) -> HighlightRow {
 /// leader loop is busy in one long statement when the runtime stops, `supervise` aborts it after
 /// 3 s, and the watch still says "leader" afterwards. The panic path skips `demote_all` for the
 /// same reason (see the review).
-#[ignore = "R102-01: an aborted or panicked leader task never demotes"]
 #[tokio::test]
 async fn r102_01_a_leader_task_that_dies_without_reaching_the_end_of_its_session_stays_leader() {
     let app = pg_app().await;
@@ -172,7 +171,6 @@ async fn r102_01_a_leader_task_that_dies_without_reaching_the_end_of_its_session
 /// queue is never empty, so the lease statement and the `hb` never run, and after the lease limit
 /// the next fenced write demotes a perfectly healthy leader ("lease heartbeat older than the
 /// lease limit"), which then restores and may starve again.
-#[ignore = "R102-02: fenced writes starve the lease heartbeat"]
 #[tokio::test]
 async fn r102_02_a_burst_of_fenced_writes_never_starves_the_lease_heartbeat() {
     let app = pg_app().await;
@@ -222,7 +220,6 @@ async fn r102_02_a_burst_of_fenced_writes_never_starves_the_lease_heartbeat() {
 /// so `pg_try_advisory_lock` runs again **on the session that was just demoted** (the lock is
 /// re-entrant: hold count 2) and the watch says "leader" again until the loop reaches the
 /// demotion signal and closes. Decision 4: after a demotion only a *new* session competes.
-#[ignore = "R102-03: the elector re-acquires on the demoted session"]
 #[tokio::test]
 async fn r102_03_a_demotion_during_a_tick_never_reacquires_on_the_same_session() {
     let app = pg_app().await;
@@ -322,7 +319,6 @@ async fn r102_05_a_data_error_of_the_highlight_insert_does_not_demote() {
 /// keeps `maintenance` forever while another instance takes `CSLLDMNT`: two maintenance leaders
 /// for good, and `engine` until the next fenced write. The lease statement could prove the held
 /// roles in the same round trip.
-#[ignore = "R102-06: a lost role lock is never noticed for maintenance"]
 #[tokio::test]
 async fn r102_06_two_instances_never_both_believe_they_lead_maintenance() {
     let app = pg_app().await;
@@ -353,4 +349,26 @@ async fn r102_06_two_instances_never_both_believe_they_lead_maintenance() {
     );
     a.stop().await;
     b.stop().await;
+}
+
+// ================================================================== R102-01 (panic path)
+
+/// R102-01: a panic of the leader task demotes at once (the drop guard), and the restarted task
+/// competes again from scratch (it does not inherit a "leader" watch).
+#[tokio::test]
+async fn r102_01_a_panicked_leader_task_demotes_and_the_restarted_task_competes_again() {
+    let app = pg_app().await;
+    let a = Node::plain(&app.state, fast(&app)).await;
+    holds_both(&a.status).await;
+    let s = a.status.clone();
+    let (dem0, acq0, sess0) = (s.demotions(), s.role_acquisitions(), s.leader_sessions());
+    s.inject_leader_panic();
+    wait_for("the panic demoted", async || s.demotions() > dem0).await;
+    wait_for("a new session", async || s.leader_sessions() > sess0).await;
+    holds_both(&s).await;
+    assert!(
+        s.role_acquisitions() >= acq0 + 2,
+        "the restarted task acquired both roles again"
+    );
+    a.stop().await;
 }
