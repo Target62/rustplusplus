@@ -55,7 +55,7 @@ fn review_str(s: ReviewStatus) -> &'static str {
     }
 }
 
-fn parse_review(s: &str) -> ReviewStatus {
+pub(crate) fn parse_review(s: &str) -> ReviewStatus {
     match s {
         "approved" => ReviewStatus::Approved,
         "rejected" => ReviewStatus::Rejected,
@@ -65,7 +65,7 @@ fn parse_review(s: &str) -> ReviewStatus {
 }
 
 /// `clips.sha256_verified` (F-27).
-fn parse_sha256_state(s: &str) -> Sha256Verification {
+pub(crate) fn parse_sha256_state(s: &str) -> Sha256Verification {
     match s {
         "pending" => Sha256Verification::Pending,
         "verified" => Sha256Verification::Verified,
@@ -890,7 +890,7 @@ pub async fn storage(
     .fetch_one(&state.db)
     .await?;
     let uploads = sqlx::query(
-        "SELECT count(*) FILTER (WHERE state IN ('created','uploading')) AS active,
+        "SELECT count(*) FILTER (WHERE state IN ('creating','created','uploading')) AS active,
                 count(*) FILTER (WHERE state = 'aborted') AS aborted
          FROM uploads",
     )
