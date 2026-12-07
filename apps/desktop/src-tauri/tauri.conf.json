@@ -57,7 +57,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["$VIDEO/CSL Capture/**"],
+          "allow": [],
           "requireLiteralLeadingDot": false
         }
       }
