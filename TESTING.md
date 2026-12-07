@@ -78,3 +78,18 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 * `apps/desktop`: typecheck/lint OK; vitest **314 passed** (incl. `goldenContracts.node.test.ts`, 148 golden files vs contracts.ts); build + prod-bundle check clean; a11y no serious/critical.
 * `apps/desktop/src-tauri`: clippy clean; `cargo test` **53 + 2 passed**.
 * Contract drift guards: admin needs `pnpm fixtures:sync` whenever golden fixtures change; desktop must classify each new golden fixture.
+
+## 2026-12-07 — lead verification T2.13b (recorder/audio round-2) merge
+
+Merged `worktree-agent-a0439455920c7ba6b` plus lead fixes 2874aad (desktop core literals) and c9d418b (TS mirrors of
+`AudioTrackInfo.sources`, regenerated desktop fixtures, admin `fixtures:sync`).
+
+- `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --workspace` (PG 16 + moto): 548 passed, 0 failed, 8 ignored (sec2_206 now runs).
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets`: OK.
+- `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, 1 passed.
+- Desktop core: clippy clean; `cargo test`: 53 passed; fixtures 2 passed (after `pnpm fixtures`).
+- Desktop: typecheck OK, lint OK, prettier OK, `Tests 316 passed (316)`.
+- Admin: typecheck OK, lint OK, prettier OK, `Tests 197 passed (197)`.
+- Drift guards caught the new field as designed (9 desktop failures before the TS mirror was added).
+- Not verified here: Windows pipe peer check, drive/junction checks (hardware checklist 27–31).
