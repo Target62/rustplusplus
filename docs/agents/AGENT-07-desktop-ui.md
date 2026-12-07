@@ -1704,3 +1704,60 @@ The ignored pins and why they still fail (the test file was not edited):
 3. Pilot: set `CSL_UPLOAD_HOSTS` to `<account_id>.r2.cloudflarestorage.com` in the release
    variables. The log line `uploads limited to the API host and these hosts` confirms it in the app
    log.
+
+### Update after merging the lead's 94582bf (T2.29 uploader changes)
+
+This update replaces the parts of this section above that depended on Agent 06's change.
+
+- **Merge.** Merge commit `6a69ca6`, with no conflicts. The lead's `owner` literals in `uploads.rs`
+  are kept. The start-up one now carries the owner from the desktop record instead of `None`.
+- **One host rule set (`4ce1c85`).**
+  - `check_upload_url` (thumbnails) now delegates to csl-uploader's policy through `storage_policy` =
+    `UrlPolicy::for_api(api_base, upload_hosts(list))`. The desktop's own host matching and
+    `R2_SUFFIX` are gone, which closes the round-3 Info item "two implementations of the same host
+    rules".
+  - `upload_hosts` drops a bare `.` before the list reaches csl-uploader, so thumbnails and parts
+    treat it the same way.
+  - `log_upload_hosts(api_base)` warns in release builds when `uploader_policy(..).uses_r2_wildcard()`
+    is true. `lib.rs` calls it only when an API is configured.
+  - The parity test `sec_304_uploader_policy_with_a_list_matches_the_thumbnail_check` is
+    **un-ignored** and passes.
+- **Owner passed to the uploader (`4ce1c85`).** `enqueue_new` uses `enqueue_for(prepared,
+  Some(account))`, and `account_confirmed` uses `auth_restored_for(Some(&account))`. The desktop
+  gate stays, for defence in depth.
+  - Effect: an adopted legacy upload that is resumed without re-preparation keeps the uploader-side
+    owner `None`. If it fails for lack of a session, it is not re-queued automatically after
+    sign-in. The player retries it by hand. This fails closed.
+- **Tests after the merge:**
+
+```
+cd src-tauri && cargo fmt --check                  clean
+cargo clippy --all-targets -- -D warnings          Finished `dev` profile (no warnings)
+cargo test                                         lib: ok. 88 passed; 0 failed; 0 ignored
+                                                   fixtures_up_to_date: ok. 2 passed
+CSL_UPLOAD_HOSTS=acc123.r2.cloudflarestorage.com cargo test --lib url_policy
+                                                   ok. 7 passed; 0 failed; 0 ignored
+pnpm install / typecheck / lint                    ok; All matched files use Prettier code style!
+pnpm test                                          Test Files 21 passed (21)  Tests 370 passed (370)
+pnpm build                                         OK: no dev fixture data in the production bundle.
+pnpm a11y                                          OK: no serious or critical axe violations. (13 pages)
+cargo test -p csl-integration-tests --test security_round3
+                                                   ok. 14 passed; 0 failed; 2 ignored
+  -- --ignored                                     0 passed; 2 failed
+```
+
+- **Ignored pins, after the merge:**
+  - `sec3_304`: the **desktop half now passes**. `url_policy.rs` no longer has any R2 rule of its
+    own. The pin still fails on `crates/csl-uploader/src/url_policy.rs`, because its text check finds
+    `host.ends_with(R2_SUFFIX)` in the line `self.r2_wildcard && host.ends_with(R2_SUFFIX)`. That
+    branch is the empty-list default the task keeps, so the pin needs a semantic update (Agent 11).
+  - `sec3_310`: it fails on both vite configs for the same reason. Admin (`cdc8198`) and desktop both
+    do the destination checks in a `writeBrandArt` helper, which the pin does not scan. The code is
+    fixed in both apps; the pin needs updating (Agent 11).
+- **Dependencies, revised:**
+  - Agent 06 and Agent 09: nothing left for T2.28.
+  - Agent 13: `docs/release/upload-hosts.md` (from the lead's merge) already says that a list replaces
+    the wildcard in both policies. Still to add: the first bullet list should say
+    `*.r2.cloudflarestorage.com` applies **only when the variable is empty**, and that a release
+    build without it logs a start-up warning.
+  - Agent 11 and the lead/Agent 08 (`adopt_upload` in API.md): as above.
