@@ -75,6 +75,7 @@ the same device flow.
 | `CSL_PRESIGN_TTL_S` | no | 900 | Presigned PUT lifetime (1..=900) |
 | `CSL_RL_AUTH_IP_PER_MIN` | no | 60 | Per-IP limit on public auth endpoints |
 | `CSL_RL_PRESIGN_USER_PER_MIN` | no | 120 | Per-user limit on part presigning |
+| `CSL_RL_MONITOR_PER_MIN` | no | 30 | Requests per minute per monitoring credential on `/v1/monitor/*` (ADR-0016; per process, like every limit). Over it: `429` with `Retry-After` |
 | `CSL_TLS_TERMINATED_UPSTREAM` | no | `false` | TLS ends at a proxy/edge in front of the API: send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on every response. Leave off for plain-HTTP deployments |
 | `CSL_UPLOAD_INFLIGHT_MAX_BYTES` | no | 256 GiB | Global cap on the declared bytes of all active multipart uploads (`0` = off; else ≥ `CSL_MAX_CLIP_BYTES`). Over it: `429 rate_limited`, `reason: upload_capacity`, `Retry-After: 60` |
 | `CSL_UPLOAD_INFLIGHT_STALE_S` | no | 43200 (12 h) | Active uploads older than this no longer count towards the cap (≥ 900) |

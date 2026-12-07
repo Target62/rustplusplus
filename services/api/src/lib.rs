@@ -30,6 +30,7 @@ pub mod highlights;
 pub mod hub;
 pub mod integrity;
 pub mod maintenance;
+pub mod monitoring;
 pub mod mp4_tracks;
 pub mod page;
 pub mod quota;

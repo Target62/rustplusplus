@@ -920,11 +920,20 @@ pub async fn telemetry_stats(
         .ok_or_else(|| ApiErr::not_found("no highlight engine attached"))
 }
 
-/// `GET /v1/admin/storage`
-pub async fn storage(
-    State(state): State<AppState>,
-    RequireAdmin(_): RequireAdmin,
-) -> ApiResult<Json<StorageAnalytics>> {
+/// Aggregate storage counters shared by `GET /v1/admin/storage` and `GET /v1/monitor/storage`
+/// (ADR-0016). Aggregate SQL only: no per-user and no per-day rows.
+pub(crate) struct StorageCounters {
+    pub total_clips: u64,
+    pub uploaded_clips: u64,
+    pub total_bytes: u64,
+    pub verified_clips: u64,
+    pub uploads_in_progress: u64,
+    pub uploads_aborted: u64,
+    pub sha256_pending: u64,
+    pub sha256_oldest_pending_at: Option<i64>,
+}
+
+pub(crate) async fn storage_counters(state: &AppState) -> ApiResult<StorageCounters> {
     let totals = sqlx::query(
         "SELECT count(*) AS total,
                 count(*) FILTER (WHERE upload_status = 'uploaded') AS uploaded,
@@ -945,6 +954,25 @@ pub async fn storage(
     )
     .fetch_one(&state.db)
     .await?;
+    let u = |v: i64| u64::try_from(v).unwrap_or(0);
+    Ok(StorageCounters {
+        total_clips: u(totals.try_get("total")?),
+        uploaded_clips: u(totals.try_get("uploaded")?),
+        total_bytes: u(totals.try_get("bytes")?),
+        verified_clips: u(totals.try_get("verified")?),
+        uploads_in_progress: u(uploads.try_get("active")?),
+        uploads_aborted: u(uploads.try_get("aborted")?),
+        sha256_pending: u(totals.try_get("sha_pending")?),
+        sha256_oldest_pending_at: totals.try_get("sha_oldest")?,
+    })
+}
+
+/// `GET /v1/admin/storage`
+pub async fn storage(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> ApiResult<Json<StorageAnalytics>> {
+    let c = storage_counters(&state).await?;
     let by_status = sqlx::query(
         "SELECT review_status, count(*) AS clips, COALESCE(sum(size_bytes), 0)::bigint AS bytes
          FROM clips WHERE upload_status = 'uploaded' GROUP BY review_status ORDER BY review_status",
@@ -969,12 +997,12 @@ pub async fn storage(
     .await?;
     let u = |v: i64| u64::try_from(v).unwrap_or(0);
     Ok(Json(StorageAnalytics {
-        total_clips: u(totals.try_get("total")?),
-        uploaded_clips: u(totals.try_get("uploaded")?),
-        total_bytes: u(totals.try_get("bytes")?),
-        verified_clips: u(totals.try_get("verified")?),
-        uploads_in_progress: u(uploads.try_get("active")?),
-        uploads_aborted: u(uploads.try_get("aborted")?),
+        total_clips: c.total_clips,
+        uploaded_clips: c.uploaded_clips,
+        total_bytes: c.total_bytes,
+        verified_clips: c.verified_clips,
+        uploads_in_progress: c.uploads_in_progress,
+        uploads_aborted: c.uploads_aborted,
         by_review_status: by_status
             .iter()
             .map(|r| {
@@ -1006,8 +1034,8 @@ pub async fn storage(
                 })
             })
             .collect::<ApiResult<_>>()?,
-        sha256_pending: u(totals.try_get("sha_pending")?),
-        sha256_oldest_pending_at: totals.try_get("sha_oldest")?,
+        sha256_pending: c.sha256_pending,
+        sha256_oldest_pending_at: c.sha256_oldest_pending_at,
         maintenance_job_panics: crate::maintenance::job_panics(),
     }))
 }

@@ -48,6 +48,7 @@ pub const DEFAULT_MAX_KEYS: usize = 100_000;
 /// | `TelemetryIp` | `telemetry:{ip}` | 1200 |
 /// | `WsUpgradeIp` | `ws_upgrade_ip:{ip bucket}` | `CSL_RL_WS_UPGRADE_IP_PER_MIN` (120) |
 /// | `WsUpgradeUser` | `ws_upgrade_user:{user}` | `CSL_RL_WS_UPGRADE_USER_PER_MIN` (30) |
+/// | `MonitorCredential` | `mon:{credential id}` | `CSL_RL_MONITOR_PER_MIN` (30; ADR-0016) |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Limit {
     AuthIp,
@@ -62,10 +63,11 @@ pub enum Limit {
     TelemetryIp,
     WsUpgradeIp,
     WsUpgradeUser,
+    MonitorCredential,
 }
 
 impl Limit {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AuthIp,
         Self::DeviceStartIp,
         Self::CodeMissIp,
@@ -78,6 +80,7 @@ impl Limit {
         Self::TelemetryIp,
         Self::WsUpgradeIp,
         Self::WsUpgradeUser,
+        Self::MonitorCredential,
     ];
 
     /// Bucket key prefix (the key is `"{prefix}:{subject}"`; an IP subject is bucketed per
@@ -96,6 +99,7 @@ impl Limit {
             Self::TelemetryIp => "telemetry",
             Self::WsUpgradeIp => "ws_upgrade_ip",
             Self::WsUpgradeUser => "ws_upgrade_user",
+            Self::MonitorCredential => "mon",
         }
     }
 
@@ -117,6 +121,7 @@ impl Limit {
             Self::TelemetryIp => 1200,
             Self::WsUpgradeIp => cfg.rl_ws_upgrade_ip_per_min,
             Self::WsUpgradeUser => cfg.rl_ws_upgrade_user_per_min,
+            Self::MonitorCredential => cfg.rl_monitor_per_min,
         }
     }
 

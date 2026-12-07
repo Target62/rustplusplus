@@ -2,7 +2,7 @@
 
 use crate::error::ApiErr;
 use crate::state::{AppState, now_ms};
-use crate::{account, admin, auth, clips, realtime, telemetry, uploads};
+use crate::{account, admin, auth, clips, monitoring, realtime, telemetry, uploads};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -51,6 +51,106 @@ async fn method_not_allowed() -> Response {
 
 /// `Strict-Transport-Security` value sent when `CSL_TLS_TERMINATED_UPSTREAM` is set.
 pub const HSTS: &str = "max-age=31536000; includeSubDomains";
+
+/// How a route authenticates, for the ADR-0016 route sweep (`tests/t246_monitoring.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAccess {
+    /// No credential is read (health, device flow, Steam browser pages, token-in-body refresh).
+    Open,
+    /// A server-to-server secret, never a user bearer (`/v1/telemetry/batch`).
+    ServerSecret,
+    /// `AuthUser` / `RequireEditor` / `RequireAdmin`: refuses a monitoring credential with 403.
+    Bearer,
+    /// The realtime upgrade: authenticates through `authenticate_token`, so 403 as well.
+    Realtime,
+    /// `RequireMonitor`: accepts a monitoring credential (and an admin access token).
+    Monitor,
+}
+
+/// One `(method, path)` of [`router`].
+#[derive(Debug, Clone, Copy)]
+pub struct RouteSpec {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub access: RouteAccess,
+}
+
+const fn r(method: &'static str, path: &'static str, access: RouteAccess) -> RouteSpec {
+    RouteSpec {
+        method,
+        path,
+        access,
+    }
+}
+
+use RouteAccess::{Bearer, Monitor, Open, Realtime, ServerSecret};
+
+/// Every `(method, path)` registered in [`router`] and how it authenticates. A route added to
+/// `router` without an entry here fails `tests/t246_monitoring.rs` (it compares this table with
+/// the router source), so no route can silently accept a monitoring credential (ADR-0016).
+pub const ROUTES: &[RouteSpec] = &[
+    r("GET", "/health", Open),
+    r("GET", "/health/ready", Open),
+    r("GET", "/v1/time", Open),
+    r("POST", "/v1/auth/device", Open),
+    r("POST", "/v1/auth/device/token", Open),
+    r("POST", "/v1/auth/refresh", Open),
+    r("POST", "/v1/auth/logout", Bearer),
+    r("GET", "/v1/me", Bearer),
+    r("DELETE", "/v1/me", Bearer),
+    r("GET", "/v1/me/export", Bearer),
+    r("GET", "/auth/steam/start", Open),
+    r("POST", "/auth/steam/start", Open),
+    r("GET", "/auth/steam/deny", Open),
+    r("POST", "/auth/steam/deny", Open),
+    r("GET", "/auth/steam/callback", Open),
+    r("POST", "/v1/clips", Bearer),
+    r("GET", "/v1/clips", Bearer),
+    r("GET", "/v1/clips/{id}", Bearer),
+    r("DELETE", "/v1/clips/{id}", Bearer),
+    r("POST", "/v1/clips/{id}/upload", Bearer),
+    r("POST", "/v1/clips/{id}/thumbnail", Bearer),
+    r("POST", "/v1/clips/{id}/thumbnail/complete", Bearer),
+    r("POST", "/v1/uploads/{id}/parts", Bearer),
+    r("POST", "/v1/uploads/{id}/complete", Bearer),
+    r("DELETE", "/v1/uploads/{id}", Bearer),
+    r("GET", "/v1/realtime", Realtime),
+    r("GET", "/v1/matches/live", Bearer),
+    r("POST", "/v1/telemetry/batch", ServerSecret),
+    r("GET", "/v1/admin/highlights", Bearer),
+    r("GET", "/v1/admin/clips/{id}", Bearer),
+    r("GET", "/v1/admin/clips/{id}/download", Bearer),
+    r("POST", "/v1/admin/clips/{id}/review", Bearer),
+    r("POST", "/v1/admin/clips/{id}/assign", Bearer),
+    r("GET", "/v1/admin/collections", Bearer),
+    r("POST", "/v1/admin/collections", Bearer),
+    r("GET", "/v1/admin/collections/{id}", Bearer),
+    r("PATCH", "/v1/admin/collections/{id}", Bearer),
+    r("DELETE", "/v1/admin/collections/{id}", Bearer),
+    r("POST", "/v1/admin/collections/{id}/items", Bearer),
+    r("PUT", "/v1/admin/collections/{id}/items", Bearer),
+    r(
+        "DELETE",
+        "/v1/admin/collections/{id}/items/{clip_id}",
+        Bearer,
+    ),
+    r("GET", "/v1/admin/storage", Bearer),
+    r("GET", "/v1/admin/stats/telemetry", Bearer),
+    r("GET", "/v1/admin/servers", Bearer),
+    r("POST", "/v1/admin/servers", Bearer),
+    r("POST", "/v1/admin/servers/{id}/rotate", Bearer),
+    r("DELETE", "/v1/admin/servers/{id}", Bearer),
+    r("GET", "/v1/admin/users", Bearer),
+    r("GET", "/v1/admin/users/{id}/roles", Bearer),
+    r("POST", "/v1/admin/users/{id}/roles", Bearer),
+    r("GET", "/v1/admin/monitoring-credentials", Bearer),
+    r("POST", "/v1/admin/monitoring-credentials", Bearer),
+    r("DELETE", "/v1/admin/monitoring-credentials/{id}", Bearer),
+    r("GET", "/v1/monitor/storage", Monitor),
+    r("GET", "/v1/monitor/telemetry", Monitor),
+    r("GET", "/v1/admin/tournaments", Bearer),
+    r("GET", "/v1/admin/matches", Bearer),
+];
 
 pub fn router(state: AppState) -> Router {
     let cfg = &state.cfg;
@@ -129,6 +229,17 @@ pub fn router(state: AppState) -> Router {
             "/v1/admin/users/{id}/roles",
             get(admin::user_roles_get).post(admin::user_roles_set),
         )
+        .route(
+            "/v1/admin/monitoring-credentials",
+            get(monitoring::list).post(monitoring::create),
+        )
+        .route(
+            "/v1/admin/monitoring-credentials/{id}",
+            delete(monitoring::revoke),
+        )
+        // ADR-0016: the only routes a monitoring credential can read (aggregate health only)
+        .route("/v1/monitor/storage", get(monitoring::storage))
+        .route("/v1/monitor/telemetry", get(monitoring::telemetry))
         .route("/v1/admin/tournaments", get(admin::tournaments))
         .route("/v1/admin/matches", get(admin::matches))
         .fallback(not_found)

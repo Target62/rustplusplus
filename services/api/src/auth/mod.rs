@@ -7,6 +7,7 @@
 //! login ([`require_recent_login`]).
 
 pub mod browser;
+pub mod monitor;
 pub mod routes;
 pub mod steam;
 
@@ -86,7 +87,20 @@ pub fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 }
 
 /// Resolve an access token to its user (checks expiry and family revocation).
+///
+/// ADR-0016: a monitoring credential (`csl_mon_` prefix) is refused here with `403` before any
+/// database access. Every user-route extractor and the realtime upgrade go through this function,
+/// so a route added later is closed to monitoring credentials by default; only
+/// [`monitor::RequireMonitor`] accepts them.
 pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<AuthUser> {
+    if csl_contracts::monitoring::is_monitoring_token(token) {
+        // The id is not secret; the secret and the token itself are never logged.
+        let id = csl_contracts::monitoring::MonitoringToken::parse(token).map(|t| t.id);
+        tracing::warn!(credential = ?id, "monitoring credential presented on a non-monitor route");
+        return Err(ApiErr::forbidden(
+            "monitoring credentials can only read /v1/monitor/*",
+        ));
+    }
     let row = sqlx::query(
         "SELECT a.user_id, a.family_id, a.expires_at, u.steam_id, f.created_at AS family_created_at,
                 COALESCE((SELECT array_agg(r.role) FROM user_roles r WHERE r.user_id = u.id), '{}') AS roles

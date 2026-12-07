@@ -191,6 +191,8 @@ pub struct Config {
     /// SEC-021: WebSocket upgrades per user and minute (`CSL_RL_WS_UPGRADE_USER_PER_MIN`,
     /// default 30).
     pub rl_ws_upgrade_user_per_min: u32,
+    /// ADR-0016: requests per minute per monitoring credential (`CSL_RL_MONITOR_PER_MIN`, 30).
+    pub rl_monitor_per_min: u32,
 }
 
 impl std::fmt::Debug for Config {
@@ -263,6 +265,7 @@ impl Config {
             ws_max_per_ip: 64,
             rl_ws_upgrade_ip_per_min: 120,
             rl_ws_upgrade_user_per_min: 30,
+            rl_monitor_per_min: 30,
         }
     }
 
@@ -457,6 +460,14 @@ impl Config {
         )?;
         if c.rl_ws_upgrade_ip_per_min == 0 || c.rl_ws_upgrade_user_per_min == 0 {
             bail!("CSL_RL_WS_UPGRADE_*_PER_MIN must be positive");
+        }
+        c.rl_monitor_per_min = num(
+            "CSL_RL_MONITOR_PER_MIN",
+            opt("CSL_RL_MONITOR_PER_MIN"),
+            c.rl_monitor_per_min,
+        )?;
+        if c.rl_monitor_per_min == 0 {
+            bail!("CSL_RL_MONITOR_PER_MIN must be positive");
         }
         c.validate()?;
         Ok(c)
@@ -673,6 +684,30 @@ mod tests {
         );
         assert_eq!(c.maintenance.retention_batch, 50);
         assert_eq!(c.maintenance.prune_every, Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn adr0016_monitor_rate_limit_setting() {
+        let base = [
+            ("CSL_DATABASE_URL", "postgres://x"),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+        ];
+        assert_eq!(
+            Config::from_lookup(env(&base)).unwrap().rl_monitor_per_min,
+            30
+        );
+        let mut with = base.to_vec();
+        with.push(("CSL_RL_MONITOR_PER_MIN", "12"));
+        assert_eq!(
+            Config::from_lookup(env(&with)).unwrap().rl_monitor_per_min,
+            12
+        );
+        for bad in ["0", "-1", "x"] {
+            let mut v = base.to_vec();
+            v.push(("CSL_RL_MONITOR_PER_MIN", bad));
+            assert!(Config::from_lookup(env(&v)).is_err(), "{bad}");
+        }
     }
 
     #[test]

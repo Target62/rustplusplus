@@ -143,6 +143,12 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?
         .rows_affected();
+    // ADR-0016: monitoring credentials 90 days after revocation or expiry.
+    n += sqlx::query("DELETE FROM monitoring_credentials WHERE revoked_at < $1 OR expires_at < $1")
+        .bind(now - 90 * 86_400_000)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
     // Sequence numbers that fell out of the replay window can never be accepted again.
     n += crate::seqguard::prune(&state.db).await?;
     // M-1: upload reservations orphaned between reserve and provider call.
