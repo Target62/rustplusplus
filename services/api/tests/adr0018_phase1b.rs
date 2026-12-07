@@ -60,10 +60,12 @@ fn fast(app: &TestApp) -> ClusterConfig {
     c.connect_timeout = Duration::from_secs(2);
     c.readiness_echo_window = Duration::from_millis(500);
     c.peer_echo_window = Duration::from_secs(5);
+    c.peer_echo_lead = Duration::from_millis(500);
+    c.listener_down_window = Duration::from_millis(500);
     c.instance_upsert = Duration::from_millis(100);
     c.backoff_start = Duration::from_millis(50);
     c.restart_delay = Duration::from_millis(50);
-    c.outage_after = Duration::from_millis(800);
+    c.goodbye_after_unready = Duration::from_millis(800);
     c.outage_check = Duration::from_millis(50);
     c
 }
@@ -1649,7 +1651,7 @@ async fn single_mode_producers_send_no_notify_and_write_no_cluster_rows() {
     assert_eq!(locks, 0);
 }
 
-// ================================================================== task 17: listener outage
+// ============================================ task 17 as rewritten by task 20 (T2.99): outage
 
 /// A pair of instances: A's listener runs behind a relay (so a test can make it fail) and
 /// A's socket-holding state is `app`; B is healthy.
@@ -1690,6 +1692,34 @@ async fn pair(with_b: bool, tune: impl Fn(&mut ClusterConfig)) -> Pair {
     }
 }
 
+/// An instant at which A's condition 1(b) holds: the listener has been down for more than the
+/// listener window. Injected "now" values are built from the real down clock, so no test sleeps
+/// the 15 s of the ADR.
+fn past_listener_window(s: &ClusterStatus) -> tokio::time::Instant {
+    s.listener_down_since().expect("the listener is down")
+        + s.config().listener_down_window
+        + Duration::from_millis(1)
+}
+
+/// Wait until condition 2 holds for `n` (a peer's stored `echo_at` is fresh and at least the
+/// lead later than `n`'s own in-memory one).
+async fn wait_condition2(db: &PgPool, n: &Node) {
+    let s = n.status.clone();
+    wait_for("condition 2 holds", async || {
+        let cfg = s.config();
+        csl_api::cluster::runtime::condition2(
+            db,
+            s.bus().instance(),
+            s.echo_at(),
+            cfg.peer_echo_window,
+            cfg.peer_echo_lead,
+        )
+        .await
+        .unwrap()
+    })
+    .await;
+}
+
 impl Pair {
     /// Make A's listener fail: stop forwarding and wait until it is down.
     async fn cut_listener(&self) {
@@ -1715,10 +1745,10 @@ impl Pair {
     }
 }
 
-/// Listener failed for more than the outage time while the pool answers and another live
-/// instance's `echo_at` is fresh: the sockets get `Goodbye { server_shutdown }` once per outage,
-/// the instance keeps serving, and a later outage is answered again. Driven with an injected
-/// clock: no sleeping for the 30 s.
+/// A's readiness has answered 503 at every evaluation for the outage time while B's bus works
+/// (condition 2) and the pool answers: the sockets get `Goodbye { server_shutdown }` once per
+/// outage, the instance keeps serving, and a later outage is answered again. An own echo ends
+/// an outage. Driven with an injected clock: no sleeping for the 15 s.
 #[tokio::test]
 async fn a_listener_outage_with_a_healthy_peer_says_goodbye_once_per_outage() {
     let p = pair(true, |c| {
@@ -1727,14 +1757,16 @@ async fn a_listener_outage_with_a_healthy_peer_says_goodbye_once_per_outage() {
     .await;
     let user = p.app.login(P1).await;
     let mut sock = p.app.state.hub.subscribe(user.user_id);
-    let after = p.a.status.config().outage_after;
+    let after = p.a.status.config().goodbye_after_unready;
 
     p.cut_listener().await;
-    let t0 = tokio::time::Instant::now();
+    wait_condition2(&p.app.db, &p.a).await;
+    let t0 = past_listener_window(&p.a.status);
     assert!(
         !p.a.status.outage_tick_at(t0).await,
-        "the outage has just begun"
+        "readiness has just turned 503; the 503 clock starts here"
     );
+    assert!(!p.a.status.ready_at(t0).await);
     assert!(
         !p.a.status
             .outage_tick_at(t0 + after - Duration::from_millis(1))
@@ -1747,7 +1779,7 @@ async fn a_listener_outage_with_a_healthy_peer_says_goodbye_once_per_outage() {
     );
     assert!(
         p.a.status.outage_tick_at(t0 + after).await,
-        "told them once the outage time has passed"
+        "told them after 503 for the outage time"
     );
     assert_eq!(
         revoked_within(&mut sock, Duration::from_secs(1)).await,
@@ -1766,12 +1798,17 @@ async fn a_listener_outage_with_a_healthy_peer_says_goodbye_once_per_outage() {
             .is_none()
     );
 
-    // The listener comes back; a second outage is a new one.
+    // The listener comes back and echoes: the outage is over. A second outage is a new one.
     p.relay.paused.store(false, Ordering::SeqCst);
-    wait_for("A listens again", async || p.a.status.listening()).await;
+    let echoes = p.a.status.echoes();
+    wait_for("A echoes again", async || {
+        p.a.status.listening() && p.a.status.echoes() > echoes
+    })
+    .await;
     assert!(!p.a.status.outage_tick_at(t0 + after * 3).await);
     p.cut_listener().await;
-    let t1 = t0 + after * 4;
+    wait_condition2(&p.app.db, &p.a).await;
+    let t1 = past_listener_window(&p.a.status) + after * 4;
     assert!(!p.a.status.outage_tick_at(t1).await);
     assert!(p.a.status.outage_tick_at(t1 + after).await);
     assert_eq!(
@@ -1785,15 +1822,17 @@ async fn a_listener_outage_with_a_healthy_peer_says_goodbye_once_per_outage() {
 /// The background task does it on its own, at the configured times.
 #[tokio::test]
 async fn the_outage_task_sends_the_goodbye_by_itself() {
-    let p = pair(true, |_| {}).await; // outage_after 800 ms, checked every 50 ms
+    let p = pair(true, |_| {}).await; // 503 for 800 ms, checked every 50 ms
     let user = p.app.login(P1).await;
     let mut sock = p.app.state.hub.subscribe(user.user_id);
     let t = Instant::now();
     p.cut_listener().await;
     assert_eq!(
-        revoked_within(&mut sock, Duration::from_secs(10)).await,
+        revoked_within(&mut sock, Duration::from_secs(15)).await,
         Some(GoodbyeReason::ServerShutdown)
     );
+    // At least the 503 time after the cut (readiness itself turns 503 only after the echo
+    // window and the peer's lead).
     assert!(
         t.elapsed() >= Duration::from_millis(800),
         "{:?}",
@@ -1809,10 +1848,11 @@ async fn no_goodbye_when_no_other_instance_is_live() {
     let p = pair(false, |c| c.outage_check = Duration::from_secs(3600)).await;
     let user = p.app.login(P1).await;
     let mut sock = p.app.state.hub.subscribe(user.user_id);
-    let after = p.a.status.config().outage_after;
+    let after = p.a.status.config().goodbye_after_unready;
     p.cut_listener().await;
-    let t0 = tokio::time::Instant::now();
+    let t0 = past_listener_window(&p.a.status);
     assert!(!p.a.status.outage_tick_at(t0).await);
+    assert!(p.a.status.ready_at(t0).await, "no peer: stays ready");
     assert!(!p.a.status.outage_tick_at(t0 + after * 5).await);
     assert!(
         revoked_within(&mut sock, Duration::from_millis(200))
@@ -1823,8 +1863,10 @@ async fn no_goodbye_when_no_other_instance_is_live() {
     p.finish().await;
 }
 
-/// Not closed when every instance's listener is down (B's `echo_at` goes stale), and answered
-/// when B's bus works again within the same outage.
+/// With the default peer window (no shortened 1.5 s window any more, T2.99 item 2): every
+/// instance's listener goes down at about the same time, so no peer's `echo_at` is later than
+/// the own one by the lead. Every instance answers 200 at every poll and none says `Goodbye`.
+/// When B's bus works again within the same outage, A has a healthy peer and answers.
 #[tokio::test]
 async fn no_goodbye_when_every_instances_listener_is_down() {
     let app = pg_app().await;
@@ -1835,8 +1877,12 @@ async fn no_goodbye_when_every_instances_listener_is_down() {
     cb.listener_url = via_relay(&app, &rb);
     for c in [&mut ca, &mut cb] {
         c.outage_check = Duration::from_secs(3600);
-        c.peer_echo_window = Duration::from_millis(1500);
     }
+    assert_eq!(
+        ca.peer_echo_window,
+        Duration::from_secs(5),
+        "the harness default, not a shortened window"
+    );
     let ha = Wrapped::new(&app.state);
     let a = Node::start(&app.state, ca, ha).await;
     let b = Node::plain(&b_state, cb).await;
@@ -1844,7 +1890,7 @@ async fn no_goodbye_when_every_instances_listener_is_down() {
     b.wait_listening().await;
     let user = app.login(P1).await;
     let mut sock = app.state.hub.subscribe(user.user_id);
-    let after = a.status.config().outage_after;
+    let after = a.status.config().goodbye_after_unready;
 
     ra.paused.store(true, Ordering::SeqCst);
     rb.paused.store(true, Ordering::SeqCst);
@@ -1852,28 +1898,33 @@ async fn no_goodbye_when_every_instances_listener_is_down() {
         !a.status.listening() && !b.status.listening()
     })
     .await;
-    // B's last echo is stale once the peer window has passed.
-    tokio::time::sleep(Duration::from_millis(1800)).await;
-    let t0 = tokio::time::Instant::now();
-    assert!(!a.status.outage_tick_at(t0).await);
-    assert!(
-        !a.status.outage_tick_at(t0 + after * 2).await,
-        "no healthy peer"
-    );
+    // Let B's stored echo_at settle (its upsert runs every 100 ms): it is not later than A's by
+    // the lead, so for the whole window condition 2 is false on both.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let t0 = past_listener_window(&a.status);
+    for k in 0..4 {
+        let now = t0 + after * k;
+        assert!(!a.status.outage_tick_at(now).await);
+        assert!(a.status.ready_at(now).await, "A answers 200 at every poll");
+        assert!(b.status.ready_at(now).await, "B answers 200 at every poll");
+    }
     assert!(
         revoked_within(&mut sock, Duration::from_millis(200))
             .await
             .is_none()
     );
 
-    // B's bus recovers within the same outage: now there is a healthy peer.
+    // B's bus recovers within the same outage: now there is a peer whose bus worked after A's
+    // stopped.
     rb.paused.store(false, Ordering::SeqCst);
     wait_for("B echoes again", async || {
         b.status.listening() && b.status.echoes() >= 2
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(a.status.outage_tick_at(t0 + after * 3).await);
+    wait_condition2(&app.db, &a).await;
+    let t1 = t0 + after * 10;
+    assert!(!a.status.outage_tick_at(t1).await);
+    assert!(a.status.outage_tick_at(t1 + after).await);
     assert_eq!(
         revoked_within(&mut sock, Duration::from_secs(1)).await,
         Some(GoodbyeReason::ServerShutdown)
@@ -1885,7 +1936,7 @@ async fn no_goodbye_when_every_instances_listener_is_down() {
 
 /// Not closed when the database is unreachable: the instance keeps its sockets (nothing reaches
 /// them meanwhile, and closing everything in a cluster-wide database outage would only cause a
-/// reconnect storm).
+/// reconnect storm). Once it answers again the 503 clock starts, and the `Goodbye` follows.
 #[tokio::test]
 async fn no_goodbye_when_the_database_is_unreachable() {
     let app = pg_app().await;
@@ -1918,12 +1969,12 @@ async fn no_goodbye_when_the_database_is_unreachable() {
     b.wait_listening().await;
     let user = app.login(P1).await;
     let mut sock = app.state.hub.subscribe(user.user_id);
-    let after = a.config().outage_after;
+    let after = a.config().goodbye_after_unready;
 
     listener_relay.paused.store(true, Ordering::SeqCst);
     wait_for("A's listener is down", async || !a.listening()).await;
     main_relay.paused.store(true, Ordering::SeqCst); // A's pool no longer answers
-    let t0 = tokio::time::Instant::now();
+    let t0 = past_listener_window(&a);
     assert!(!a.outage_tick_at(t0).await);
     assert!(
         !a.outage_tick_at(t0 + after * 2).await,
@@ -1936,9 +1987,13 @@ async fn no_goodbye_when_the_database_is_unreachable() {
     );
     assert_eq!(handlers.outage_calls.load(Ordering::SeqCst), 0);
 
-    // The database answers again: the same outage is now answered (B is healthy).
+    // The database answers again: readiness is 503 again (B is healthy), and the same outage is
+    // answered after the outage time.
     main_relay.paused.store(false, Ordering::SeqCst);
-    assert!(a.outage_tick_at(t0 + after * 3).await);
+    let (pool_ok, s) = (a.clone(), t0 + after * 3);
+    wait_for("A is 503 again", async || !pool_ok.ready_at(s).await).await;
+    assert!(!a.outage_tick_at(s).await);
+    assert!(a.outage_tick_at(s + after).await);
     assert_eq!(
         revoked_within(&mut sock, Duration::from_secs(1)).await,
         Some(GoodbyeReason::ServerShutdown)

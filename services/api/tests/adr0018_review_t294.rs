@@ -42,6 +42,8 @@ fn fast(app: &TestApp) -> ClusterConfig {
     c.connect_timeout = Duration::from_secs(2);
     c.readiness_echo_window = Duration::from_millis(500);
     c.peer_echo_window = Duration::from_secs(5);
+    c.peer_echo_lead = Duration::from_millis(500);
+    c.listener_down_window = Duration::from_millis(500);
     c.instance_upsert = Duration::from_millis(100);
     c.backoff_start = Duration::from_millis(50);
     c.restart_delay = Duration::from_millis(50);

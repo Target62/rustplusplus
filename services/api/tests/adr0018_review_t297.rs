@@ -316,6 +316,8 @@ async fn r94_10_stale_registrations_do_not_kill_the_fresh_listener() {
     cfg.connect_timeout = Duration::from_secs(2);
     cfg.readiness_echo_window = Duration::from_millis(500);
     cfg.peer_echo_window = Duration::from_secs(5);
+    cfg.peer_echo_lead = Duration::from_millis(500);
+    cfg.listener_down_window = Duration::from_millis(500);
     cfg.instance_upsert = Duration::from_millis(100);
     cfg.backoff_start = Duration::from_millis(50);
     cfg.restart_delay = Duration::from_millis(50);

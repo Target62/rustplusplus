@@ -17,11 +17,31 @@
 //!   URL. Every heartbeat interval: the lease statement `SELECT clock_timestamp()`, then the
 //!   `hb` in its own non-durable transaction (RE-19). Any SQL error of the `hb` transaction is a
 //!   failed send (rollback, loss, no close); only a connection failure, a client-side timeout
-//!   or an error of the lease statement closes the session (phase 2 adds the demotion of the
-//!   roles and election on it).
+//!   or an error of the lease statement ends the session. **Phase 2a (tasks 11 to 13)** adds on
+//!   the same session, in the same loop and so serialised with the heartbeat: the election
+//!   (`pg_try_advisory_lock` for each role not held, every interval, never retried on a
+//!   session), the `CSLSINGL` existence check and the squatter check (every 60 s), the lease
+//!   check (< 8 s since the last lease statement, monotonic clock) before every leader action,
+//!   and the executor of the **fenced writes** ([`ClusterStatus::fenced_snapshots`],
+//!   [`ClusterStatus::fenced_stats`], [`ClusterStatus::fenced_highlight`]). Any error or
+//!   timeout on the session **demotes first** (the [`Roles`] watch goes empty, so phase 2b's
+//!   engine and maintenance tasks stop) and only then closes it; a new session competes again.
+//!   The session is never reconnected while it holds a role.
 //! * **echo watchdog**: a send whose echo does not arrive within the echo timeout is a loss.
+//!   While the leader session is down (no `hb` is sent on it) the watchdog sends the `hb` over
+//!   the main pool instead, so a half-open listener is still detected (T2.100, see
+//!   `pool_hb`).
 //! * **instance row**: the `api_instances` upsert (`echo_at`, `leader_pid`), which readiness
 //!   condition 2 reads. Phase 2 extends the row (roles, counters, fingerprint).
+//!
+//! **Readiness and the outage `Goodbye` (task 20, T2.99).** Condition 1 holds when this
+//! instance's own `hb` send succeeded and no echo came within the readiness window (a), **or**
+//! its listener has not been listening for more than that window (b). Condition 2 holds when
+//! another live instance's `echo_at` is fresh **and** at least `peer_echo_lead` later than this
+//! instance's own in-memory `echo_at`. `/health/ready` answers 503 only when both hold; the
+//! outage `Goodbye{server_shutdown}` goes out once per outage, after readiness has answered
+//! 503 at every evaluation of the poll for `goodbye_after_unready` while the main pool answers;
+//! an outage begins when condition 1 first holds and ends only when an own echo arrives.
 //!
 //! `t_lost`, `S` and `echo_at` are database time in microseconds since the Unix epoch (RE-14).
 //! A loss captures the current `t_lost`; merged losses keep the earliest; a failed run restores
@@ -30,6 +50,10 @@
 
 use super::bus::{self, Decoded, Message, PgBus};
 use super::handlers::Handlers;
+use super::leader::{
+    self, HighlightOutcome, HighlightRow, LeaderError, Role, Roles, SnapshotRow, Squatter,
+    TCP_OPTIONS,
+};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
 use std::collections::VecDeque;
@@ -37,7 +61,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -45,14 +69,6 @@ use uuid::Uuid;
 /// `application_name` prefixes of the two dedicated connections.
 pub const LISTENER_APPLICATION_NAME: &str = "csl-api-listener";
 pub const LEADER_APPLICATION_NAME: &str = "csl-api-leader";
-
-/// The TCP settings of Decision 4 (all user-settable), sent as startup options.
-const TCP_OPTIONS: [(&str, &str); 4] = [
-    ("tcp_keepalives_idle", "10"),
-    ("tcp_keepalives_interval", "5"),
-    ("tcp_keepalives_count", "3"),
-    ("tcp_user_timeout", "25000"),
-];
 
 /// Timings and sizes of one cluster runtime. [`ClusterConfig::new`] holds the ADR's values;
 /// tests shorten them (no sleeps longer than needed).
@@ -80,19 +96,45 @@ pub struct ClusterConfig {
     pub connect_timeout: Duration,
     /// Readiness condition 1: no echo for this long after a successful send (15 s).
     pub readiness_echo_window: Duration,
-    /// Readiness condition 2: another instance's `echo_at` is younger than this (30 s).
+    /// Readiness condition 2: another instance's `echo_at` is younger than this (30 s) ...
     pub peer_echo_window: Duration,
+    /// ... and at least this much later than this instance's own in-memory `echo_at` (10 s,
+    /// two `hb` intervals; T2.99 item 2).
+    pub peer_echo_lead: Duration,
+    /// Readiness condition 1(b): the listener has not been listening for more than this (15 s;
+    /// T2.99 item 1).
+    pub listener_down_window: Duration,
     /// Period of the `api_instances` upsert (15 s).
     pub instance_upsert: Duration,
     /// First reconnect delay of a dedicated connection (1 s); doubles up to `hb_interval`.
     pub backoff_start: Duration,
     /// Delay before a supervised task is restarted.
     pub restart_delay: Duration,
-    /// Listener outage (RE-6): the listener must have failed this long (30 s) before the
-    /// sockets are told `Goodbye { server_shutdown }`.
-    pub outage_after: Duration,
-    /// How often the outage condition is evaluated (1 s).
+    /// Listener outage (RE-6, T2.99 item 3): `/health/ready` must have answered 503 at every
+    /// evaluation for this long (15 s) before the sockets are told
+    /// `Goodbye { server_shutdown }`.
+    pub goodbye_after_unready: Duration,
+    /// How often readiness and the outage rule are evaluated (1 s).
     pub outage_check: Duration,
+    /// The roles this instance competes for (both).
+    pub roles: Vec<Role>,
+    /// The lease check (Decision 4): a leader action needs a lease statement newer than this
+    /// (8 s, monotonic clock).
+    pub lease_max_age: Duration,
+    /// The `CSLSINGL` existence check on the leader session (60 s).
+    pub single_check_interval: Duration,
+    /// The squatter check (60 s).
+    pub squatter_interval: Duration,
+    /// A role-lock holder session younger than this is not reported as a squatter (it may be
+    /// a peer that has just won the lock and not written its pid yet; 10 s).
+    pub squatter_grace: Duration,
+    /// An `api_instances` row seen within this is live for the squatter check (45 s, three
+    /// upserts).
+    pub instance_live: Duration,
+    /// DEV/TEST ONLY: SQL run on the leader session right after connecting and before the
+    /// `SHOW` read-back (a test provokes a mismatch). Compiled out of release builds.
+    #[cfg(debug_assertions)]
+    pub leader_after_connect_sql: Option<String>,
 }
 
 impl ClusterConfig {
@@ -111,11 +153,21 @@ impl ClusterConfig {
             connect_timeout: Duration::from_secs(10),
             readiness_echo_window: Duration::from_secs(15),
             peer_echo_window: Duration::from_secs(30),
+            peer_echo_lead: Duration::from_secs(10),
+            listener_down_window: Duration::from_secs(15),
             instance_upsert: Duration::from_secs(15),
             backoff_start: Duration::from_secs(1),
             restart_delay: Duration::from_secs(1),
-            outage_after: Duration::from_secs(30),
+            goodbye_after_unready: Duration::from_secs(15),
             outage_check: Duration::from_secs(1),
+            roles: Role::ALL.to_vec(),
+            lease_max_age: Duration::from_secs(8),
+            single_check_interval: Duration::from_secs(60),
+            squatter_interval: Duration::from_secs(60),
+            squatter_grace: Duration::from_secs(10),
+            instance_live: Duration::from_secs(45),
+            #[cfg(debug_assertions)]
+            leader_after_connect_sql: None,
         }
     }
 
@@ -173,10 +225,13 @@ struct EchoState {
     sent: VecDeque<Sent>,
     /// Database time of the send of the last echoed `hb` (`echo_at`).
     echo_db_us: Option<i64>,
-    /// When the oldest still unechoed successful send was made.
+    /// When the first successful send still awaiting its echo was made. Reset only by an echo
+    /// (T2.99 item 3, R97-04), also across listener reconnects.
     unechoed_since: Option<Instant>,
-    /// Did the latest `hb` send succeed?
+    /// Did the latest `hb` send on the leader session succeed?
     own_send_ok: bool,
+    /// Did the latest `hb` sent over the main pool (while the leader session is down) succeed?
+    pool_send_ok: bool,
 }
 
 #[derive(Debug, Default)]
@@ -184,16 +239,44 @@ struct ReadyState {
     latched: bool,
     echoes_at_latch: u64,
     last_degraded_log: Option<Instant>,
+    /// Since when the listener has not been listening (monotonic clock); `None` while it is.
+    listener_down_since: Option<Instant>,
 }
 
-/// Listener outage bookkeeping (task 17). Kept in the status, not in the task, so a supervised
-/// restart during an outage cannot send a second `Goodbye` for it.
+/// Listener outage bookkeeping (task 17, rewritten by task 20). Kept in the status, not in the
+/// task, so a supervised restart during an outage cannot send a second `Goodbye` for it.
 #[derive(Debug, Default)]
 struct OutageState {
-    /// Since when the listener has not been listening (monotonic clock).
-    down_since: Option<Instant>,
+    /// An outage is in progress: condition 1 has held and no own echo has arrived since.
+    begun: bool,
+    /// The number of own echoes when it began; a larger count ends it (R97-04).
+    echoes_at_begin: u64,
+    /// Since when `/health/ready` has answered 503 at every evaluation.
+    unready_since: Option<Instant>,
     /// The `Goodbye` of this outage has been sent.
     sent: bool,
+}
+
+/// What a fenced write asks the leader-session loop to do.
+pub(crate) enum OpKind {
+    Snapshots(Vec<SnapshotRow>),
+    Stats(serde_json::Value),
+    Highlight(Box<HighlightRow>),
+    /// DEV/TEST ONLY: raw SQL on the leader session.
+    #[cfg(debug_assertions)]
+    TestSql(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum OpOutput {
+    Rows(u64),
+    Highlight(HighlightOutcome),
+    Done,
+}
+
+pub(crate) struct LeaderOp {
+    kind: OpKind,
+    reply: oneshot::Sender<Result<OpOutput, LeaderError>>,
 }
 
 /// A queued message and the `t_lost` of the moment it was received (R94-01): a handler error
@@ -228,6 +311,35 @@ pub struct ClusterStatus {
     kill_listener: watch::Sender<u64>,
     probe_seen: watch::Sender<Option<Uuid>>,
     leader_pid: Mutex<Option<i32>>,
+    /// Since when the leader session has not been connected (`None` while it is).
+    leader_down_since: Mutex<Option<Instant>>,
+
+    // Phase 2a: roles, lease, fenced-write channel.
+    roles: watch::Sender<Roles>,
+    /// Monotonic time (with the test skew) of the last successful lease statement.
+    lease_ok: Mutex<Option<Instant>>,
+    ops_tx: mpsc::Sender<LeaderOp>,
+    /// Bumped to make the leader-session loop demote and close (a lease check made outside it).
+    demote_tx: watch::Sender<u64>,
+    /// The instance row should be written now (a new leader pid).
+    instance_wake: Notify,
+    hb_seq: AtomicU64,
+    listening_gen: AtomicU64,
+    demotions: AtomicU64,
+    role_acquisitions: AtomicU64,
+    fenced_writes: AtomicU64,
+    fenced_rejected: AtomicU64,
+    squatter_logs: AtomicU64,
+    single_conflict_logs: AtomicU64,
+    single_conflict: AtomicBool,
+    single_checks: AtomicU64,
+    tcp_warnings: AtomicU64,
+    squatters: Mutex<Vec<Squatter>>,
+    pool_hbs: AtomicU64,
+    #[cfg(debug_assertions)]
+    clock_skew_ns: AtomicU64,
+    #[cfg(debug_assertions)]
+    drop_echoes: AtomicBool,
 
     prio_tx: mpsc::Sender<Vec<Uuid>>,
     fifo_tx: mpsc::Sender<Queued>,
@@ -260,6 +372,37 @@ const NOW_US_SQL: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 100000
 
 async fn db_now(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(NOW_US_SQL).fetch_one(pool).await
+}
+
+/// Readiness condition 2 (T2.99 item 2): is there another live instance whose stored `echo_at`
+/// is less than `window` older than `clock_timestamp()` **and** at least `lead` later than
+/// `own_echo_us` (this instance's own in-memory `echo_at`, database time in microseconds; `None`
+/// when it has no echo yet, so any fresh peer counts)? The own value is a bound parameter.
+///
+/// A stored `echo_at` is never later than its instance's in-memory value (the upsert writes the
+/// value the instance holds), so the instance with the latest in-memory value always gets
+/// `false` here, and answers 200 whatever has failed.
+pub async fn condition2(
+    pool: &PgPool,
+    me: Uuid,
+    own_echo_us: Option<i64>,
+    window: Duration,
+    lead: Duration,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM api_instances
+                         WHERE id <> $1
+                           AND echo_at > clock_timestamp() - make_interval(secs => $2::float8)
+                           AND ($3::bigint IS NULL
+                                OR echo_at >= to_timestamp($3::bigint::float8 / 1000000.0)
+                                              + make_interval(secs => $4::float8)))",
+    )
+    .bind(me)
+    .bind(window.as_secs_f64())
+    .bind(own_echo_us)
+    .bind(lead.as_secs_f64())
+    .fetch_one(pool)
+    .await
 }
 
 async fn timed<T>(
@@ -387,6 +530,82 @@ impl ClusterStatus {
     pub fn outage_goodbyes(&self) -> u64 {
         self.outage_goodbyes.load(Ordering::Relaxed)
     }
+    /// The roles this instance holds right now.
+    pub fn roles(&self) -> Roles {
+        *self.roles.borrow()
+    }
+    /// Does this instance hold `role`?
+    pub fn holds(&self, role: Role) -> bool {
+        self.roles().holds(role)
+    }
+    /// A watch of the held roles: phase 2b's engine and maintenance tasks start and stop on it.
+    /// The value goes empty (demotion) **before** the leader session is closed.
+    pub fn subscribe_roles(&self) -> watch::Receiver<Roles> {
+        self.roles.subscribe()
+    }
+    /// Times this instance lost a role it held (demotions), any reason.
+    pub fn demotions(&self) -> u64 {
+        self.demotions.load(Ordering::Relaxed)
+    }
+    /// Times a role was acquired.
+    pub fn role_acquisitions(&self) -> u64 {
+        self.role_acquisitions.load(Ordering::Relaxed)
+    }
+    /// Fenced writes that wrote (snapshots, stats, highlights).
+    pub fn fenced_writes(&self) -> u64 {
+        self.fenced_writes.load(Ordering::Relaxed)
+    }
+    /// Fenced writes that wrote nothing although they had input (the session did not own the
+    /// role): each demoted the instance.
+    pub fn fenced_rejected(&self) -> u64 {
+        self.fenced_rejected.load(Ordering::Relaxed)
+    }
+    /// How many times a lock squatter was logged at `error`.
+    pub fn squatter_logs(&self) -> u64 {
+        self.squatter_logs.load(Ordering::Relaxed)
+    }
+    /// The squatters of the last check.
+    pub fn squatters(&self) -> Vec<Squatter> {
+        self.squatters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+    /// How many times the `CSLSINGL` conflict `error` was logged on the leader session.
+    pub fn single_conflict_logs(&self) -> u64 {
+        self.single_conflict_logs.load(Ordering::Relaxed)
+    }
+    /// The last `CSLSINGL` check found a live `single` instance.
+    pub fn single_conflict(&self) -> bool {
+        self.single_conflict.load(Ordering::Relaxed)
+    }
+    /// `CSLSINGL` checks run so far.
+    pub fn single_checks(&self) -> u64 {
+        self.single_checks.load(Ordering::Relaxed)
+    }
+    /// TCP options the `SHOW` read-back of the leader session found 0 or different.
+    pub fn tcp_warnings(&self) -> u64 {
+        self.tcp_warnings.load(Ordering::Relaxed)
+    }
+    /// Heartbeats sent over the main pool because the leader session was down.
+    pub fn pool_hbs(&self) -> u64 {
+        self.pool_hbs.load(Ordering::Relaxed)
+    }
+    /// Since when the listener has not been listening (`None` while it is). Tests inject
+    /// "now" relative to this.
+    pub fn listener_down_since(&self) -> Option<Instant> {
+        self.ready
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .listener_down_since
+    }
+    /// When the first successful send still awaiting its echo was made (`None` after an echo).
+    pub fn unechoed_since(&self) -> Option<Instant> {
+        self.echo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unechoed_since
+    }
     /// `t_lost` in database time (microseconds since the epoch).
     pub fn t_lost(&self) -> i64 {
         self.loss.lock().unwrap_or_else(|p| p.into_inner()).t_lost
@@ -414,6 +633,33 @@ impl ClusterStatus {
     }
     pub fn bus(&self) -> &Arc<PgBus> {
         &self.bus
+    }
+
+    /// DEV/TEST ONLY: move the clock the lease check reads forward by `by` (a heartbeat
+    /// "stalled for 9 s" without waiting 9 s). A later successful lease statement records the
+    /// skewed time, so it renews the lease as usual.
+    #[cfg(debug_assertions)]
+    pub fn test_advance_clock(&self, by: Duration) {
+        self.clock_skew_ns.fetch_add(
+            u64::try_from(by.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// DEV/TEST ONLY: drop the echoes of this instance's own `hb` (the listener listens but
+    /// never echoes).
+    #[cfg(debug_assertions)]
+    pub fn test_drop_echoes(&self, on: bool) {
+        self.drop_echoes.store(on, Ordering::SeqCst);
+    }
+
+    /// DEV/TEST ONLY: run one SQL statement on the leader session, in its loop (so serialised with the
+    /// heartbeat). No role or lease check, and an error does not demote.
+    #[cfg(debug_assertions)]
+    pub async fn test_leader_sql(&self, sql: &str) -> Result<(), LeaderError> {
+        self.submit(OpKind::TestSql(sql.to_owned()))
+            .await
+            .map(|_| ())
     }
 
     /// DEV/TEST ONLY: make the listener task panic when it next receives a notification.
@@ -574,9 +820,13 @@ impl ClusterStatus {
 
     fn on_hb(&self, m: Uuid, instance: Uuid, n: u64, catch_up: bool) {
         if instance == self.bus.instance() {
+            #[cfg(debug_assertions)]
+            let drop_it = n != 0 && self.drop_echoes.load(Ordering::SeqCst);
+            #[cfg(not(debug_assertions))]
+            let drop_it = false;
             if n == 0 {
                 self.probe_seen.send_replace(Some(m));
-            } else {
+            } else if !drop_it {
                 let echoed = {
                     let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
                     let pos = e.sent.iter().position(|s| s.n == n);
@@ -633,7 +883,7 @@ impl ClusterStatus {
     async fn listener_session(&self, stop: &mut watch::Receiver<bool>) -> SessionEnd {
         let me = self.listener_sessions.fetch_add(1, Ordering::SeqCst) + 1;
         // A previous session that panicked never cleared this.
-        self.listening.send_replace(false);
+        self.set_listening(false);
         let app = format!("{LISTENER_APPLICATION_NAME}-{}", short(self.bus.instance()));
         let opts = match session_options(&self.cfg.listener_url, &app) {
             Ok(o) => o,
@@ -672,7 +922,7 @@ impl ClusterStatus {
             .unwrap_or_else(|p| p.into_inner())
             .sent
             .clear();
-        self.listening.send_replace(true);
+        self.set_listening(true);
         if me > 1 {
             // Notifications sent while no listener was connected are gone: catch up again from
             // `t_lost` now that the connection is listening.
@@ -698,7 +948,7 @@ impl ClusterStatus {
                 },
             }
         };
-        self.listening.send_replace(false);
+        self.set_listening(false);
         if !matches!(end, SessionEnd::Stopped) {
             self.listener_losses.fetch_add(1, Ordering::Relaxed);
             // Capture t_lost at detection, before anything else can move it.
@@ -766,6 +1016,16 @@ impl ClusterStatus {
                     .send_replace(self.listener_sessions.load(Ordering::SeqCst));
             }
             self.log_degraded_if_due().await;
+            // No `hb` on a down leader session: the main pool carries the listener's liveness
+            // probe (see `pool_hb`).
+            let leader_down = self
+                .leader_down_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|t| t.elapsed() >= self.cfg.hb_interval * 2);
+            if self.listening() && leader_down {
+                self.pool_hb().await;
+            }
             // R94-04: while the listener is down after it has worked (a failed reconnect, or a
             // connect attempt that itself takes seconds), notifications cannot arrive: keep the
             // catch-up polling, at most once per `catch_up_interval` by construction.
@@ -832,9 +1092,122 @@ impl ClusterStatus {
 
     // ------------------------------------------------------------------ leader session
 
-    async fn leader_task(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    /// The monotonic clock of the lease check. In debug builds a test can move it forward
+    /// ([`Self::test_advance_clock`]); release builds read the real clock.
+    fn mono_now(&self) -> Instant {
+        #[cfg(debug_assertions)]
+        {
+            Instant::now() + Duration::from_nanos(self.clock_skew_ns.load(Ordering::SeqCst))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Instant::now()
+        }
+    }
+
+    /// Is the last successful lease statement younger than the lease limit (8 s)?
+    fn lease_fresh(&self) -> bool {
+        self.lease_ok
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|t| self.mono_now().saturating_duration_since(t) < self.cfg.lease_max_age)
+    }
+
+    /// Demote: every role is dropped at once and the watch goes empty, **before** the session is
+    /// closed (Decision 4). Phase 2b's tasks stop on the watch and drop their in-memory state
+    /// without flushing it.
+    fn demote_all(&self, why: &str) {
+        let had = self.roles.send_replace(Roles::default());
+        if had.any() {
+            self.demotions.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                engine = had.engine,
+                maintenance = had.maintenance,
+                reason = why,
+                "cluster leader demoted"
+            );
+        }
+    }
+
+    /// The check before every leader action that does not run in the session loop (an engine
+    /// tick batch, the start of a maintenance job; Decision 4): the role is held and the last
+    /// lease statement is younger than 8 s. Otherwise the instance **demotes** (the loop closes
+    /// the session and competes again) and the action must not run.
+    pub fn check_lease(&self, role: Role) -> Result<(), LeaderError> {
+        if !self.holds(role) {
+            return Err(LeaderError::NotLeader(role.name()));
+        }
+        if !self.lease_fresh() {
+            self.demote_all("lease heartbeat older than the lease limit");
+            self.demote_tx.send_modify(|g| *g += 1);
+            return Err(LeaderError::LeaseExpired);
+        }
+        Ok(())
+    }
+
+    /// Hand a fenced write to the leader-session loop and wait for its answer. The loop owns the
+    /// connection, so a caller that is dropped mid-wait cannot leave it in a half-used state.
+    async fn submit(&self, kind: OpKind) -> Result<OpOutput, LeaderError> {
+        let (reply, rx) = oneshot::channel();
+        if self.ops_tx.send(LeaderOp { kind, reply }).await.is_err() {
+            return Err(LeaderError::Stopped);
+        }
+        rx.await.map_err(|_| LeaderError::Stopped)?
+    }
+
+    /// Fenced snapshot upsert (Decision 4): the statement checks in itself that the leader
+    /// session holds `CSLLDENG`. Runs the lease check first. A write that affects no row
+    /// although `rows` is not empty means the session does not own the role: the instance
+    /// demotes and the error is [`LeaderError::Fenced`]. Returns the rows written.
+    pub async fn fenced_snapshots(&self, rows: Vec<SnapshotRow>) -> Result<u64, LeaderError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        if !self.holds(Role::Engine) {
+            return Err(LeaderError::NotLeader(Role::Engine.name()));
+        }
+        match self.submit(OpKind::Snapshots(rows)).await? {
+            OpOutput::Rows(n) => Ok(n),
+            _ => Ok(0),
+        }
+    }
+
+    /// Fenced write of the engine stats row (Decision 7); the same rules as
+    /// [`Self::fenced_snapshots`].
+    pub async fn fenced_stats(&self, stats: serde_json::Value) -> Result<(), LeaderError> {
+        if !self.holds(Role::Engine) {
+            return Err(LeaderError::NotLeader(Role::Engine.name()));
+        }
+        self.submit(OpKind::Stats(stats)).await.map(|_| ())
+    }
+
+    /// Fenced highlight insert in its own transaction through the commit policy of the bus
+    /// (RE-9): `INSERT … SELECT … WHERE <ownership predicate> ON CONFLICT DO NOTHING`, and `hl`
+    /// only when a row was inserted. A `54000` at the commit re-runs the transaction once
+    /// without `hl`, raises the RE-18 flag and does **not** demote.
+    pub async fn fenced_highlight(
+        &self,
+        row: HighlightRow,
+    ) -> Result<HighlightOutcome, LeaderError> {
+        if !self.holds(Role::Engine) {
+            return Err(LeaderError::NotLeader(Role::Engine.name()));
+        }
+        match self.submit(OpKind::Highlight(Box::new(row))).await? {
+            OpOutput::Highlight(o) => Ok(o),
+            _ => Ok(HighlightOutcome {
+                inserted: false,
+                rerun_without_notification: false,
+            }),
+        }
+    }
+
+    async fn leader_task(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+        ops: Arc<tokio::sync::Mutex<mpsc::Receiver<LeaderOp>>>,
+    ) {
+        let mut ops = ops.lock().await;
         let mut backoff = self.cfg.backoff_start;
-        let mut n = 0u64;
         loop {
             let app = format!("{LEADER_APPLICATION_NAME}-{}", short(self.bus.instance()));
             let conn = tokio::select! {
@@ -845,7 +1218,7 @@ impl ClusterStatus {
             let why = match conn {
                 Ok(conn) => {
                     backoff = self.cfg.backoff_start;
-                    match self.leader_session(conn, &mut n, &mut stop).await {
+                    match self.leader_session(conn, &mut ops, &mut stop).await {
                         SessionEnd::Stopped => return,
                         SessionEnd::Established(w) | SessionEnd::Failed(w) => w,
                     }
@@ -861,10 +1234,21 @@ impl ClusterStatus {
                 .own_send_ok = false;
             self.report_loss();
             tracing::warn!(error = %why, retry_in_ms = backoff.as_millis(), "cluster leader session down; retrying");
-            tokio::select! {
-                biased;
-                () = super::stopped(&mut stop) => return,
-                () = tokio::time::sleep(backoff) => {}
+            // No session: a fenced write is answered at once, never queued for the next one.
+            let sleep = tokio::time::sleep(backoff);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = super::stopped(&mut stop) => return,
+                    () = &mut sleep => break,
+                    op = ops.recv() => match op {
+                        Some(op) => {
+                            let _ = op.reply.send(Err(LeaderError::NotLeader("any (no leader session)")));
+                        }
+                        None => return,
+                    },
+                }
             }
             backoff = (backoff * 2).min(self.cfg.hb_interval.max(self.cfg.backoff_start));
         }
@@ -882,7 +1266,7 @@ impl ClusterStatus {
     async fn leader_session(
         &self,
         mut conn: PgConnection,
-        n: &mut u64,
+        ops: &mut mpsc::Receiver<LeaderOp>,
         stop: &mut watch::Receiver<bool>,
     ) -> SessionEnd {
         self.leader_sessions.fetch_add(1, Ordering::Relaxed);
@@ -896,9 +1280,33 @@ impl ClusterStatus {
             Ok(p) => p,
             Err(e) => return SessionEnd::Failed(e.to_string()),
         };
-        check_tcp_settings(&mut conn).await;
+        #[cfg(debug_assertions)]
+        if let Some(sql) = &self.cfg.leader_after_connect_sql
+            && let Err(e) = timed(op, sqlx::query(sql).execute(&mut conn)).await
+        {
+            return SessionEnd::Failed(e.to_string());
+        }
+        // `SHOW` read-back of the four TCP options (Decision 4): warn, never fail.
+        match tokio::time::timeout(
+            op * 4,
+            leader::check_tcp_settings(&mut conn, "leader session"),
+        )
+        .await
+        {
+            Ok(bad) => {
+                self.tcp_warnings
+                    .fetch_add(bad.len() as u64, Ordering::Relaxed);
+            }
+            Err(_) => return SessionEnd::Failed("TCP settings read-back timed out".to_owned()),
+        }
         *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
         self.leader_connected.store(true, Ordering::Relaxed);
+        *self
+            .leader_down_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        // The instance row carries the pid (squatter check): write it now, not at the next 15 s.
+        self.instance_wake.notify_one();
         // The first `hb` of a session must not be sent before the listener is listening: its
         // echo would be lost, and the watchdog would read that as a dead listener. Bounded, so
         // a listener that cannot connect never silences the heartbeat (readiness condition 1
@@ -906,76 +1314,354 @@ impl ClusterStatus {
         tokio::select! {
             biased;
             () = super::stopped(stop) => {
-                let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
+                self.leader_closed(conn, true).await;
                 return SessionEnd::Stopped;
             }
             _ = tokio::time::timeout(self.cfg.connect_timeout, self.until_listening()) => {}
         }
         let mut tick = tokio::time::interval_at(Instant::now(), self.cfg.hb_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut demote_rx = self.demote_tx.subscribe();
+        demote_rx.borrow_and_update();
+        let mut periodic = Periodic::default();
         let end = loop {
             tokio::select! {
                 biased;
                 () = super::stopped(stop) => break SessionEnd::Stopped,
-                _ = tick.tick() => {}
-            }
-            // 1. The lease statement: its result is the database time of the `hb` send.
-            let t = match timed(
-                op,
-                sqlx::query_scalar::<_, i64>(NOW_US_SQL).fetch_one(&mut conn),
-            )
-            .await
-            {
-                Ok(t) => t,
-                Err(e) => break SessionEnd::Failed(format!("lease statement failed: {e}")),
-            };
-            // 2. The `hb`, in its own non-durable transaction (RE-19).
-            *n += 1;
-            let flagged = self.bus.catch_up_flag();
-            let mark = self.bus.flag_mark();
-            // Registered before the COMMIT: the echo can reach the listener before the COMMIT
-            // returns here.
-            self.echo
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .sent
-                .push_back(Sent {
-                    n: *n,
-                    db_us: t,
-                    at: Instant::now(),
-                });
-            let env = bus::Envelope::new(Message::Hb {
-                instance: self.bus.instance(),
-                n: *n,
-                catch_up: flagged,
-            });
-            match self.send_hb(&mut conn, &env).await {
-                Ok(()) => {
-                    self.hb_sent.fetch_add(1, Ordering::Relaxed);
-                    let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
-                    e.own_send_ok = true;
-                    e.unechoed_since.get_or_insert_with(Instant::now);
-                    drop(e);
-                    if flagged {
-                        self.bus.flag_announced(mark);
+                _ = demote_rx.changed() => break SessionEnd::Failed("demotion requested".into()),
+                Some(next) = ops.recv() => {
+                    if let Some(why) = self.run_op(&mut conn, next).await {
+                        break SessionEnd::Failed(why);
                     }
                 }
-                Err(HbError::Sql(e)) => {
-                    // Any SQL error of the transaction is a failed send: no demotion, no close.
-                    self.hb_failed(*n);
-                    tracing::warn!(error = %e, "cluster hb send failed; catch-up scheduled");
-                }
-                Err(HbError::Fatal(e)) => {
-                    self.hb_failed(*n);
-                    break SessionEnd::Failed(format!("hb transaction: {e}"));
+                _ = tick.tick() => {
+                    if let Err(end) = self.leader_tick(&mut conn, &mut periodic).await {
+                        break end;
+                    }
                 }
             }
         };
+        let graceful = matches!(end, SessionEnd::Stopped);
+        // Demote first, then close: nothing may act as a leader on a session that is going away.
+        self.demote_all(match &end {
+            SessionEnd::Stopped => "shutdown",
+            SessionEnd::Established(w) | SessionEnd::Failed(w) => w,
+        });
         self.leader_connected.store(false, Ordering::Relaxed);
+        *self
+            .leader_down_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
         *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        // Closing sends Terminate; the server releases the session at once.
-        let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
+        self.leader_closed(conn, graceful).await;
         end
+    }
+
+    /// Close the session. On a graceful stop the roles are released first with
+    /// `pg_advisory_unlock_all()` (so the next leader takes over within one poll); closing sends
+    /// `Terminate`, after which the server releases the session at once anyway.
+    async fn leader_closed(&self, mut conn: PgConnection, graceful: bool) {
+        if graceful {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut conn),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
+    }
+
+    /// One heartbeat period on the leader session: the lease statement, the `hb`, the election,
+    /// and the 60 s checks. An `Err` ends the session (the caller demotes and closes).
+    async fn leader_tick(
+        &self,
+        conn: &mut PgConnection,
+        periodic: &mut Periodic,
+    ) -> Result<(), SessionEnd> {
+        let op = self.cfg.op_timeout;
+        // 1. The lease statement: its result is the database time of the `hb` send.
+        let t = match timed(
+            op,
+            sqlx::query_scalar::<_, i64>(NOW_US_SQL).fetch_one(&mut *conn),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => return Err(SessionEnd::Failed(format!("lease statement failed: {e}"))),
+        };
+        *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mono_now());
+        // 2. The `hb`, in its own non-durable transaction (RE-19).
+        let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let flagged = self.bus.catch_up_flag();
+        let mark = self.bus.flag_mark();
+        // Registered before the COMMIT: the echo can reach the listener before the COMMIT
+        // returns here.
+        {
+            let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
+            e.pool_send_ok = false;
+            e.sent.push_back(Sent {
+                n,
+                db_us: t,
+                at: Instant::now(),
+            });
+        }
+        let env = bus::Envelope::new(Message::Hb {
+            instance: self.bus.instance(),
+            n,
+            catch_up: flagged,
+        });
+        match self.send_hb(conn, &env).await {
+            Ok(()) => {
+                self.hb_sent.fetch_add(1, Ordering::Relaxed);
+                let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
+                e.own_send_ok = true;
+                // The echo can beat this line (same thread): then nothing awaits it, and a clock
+                // started now would never be reset until the next send.
+                if e.sent.iter().any(|s| s.n == n) {
+                    e.unechoed_since.get_or_insert_with(Instant::now);
+                }
+                drop(e);
+                if flagged {
+                    self.bus.flag_announced(mark);
+                }
+            }
+            Err(HbError::Sql(e)) => {
+                // Any SQL error of the transaction is a failed send: no demotion, no close.
+                self.hb_failed(n);
+                tracing::warn!(error = %e, "cluster hb send failed; catch-up scheduled");
+            }
+            Err(HbError::Fatal(e)) => {
+                self.hb_failed(n);
+                return Err(SessionEnd::Failed(format!("hb transaction: {e}")));
+            }
+        }
+        // 3. The election: `pg_try_advisory_lock` for each role not held, never retried on this
+        // session. Session locks are re-entrant, so a retry after a timeout could raise the hold
+        // count; a timeout is an error and the session is closed.
+        for role in self.cfg.roles.clone() {
+            if self.holds(role) {
+                continue;
+            }
+            match timed(op, leader::try_lock(&mut *conn, role)).await {
+                Ok(true) => {
+                    self.roles.send_modify(|r| *r = r.with(role, true));
+                    self.role_acquisitions.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(role = role.name(), "cluster role acquired");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(SessionEnd::Failed(format!(
+                        "pg_try_advisory_lock({}): {e}",
+                        role.name()
+                    )));
+                }
+            }
+        }
+        // 4. The `CSLSINGL` existence check (RE-13): at startup and every `single_check_interval`.
+        if periodic
+            .single
+            .is_none_or(|t| t.elapsed() >= self.cfg.single_check_interval)
+        {
+            periodic.single = Some(Instant::now());
+            match timed(op, super::single_instance_live(&mut *conn)).await {
+                Ok(live) => {
+                    self.single_checks.fetch_add(1, Ordering::Relaxed);
+                    self.single_conflict.store(live, Ordering::Relaxed);
+                    if live {
+                        self.single_conflict_logs.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("{}", super::SINGLE_CONFLICT_MESSAGE);
+                    }
+                }
+                Err(e) => {
+                    return Err(SessionEnd::Failed(format!("CSLSINGL check: {e}")));
+                }
+            }
+        }
+        // 5. The squatter check.
+        if periodic
+            .squat
+            .is_none_or(|t| t.elapsed() >= self.cfg.squatter_interval)
+        {
+            periodic.squat = Some(Instant::now());
+            match timed(
+                op,
+                leader::squatters(
+                    &mut *conn,
+                    self.cfg.instance_live.as_secs_f64(),
+                    self.cfg.squatter_grace.as_secs_f64(),
+                ),
+            )
+            .await
+            {
+                Ok(list) => {
+                    for s in &list {
+                        self.squatter_logs.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(
+                            role = s.role.name(),
+                            pid = s.pid,
+                            usename = s.usename.as_deref().unwrap_or("?"),
+                            application_name = s.application_name.as_deref().unwrap_or("?"),
+                            "a role lock is held by a backend that is not the leader session of a \
+                             live csl-api instance (lock squatter); the role cannot move"
+                        );
+                    }
+                    *self.squatters.lock().unwrap_or_else(|p| p.into_inner()) = list;
+                }
+                Err(e) => {
+                    return Err(SessionEnd::Failed(format!("squatter check: {e}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute one fenced write on the leader session. Returns `Some(reason)` when the session
+    /// must end (the instance has demoted).
+    async fn run_op(&self, conn: &mut PgConnection, next: LeaderOp) -> Option<String> {
+        let LeaderOp { kind, reply } = next;
+        #[cfg(debug_assertions)]
+        if let OpKind::TestSql(sql) = &kind {
+            // One statement (the extended protocol); a multi-statement `raw_sql` future is not
+            // provably `Send` here.
+            let r = sqlx::query(sql)
+                .execute(&mut *conn)
+                .await
+                .map(|_| OpOutput::Done)
+                .map_err(|e| LeaderError::Database(e.to_string()));
+            let _ = reply.send(r);
+            return None;
+        }
+        // Every fenced write is an engine-leader action.
+        if !self.holds(Role::Engine) {
+            let _ = reply.send(Err(LeaderError::NotLeader(Role::Engine.name())));
+            return None;
+        }
+        // The lease check before every leader action.
+        if !self.lease_fresh() {
+            self.demote_all("lease heartbeat older than the lease limit");
+            let _ = reply.send(Err(LeaderError::LeaseExpired));
+            return Some("lease heartbeat older than the lease limit".into());
+        }
+        let op = self.cfg.op_timeout;
+        let result: Result<OpOutput, LeaderError> = match kind {
+            OpKind::Snapshots(rows) => {
+                match timed(op, leader::fenced_snapshots(&mut *conn, &rows)).await {
+                    Ok(0) => Err(LeaderError::Fenced),
+                    Ok(n) => Ok(OpOutput::Rows(n)),
+                    Err(e) => Err(LeaderError::Database(e.to_string())),
+                }
+            }
+            OpKind::Stats(stats) => match timed(op, leader::fenced_stats(&mut *conn, &stats)).await
+            {
+                Ok(0) => Err(LeaderError::Fenced),
+                Ok(n) => Ok(OpOutput::Rows(n)),
+                Err(e) => Err(LeaderError::Database(e.to_string())),
+            },
+            OpKind::Highlight(row) => self.highlight_txn(&mut *conn, &row).await,
+            #[cfg(debug_assertions)]
+            OpKind::TestSql(_) => Ok(OpOutput::Done),
+        };
+        match &result {
+            Ok(OpOutput::Rows(_)) => {
+                self.fenced_writes.fetch_add(1, Ordering::Relaxed);
+                let _ = reply.send(result);
+                None
+            }
+            Ok(OpOutput::Highlight(h)) => {
+                if h.inserted {
+                    self.fenced_writes.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = reply.send(result);
+                None
+            }
+            Ok(OpOutput::Done) => {
+                let _ = reply.send(result);
+                None
+            }
+            Err(e) => {
+                // Any error or timeout on the leader session demotes first, then closes it.
+                if matches!(e, LeaderError::Fenced) {
+                    self.fenced_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                let why = e.to_string();
+                self.demote_all(&why);
+                let _ = reply.send(result);
+                Some(why)
+            }
+        }
+    }
+
+    /// The fenced highlight transaction (Decision 4, "Fencing"): `BEGIN`, the fenced insert,
+    /// `hl` only when a row was inserted, `COMMIT`. A `54000` at the commit re-runs the whole
+    /// transaction once without `hl` (RE-9), raises the RE-18 flag after it commits, and keeps
+    /// the role. An insert of 0 rows is either a replay (the id exists) or a session that does
+    /// not own the role; the ownership predicate on its own tells them apart.
+    async fn highlight_txn(
+        &self,
+        conn: &mut PgConnection,
+        row: &HighlightRow,
+    ) -> Result<OpOutput, LeaderError> {
+        let op = self.cfg.op_timeout;
+        let mut notify = true;
+        let mut rerun = false;
+        loop {
+            let attempt = timed(op, self.highlight_attempt(&mut *conn, row, notify)).await;
+            match attempt {
+                Ok(Attempt::Done {
+                    inserted,
+                    unencoded,
+                }) => {
+                    if unencoded || rerun {
+                        self.bus.flag_raise();
+                    }
+                    return Ok(OpOutput::Highlight(HighlightOutcome {
+                        inserted,
+                        rerun_without_notification: rerun,
+                    }));
+                }
+                Ok(Attempt::NotOwner) => return Err(LeaderError::Fenced),
+                Err(TimedError::Sql(e)) if notify && bus::is_queue_full(&e) => {
+                    // The failed COMMIT rolled the transaction back; the session is usable.
+                    self.bus
+                        .stats()
+                        .full_queue_reruns
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        "notification queue full (54000) at the commit of a fenced highlight \
+                         transaction; re-running it without notifications"
+                    );
+                    notify = false;
+                    rerun = true;
+                }
+                Err(e) => return Err(LeaderError::Database(e.to_string())),
+            }
+        }
+    }
+
+    async fn highlight_attempt(
+        &self,
+        conn: &mut PgConnection,
+        row: &HighlightRow,
+        notify: bool,
+    ) -> Result<Attempt, sqlx::Error> {
+        sqlx::query("BEGIN").execute(&mut *conn).await?;
+        let n = leader::fenced_highlight_insert(&mut *conn, row).await?;
+        let mut unencoded = false;
+        if n == 0 {
+            if !leader::owns_engine(&mut *conn).await? {
+                return Ok(Attempt::NotOwner);
+            }
+        } else if notify {
+            let env = bus::Envelope::new(Message::Hl { highlight: row.id });
+            if !self.bus.send_on(&mut *conn, &env).await? {
+                unencoded = true;
+            }
+        }
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        Ok(Attempt::Done {
+            inserted: n > 0,
+            unencoded,
+        })
     }
 
     async fn until_listening(&self) {
@@ -991,6 +1677,59 @@ impl ClusterStatus {
             e.own_send_ok = false;
         }
         self.report_loss();
+    }
+
+    /// While the leader session is down no `hb` goes out on it, so nothing would ever test a
+    /// half-open listener (the watchdog needs a send awaiting its echo): the `hb` is sent over
+    /// the main pool instead, at most once per heartbeat interval. A failure is a database
+    /// outage, which is nothing to blame on the listener, so it only skips the send.
+    /// (T2.100: the ADR's task 20 test "A's session URL through a relay that stops" needs this.)
+    async fn pool_hb(&self) {
+        {
+            let e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
+            if e.sent
+                .back()
+                .is_some_and(|s| s.at.elapsed() < self.cfg.hb_interval)
+            {
+                return;
+            }
+        }
+        let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let Ok(t) = timed(self.cfg.op_timeout, db_now(&self.pool)).await else {
+            return;
+        };
+        self.echo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sent
+            .push_back(Sent {
+                n,
+                db_us: t,
+                at: Instant::now(),
+            });
+        let sent = timed(
+            self.cfg.op_timeout,
+            self.bus.send_standalone(
+                &self.pool,
+                Message::Hb {
+                    instance: self.bus.instance(),
+                    n,
+                    catch_up: false,
+                },
+            ),
+        )
+        .await;
+        let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
+        if sent.is_ok() {
+            self.pool_hbs.fetch_add(1, Ordering::Relaxed);
+            e.pool_send_ok = true;
+            if e.sent.iter().any(|s| s.n == n) {
+                e.unechoed_since.get_or_insert_with(Instant::now);
+            }
+        } else {
+            e.sent.retain(|s| s.n != n);
+            e.pool_send_ok = false;
+        }
     }
 
     /// `BEGIN; SET LOCAL synchronous_commit = off; SET LOCAL lock_timeout = '1s';
@@ -1036,6 +1775,7 @@ impl ClusterStatus {
                 biased;
                 () = super::stopped(&mut stop) => return,
                 _ = t.tick() => {}
+                () = self.instance_wake.notified() => {}
             }
             if let Err(e) = self.upsert_instance().await {
                 tracing::warn!(error = %e, "cluster instance row upsert failed");
@@ -1063,37 +1803,84 @@ impl ClusterStatus {
 
     // ------------------------------------------------------------------ readiness
 
-    /// Readiness condition 1: this instance's own `hb` send succeeded and no echo came within
-    /// the readiness window.
-    fn local_fault(&self) -> bool {
+    /// Readiness condition 1(a): this instance's own `hb` send succeeded (on the leader session
+    /// or, while that is down, over the main pool) and no echo came within the readiness window.
+    /// The clock is the first successful send still awaiting its echo; only an echo resets it.
+    fn send_fault_at(&self, now: Instant) -> bool {
         let e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
-        e.own_send_ok
+        (e.own_send_ok || e.pool_send_ok)
             && e.unechoed_since
-                .is_some_and(|t| t.elapsed() > self.cfg.readiness_echo_window)
+                .is_some_and(|t| now.saturating_duration_since(t) > self.cfg.readiness_echo_window)
     }
 
-    /// Readiness condition 2: another live instance's bus works (its `echo_at` is fresh). If it
-    /// cannot be evaluated (the main pool fails), it counts as false.
+    /// Readiness condition 1(b) (T2.99 item 1): the listener has not been listening for more
+    /// than `listener_down_window` without interruption. Does not depend on an `hb` send, so a
+    /// failed send alone is still never a readiness event (RE-10).
+    fn listener_fault_at(&self, now: Instant) -> bool {
+        if self.listening() {
+            return false;
+        }
+        self.ready
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .listener_down_since
+            .is_some_and(|t| now.saturating_duration_since(t) > self.cfg.listener_down_window)
+    }
+
+    /// Condition 1: (a) or (b).
+    fn local_fault_at(&self, now: Instant) -> bool {
+        self.send_fault_at(now) || self.listener_fault_at(now)
+    }
+
+    fn local_fault(&self) -> bool {
+        self.local_fault_at(Instant::now())
+    }
+
+    /// Record a change of the listener's state (`listening` and its down clock).
+    fn set_listening(&self, on: bool) {
+        let mut r = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+        if on {
+            r.listener_down_since = None;
+            self.listening_gen.fetch_add(1, Ordering::SeqCst);
+        } else {
+            r.listener_down_since.get_or_insert_with(Instant::now);
+        }
+        self.listening.send_replace(on);
+    }
+
+    /// Readiness condition 2 (T2.99 item 2): another live instance's bus works, which now means
+    /// its stored `echo_at` is fresh **and** at least `peer_echo_lead` later than this
+    /// instance's own in-memory `echo_at`: its bus worked after ours stopped. If it cannot be
+    /// evaluated (the main pool fails), it counts as false.
     async fn peer_healthy(&self) -> bool {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM api_instances
-                             WHERE id <> $1
-                               AND echo_at > clock_timestamp() - make_interval(secs => $2::float8))",
+        // Bounded: a stalled database must not stall `/health/ready` (it then counts as false).
+        timed(
+            self.cfg.op_timeout,
+            condition2(
+                &self.pool,
+                self.bus.instance(),
+                self.echo_at(),
+                self.cfg.peer_echo_window,
+                self.cfg.peer_echo_lead,
+            ),
         )
-        .bind(self.bus.instance())
-        .bind(self.cfg.peer_echo_window.as_secs_f64())
-        .fetch_one(&self.pool)
         .await
         .unwrap_or(false)
     }
 
-    /// `/health/ready` for `postgres` mode (RE-10): `false` (503) only when both conditions
-    /// hold: this instance's own `hb` sends succeed but no echo comes back (a fault local to
-    /// the listener), and another live instance's bus works. Otherwise `true`, with an `error`
-    /// the 503 is not given. After a 503 the instance returns
-    /// to `true` only when an echo has arrived again and the post-reconnect catch-up finished.
+    /// `/health/ready` for `postgres` mode (RE-10, T2.99): `false` (503) only when condition 1
+    /// holds (own sends succeed but no echo comes back, or the listener has not been listening
+    /// for the window) **and** condition 2 holds. Otherwise `true`. After a 503 the instance
+    /// returns to `true` only when an echo has arrived again and the post-reconnect catch-up
+    /// finished, and condition 2 is evaluated again while latched (R94-02).
     pub async fn ready(&self) -> bool {
-        let fault = self.local_fault();
+        self.ready_at(Instant::now()).await
+    }
+
+    /// [`Self::ready`] with the monotonic time injected (tests cross the 15 s windows without
+    /// sleeping them).
+    pub async fn ready_at(&self, now: Instant) -> bool {
+        let fault = self.local_fault_at(now);
         let latched = self.ready.lock().unwrap_or_else(|p| p.into_inner()).latched;
         // Condition 2 is evaluated also while latched (R94-02): with no healthy peer the fault is
         // not local and the last instance must stay routable.
@@ -1126,33 +1913,43 @@ impl ClusterStatus {
 
     // ------------------------------------------------------------------ listener outage
 
-    /// One evaluation of the listener-outage rule (Decision 2, "Listener outage", RE-6 in part,
-    /// condition from RE-10). If the listener has not been listening for more than
-    /// `outage_after`, the main pool still answers **and** another live instance's `echo_at`
-    /// is younger than `peer_echo_window` (its bus works, so the fault is local), the local
-    /// sockets get `Goodbye { server_shutdown }` once per outage, so clients reconnect to a
-    /// ready instance (m-5). When the database cannot be reached the sockets are kept (nothing
-    /// reaches them meanwhile and a cluster-wide outage must not cause a reconnect storm); with
-    /// no healthy peer (a cluster-wide bus fault) nobody closes sockets into a cluster without
-    /// a ready instance. The rule is evaluated again on every call, so an outage whose
-    /// conditions only come true later is still answered, once. Returns `true` when this call
-    /// sent the `Goodbye`.
+    /// One evaluation of the outage rule (Decision 2, "Listener outage", rewritten by task 20 /
+    /// T2.99 item 3). The local sockets get `Goodbye { server_shutdown }` **once per outage**,
+    /// when `/health/ready` has answered 503 at every evaluation for `goodbye_after_unready` and
+    /// the main pool answers, so clients reconnect to a ready instance (m-5) only while this
+    /// instance is out of routing. An outage **begins** when condition 1 first holds and
+    /// **ends only when an own echo arrives** (a listener that reconnects without an echo does
+    /// not end it, R97-04). When the database cannot be reached the sockets are kept (nothing
+    /// reaches them meanwhile, and a cluster-wide outage must not cause a reconnect storm).
+    /// Returns `true` when this call sent the `Goodbye`.
     pub async fn outage_tick(&self) -> bool {
         self.outage_tick_at(Instant::now()).await
     }
 
-    /// [`Self::outage_tick`] with the monotonic time injected (tests cross the 30 s without
-    /// sleeping: the first call that sees the listener down starts the clock at `now`).
+    /// [`Self::outage_tick`] with the monotonic time injected. `unready_since` starts at the
+    /// first evaluation that sees 503, so a test crosses the 15 s by passing later instants.
     pub async fn outage_tick_at(&self, now: Instant) -> bool {
+        let fault = self.local_fault_at(now);
+        let ready = self.ready_at(now).await;
+        let echoes = self.echoes();
         let due = {
             let mut o = self.outage.lock().unwrap_or_else(|p| p.into_inner());
-            if self.listening() {
+            if o.begun && echoes > o.echoes_at_begin {
                 *o = OutageState::default();
-                false
-            } else {
-                let since = *o.down_since.get_or_insert(now);
-                !o.sent && now.saturating_duration_since(since) >= self.cfg.outage_after
             }
+            if !o.begun && fault {
+                o.begun = true;
+                o.echoes_at_begin = echoes;
+            }
+            if !o.begun || ready {
+                o.unready_since = None;
+            } else {
+                o.unready_since.get_or_insert(now);
+            }
+            !o.sent
+                && o.unready_since.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= self.cfg.goodbye_after_unready
+                })
         };
         if !due {
             return false;
@@ -1162,13 +1959,13 @@ impl ClusterStatus {
         })
         .await
         .is_ok();
-        if !pool_answers || !self.peer_healthy().await {
+        if !pool_answers {
             return false;
         }
         {
             let mut o = self.outage.lock().unwrap_or_else(|p| p.into_inner());
-            // The listener may have come back while the conditions were read.
-            if self.listening() || o.sent {
+            // An echo may have arrived while the pool was asked.
+            if !o.begun || o.sent || self.echoes() > o.echoes_at_begin {
                 return false;
             }
             o.sent = true;
@@ -1177,9 +1974,10 @@ impl ClusterStatus {
         self.outage_goodbyes.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
             sockets = n,
-            "cluster listener down for over {:?} while another instance is healthy; told local \
-             sockets Goodbye(server_shutdown) so clients reconnect elsewhere",
-            self.cfg.outage_after
+            "cluster instance not ready for over {:?} (listener or heartbeat echo lost) while \
+             another instance is healthy; told local sockets Goodbye(server_shutdown) so clients \
+             reconnect elsewhere",
+            self.cfg.goodbye_after_unready
         );
         true
     }
@@ -1260,6 +2058,20 @@ enum SessionEnd {
     Failed(String),
 }
 
+/// Timestamps of the 60 s checks of one leader session.
+#[derive(Default)]
+struct Periodic {
+    single: Option<Instant>,
+    squat: Option<Instant>,
+}
+
+enum Attempt {
+    /// Committed.
+    Done { inserted: bool, unencoded: bool },
+    /// 0 rows and the backend does not hold the engine lock.
+    NotOwner,
+}
+
 enum HbError {
     /// A server error of the `hb` transaction; the session is usable.
     Sql(sqlx::Error),
@@ -1269,28 +2081,6 @@ enum HbError {
 
 fn short(id: Uuid) -> String {
     id.simple().to_string()[..8].to_owned()
-}
-
-/// Read the four TCP settings back from the leader session and warn when one is 0 or differs
-/// (Unix sockets and some platforms ignore them). Phase 2 reuses this for the guard.
-async fn check_tcp_settings(conn: &mut PgConnection) {
-    for (name, want) in TCP_OPTIONS {
-        let got: Result<Option<String>, _> =
-            sqlx::query_scalar("SELECT setting FROM pg_settings WHERE name = $1")
-                .bind(name)
-                .fetch_optional(&mut *conn)
-                .await;
-        match got {
-            Ok(Some(v)) if v == want => {}
-            other => tracing::warn!(
-                setting = name,
-                expected = want,
-                actual = ?other.ok().flatten(),
-                "cluster leader session: TCP setting not applied (Unix socket or unsupported \
-                 platform?); a silent loss is detected later"
-            ),
-        }
-    }
 }
 
 /// Supervise `make`: if the task exits or panics it is restarted, and the restart reports a
@@ -1363,6 +2153,7 @@ impl Cluster {
         let cap = cfg.queue_capacity.max(1);
         let (prio_tx, prio_rx) = mpsc::channel(cap);
         let (fifo_tx, fifo_rx) = mpsc::channel(cap);
+        let (ops_tx, ops_rx) = mpsc::channel(64);
         let status = Arc::new(ClusterStatus {
             cfg,
             pool,
@@ -1376,13 +2167,40 @@ impl Cluster {
             }),
             wake: Notify::new(),
             echo: Mutex::new(EchoState::default()),
-            ready: Mutex::new(ReadyState::default()),
+            ready: Mutex::new(ReadyState {
+                // The listener has not been listening since this runtime exists.
+                listener_down_since: Some(Instant::now()),
+                ..ReadyState::default()
+            }),
             outage: Mutex::new(OutageState::default()),
             outage_goodbyes: AtomicU64::new(0),
             listening: watch::channel(false).0,
             kill_listener: watch::channel(0).0,
             probe_seen: watch::channel(None).0,
             leader_pid: Mutex::new(None),
+            leader_down_since: Mutex::new(Some(Instant::now())),
+            roles: watch::channel(Roles::default()).0,
+            lease_ok: Mutex::new(None),
+            ops_tx,
+            demote_tx: watch::channel(0).0,
+            instance_wake: Notify::new(),
+            hb_seq: AtomicU64::new(0),
+            listening_gen: AtomicU64::new(0),
+            demotions: AtomicU64::new(0),
+            role_acquisitions: AtomicU64::new(0),
+            fenced_writes: AtomicU64::new(0),
+            fenced_rejected: AtomicU64::new(0),
+            squatter_logs: AtomicU64::new(0),
+            single_conflict_logs: AtomicU64::new(0),
+            single_conflict: AtomicBool::new(false),
+            single_checks: AtomicU64::new(0),
+            tcp_warnings: AtomicU64::new(0),
+            squatters: Mutex::new(Vec::new()),
+            pool_hbs: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            clock_skew_ns: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            drop_echoes: AtomicBool::new(false),
             prio_tx,
             fifo_tx,
             listener_sessions: AtomicU64::new(0),
@@ -1410,6 +2228,7 @@ impl Cluster {
         let (stop, stop_rx) = watch::channel(false);
         let prio_rx = Arc::new(tokio::sync::Mutex::new(prio_rx));
         let fifo_rx = Arc::new(tokio::sync::Mutex::new(fifo_rx));
+        let ops_rx = Arc::new(tokio::sync::Mutex::new(ops_rx));
         let mut me = Self {
             status: status.clone(),
             stop,
@@ -1429,8 +2248,9 @@ impl Cluster {
             move |s, st| s.fifo_task(st, rx.clone())
         }));
         me.tasks
-            .push(supervise(&status, "leader", stop_rx.clone(), |s, st| {
-                s.leader_task(st)
+            .push(supervise(&status, "leader", stop_rx.clone(), {
+                let rx = ops_rx;
+                move |s, st| s.leader_task(st, rx.clone())
             }));
         me.tasks
             .push(supervise(&status, "watchdog", stop_rx.clone(), |s, st| {
