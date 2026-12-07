@@ -204,6 +204,26 @@ async fn recheck_file_audio_subcommand_marks_in_bounded_batches() {
         assert!(o.status.success(), "{}", text(&o));
         assert!(text(&o).contains("marked 0 clip(s)"), "{}", text(&o));
     }
+    // R-04: an empty backlog says it is done; the flag is accepted before or after LIMIT.
+    for args in [
+        &["recheck-file-audio", "--include-failed"][..],
+        &["recheck-file-audio", "--include-failed", "5"],
+        &["recheck-file-audio", "5", "--include-failed"],
+    ] {
+        let o = bin()
+            .args(args)
+            .env("CSL_DATABASE_URL", &url)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        assert!(text(&o).contains("done: "), "{}", text(&o));
+    }
+    let o = bin()
+        .args(["recheck-file-audio", "1", "2"])
+        .env("CSL_DATABASE_URL", &url)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
     for bad in ["0", "10001", "many"] {
         let o = bin()
             .args(["recheck-file-audio", bad])

@@ -5,7 +5,8 @@ mod common;
 use common::*;
 use csl_api::store::Store;
 use csl_api::verifier::{
-    AUDIT_RECHECK_FAILED, AUDIT_RECHECK_REQUESTED, recheck_once, request_file_audio_recheck,
+    AUDIT_FILE_AUDIO_UNDERSTATED, AUDIT_RECHECK_FAILED, AUDIT_RECHECK_REQUESTED, RecheckOptions,
+    RecheckRequest, recheck_once, request_file_audio_recheck,
 };
 use csl_contracts::api::{
     AdminClipItem, CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
@@ -97,6 +98,19 @@ async fn forget_check(app: &TestApp, c: &ClipMetadata) {
     .unwrap();
 }
 
+async fn request(app: &TestApp, limit: i64, include_failed: bool) -> RecheckRequest {
+    request_file_audio_recheck(
+        &app.db,
+        RecheckOptions {
+            limit,
+            include_failed,
+            operator: "tester@testhost",
+        },
+    )
+    .await
+    .unwrap()
+}
+
 async fn audit_count(app: &TestApp, action: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1")
         .bind(action)
@@ -150,13 +164,13 @@ async fn recheck_is_bounded_idempotent_and_invisible_to_users() {
     assert_eq!(recheck_once(&app.state).await.unwrap().claimed, 0);
 
     // A bounded batch of 2.
-    let r = request_file_audio_recheck(&app.db, 2).await.unwrap();
+    let r = request(&app, 2, false).await;
     assert_eq!((r.marked, r.awaiting, r.remaining), (2, 2, 1));
     assert_eq!(audit_count(&app, AUDIT_RECHECK_REQUESTED).await, 1);
     // Calling again before the verifier ran marks only the rest (idempotent, no double mark).
-    let r = request_file_audio_recheck(&app.db, 2).await.unwrap();
+    let r = request(&app, 2, false).await;
     assert_eq!((r.marked, r.awaiting, r.remaining), (1, 3, 0));
-    let r = request_file_audio_recheck(&app.db, 2).await.unwrap();
+    let r = request(&app, 2, false).await;
     assert_eq!((r.marked, r.awaiting, r.remaining), (0, 3, 0));
     assert_eq!(audit_count(&app, AUDIT_RECHECK_REQUESTED).await, 2);
 
@@ -223,7 +237,7 @@ async fn recheck_is_bounded_idempotent_and_invisible_to_users() {
     assert_eq!(flags, 0);
     // Nothing left to do; ineligible clips were never marked.
     assert_eq!(recheck_once(&app.state).await.unwrap().claimed, 0);
-    let r = request_file_audio_recheck(&app.db, 100).await.unwrap();
+    let r = request(&app, 100, false).await;
     assert_eq!((r.marked, r.awaiting, r.remaining), (0, 0, 0));
     for c in [&pending, &quarantined] {
         let (flag, outcome): (bool, Option<String>) = sqlx::query_as(
@@ -238,7 +252,7 @@ async fn recheck_is_bounded_idempotent_and_invisible_to_users() {
 }
 
 #[tokio::test]
-async fn recheck_gives_up_on_a_changed_or_missing_object_without_touching_verification() {
+async fn recheck_gives_up_on_a_missing_object_and_quarantines_a_changed_one() {
     let app = TestApp::spawn().await;
     let admin = app.login_as(ADMIN, &[Role::Admin]).await;
     let mut ids = vec![];
@@ -254,12 +268,20 @@ async fn recheck_gives_up_on_a_changed_or_missing_object_without_touching_verifi
         forget_check(&app, c).await;
     }
     // Clip 0: the stored object is gone. Clip 1: the recorded hash no longer matches the bytes.
-    let key: String = sqlx::query_scalar("SELECT object_key FROM clips WHERE id = $1")
-        .bind(ids[0].0.id.0)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-    app.store.delete(&key).await.unwrap();
+    let key = |i: usize| {
+        let id = ids[i].0.id.0;
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT object_key FROM clips WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let key0 = key(0).await;
+    let key1 = key(1).await;
+    app.store.delete(&key0).await.unwrap();
     sqlx::query("UPDATE clips SET sha256 = $2 WHERE id = $1")
         .bind(ids[1].0.id.0)
         .bind("ab".repeat(32))
@@ -267,17 +289,35 @@ async fn recheck_gives_up_on_a_changed_or_missing_object_without_touching_verifi
         .await
         .unwrap();
 
-    let r = request_file_audio_recheck(&app.db, 10).await.unwrap();
+    let r = request(&app, 10, false).await;
     assert_eq!(r.marked, 2);
+    // R-10: the request audit row says who, how many and which clips.
+    let details: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE action = $1 ORDER BY at DESC LIMIT 1",
+    )
+    .bind(AUDIT_RECHECK_REQUESTED)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(details["operator"], "tester@testhost");
+    assert_eq!(details["marked"], 2);
+    assert_eq!(details["include_failed"], false);
+    let mut want = [ids[0].0.id.to_string(), ids[1].0.id.to_string()];
+    want.sort();
+    let got = [
+        details["first_clip_id"].as_str().unwrap().to_owned(),
+        details["last_clip_id"].as_str().unwrap().to_owned(),
+    ];
+    assert!(
+        want.contains(&got[0]) && want.contains(&got[1]),
+        "{details}"
+    );
+    assert!(details["uploaded_at_min"].is_i64() && details["uploaded_at_max"].is_i64());
+
     let rep = recheck_once(&app.state).await.unwrap();
     assert_eq!((rep.claimed, rep.checked, rep.failed), (2, 0, 2), "{rep:?}");
     assert_eq!(audit_count(&app, AUDIT_RECHECK_FAILED).await, 2);
     for (c, _) in &ids {
-        let item = admin_item(&app, &admin, c).await;
-        // Still verified and uploaded; no check recorded.
-        assert_eq!(item.sha256_verification, Sha256Verification::Verified);
-        assert!(matches!(item.clip.upload, UploadStatus::Uploaded { .. }));
-        assert_eq!(item.file_audio_check, None);
         let (flag, failed_at): (bool, Option<i64>) = sqlx::query_as(
             "SELECT file_audio_recheck_requested, file_audio_recheck_failed_at FROM clips WHERE id = $1",
         )
@@ -286,10 +326,153 @@ async fn recheck_gives_up_on_a_changed_or_missing_object_without_touching_verifi
         .await
         .unwrap();
         assert!(!flag && failed_at.is_some());
+        assert_eq!(admin_item(&app, &admin, c).await.file_audio_check, None);
     }
-    // A new request marks them again, after any fresh clips.
-    let r = request_file_audio_recheck(&app.db, 10).await.unwrap();
-    assert_eq!(r.marked, 2);
+    // Missing object: still verified and uploaded.
+    let item = admin_item(&app, &admin, &ids[0].0).await;
+    assert_eq!(item.sha256_verification, Sha256Verification::Verified);
+    assert!(matches!(item.clip.upload, UploadStatus::Uploaded { .. }));
+    assert_eq!(item.quarantined_at, None);
+
+    // R-03: changed bytes are handled like the main verifier's mismatch: quarantined (hidden,
+    // object deleted, audit), not left verified and public.
+    let item = admin_item(&app, &admin, &ids[1].0).await;
+    assert_eq!(item.sha256_verification, Sha256Verification::Mismatch);
+    assert!(item.quarantined_at.is_some());
+    assert!(!matches!(item.clip.upload, UploadStatus::Uploaded { .. }));
+    assert!(
+        app.store.head(&key1).await.unwrap().is_none(),
+        "object deleted"
+    );
+    let q: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE action = 'clip.quarantine' AND target_id = $1",
+    )
+    .bind(ids[1].0.id.to_string())
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(q["reason"], "sha256_mismatch");
+    assert_eq!(q["detected_by"], "file_audio_recheck");
+    assert_eq!(q["declared_sha256"], "ab".repeat(32));
+    assert_ne!(q["actual_sha256"], q["declared_sha256"]);
+
+    // R-04: the gave-up clip is not marked again, and the backlog reads as done.
+    let r = request(&app, 10, false).await;
+    assert_eq!(
+        (r.marked, r.awaiting, r.remaining, r.gave_up),
+        (0, 0, 0, 1),
+        "{r:?}"
+    );
+    // An explicit retry marks it once more (it fails again).
+    let r = request(&app, 10, true).await;
+    assert_eq!((r.marked, r.awaiting, r.remaining), (1, 1, 0), "{r:?}");
+    let rep = recheck_once(&app.state).await.unwrap();
+    assert_eq!((rep.claimed, rep.failed), (1, 1), "{rep:?}");
+    assert_eq!(audit_count(&app, AUDIT_RECHECK_FAILED).await, 3);
+    let r = request(&app, 10, false).await;
+    assert_eq!((r.marked, r.awaiting, r.remaining), (0, 0, 0));
+}
+
+/// R-05: clips whose stored outcome is unreadable can be rechecked once; a recheck that stays
+/// unreadable is final, so the operator's loop ends (R-04).
+#[tokio::test]
+async fn unreadable_outcomes_are_rechecked_once_and_the_loop_terminates() {
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let user = app.login(76561198000000300).await;
+    let user2 = app.login(76561198000000301).await;
+    // Clip A: readable file, but an older build recorded `beyond_scan_limit`.
+    let a = upload_object(&app, &user, CLEAN, 1).await;
+    // Clip B: two top-level moov boxes (malformed whatever the scanner does).
+    let moov_at = CLEAN.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let moov_len = u32::from_be_bytes(CLEAN[moov_at..moov_at + 4].try_into().unwrap()) as usize;
+    let two = [CLEAN, &CLEAN[moov_at..moov_at + moov_len]].concat();
+    let b = upload_object(&app, &user2, &two, 2).await;
+    let rep = csl_api::verifier::run_once(&app.state).await.unwrap();
+    assert_eq!(rep.verified, 2, "{rep:?}");
+    let outcome = |c: &ClipMetadata| {
+        let (id, db) = (c.id.0, app.db.clone());
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT file_audio_outcome FROM clips WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(outcome(&a).await.as_deref(), Some("checked"));
+    assert_eq!(outcome(&b).await.as_deref(), Some("malformed"));
+    sqlx::query(
+        "UPDATE clips SET file_audio_outcome = 'beyond_scan_limit', file_private_audio = NULL
+         WHERE id = $1",
+    )
+    .bind(a.id.0)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    // Both are eligible (unreadable outcome, never rechecked); a clean `checked` one is not.
+    let r = request(&app, 10, false).await;
+    assert_eq!((r.marked, r.awaiting, r.remaining), (2, 2, 0), "{r:?}");
+    let rep = recheck_once(&app.state).await.unwrap();
+    assert_eq!((rep.claimed, rep.checked, rep.failed), (2, 2, 0), "{rep:?}");
+    assert_eq!(outcome(&a).await.as_deref(), Some("checked"));
+    assert_eq!(outcome(&b).await.as_deref(), Some("malformed"));
+    let item = admin_item(&app, &admin, &a).await;
+    assert_eq!(
+        item.file_audio_check.unwrap().contains_private_audio,
+        Some(false)
+    );
+    // B is still unreadable but was rechecked: not eligible again, so "done" is reachable.
+    let r = request(&app, 10, false).await;
+    assert_eq!(
+        (r.marked, r.awaiting, r.remaining, r.gave_up),
+        (0, 0, 0, 0),
+        "{r:?}"
+    );
+    assert_eq!(recheck_once(&app.state).await.unwrap().claimed, 0);
+}
+
+/// R-11: a recorded check that says the declaration understates the file leaves an audit row
+/// (target = the clip), from the verifier and from the recheck.
+#[tokio::test]
+async fn understated_declarations_are_audited() {
+    let app = TestApp::spawn().await;
+    let user = app.login(76561198000000400).await;
+    let user2 = app.login(76561198000000401).await;
+    let voice = upload_object(&app, &user, VOICE, 1).await;
+    let clean = upload_object(&app, &user2, CLEAN, 2).await;
+    let rep = csl_api::verifier::run_once(&app.state).await.unwrap();
+    assert_eq!(rep.verified, 2, "{rep:?}");
+    let rows = |c: &ClipMetadata| {
+        let (id, db) = (c.id.to_string(), app.db.clone());
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT details FROM audit_log WHERE action = $1 AND target_type = 'clip'
+                   AND target_id = $2 AND actor_user_id IS NULL",
+            )
+            .bind(AUDIT_FILE_AUDIO_UNDERSTATED)
+            .bind(id)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let v = rows(&voice).await;
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0]["source"], "verifier");
+    assert_eq!(v[0]["outcome"], "checked");
+    assert!(rows(&clean).await.is_empty());
+    // And from a recheck.
+    forget_check(&app, &voice).await;
+    request(&app, 10, false).await;
+    recheck_once(&app.state).await.unwrap();
+    let v = rows(&voice).await;
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().any(|d| d["source"] == "recheck"));
+    assert!(rows(&clean).await.is_empty());
 }
 
 #[tokio::test]

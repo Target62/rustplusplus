@@ -86,9 +86,31 @@ async fn migrate_job() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// F-67: `csl-api recheck-file-audio [LIMIT]` marks up to LIMIT (default 500, max 10000)
-/// verified clips without a file audio check for a re-check by the running verifier.
-async fn recheck_file_audio_job(limit: &str) -> anyhow::Result<()> {
+/// `user@host` of whoever runs the CLI, for the audit row (R-10).
+fn operator() -> String {
+    let var = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
+    };
+    let host = var(&["HOSTNAME", "COMPUTERNAME"])
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+        })
+        .unwrap_or_else(|| "unknown-host".into());
+    format!(
+        "{}@{host}",
+        var(&["USER", "USERNAME", "LOGNAME"]).unwrap_or_else(|| "unknown-user".into())
+    )
+}
+
+/// F-67: `csl-api recheck-file-audio [LIMIT] [--include-failed]` marks up to LIMIT (default 500,
+/// max 10000) verified clips without a (readable) file audio check for a re-check by the running
+/// verifier.
+async fn recheck_file_audio_job(limit: &str, include_failed: bool) -> anyhow::Result<()> {
     let limit: i64 = limit
         .parse()
         .ok()
@@ -104,17 +126,38 @@ async fn recheck_file_audio_job(limit: &str) -> anyhow::Result<()> {
     if csl_api::db::pending_migrations(&pool).await? > 0 {
         anyhow::bail!("database migration(s) pending: run `csl-api migrate` first");
     }
-    let r = csl_api::verifier::request_file_audio_recheck(&pool, limit).await?;
+    let r = csl_api::verifier::request_file_audio_recheck(
+        &pool,
+        csl_api::verifier::RecheckOptions {
+            limit,
+            include_failed,
+            operator: &operator(),
+        },
+    )
+    .await?;
     tracing::info!(
         marked = r.marked,
         awaiting = r.awaiting,
         remaining = r.remaining,
+        gave_up = r.gave_up,
         "file audio recheck requested"
     );
     println!(
         "marked {} clip(s); {} marked clip(s) awaiting the verifier; {} eligible clip(s) not yet marked",
         r.marked, r.awaiting, r.remaining
     );
+    if r.gave_up > 0 {
+        println!(
+            "{} clip(s) skipped because an earlier recheck gave up on them (see audit_log \
+             `clip.file_audio_recheck_failed`); `--include-failed` retries them once",
+            r.gave_up
+        );
+    }
+    if r.remaining == 0 && r.awaiting == 0 {
+        println!("done: no clip is left to mark or waiting for the verifier");
+    } else if r.remaining == 0 {
+        println!("all eligible clips are marked: run again once the awaiting count reaches 0");
+    }
     Ok(())
 }
 
@@ -175,8 +218,9 @@ fn usage() {
     println!(
         "csl-api {VERSION}\n\nUSAGE:\n    csl-api [serve]      run the API server (default)\n    \
          csl-api migrate      apply database migrations and exit (needs CSL_DATABASE_URL)\n    \
-         csl-api recheck-file-audio [LIMIT]\n                          mark up to LIMIT (500) verified clips without a file audio check \
-         for a re-check by the running verifier (F-67; needs CSL_DATABASE_URL)\n    \
+         csl-api recheck-file-audio [LIMIT] [--include-failed]\n                          mark up to LIMIT (500) verified clips without a (readable) file \
+         audio check for a re-check by the running verifier (F-67; needs CSL_DATABASE_URL); \
+         clips a recheck gave up on are skipped unless --include-failed\n    \
          csl-api --version    print version\n\nConfiguration is read from CSL_* environment \
          variables; see services/api/README.md."
     );
@@ -208,13 +252,16 @@ async fn main() -> anyhow::Result<()> {
             init_tracing();
             migrate_job().await
         }
-        ["recheck-file-audio"] => {
+        ["recheck-file-audio", rest @ ..] if rest.len() <= 2 => {
+            let include_failed = rest.contains(&"--include-failed");
+            let mut nums = rest.iter().filter(|a| **a != "--include-failed");
+            let limit = nums.next().copied().unwrap_or("500");
+            if nums.next().is_some() {
+                usage();
+                anyhow::bail!("unknown arguments: {}", args.join(" "));
+            }
             init_tracing();
-            recheck_file_audio_job("500").await
-        }
-        ["recheck-file-audio", limit] => {
-            init_tracing();
-            recheck_file_audio_job(limit).await
+            recheck_file_audio_job(limit, include_failed).await
         }
         [] | ["serve"] => {
             init_tracing();
