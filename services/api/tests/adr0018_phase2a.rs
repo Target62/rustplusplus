@@ -1367,6 +1367,8 @@ async fn a_half_open_listener_is_detected_while_the_leader_session_is_down() {
         !a.status.leader_connected()
     })
     .await;
+    // R102-11: from here on no `hb` may go out on the leader session.
+    let hb_while_down = a.status.hb_sent();
     assert_eq!(
         http_ready(&app).await,
         200,
@@ -1381,7 +1383,11 @@ async fn a_half_open_listener_is_detected_while_the_leader_session_is_down() {
         a.status.pool_hbs() >= 1,
         "the probe went over the main pool"
     );
-    assert_eq!(a.status.hb_sent(), a.status.hb_sent());
+    assert_eq!(
+        a.status.hb_sent(),
+        hb_while_down,
+        "no leader-session hb while it is down"
+    );
     wait_for("503", async || http_ready(&app).await == 503).await;
     assert_eq!(
         revoked_within(&mut sock, Duration::from_secs(10)).await,
@@ -1722,4 +1728,84 @@ async fn condition2_is_false_on_the_instance_with_the_latest_in_memory_echo_at()
         trues > 0 && falses > 0,
         "the generator exercises both outcomes"
     );
+}
+
+/// T2.103 ruling 2: the latch releases on an own echo; catch-up is not a readiness input. A
+/// catch-up that cannot finish (its highlights step blocks behind an `ACCESS EXCLUSIVE` lock)
+/// must not keep the instance at 503 once an echo has arrived. With the old gate "the
+/// post-reconnect catch-up has finished" this test fails.
+#[tokio::test]
+async fn an_unfinished_catch_up_does_not_keep_the_instance_at_503_after_an_own_echo() {
+    let app = pg_app().await;
+    let rl = relay().await;
+    let b_state = second_state(&app);
+    let mut cfg = fast(&app);
+    cfg.listener_url = via_relay(&app, &rl);
+    cfg.op_timeout = Duration::from_secs(1);
+    cfg.peer_echo_lead = Duration::from_millis(200);
+    let a = Node::plain(&app.state, cfg).await;
+    assert!(app.state.install_cluster(a.status.clone()));
+    let b = Node::plain(&b_state, fast(&app)).await;
+    a.wait_listening().await;
+    b.wait_listening().await;
+    b_row_has_echo(&app, &b).await;
+    // A local socket, so the highlights step of a catch-up run has something to read.
+    let user = app.login(P1).await;
+    let _sock = app.state.hub.subscribe(user.user_id);
+    assert_eq!(http_ready(&app).await, 200);
+    let echoes_at_cut = a.status.echoes();
+
+    rl.paused.store(true, Ordering::SeqCst);
+    wait_for("503", async || http_ready(&app).await == 503).await;
+    // The silent listener is dropped by the echo watchdog; its reconnect owes a catch-up run.
+    wait_for("the listener is dropped", async || {
+        a.status.listener_losses() >= 1
+    })
+    .await;
+
+    let mut blocker = raw_conn(&app, "latch-blocker").await;
+    sqlx::query("BEGIN").execute(&mut blocker).await.unwrap();
+    sqlx::query("LOCK TABLE highlights IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+    // After the resume every `hb` of A spends 450 ms in its transaction: its echoes keep
+    // arriving but its `echo_at` stays more than the 200 ms lead behind B's, so condition 2
+    // keeps holding after the echo. Only the old catch-up gate can then hold the 503.
+    let slow = Arc::new(AtomicU64::new(0));
+    {
+        let slow = slow.clone();
+        app.state
+            .bus
+            .pg()
+            .unwrap()
+            .set_test_hook(Some(Arc::new(move |m: &Message| match m {
+                Message::Hb { n, .. } if *n > 0 => {
+                    let ms = slow.load(Ordering::SeqCst);
+                    (ms > 0).then(|| format!("SELECT pg_sleep({})", ms as f64 / 1000.0))
+                }
+                _ => None,
+            })));
+    }
+    slow.store(450, Ordering::SeqCst);
+    let done = a.status.catch_up_completed();
+    rl.paused.store(false, Ordering::SeqCst);
+    wait_for("200 after an own echo", async || {
+        http_ready(&app).await == 200
+    })
+    .await;
+    assert!(a.status.echoes() > echoes_at_cut);
+    assert!(a.status.catch_up_runs() >= 1);
+    assert_eq!(
+        a.status.catch_up_completed(),
+        done,
+        "the catch-up had not finished when readiness returned"
+    );
+    assert!(
+        a.status.pending_loss().is_none() || a.status.catch_up_runs() >= 1,
+        "a catch-up run is in flight, blocked"
+    );
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+    a.stop().await;
+    b.stop().await;
 }

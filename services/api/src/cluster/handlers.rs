@@ -78,6 +78,11 @@ pub trait Handlers: Send + Sync + 'static {
     async fn catch_up_outbox(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
     /// Catch-up step 3: deliver recent `detected` and `delivered` highlights of local users.
     async fn catch_up_highlights(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
+    /// Catch-up step 4 (task 14): the engine leader feeds every server's outbox rows above its
+    /// watermark. Default: nothing (not the engine leader, or no engine).
+    async fn catch_up_engine(&self) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
     /// Listener outage (RE-6, task 17): tell the local sockets `Goodbye { server_shutdown }`
     /// so their clients reconnect to a ready instance; the instance keeps serving. Returns the
     /// number of sockets signalled. Default: nothing to close.
@@ -94,7 +99,16 @@ pub struct StateHandlers {
     /// The catch-up window margin in microseconds ([`CATCH_UP_MARGIN_US`] unless a test scales
     /// it down).
     margin_us: i64,
+    /// Task 21: the delivered-here set, pairs (highlight id, local connection id) with the time
+    /// the hub accepted the push. In memory like `processed`: a restart loses it and the
+    /// resulting re-send is harmless (the desktop drops repeats).
+    delivered: Mutex<HashMap<(Uuid, u64), Instant>>,
+    delivered_ttl: Duration,
 }
+
+/// Entries of the delivered-here set live this long (task 21): a little longer than the 5 min
+/// age limit of both delivery paths, so an expired entry never causes a re-send.
+pub const DELIVERED_TTL: Duration = Duration::from_secs(6 * 60);
 
 impl StateHandlers {
     pub fn new(state: AppState) -> Self {
@@ -102,7 +116,39 @@ impl StateHandlers {
             state,
             processed: Mutex::new(HashMap::new()),
             margin_us: CATCH_UP_MARGIN_US,
+            delivered: Mutex::new(HashMap::new()),
+            delivered_ttl: DELIVERED_TTL,
         }
+    }
+
+    /// Use another lifetime for delivered-here entries (tests scale the 6 min down).
+    #[must_use]
+    pub fn with_delivered_ttl(mut self, ttl: Duration) -> Self {
+        self.delivered_ttl = ttl;
+        self
+    }
+
+    /// Drop the entries older than the lifetime at `now` and those of connections that are
+    /// gone. `now` is injected so a test crosses the 6 min without waiting for it.
+    pub fn prune_delivered_at(&self, now: Instant) {
+        let open = self.state.hub.connection_ids();
+        let ttl = self.delivered_ttl;
+        self.delivered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(_, conn), at| {
+                open.contains(conn) && now.saturating_duration_since(*at) < ttl
+            });
+    }
+
+    /// Entries in the delivered-here set after dropping expired ones and those of closed
+    /// connections.
+    pub fn delivered_len(&self) -> usize {
+        self.prune_delivered_at(Instant::now());
+        self.delivered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Use another catch-up window margin (tests scale the 60 s down; production keeps the
@@ -209,7 +255,12 @@ impl StateHandlers {
         Ok(())
     }
 
-    /// Deliver one highlight row to its owner's local sockets; mark it `delivered` if sent.
+    /// Deliver one highlight row to the owner's local connections that have not had it from
+    /// this instance (task 21), and mark it `delivered` only if a connection accepted it. A
+    /// pair (highlight, connection) is recorded only when the hub accepted the message, so a
+    /// repeat from a later catch-up run, a spoofed `hl` or a spoofed `hb` with a large `c` sends
+    /// nothing and runs no `UPDATE`. A connection that opens later has no pair and still gets
+    /// the highlight from the next run.
     async fn deliver_highlight(
         &self,
         id: Uuid,
@@ -220,22 +271,38 @@ impl StateHandlers {
         if !self.state.hub.is_connected(UserId(user)) {
             return Ok(());
         }
+        self.prune_delivered_at(Instant::now());
         let Ok(highlight) = serde_json::from_value::<Highlight>(body) else {
             tracing::warn!(highlight = %id, "cluster: highlight body does not decode; not pushed");
             return Ok(());
         };
-        let sent = self.state.hub.send(
+        let seen = |conn: u64| {
+            self.delivered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&(id, conn))
+        };
+        let sent = self.state.hub.send_unseen(
             UserId(user),
             &ServerMessage::HighlightDetected { highlight },
+            &seen,
         );
-        if sent > 0 {
-            sqlx::query(
-                "UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'",
-            )
-            .bind(id)
-            .execute(&self.state.db)
-            .await?;
+        if sent.is_empty() {
+            return Ok(());
         }
+        {
+            let now = Instant::now();
+            let mut d = self.delivered.lock().unwrap_or_else(|p| p.into_inner());
+            for conn in sent {
+                d.insert((id, conn), now);
+            }
+        }
+        sqlx::query(
+            "UPDATE highlights SET status = 'delivered' WHERE id = $1 AND status = 'detected'",
+        )
+        .bind(id)
+        .execute(&self.state.db)
+        .await?;
         Ok(())
     }
 }
@@ -317,6 +384,10 @@ impl Handlers for StateHandlers {
     }
 
     async fn inbound(&self, outbox: i64) -> Result<(), sqlx::Error> {
+        // The engine leader feeds its engines from every `in`, sockets or not (task 14).
+        if let Some(engine) = self.state.engine() {
+            engine.on_in(outbox).await?;
+        }
         if !self.has_sockets() || self.is_processed(outbox) {
             return Ok(());
         }
@@ -341,6 +412,13 @@ impl Handlers for StateHandlers {
             if !self.is_processed(id) {
                 self.fan_out(id, false).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn catch_up_engine(&self) -> Result<(), sqlx::Error> {
+        if let Some(engine) = self.state.engine() {
+            engine.feed_all().await?;
         }
         Ok(())
     }

@@ -115,6 +115,11 @@ pub enum LeaderError {
     /// and closed the session.
     #[error("leader session error: {0}")]
     Database(String),
+    /// The server rejected the row itself with a data error (SQLSTATE class 22, 23 or 54, or a
+    /// repeat of an error that demoted this instance within 10 min): the write was rolled
+    /// back and skipped, the session and the role are kept (T2.103 item 4).
+    #[error("the row was rejected by the server (SQLSTATE {0}) and skipped")]
+    RowSkipped(String),
     /// The runtime is stopping.
     #[error("the cluster runtime is stopping")]
     Stopped,
@@ -131,6 +136,28 @@ macro_rules! engine_owned {
          AND objsubid = 1 AND granted)"
     };
 }
+
+/// The same predicate for `CSLLDMNT` (`"DMNT"` = `x'444D4E54'`).
+macro_rules! maintenance_owned {
+    () => {
+        "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() \
+         AND classid = x'43534C4C'::bigint::oid AND objid = x'444D4E54'::bigint::oid \
+         AND objsubid = 1 AND granted)"
+    };
+}
+
+/// The lease statement (R102-06): the database time in microseconds, this backend's pid and
+/// whether it owns each role lock, in one round trip. A mismatch with what the instance
+/// believes demotes it.
+pub const LEASE_SQL: &str = concat!(
+    "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint, pg_backend_pid(), ",
+    engine_owned!(),
+    ", ",
+    maintenance_owned!()
+);
+
+/// What [`LEASE_SQL`] returns.
+pub type LeaseRow = (i64, i32, bool, bool);
 
 /// `SELECT <ownership predicate>`: does this very backend hold `CSLLDENG`?
 pub const OWNS_ENGINE_SQL: &str = concat!("SELECT ", engine_owned!());
@@ -360,14 +387,31 @@ pub async fn squatters(
         .collect())
 }
 
-/// The four TCP options of Decision 4, set as startup options on the leader session, the
-/// listener and (from phase 2) the `single`-mode guard. All user-settable.
+/// The four TCP options of Decision 4, set with `SET` right after connect (R102-08, not as
+/// startup `options`: a session-mode pooler that rejects unknown startup parameters still
+/// works) on the leader session, the listener and the `single`-mode guard. All user-settable.
 pub const TCP_OPTIONS: [(&str, &str); 4] = [
     ("tcp_keepalives_idle", "10"),
     ("tcp_keepalives_interval", "5"),
     ("tcp_keepalives_count", "3"),
     ("tcp_user_timeout", "25000"),
 ];
+
+/// Apply [`TCP_OPTIONS`] to a fresh session with `set_config(…, false)`. A failure is only a
+/// `warn`: the `SHOW` read-back reports what is in effect, and a session that cannot take the
+/// options still works.
+pub async fn apply_tcp_options(conn: &mut PgConnection) {
+    for (name, value) in TCP_OPTIONS {
+        if let Err(e) = sqlx::query("SELECT set_config($1, $2, false)")
+            .bind(name)
+            .bind(value)
+            .execute(&mut *conn)
+            .await
+        {
+            tracing::warn!(setting = name, error = %e, "cannot set the TCP option on the session");
+        }
+    }
+}
 
 /// Read the four TCP options back with `SHOW` and log `warn` for every value that is 0 or
 /// differs (Unix sockets and some platforms ignore them, and then a silent loss is released

@@ -26,7 +26,7 @@
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use uuid::Uuid;
 
 /// The single channel of the bus.
@@ -51,11 +51,14 @@ pub enum Message {
     Cq { clip: Uuid },
     /// An ingest batch committed: the outbox row id.
     In { outbox: i64 },
-    /// Heartbeat of an instance. `catch_up` is the RE-18 flag `c`. `n = 0` is the startup probe.
+    /// Heartbeat of an instance. `catch_up` is `c` (RE-18, task 19): `0` is "not set", any
+    /// value of 1 or more says "a fact of mine was committed without its notification" and
+    /// carries its age in seconds (1..=600, database time); a decoder that only knows the
+    /// flag reads it as set. `n = 0` is the startup probe.
     Hb {
         instance: Uuid,
         n: u64,
-        catch_up: bool,
+        catch_up: u32,
     },
 }
 
@@ -130,8 +133,8 @@ pub fn encode(env: &Envelope) -> Result<String, EncodeError> {
         } => {
             obj.insert("i".into(), json!(instance));
             obj.insert("n".into(), json!(n));
-            if *catch_up {
-                obj.insert("c".into(), json!(1));
+            if *catch_up >= 1 {
+                obj.insert("c".into(), json!(catch_up));
             }
         }
     }
@@ -203,8 +206,12 @@ pub fn decode(payload: &str) -> Decoded {
             (Some(instance), Some(n)) => Message::Hb {
                 instance,
                 n,
-                // Any `c >= 1` is the flag: a newer sender may carry more in it (R94-09).
-                catch_up: obj.get("c").and_then(Value::as_u64).is_some_and(|c| c >= 1),
+                // Any `c >= 1` is the flag, and its value the age in seconds (task 19); an absent
+                // or mistyped `c` is not set. Saturating: the receiver clamps to 600 anyway.
+                catch_up: obj
+                    .get("c")
+                    .and_then(Value::as_u64)
+                    .map_or(0, |c| u32::try_from(c).unwrap_or(u32::MAX)),
             },
             _ => return Decoded::Malformed,
         },
@@ -259,6 +266,22 @@ impl BusStats {
     }
 }
 
+/// The largest age `c` carries, and the clamp of the receiver: the outbox lifetime, 600 s
+/// (steps 2 and 3 of catch-up find nothing older).
+pub const MAX_CATCH_UP_AGE_S: u32 = 600;
+
+/// The RE-18 counters and the task 19 anchor, behind one lock so they are read together.
+#[derive(Debug, Default)]
+struct FlagState {
+    /// Facts committed without their notification, and how many of them an `hb` has announced.
+    /// The flag is set while `raised > announced`.
+    raised: u64,
+    announced: u64,
+    /// Database time of the last successful lease statement when the flag last went from clear
+    /// to set (`None`: unknown, or the flag is clear).
+    anchor_us: Option<i64>,
+}
+
 /// `single` mode: nothing is ever sent; call sites keep their direct hub calls.
 #[derive(Debug, Default)]
 pub struct LocalBus {
@@ -275,10 +298,11 @@ pub type TestHook = Arc<dyn Fn(&Message) -> Option<String> + Send + Sync>;
 pub struct PgBus {
     instance: Uuid,
     stats: BusStats,
-    /// RE-18: number of facts committed without their notification, and how many of them an
-    /// `hb` has announced. The flag is set while `raised > announced`.
-    raised: AtomicU64,
-    announced: AtomicU64,
+    /// RE-18 flag and its task 19 anchor.
+    flag: std::sync::Mutex<FlagState>,
+    /// Database time (microseconds since the epoch) of the last successful lease statement of
+    /// the leader session; `i64::MIN` while there is none. The leader session writes it.
+    lease_db_us: AtomicI64,
     #[cfg(debug_assertions)]
     hook: std::sync::RwLock<Option<TestHook>>,
 }
@@ -296,8 +320,8 @@ impl PgBus {
         Self {
             instance,
             stats: BusStats::default(),
-            raised: AtomicU64::new(0),
-            announced: AtomicU64::new(0),
+            flag: std::sync::Mutex::new(FlagState::default()),
+            lease_db_us: AtomicI64::new(i64::MIN),
             #[cfg(debug_assertions)]
             hook: std::sync::RwLock::new(None),
         }
@@ -312,25 +336,68 @@ impl PgBus {
         &self.stats
     }
 
+    fn flag_state(&self) -> std::sync::MutexGuard<'_, FlagState> {
+        self.flag.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// RE-18: is there a fact committed without its notification that no successful flagged
     /// `hb` has announced yet?
     pub fn catch_up_flag(&self) -> bool {
-        self.raised.load(Ordering::SeqCst) > self.announced.load(Ordering::SeqCst)
+        let f = self.flag_state();
+        f.raised > f.announced
     }
 
     pub(crate) fn flag_mark(&self) -> u64 {
-        self.raised.load(Ordering::SeqCst)
+        self.flag_state().raised
     }
 
     /// A flagged `hb` that started when the mark was `mark` was sent successfully: clear what
     /// it announced. A re-run that committed after the send started raised the mark further, so
-    /// that send does not clear it.
+    /// that send does not clear it (and the anchor stays: conservative, task 19).
     pub(crate) fn flag_announced(&self, mark: u64) {
-        self.announced.fetch_max(mark, Ordering::SeqCst);
+        let mut f = self.flag_state();
+        f.announced = f.announced.max(mark);
     }
 
     pub(super) fn flag_raise(&self) {
-        self.raised.fetch_add(1, Ordering::SeqCst);
+        let lease = self.lease_db_us.load(Ordering::SeqCst);
+        let mut f = self.flag_state();
+        if f.raised <= f.announced {
+            // Clear to set: anchor on the database time of the last successful lease statement,
+            // which is no later than this fact's commit up to the commit latency (task 19).
+            f.anchor_us = (lease != i64::MIN).then_some(lease);
+        }
+        f.raised += 1;
+    }
+
+    /// The leader session ran a lease statement successfully at database time `us`.
+    pub(crate) fn set_lease_db_us(&self, us: i64) {
+        self.lease_db_us.store(us, Ordering::SeqCst);
+    }
+
+    /// The `c` of an `hb` sent now (task 19): `None` while the flag is clear. Otherwise
+    /// `min(600, max(1, ceil(T_L - anchor)))` seconds, `T_L` being `lease_us`, the database time
+    /// of the lease statement just before this `hb`; `600` while the anchor is unknown (no
+    /// lease statement had succeeded when the flag was raised). Database times only: no
+    /// monotonic clock is read, because it may not advance across a VM pause (Decision 4).
+    pub(crate) fn catch_up_age(&self, lease_us: i64) -> Option<u32> {
+        let f = self.flag_state();
+        if f.raised <= f.announced {
+            return None;
+        }
+        Some(match f.anchor_us {
+            None => MAX_CATCH_UP_AGE_S,
+            Some(a) => {
+                let d = lease_us.saturating_sub(a);
+                let secs = if d <= 0 {
+                    1
+                } else {
+                    d.saturating_add(999_999) / 1_000_000
+                };
+                u32::try_from(secs.clamp(1, i64::from(MAX_CATCH_UP_AGE_S)))
+                    .unwrap_or(MAX_CATCH_UP_AGE_S)
+            }
+        })
     }
 
     /// DEV/TEST ONLY: install or clear the hook of [`TestHook`].
@@ -586,7 +653,7 @@ mod tests {
                 Message::Hb {
                     instance: id,
                     n: 3,
-                    catch_up: false,
+                    catch_up: 0,
                 },
                 set(&["v", "k", "m", "i", "n"]),
             ),
@@ -594,7 +661,7 @@ mod tests {
                 Message::Hb {
                     instance: id,
                     n: 3,
-                    catch_up: true,
+                    catch_up: 1,
                 },
                 set(&["v", "k", "m", "i", "n", "c"]),
             ),
@@ -652,11 +719,86 @@ mod tests {
             }) => catch_up,
             other => panic!("not an hb: {other:?}"),
         };
-        assert!(!flag(""));
-        assert!(!flag(r#","c":0"#));
-        assert!(flag(r#","c":1"#));
-        assert!(flag(r#","c":7"#));
-        assert!(!flag(r#","c":"x""#));
+        assert_eq!(flag(""), 0);
+        assert_eq!(flag(r#","c":0"#), 0);
+        assert_eq!(flag(r#","c":1"#), 1);
+        assert_eq!(flag(r#","c":7"#), 7);
+        assert_eq!(flag(r#","c":90"#), 90, "the age in seconds is kept");
+        assert_eq!(
+            flag(r#","c":600000"#),
+            600_000,
+            "a spoof is clamped by the receiver"
+        );
+        assert_eq!(flag(r#","c":18446744073709551615"#), u32::MAX, "saturating");
+        assert_eq!(flag(r#","c":"x""#), 0);
+    }
+
+    /// A phase-1 decoder (`c >= 1` as a flag) reads every `c` this build sends as set.
+    #[test]
+    fn a_flag_only_decoder_reads_every_new_c_as_set() {
+        let id = Uuid::new_v4();
+        for c in [1u32, 2, 90, 600] {
+            let p = encode(&Envelope::new(Message::Hb {
+                instance: id,
+                n: 3,
+                catch_up: c,
+            }))
+            .unwrap();
+            let v: Value = serde_json::from_str(&p).unwrap();
+            assert!(v["c"].as_u64().is_some_and(|c| c >= 1), "{p}");
+            assert_eq!(v["c"], c);
+        }
+    }
+
+    #[test]
+    fn the_age_is_measured_from_the_anchor_in_database_time() {
+        let bus = PgBus::new(Uuid::new_v4());
+        const S: i64 = 1_000_000;
+        assert_eq!(bus.catch_up_age(100 * S), None, "no flag, no age");
+
+        // Anchor: the last lease statement at 1000 s.
+        bus.set_lease_db_us(1000 * S);
+        bus.flag_raise();
+        assert_eq!(bus.catch_up_age(1000 * S), Some(1), "at least 1");
+        assert_eq!(bus.catch_up_age(1000 * S + 1), Some(1));
+        assert_eq!(bus.catch_up_age(1090 * S), Some(90));
+        assert_eq!(bus.catch_up_age(1090 * S + 1), Some(91), "rounded up");
+        assert_eq!(
+            bus.catch_up_age(5000 * S),
+            Some(600),
+            "clamped to the outbox lifetime"
+        );
+        assert_eq!(
+            bus.catch_up_age(900 * S),
+            Some(1),
+            "a database clock step back"
+        );
+
+        // Later lease statements do not move the anchor while the flag stays set; a partial
+        // announce keeps it too.
+        bus.set_lease_db_us(1050 * S);
+        let mark = bus.flag_mark();
+        bus.flag_raise();
+        bus.flag_announced(mark);
+        assert!(bus.catch_up_flag());
+        assert_eq!(bus.catch_up_age(1100 * S), Some(100));
+
+        // Cleared, then raised again: the new anchor is the lease statement of that moment.
+        bus.flag_announced(bus.flag_mark());
+        assert_eq!(bus.catch_up_age(1100 * S), None);
+        bus.flag_raise();
+        assert_eq!(bus.catch_up_age(1100 * S), Some(50));
+    }
+
+    #[test]
+    fn an_unknown_anchor_sends_the_maximum() {
+        let bus = PgBus::new(Uuid::new_v4());
+        bus.flag_raise(); // no lease statement has succeeded yet
+        assert_eq!(bus.catch_up_age(0), Some(MAX_CATCH_UP_AGE_S));
+        assert_eq!(bus.catch_up_age(i64::MAX), Some(600));
+        // A later lease statement does not repair the anchor while the flag stays set.
+        bus.set_lease_db_us(5_000_000);
+        assert_eq!(bus.catch_up_age(9_000_000), Some(600));
     }
 
     #[test]

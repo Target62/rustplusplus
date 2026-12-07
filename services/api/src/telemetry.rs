@@ -200,7 +200,11 @@ pub async fn ingest(
         if !state.bus.is_cluster() {
             realtime::publish_ingest(&state, &outcome).await;
         }
-        run_highlights(&state, ServerId(server_id), &outcome).await;
+        // ADR-0018 task 14: in `postgres` mode the engine leader feeds from the outbox row that
+        // `persist_batch` wrote; ingest never calls the sink there.
+        if !state.bus.is_cluster() {
+            run_highlights(&state, ServerId(server_id), &outcome).await;
+        }
     }
     Ok(Json(ack))
 }

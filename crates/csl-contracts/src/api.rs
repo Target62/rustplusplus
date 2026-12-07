@@ -794,6 +794,61 @@ pub struct StorageAnalytics {
     /// missing reads as 0). Process-local; any increase is worth an alert.
     #[serde(default)]
     pub maintenance_job_panics: u64,
+    /// Cluster health (ADR-0018 Decision 7, RE-7). Present only in `CSL_CLUSTER_MODE=postgres`;
+    /// absent in the default `single` mode, so `single`-mode payloads are byte-identical to
+    /// those before it existed. Additive under ADR-0003: older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterHealth>,
+}
+
+/// The optional `cluster` object of [`StorageAnalytics`] and
+/// [`crate::monitoring::MonitoringStorageHealth`] (ADR-0018 Decision 7, RE-7; T2.101).
+/// Aggregate health of the API instances sharing one database, as ADR-0016 requires of monitor
+/// views: no user, server or instance identity. Every value is cluster-wide, read from the
+/// database, so any instance gives the same answer (up to the moment it is read). Times are
+/// measured on the database clock.
+///
+/// Additive: a reader ignores fields it does not know. The non-`Option` fields are always
+/// present when the object is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterHealth {
+    /// `api_instances` rows whose `last_seen_at` is less than 60 s old, the answering instance
+    /// included (the same window as the summed `maintenance_job_panics`).
+    pub live_instances: u32,
+    /// A live `api_instances` row lists the `engine` role **and** its `leader_pid` holds the
+    /// engine lock in `pg_locks` (`granted`, `database` = the current database). A lock held by
+    /// a squatter, or a row whose pid does not hold the lock, is `false` (RE-16). Alert after
+    /// 2 min of `false`.
+    pub engine_leader_present: bool,
+    /// The same rule for the `maintenance` role and its lock (RE-16). Alert after 2 min of
+    /// `false`.
+    pub maintenance_leader_present: bool,
+    /// Age in seconds of the oldest enabled maintenance-leader job (Decision 5): the time since
+    /// its `maintenance_runs.last_success_at`, or, for a job without a row yet, the current
+    /// maintenance leader's tenure (`now − maintenance_since`). Disabled jobs (interval `0`)
+    /// are left out. Absent when no enabled job has an age: every job is disabled, or no job
+    /// has a row and there is no maintenance leader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_job_age_s: Option<u64>,
+    /// Enabled maintenance-leader jobs whose age (as in `oldest_job_age_s`) is more than 3 × the
+    /// job's own interval: the Decision 5 alert condition, counted on the server because the
+    /// intervals differ per job (T2.101). A job without an age is not counted. Alert when > 0.
+    pub stale_jobs: u32,
+    /// Maintenance-leader jobs whose interval is `0`. Reported, never healthy (Decision 5).
+    pub disabled_jobs: u32,
+    /// Seconds since the engine leader last wrote `engine_stats_snapshots.written_at`. The
+    /// counters in that row are at least 60 s older still (SEC-307); this is the age of the
+    /// write, not of the data. Absent when there is no row (no engine leader has written yet,
+    /// or no highlight engine is attached). Alert above 120 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_stats_age_s: Option<u64>,
+    /// `pg_notification_queue_usage()` in parts per million, rounded up (so a non-empty queue
+    /// never reads 0), `0..=1_000_000`. An integer because this type derives `Eq`. Alert above
+    /// 10,000 (1 %) and on growth sustained for 5 min.
+    pub notify_queue_ppm: u32,
+    /// `true` when the `config_fp` or the `key_check` of two live `api_instances` rows differ
+    /// (Decision 7). Which one differs is in the `error` log, not here.
+    pub config_mismatch: bool,
 }
 
 /// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game

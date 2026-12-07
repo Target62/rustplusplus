@@ -35,6 +35,9 @@ pub struct Inner {
     /// by [`AppState::install_cluster`]. Empty in `single` mode, where `/health/ready` is
     /// unchanged.
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterStatus>>,
+    /// ADR-0018 task 14: the engine driver of a `postgres`-mode instance (the `in` handler and
+    /// catch-up reach the engine leader through it).
+    engine: std::sync::OnceLock<Arc<crate::cluster::engine::EngineDriver>>,
 }
 
 /// Building [`AppState`] failed (m-12: typed; only the binary uses `anyhow`).
@@ -90,6 +93,7 @@ impl AppState {
             refresh_stats: Default::default(),
             bus,
             cluster: std::sync::OnceLock::new(),
+            engine: std::sync::OnceLock::new(),
         })))
     }
 
@@ -97,6 +101,16 @@ impl AppState {
     /// (RE-10). Returns `false` if one is installed already.
     pub fn install_cluster(&self, status: Arc<crate::cluster::ClusterStatus>) -> bool {
         self.cluster.set(status).is_ok()
+    }
+
+    /// Hand the engine driver to the state (called by [`crate::cluster::engine::EngineDriver`]).
+    pub fn install_engine(&self, d: Arc<crate::cluster::engine::EngineDriver>) -> bool {
+        self.engine.set(d).is_ok()
+    }
+
+    /// The engine driver, `None` in `single` mode.
+    pub fn engine(&self) -> Option<&Arc<crate::cluster::engine::EngineDriver>> {
+        self.engine.get()
     }
 
     /// The installed cluster runtime, `None` in `single` mode.

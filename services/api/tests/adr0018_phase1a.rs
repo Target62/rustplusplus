@@ -159,7 +159,7 @@ fn install_hook(bus: &Bus, arm: &Arc<Arm>) {
         match m {
             Message::Hb { n: 0, .. } => arm.probe.load(Ordering::SeqCst).then(|| FAIL_54000.to_owned()),
             Message::Hb { catch_up, .. } => {
-                if *catch_up {
+                if *catch_up >= 1 {
                     arm.flagged_started.store(true, Ordering::SeqCst);
                 }
                 match arm.hb_fail.load(Ordering::SeqCst) {
@@ -700,7 +700,7 @@ async fn terminating_the_listener_backend_reconnects_and_catches_up() {
         Message::Hb {
             instance: Uuid::new_v4(),
             n: 9,
-            catch_up: true,
+            catch_up: 1,
         },
     )
     .await;
@@ -1351,7 +1351,7 @@ async fn a_panicking_listener_task_is_restarted_and_catches_up() {
         Message::Hb {
             instance: Uuid::new_v4(),
             n: 1,
-            catch_up: true,
+            catch_up: 1,
         },
     )
     .await;

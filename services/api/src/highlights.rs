@@ -20,6 +20,13 @@
 //!   [`HighlightSink::stats`] feeds `GET /v1/admin/stats/telemetry`. A restored snapshot is
 //!   loaded with the deployment's engine config (`HighlightEngine::restore_with_config`), so
 //!   the environment wins over whatever config the snapshot was taken with.
+//! * **Cluster mode (ADR-0018 task 14).** With [`EngineSink::with_cluster`] (`postgres` mode)
+//!   the sink is passive on every instance: `process` and `flush` do nothing (ingest does not
+//!   call the sink, and nothing writes snapshots or stats over the pool), and `stats` serves
+//!   the `engine_stats_snapshots` row. Only the engine leader ([`crate::cluster::engine`])
+//!   drives the engines: [`EngineSink::restore_for_tenure`] on acquisition, then
+//!   [`EngineSink::feed_outbox`] from the outbox per server, tick, and fenced writes. The restore
+//!   replay is kept out of the SEC-307 counters (RE-22).
 //! * **Output.** Only `Finalized` highlights are stored (`highlights`, server-authored per
 //!   ADR-0014: kinds, score, window, event ids, player SteamID, match, round) and pushed as
 //!   `HighlightDetected` to the owning user (looked up by SteamID). A player without an account
@@ -42,6 +49,7 @@ use csl_highlights::{
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 pub struct SinkBatch<'a> {
@@ -89,6 +97,37 @@ impl HighlightSink for NoHighlights {
 struct Slot {
     engine: HighlightEngine,
     dirty: bool,
+    /// Counters the restore replay added (RE-22): shown counters exclude them.
+    replayed: ReplayCounts,
+}
+
+/// The part of [`EngineStats`] that a restore replay produced, subtracted from what the SEC-307
+/// counters show (RE-22): the gap-free feed gives every outbox row to the engine once per tenure,
+/// so live counting stays as it is today and the replay must not inflate it.
+#[derive(Debug, Clone, Copy, Default)]
+struct ReplayCounts {
+    received: u64,
+    accepted: u64,
+    ignored_clock: u64,
+    ignored_stale: u64,
+    ignored_late: u64,
+    ignored_duplicate: u64,
+    ignored_outside_match: u64,
+}
+
+impl ReplayCounts {
+    fn between(before: &EngineStats, after: &EngineStats) -> Self {
+        let d = |a: u64, b: u64| a.saturating_sub(b);
+        Self {
+            received: d(after.received, before.received),
+            accepted: d(after.accepted, before.accepted),
+            ignored_clock: d(after.ignored_clock, before.ignored_clock),
+            ignored_stale: d(after.ignored_stale, before.ignored_stale),
+            ignored_late: d(after.ignored_late, before.ignored_late),
+            ignored_duplicate: d(after.ignored_duplicate, before.ignored_duplicate),
+            ignored_outside_match: d(after.ignored_outside_match, before.ignored_outside_match),
+        }
+    }
 }
 
 /// Production sink backed by `csl-highlights`.
@@ -99,6 +138,25 @@ pub struct EngineSink {
     /// SEC-307: delayed view served by [`HighlightSink::stats`].
     stats_delay: std::time::Duration,
     stats_ring: Mutex<std::collections::VecDeque<(std::time::Instant, TelemetryEngineStats)>>,
+    /// ADR-0018 `postgres` mode: the sink is passive (see the module docs).
+    cluster: AtomicBool,
+    /// Engine-leader tenure: the engines exist and `feed_outbox` is allowed.
+    tenure: AtomicBool,
+    /// Per-server outbox watermark of the gap-free feed (RE-22); an async mutex because a feed
+    /// holds it across its reads.
+    watermarks: tokio::sync::Mutex<HashMap<Uuid, i64>>,
+    /// The `engine_stats_snapshots` row as last read (cluster mode).
+    row_stats: Mutex<Option<TelemetryEngineStats>>,
+}
+
+fn empty_stats(max_event_age_ms: i64) -> TelemetryEngineStats {
+    TelemetryEngineStats {
+        max_event_age_ms,
+        totals: HighlightEngineCounters::default(),
+        servers: Vec::new(),
+        expired_matches: Some(0),
+        state: Some(EngineStateSummary::default()),
+    }
 }
 
 /// SEC-307: the admin telemetry endpoint serves counters at least this old (ADR-0012/0012a).
@@ -122,15 +180,19 @@ fn finalized(outputs: Vec<EngineOutput>, into: &mut Vec<Highlight>) {
     }
 }
 
-fn counters(stats: &EngineStats, pending: usize) -> HighlightEngineCounters {
+fn counters(stats: &EngineStats, replay: &ReplayCounts, pending: usize) -> HighlightEngineCounters {
     HighlightEngineCounters {
-        received: stats.received,
-        accepted: stats.accepted,
-        ignored_clock: stats.ignored_clock,
-        ignored_stale: stats.ignored_stale,
-        ignored_late: stats.ignored_late,
-        ignored_duplicate: stats.ignored_duplicate,
-        ignored_outside_match: stats.ignored_outside_match,
+        received: stats.received.saturating_sub(replay.received),
+        accepted: stats.accepted.saturating_sub(replay.accepted),
+        ignored_clock: stats.ignored_clock.saturating_sub(replay.ignored_clock),
+        ignored_stale: stats.ignored_stale.saturating_sub(replay.ignored_stale),
+        ignored_late: stats.ignored_late.saturating_sub(replay.ignored_late),
+        ignored_duplicate: stats
+            .ignored_duplicate
+            .saturating_sub(replay.ignored_duplicate),
+        ignored_outside_match: stats
+            .ignored_outside_match
+            .saturating_sub(replay.ignored_outside_match),
         pending: u64::try_from(pending).unwrap_or(u64::MAX),
     }
 }
@@ -163,7 +225,23 @@ impl EngineSink {
             engines: Mutex::new(HashMap::new()),
             stats_delay: DEFAULT_STATS_DELAY,
             stats_ring: Mutex::new(std::collections::VecDeque::new()),
+            cluster: AtomicBool::new(false),
+            tenure: AtomicBool::new(false),
+            watermarks: tokio::sync::Mutex::new(HashMap::new()),
+            row_stats: Mutex::new(None),
         })
+    }
+
+    /// `postgres` mode: the sink is passive on every instance; only the engine leader's driver
+    /// ([`crate::cluster::engine`]) feeds, ticks and snapshots the engines.
+    #[must_use]
+    pub fn with_cluster(self) -> Self {
+        self.cluster.store(true, Ordering::SeqCst);
+        self
+    }
+
+    fn is_cluster(&self) -> bool {
+        self.cluster.load(Ordering::SeqCst)
     }
 
     /// Override the SEC-307 stats delay (`Duration::ZERO` serves live counters: tests only).
@@ -199,14 +277,20 @@ impl EngineSink {
                 ring.drain(..i);
                 ring.front().map(|(_, s)| s.clone())
             }
-            None => Some(TelemetryEngineStats {
-                max_event_age_ms,
-                totals: HighlightEngineCounters::default(),
-                servers: Vec::new(),
-                expired_matches: Some(0),
-                state: Some(EngineStateSummary::default()),
-            }),
+            None => Some(empty_stats(max_event_age_ms)),
         }
+    }
+
+    /// The leader's delayed counters for the stats row (SEC-307: never younger than the delay;
+    /// the empty result until the ring holds data that old, which a newly elected leader's
+    /// does not).
+    pub fn leader_stats(&self) -> Option<TelemetryEngineStats> {
+        self.delayed_stats()
+    }
+
+    /// Record the `engine_stats_snapshots` row as last read (cluster mode serves it).
+    pub fn set_row_stats(&self, row: Option<TelemetryEngineStats>) {
+        *self.row_stats.lock().unwrap_or_else(|p| p.into_inner()) = row;
     }
 
     /// Live per-server counters. Not served to admins (SEC-307); tests and diagnostics only.
@@ -216,7 +300,7 @@ impl EngineSink {
             .iter()
             .map(|(id, s)| ServerEngineCounters {
                 server_id: *id,
-                counters: counters(s.engine.stats(), s.engine.pending_count()),
+                counters: counters(s.engine.stats(), &s.replayed, s.engine.pending_count()),
             })
             .collect();
         let mut expired_matches = 0u64;
@@ -268,6 +352,7 @@ impl EngineSink {
             // INVARIANT: the config was validated in `new`.
             engine: HighlightEngine::new(self.cfg.clone()).expect("validated engine config"),
             dirty: false,
+            replayed: ReplayCounts::default(),
         })
     }
 
@@ -284,11 +369,47 @@ impl EngineSink {
     /// Load persisted snapshots and replay telemetry received since. Returns the highlights that
     /// finalized during the replay (the caller stores/pushes them; storage is idempotent).
     pub async fn restore(&self) -> Result<Vec<(ServerId, Highlight)>, sqlx::Error> {
+        let mut conn = self.db.acquire().await?;
+        Ok(self.restore_from(&mut conn, true).await?.0)
+    }
+
+    /// The restore of an engine leader (ADR-0018 task 14): a fresh tenure, then the snapshots
+    /// and the `telemetry_events` replay and, **in the same read-only repeatable-read
+    /// snapshot**, each restored server's highest outbox id, which becomes its feed watermark
+    /// (a server without a snapshot keeps none, 0, so its outbox rows are fed). The replay is
+    /// not counted into the SEC-307 counters (RE-22). Returns the highlights that finalized.
+    pub async fn restore_for_tenure(&self) -> Result<Vec<(ServerId, Highlight)>, sqlx::Error> {
+        self.begin_tenure().await;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let (found, servers) = self.restore_from(&mut tx, false).await?;
+        let ids: Vec<Uuid> = servers.iter().map(|s| s.0).collect();
+        let marks: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT server_id, max(id) FROM realtime_outbox WHERE server_id = ANY($1)
+              GROUP BY server_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        *self.watermarks.lock().await = marks.into_iter().collect();
+        self.tenure.store(true, Ordering::SeqCst);
+        Ok(found)
+    }
+
+    async fn restore_from(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        count_replay: bool,
+    ) -> Result<(Vec<(ServerId, Highlight)>, Vec<ServerId>), sqlx::Error> {
         let rows =
             sqlx::query("SELECT server_id, snapshot, taken_at FROM highlight_engine_snapshots")
-                .fetch_all(&self.db)
+                .fetch_all(&mut *conn)
                 .await?;
         let mut out = Vec::new();
+        let mut restored = Vec::new();
         for row in rows {
             let server = ServerId(row.try_get("server_id")?);
             let taken_at: i64 = row.try_get("taken_at")?;
@@ -311,14 +432,16 @@ impl EngineSink {
             let mut slot = Slot {
                 engine,
                 dirty: false,
+                replayed: ReplayCounts::default(),
             };
+            let before = slot.engine.stats().clone();
             let events = sqlx::query(
                 "SELECT payload, received_at FROM telemetry_events
                  WHERE server_id = $1 AND received_at >= $2 ORDER BY received_at, seq",
             )
             .bind(server.0)
             .bind(taken_at - REPLAY_MARGIN_MS)
-            .fetch_all(&self.db)
+            .fetch_all(&mut *conn)
             .await?;
             let mut found = Vec::new();
             let mut replayed = 0usize;
@@ -335,13 +458,168 @@ impl EngineSink {
                 );
                 replayed += 1;
             }
+            if !count_replay {
+                slot.replayed = ReplayCounts::between(&before, slot.engine.stats());
+            }
             slot.dirty = replayed > 0;
             tracing::info!(server = %server.0, replayed, pending = slot.engine.pending_count(),
                 "highlight engine restored");
             out.extend(found.into_iter().map(|h| (server, h)));
             self.lock().insert(server, slot);
+            restored.push(server);
         }
-        Ok(out)
+        Ok((out, restored))
+    }
+
+    // ------------------------------------------------------------------ engine leader (task 14)
+
+    /// A new tenure starts from nothing: no engines, no watermarks, no stats ring (a newly
+    /// elected leader writes the empty result until its own ring ages, SEC-307).
+    async fn begin_tenure(&self) {
+        self.tenure.store(false, Ordering::SeqCst);
+        self.lock().clear();
+        self.watermarks.lock().await.clear();
+        self.stats_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// The tenure is over (demotion or shutdown): the engines are dropped **without** flushing.
+    pub async fn end_tenure(&self) {
+        self.begin_tenure().await;
+    }
+
+    /// Does this instance run the engines right now?
+    pub fn tenure_active(&self) -> bool {
+        self.tenure.load(Ordering::SeqCst)
+    }
+
+    /// The gap-free feed of one server from the outbox (RE-22): the rows with
+    /// `watermark < id <= upto` (all rows above the watermark when `upto` is `None`), in id
+    /// order, each event with its stored `received_at` and the match id of `event_matches`.
+    /// An `upto` at or below the watermark is ignored. Returns the highlights that finalized.
+    pub async fn feed_outbox(
+        &self,
+        server: Uuid,
+        upto: Option<i64>,
+    ) -> Result<Vec<Highlight>, sqlx::Error> {
+        let mut wm = self.watermarks.lock().await;
+        if !self.tenure_active() {
+            return Ok(Vec::new());
+        }
+        let from = wm.get(&server).copied().unwrap_or(0);
+        if upto.is_some_and(|x| x <= from) {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, secret_epoch, seqs, event_matches FROM realtime_outbox
+              WHERE server_id = $1 AND id > $2 AND id <= $3 ORDER BY id",
+        )
+        .bind(server)
+        .bind(from)
+        .bind(upto.unwrap_or(i64::MAX))
+        .fetch_all(&self.db)
+        .await?;
+        let mut found = Vec::new();
+        let sid = ServerId(server);
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let epoch: i32 = row.try_get("secret_epoch")?;
+            let seqs: Vec<i64> = row.try_get("seqs")?;
+            let matches: Option<Vec<Option<Uuid>>> = row.try_get("event_matches")?;
+            let by_seq: HashMap<i64, Option<Uuid>> = matches
+                .map(|m| seqs.iter().copied().zip(m).collect())
+                .unwrap_or_default();
+            let events = sqlx::query(
+                "SELECT payload, seq, received_at FROM telemetry_events
+                  WHERE server_id = $1 AND secret_epoch = $2 AND seq = ANY($3) ORDER BY seq",
+            )
+            .bind(server)
+            .bind(epoch)
+            .bind(&seqs)
+            .fetch_all(&self.db)
+            .await?;
+            let mut g = self.lock();
+            let slot = self.slot(&mut g, sid);
+            let st = slot.engine.stats();
+            let before = (st.ignored_stale, st.ignored_clock);
+            for r in events {
+                let payload: serde_json::Value = r.try_get("payload")?;
+                let received: i64 = r.try_get("received_at")?;
+                let seq: i64 = r.try_get("seq")?;
+                let Ok(ev) = serde_json::from_value::<TelemetryEvent>(payload) else {
+                    continue;
+                };
+                if let (Some(key), Some(Some(mid))) = (&ev.match_key, by_seq.get(&seq)) {
+                    slot.engine.bind_match_id(sid, key, MatchId(*mid));
+                }
+                finalized(
+                    slot.engine.ingest(sid, &ev, IngestMeta::verified(received)),
+                    &mut found,
+                );
+            }
+            warn_on_clock_drops(sid, before, slot.engine.stats());
+            slot.dirty = true;
+            drop(g);
+            wm.insert(server, id);
+        }
+        // The last id of the range is the watermark even when the range had no rows of ours
+        // (a rolled-back batch leaves a hole in the ids, never a late row).
+        if let Some(x) = upto {
+            let e = wm.entry(server).or_insert(0);
+            *e = (*e).max(x);
+        }
+        Ok(found)
+    }
+
+    /// Servers whose newest outbox row is above their watermark, with that id (catch-up step 4
+    /// and the 1 s feed while the leader's own `hb` sends fail).
+    pub async fn servers_behind(&self) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
+        let latest: Vec<(Uuid, i64)> =
+            sqlx::query_as("SELECT server_id, max(id) FROM realtime_outbox GROUP BY server_id")
+                .fetch_all(&self.db)
+                .await?;
+        let wm = self.watermarks.lock().await;
+        Ok(latest
+            .into_iter()
+            .filter(|(s, id)| wm.get(s).copied().unwrap_or(0) < *id)
+            .collect())
+    }
+
+    /// The dirty engines as fenced snapshot rows (marked clean; give them back with
+    /// [`Self::mark_dirty`] if the write fails).
+    pub fn take_snapshot_rows(&self) -> Vec<crate::cluster::leader::SnapshotRow> {
+        let taken_at = now_ms();
+        let mut g = self.lock();
+        g.iter_mut()
+            .filter(|(_, s)| s.dirty)
+            .filter_map(|(id, s)| {
+                let json = match serde_json::to_value(s.engine.snapshot()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!(error = %e, "cannot serialize highlight engine snapshot");
+                        return None;
+                    }
+                };
+                s.dirty = false;
+                Some(crate::cluster::leader::SnapshotRow {
+                    server_id: id.0,
+                    snapshot: json,
+                    taken_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Mark the engines of `servers` dirty again (their snapshot write did not happen).
+    pub fn mark_dirty(&self, servers: &[Uuid]) {
+        let mut g = self.lock();
+        for s in servers {
+            if let Some(slot) = g.get_mut(&ServerId(*s)) {
+                slot.dirty = true;
+            }
+        }
     }
 
     /// Persist the snapshot of every dirty engine.
@@ -395,6 +673,10 @@ impl EngineSink {
 #[async_trait]
 impl HighlightSink for EngineSink {
     async fn process(&self, batch: SinkBatch<'_>) -> Vec<Highlight> {
+        if self.is_cluster() {
+            // ADR-0018: the engine leader feeds from the outbox; ingest never calls this.
+            return Vec::new();
+        }
         let mut found = Vec::new();
         let mut g = self.lock();
         let slot = self.slot(&mut g, batch.server_id);
@@ -413,6 +695,17 @@ impl HighlightSink for EngineSink {
     }
 
     fn stats(&self) -> Option<TelemetryEngineStats> {
+        if self.is_cluster() {
+            // Every instance serves the leader's row (Decision 7); before the first row, the
+            // empty result as before the first snapshot today.
+            return Some(
+                self.row_stats
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| empty_stats(self.cfg.ingest.max_event_age_ms)),
+            );
+        }
         self.delayed_stats()
     }
 
@@ -431,6 +724,11 @@ impl HighlightSink for EngineSink {
     }
 
     async fn flush(&self) {
+        if self.is_cluster() {
+            // §12 item 5: nothing is written over the pool in `postgres` mode; the leader's
+            // fenced flush is [`crate::cluster::engine`].
+            return;
+        }
         if let Err(e) = self.save_snapshots().await {
             tracing::warn!(error = %e, "persisting highlight engine snapshots failed");
         }

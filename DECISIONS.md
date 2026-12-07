@@ -2323,6 +2323,23 @@ Decision:
        `leader_pid` holds the role's lock in `pg_locks` (`granted`, and `database` = the
        current database, T2.87). A lock held by a squatter, or a row whose pid does not hold
        the lock, does not count.
+     * **Contract (2026-12-07, Agent 01, T2.101).** Built as
+       `csl_contracts::api::ClusterHealth`, field `cluster: Option<ClusterHealth>` on both types
+       (`skip_serializing_if` absent; `/health` and `/health/ready` are unchanged). Wire names:
+       `live_instances` u32, `engine_leader_present` bool, `maintenance_leader_present` bool,
+       `oldest_job_age_s` optional u64, `stale_jobs` u32, `disabled_jobs` u32,
+       `engine_stats_age_s` optional u64, `notify_queue_ppm` u32, `config_mismatch` bool.
+       Choices where the text above is open: (a) **`stale_jobs` is added**, the count of enabled
+       jobs whose age exceeds 3 × their own interval (Decision 5 rules): Agent 13's per-job alert
+       cannot be computed from the oldest age alone, because the intervals differ per job.
+       (b) "Live" is `last_seen_at` within 60 s, as for the summed panics. (c)
+       `oldest_job_age_s` is omitted when no enabled job has an age (all disabled, or no row and
+       no maintenance leader); a job without an age is not stale. (d) `engine_stats_age_s` is
+       the age of `written_at`, not of the counters (which are 60 s older, SEC-307), and is
+       omitted when there is no row. (e) The ppm value is rounded up, so a non-empty queue never
+       reads 0. (f) `config_mismatch` is cluster-wide: any two live rows differ in `config_fp`
+       or `key_check`. (g) The non-optional fields are required inside the object; unknown
+       fields are ignored at both levels. All times on the database clock.
    * Refresh counters and `dropped_slow` stay per-instance log lines (they carry the instance
      id).
 8. **Deploys.** Run `csl-api migrate` as the release step with `CSL_AUTO_MIGRATE=false`

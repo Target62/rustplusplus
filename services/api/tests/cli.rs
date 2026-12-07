@@ -187,10 +187,11 @@ fn serve_fails_fast_on_invalid_policy_environment() {
     }
 }
 
-/// ADR-0018 phase 0: the cluster settings are validated at startup, and `postgres` mode is
-/// refused (the bus and the singleton roles do not exist yet) before any connection is opened.
+/// ADR-0018: the cluster settings are validated at startup, before any connection is opened.
+/// Phase 2b lifted the refusal of `postgres` mode: with a valid configuration it goes on to
+/// connect (here: the missing object storage stops it, not the mode).
 #[test]
-fn serve_validates_the_cluster_mode_and_refuses_postgres_in_phase_0() {
+fn serve_validates_the_cluster_mode_and_no_longer_refuses_postgres() {
     let unreachable = "postgres://postgres:postgres@127.0.0.1:1/none";
     let run = |env: &[(&str, &str)]| {
         let mut c = bin();
@@ -203,11 +204,9 @@ fn serve_validates_the_cluster_mode_and_refuses_postgres_in_phase_0() {
         text(&o)
     };
     let t = run(&[("CSL_CLUSTER_MODE", "postgres")]);
-    assert!(
-        t.contains("CSL_CLUSTER_MODE=postgres is not implemented"),
-        "{t}"
-    );
-    assert!(!t.contains("database connection failed"), "{t}");
+    assert!(!t.contains("not implemented"), "{t}");
+    // The mode passed validation: the next thing that stops it is the missing object storage.
+    assert!(t.contains("object storage is not configured"), "{t}");
     let t = run(&[("CSL_CLUSTER_MODE", "cluster")]);
     assert!(t.contains("CSL_CLUSTER_MODE must be"), "{t}");
     let t = run(&[

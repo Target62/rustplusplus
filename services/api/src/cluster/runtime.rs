@@ -52,7 +52,6 @@ use super::bus::{self, Decoded, Message, PgBus};
 use super::handlers::Handlers;
 use super::leader::{
     self, HighlightOutcome, HighlightRow, LeaderError, Role, Roles, SnapshotRow, Squatter,
-    TCP_OPTIONS,
 };
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
@@ -65,6 +64,12 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
+
+/// One meaning of "live" everywhere in ADR-0018 (T2.103 clarification 6): an `api_instances`
+/// row is live when its `last_seen_at` is within this of the database clock (four 15 s
+/// upserts). Used by the squatter check, `live_instances`, leader presence, the summed panics
+/// and the configuration-mismatch check.
+pub const INSTANCE_LIVE: Duration = Duration::from_secs(60);
 
 /// `application_name` prefixes of the two dedicated connections.
 pub const LISTENER_APPLICATION_NAME: &str = "csl-api-listener";
@@ -128,9 +133,14 @@ pub struct ClusterConfig {
     /// A role-lock holder session younger than this is not reported as a squatter (it may be
     /// a peer that has just won the lock and not written its pid yet; 10 s).
     pub squatter_grace: Duration,
-    /// An `api_instances` row seen within this is live for the squatter check (45 s, three
-    /// upserts).
+    /// An `api_instances` row seen within this is live (60 s, [`INSTANCE_LIVE`]).
     pub instance_live: Duration,
+    /// What this instance publishes in `api_instances` so that the others can tell it runs the
+    /// same configuration (`config_fp`, `key_check`). `None`: nothing is published (tests that
+    /// do not care); [`ClusterConfig::from_config`] sets it.
+    pub identity: Option<super::health::Identity>,
+    /// How often the identity of the other live instances is compared with this one's (60 s).
+    pub identity_check_interval: Duration,
     /// DEV/TEST ONLY: SQL run on the leader session right after connecting and before the
     /// `SHOW` read-back (a test provokes a mismatch). Compiled out of release builds.
     #[cfg(debug_assertions)]
@@ -165,14 +175,18 @@ impl ClusterConfig {
             single_check_interval: Duration::from_secs(60),
             squatter_interval: Duration::from_secs(60),
             squatter_grace: Duration::from_secs(10),
-            instance_live: Duration::from_secs(45),
+            instance_live: INSTANCE_LIVE,
+            identity: None,
+            identity_check_interval: Duration::from_secs(60),
             #[cfg(debug_assertions)]
             leader_after_connect_sql: None,
         }
     }
 
     pub fn from_config(cfg: &crate::config::Config) -> Self {
-        Self::new(cfg.session_url())
+        let mut c = Self::new(cfg.session_url());
+        c.identity = Some(super::health::Identity::from_config(cfg));
+        c
     }
 }
 
@@ -182,6 +196,8 @@ pub enum ClusterError {
     BadUrl,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("the state is not in postgres cluster mode")]
+    NotPostgresMode,
     #[error("the listener connection could not be established within {0:?}")]
     ListenerUnavailable(Duration),
     #[error(
@@ -321,8 +337,13 @@ pub struct ClusterStatus {
     ops_tx: mpsc::Sender<LeaderOp>,
     /// Bumped to make the leader-session loop demote and close (a lease check made outside it).
     demote_tx: watch::Sender<u64>,
-    /// The instance row should be written now (a new leader pid).
+    /// The instance row should be written now (a new leader pid, a role change).
     instance_wake: Notify,
+    /// Database time (microseconds) of the lease statement of the tick that acquired the
+    /// maintenance role; `None` while this instance is not the maintenance leader. It is
+    /// `api_instances.maintenance_since` (Decision 5).
+    maintenance_since_us: Mutex<Option<i64>>,
+    identity_mismatch_logs: AtomicU64,
     hb_seq: AtomicU64,
     listening_gen: AtomicU64,
     demotions: AtomicU64,
@@ -336,6 +357,13 @@ pub struct ClusterStatus {
     tcp_warnings: AtomicU64,
     squatters: Mutex<Vec<Squatter>>,
     pool_hbs: AtomicU64,
+    last_pool_hb: Mutex<Option<Instant>>,
+    fenced_row_errors: AtomicU64,
+    /// T2.103 item 4 backstop: the fenced writes whose server error demoted this instance,
+    /// with the time (kept 10 min, at most [`DEMOTED_KEYS_MAX`]).
+    demoted_keys: Mutex<std::collections::HashMap<String, Instant>>,
+    /// Last log time of a skipped snapshot row per server (at most once per 60 s).
+    snapshot_row_logs: Mutex<std::collections::HashMap<Uuid, Instant>>,
     #[cfg(debug_assertions)]
     clock_skew_ns: AtomicU64,
     #[cfg(debug_assertions)]
@@ -365,7 +393,16 @@ pub struct ClusterStatus {
     flagged_hb_seen: AtomicU64,
     #[cfg(debug_assertions)]
     inject_listener_panic: AtomicBool,
+    #[cfg(debug_assertions)]
+    inject_leader_panic: AtomicBool,
 }
+
+/// The backstop set of a demoting fenced-write error holds at most this many keys.
+const DEMOTED_KEYS_MAX: usize = 1024;
+/// How long an entry of the backstop set lives.
+const DEMOTED_KEY_TTL: Duration = Duration::from_secs(600);
+/// A skipped snapshot row of one server is logged at most this often.
+const SNAPSHOT_ROW_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// `clock_timestamp()` of the database in microseconds since the Unix epoch.
 const NOW_US_SQL: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint";
@@ -441,8 +478,7 @@ fn session_options(url: &str, app: &str) -> Result<PgConnectOptions, ClusterErro
     }
     Ok(PgConnectOptions::from_str(url)
         .map_err(|_| ClusterError::BadUrl)?
-        .application_name(app)
-        .options(TCP_OPTIONS))
+        .application_name(app))
 }
 
 impl ClusterStatus {
@@ -543,6 +579,19 @@ impl ClusterStatus {
     pub fn subscribe_roles(&self) -> watch::Receiver<Roles> {
         self.roles.subscribe()
     }
+    /// `maintenance_since`: database time (microseconds since the epoch) at which this
+    /// instance acquired the maintenance role, `None` while it does not hold it.
+    pub fn maintenance_since(&self) -> Option<i64> {
+        *self
+            .maintenance_since_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+    /// How many times the identity mismatch `error` (a different configuration or
+    /// `CSL_SECRET_KEY` on another live instance) was logged.
+    pub fn identity_mismatch_logs(&self) -> u64 {
+        self.identity_mismatch_logs.load(Ordering::Relaxed)
+    }
     /// Times this instance lost a role it held (demotions), any reason.
     pub fn demotions(&self) -> u64 {
         self.demotions.load(Ordering::Relaxed)
@@ -588,6 +637,11 @@ impl ClusterStatus {
         self.tcp_warnings.load(Ordering::Relaxed)
     }
     /// Heartbeats sent over the main pool because the leader session was down.
+    /// Fenced writes skipped as row errors (T2.103 item 4).
+    pub fn fenced_row_errors(&self) -> u64 {
+        self.fenced_row_errors.load(Ordering::Relaxed)
+    }
+
     pub fn pool_hbs(&self) -> u64 {
         self.pool_hbs.load(Ordering::Relaxed)
     }
@@ -660,6 +714,12 @@ impl ClusterStatus {
         self.submit(OpKind::TestSql(sql.to_owned()))
             .await
             .map(|_| ())
+    }
+
+    /// DEV/TEST ONLY: make the leader task panic at its next heartbeat tick.
+    #[cfg(debug_assertions)]
+    pub fn inject_leader_panic(&self) {
+        self.inject_leader_panic.store(true, Ordering::SeqCst);
     }
 
     /// DEV/TEST ONLY: make the listener task panic when it next receives a notification.
@@ -737,6 +797,7 @@ impl ClusterStatus {
             self.handlers.catch_up_revocations().await?;
             self.handlers.catch_up_outbox(window).await?;
             self.handlers.catch_up_highlights(window).await?;
+            self.handlers.catch_up_engine().await?;
             Ok(s)
         }
         .await;
@@ -818,7 +879,7 @@ impl ClusterStatus {
         self.report_loss();
     }
 
-    fn on_hb(&self, m: Uuid, instance: Uuid, n: u64, catch_up: bool) {
+    fn on_hb(&self, m: Uuid, instance: Uuid, n: u64, catch_up: u32) {
         if instance == self.bus.instance() {
             #[cfg(debug_assertions)]
             let drop_it = n != 0 && self.drop_echoes.load(Ordering::SeqCst);
@@ -846,9 +907,15 @@ impl ClusterStatus {
                 }
             }
         }
-        if catch_up {
+        if catch_up >= 1 {
             self.flagged_hb_seen.fetch_add(1, Ordering::Relaxed);
-            self.report_loss();
+            // Task 19: the sender's un-notified fact is `c` seconds old (database time), so the
+            // window starts `c` seconds before this instance's `t_lost` (clamped to the 600 s
+            // outbox lifetime: a spoofed `c` costs one bounded range read). No database call
+            // here: `t_lost` is database time no later than this receipt.
+            let age = i64::from(catch_up.min(super::bus::MAX_CATCH_UP_AGE_S)) * 1_000_000;
+            let t = self.current_t_lost().saturating_sub(age);
+            self.report_loss_at(Some(t));
         }
     }
 
@@ -898,6 +965,12 @@ impl ClusterStatus {
                 .max_lifetime(None)
                 .idle_timeout(None)
                 .acquire_timeout(self.cfg.connect_timeout)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        leader::apply_tcp_options(conn).await;
+                        Ok(())
+                    })
+                })
                 .connect_with(opts),
         )
         .await
@@ -1118,7 +1191,12 @@ impl ClusterStatus {
     /// without flushing it.
     fn demote_all(&self, why: &str) {
         let had = self.roles.send_replace(Roles::default());
+        *self
+            .maintenance_since_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         if had.any() {
+            self.instance_wake.notify_one();
             self.demotions.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 engine = had.engine,
@@ -1172,6 +1250,15 @@ impl ClusterStatus {
         }
     }
 
+    /// Did the last `hb` send on the leader session succeed? `false` while it is down or its
+    /// last send failed (the engine leader then feeds every second, task 14).
+    pub fn own_hb_ok(&self) -> bool {
+        self.echo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .own_send_ok
+    }
+
     /// Fenced write of the engine stats row (Decision 7); the same rules as
     /// [`Self::fenced_snapshots`].
     pub async fn fenced_stats(&self, stats: serde_json::Value) -> Result<(), LeaderError> {
@@ -1207,6 +1294,12 @@ impl ClusterStatus {
         ops: Arc<tokio::sync::Mutex<mpsc::Receiver<LeaderOp>>>,
     ) {
         let mut ops = ops.lock().await;
+        // R102-01: whatever way this task ends (return, panic, abort) and whenever it starts,
+        // the roles are dropped; a restarted task never inherits a "leader" watch.
+        let _demote_on_exit = DemoteOnDrop(self.clone());
+        self.demote_all("leader task (re)started");
+        self.leader_connected.store(false, Ordering::Relaxed);
+        *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let mut backoff = self.cfg.backoff_start;
         loop {
             let app = format!("{LEADER_APPLICATION_NAME}-{}", short(self.bus.instance()));
@@ -1257,7 +1350,18 @@ impl ClusterStatus {
     async fn connect_leader(&self, app: &str) -> Result<PgConnection, String> {
         let opts = session_options(&self.cfg.leader_url, app).map_err(|e| e.to_string())?;
         match tokio::time::timeout(self.cfg.connect_timeout, opts.connect()).await {
-            Ok(Ok(c)) => Ok(c),
+            Ok(Ok(mut c)) => {
+                // R102-08: `SET` after connect, not startup options.
+                match tokio::time::timeout(
+                    self.cfg.connect_timeout,
+                    leader::apply_tcp_options(&mut c),
+                )
+                .await
+                {
+                    Ok(()) => Ok(c),
+                    Err(_) => Err("setting the TCP options timed out".to_owned()),
+                }
+            }
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("connect timed out".to_owned()),
         }
@@ -1331,14 +1435,18 @@ impl ClusterStatus {
                 biased;
                 () = super::stopped(stop) => break SessionEnd::Stopped,
                 _ = demote_rx.changed() => break SessionEnd::Failed("demotion requested".into()),
+                // R102-02: a due tick runs between two writes; a write waits at most one tick.
+                _ = tick.tick() => {
+                    if let Err(end) = self
+                        .leader_tick(&mut conn, &mut periodic, pid, &demote_rx)
+                        .await
+                    {
+                        break end;
+                    }
+                }
                 Some(next) = ops.recv() => {
                     if let Some(why) = self.run_op(&mut conn, next).await {
                         break SessionEnd::Failed(why);
-                    }
-                }
-                _ = tick.tick() => {
-                    if let Err(end) = self.leader_tick(&mut conn, &mut periodic).await {
-                        break end;
                     }
                 }
             }
@@ -1379,22 +1487,49 @@ impl ClusterStatus {
         &self,
         conn: &mut PgConnection,
         periodic: &mut Periodic,
+        pid: i32,
+        demote_rx: &watch::Receiver<u64>,
     ) -> Result<(), SessionEnd> {
         let op = self.cfg.op_timeout;
-        // 1. The lease statement: its result is the database time of the `hb` send.
-        let t = match timed(
+        #[cfg(debug_assertions)]
+        if self.inject_leader_panic.swap(false, Ordering::SeqCst) {
+            panic!("injected leader task panic (test)");
+        }
+        // R102-03: a demotion requested from outside ends the session; nothing more runs on it.
+        if demote_rx.has_changed().unwrap_or(true) {
+            return Err(SessionEnd::Failed("demotion requested".into()));
+        }
+        // 1. The lease statement: the database time of the `hb` send, and proof that this very
+        // backend still owns each role the instance believes it holds (R102-06).
+        // R102-09: stamped before the send (conservative by the statement's latency).
+        let sent_at = self.mono_now();
+        let (t, backend, owns_engine, owns_maintenance) = match timed(
             op,
-            sqlx::query_scalar::<_, i64>(NOW_US_SQL).fetch_one(&mut *conn),
+            sqlx::query_as::<_, leader::LeaseRow>(leader::LEASE_SQL).fetch_one(&mut *conn),
         )
         .await
         {
-            Ok(t) => t,
+            Ok(r) => r,
             Err(e) => return Err(SessionEnd::Failed(format!("lease statement failed: {e}"))),
         };
-        *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mono_now());
+        let held = self.roles();
+        if backend != pid
+            || (held.engine && !owns_engine)
+            || (held.maintenance && !owns_maintenance)
+        {
+            return Err(SessionEnd::Failed(format!(
+                "the leader session no longer owns its roles (pid {backend} vs {pid}, \
+                 engine {owns_engine}, maintenance {owns_maintenance})"
+            )));
+        }
+        *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(sent_at);
+        // Task 19: the database time of this lease statement anchors the age of a flag raised
+        // from now on, and is `T_L` of the `hb` below.
+        self.bus.set_lease_db_us(t);
         // 2. The `hb`, in its own non-durable transaction (RE-19).
         let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let flagged = self.bus.catch_up_flag();
+        let age = self.bus.catch_up_age(t);
+        let flagged = age.is_some();
         let mark = self.bus.flag_mark();
         // Registered before the COMMIT: the echo can reach the listener before the COMMIT
         // returns here.
@@ -1410,7 +1545,7 @@ impl ClusterStatus {
         let env = bus::Envelope::new(Message::Hb {
             instance: self.bus.instance(),
             n,
-            catch_up: flagged,
+            catch_up: age.unwrap_or(0),
         });
         match self.send_hb(conn, &env).await {
             Ok(()) => {
@@ -1444,10 +1579,26 @@ impl ClusterStatus {
             if self.holds(role) {
                 continue;
             }
+            if demote_rx.has_changed().unwrap_or(true) {
+                return Err(SessionEnd::Failed("demotion requested".into()));
+            }
             match timed(op, leader::try_lock(&mut *conn, role)).await {
                 Ok(true) => {
+                    // A demotion that landed during the statement: this session closes, it
+                    // never reports a role (Decision 4).
+                    if demote_rx.has_changed().unwrap_or(true) {
+                        return Err(SessionEnd::Failed("demotion requested".into()));
+                    }
+                    if role == Role::Maintenance {
+                        *self
+                            .maintenance_since_us
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(t);
+                    }
                     self.roles.send_modify(|r| *r = r.with(role, true));
                     self.role_acquisitions.fetch_add(1, Ordering::Relaxed);
+                    // The row lists the role now, not at the next 15 s upsert.
+                    self.instance_wake.notify_one();
                     tracing::info!(role = role.name(), "cluster role acquired");
                 }
                 Ok(false) => {}
@@ -1546,19 +1697,26 @@ impl ClusterStatus {
         }
         let op = self.cfg.op_timeout;
         let result: Result<OpOutput, LeaderError> = match kind {
-            OpKind::Snapshots(rows) => {
-                match timed(op, leader::fenced_snapshots(&mut *conn, &rows)).await {
+            OpKind::Snapshots(rows) => self.snapshots_op(&mut *conn, &rows).await,
+            OpKind::Stats(stats) => {
+                match timed(op, leader::fenced_stats(&mut *conn, &stats)).await {
                     Ok(0) => Err(LeaderError::Fenced),
                     Ok(n) => Ok(OpOutput::Rows(n)),
+                    Err(TimedError::Sql(e)) => {
+                        if let Some(code) = self.row_error("stats", &e) {
+                            self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(
+                                sqlstate = %code,
+                                "engine stats write rejected by the server; skipped"
+                            );
+                            Err(LeaderError::RowSkipped(code))
+                        } else {
+                            Err(LeaderError::Database(e.to_string()))
+                        }
+                    }
                     Err(e) => Err(LeaderError::Database(e.to_string())),
                 }
             }
-            OpKind::Stats(stats) => match timed(op, leader::fenced_stats(&mut *conn, &stats)).await
-            {
-                Ok(0) => Err(LeaderError::Fenced),
-                Ok(n) => Ok(OpOutput::Rows(n)),
-                Err(e) => Err(LeaderError::Database(e.to_string())),
-            },
             OpKind::Highlight(row) => self.highlight_txn(&mut *conn, &row).await,
             #[cfg(debug_assertions)]
             OpKind::TestSql(_) => Ok(OpOutput::Done),
@@ -1580,6 +1738,11 @@ impl ClusterStatus {
                 let _ = reply.send(result);
                 None
             }
+            // A row error: rolled back, skipped, session and role kept.
+            Err(LeaderError::RowSkipped(_)) => {
+                let _ = reply.send(result);
+                None
+            }
             Err(e) => {
                 // Any error or timeout on the leader session demotes first, then closes it.
                 if matches!(e, LeaderError::Fenced) {
@@ -1593,11 +1756,105 @@ impl ClusterStatus {
         }
     }
 
+    /// Is this server error a *row error* of the fenced write `key` (T2.103 item 4)? Classes 22
+    /// (data exception), 23 (integrity constraint) and 54 (program limit) are. So is a repeat,
+    /// within 10 min, of a server error that already demoted this instance for the same key
+    /// (the backstop: at most one demotion per key, 1,024 keys): the first time such an error
+    /// is remembered and `None` is returned, so the instance demotes. Connection failures,
+    /// timeouts and the classes 08 and 57 are never row errors.
+    fn row_error(&self, key: &str, e: &sqlx::Error) -> Option<String> {
+        let sqlx::Error::Database(d) = e else {
+            return None;
+        };
+        let code = d.code()?.to_string();
+        let class = code.get(..2).unwrap_or("");
+        if matches!(class, "22" | "23" | "54") {
+            return Some(code);
+        }
+        if matches!(class, "08" | "57") {
+            return None;
+        }
+        let now = Instant::now();
+        let mut m = self.demoted_keys.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, t| now.saturating_duration_since(*t) < DEMOTED_KEY_TTL);
+        let k = format!("{key}|{code}");
+        if m.contains_key(&k) {
+            return Some(code);
+        }
+        if m.len() >= DEMOTED_KEYS_MAX
+            && let Some(oldest) = m.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+        {
+            m.remove(&oldest);
+        }
+        m.insert(k, now);
+        None
+    }
+
+    /// The snapshot batch. A row error of the batch retries the rows one by one in the same
+    /// flush, so one server's bad snapshot does not stop the others; rows that fail again are
+    /// skipped, logged at most once per server per 60 s, and counted.
+    async fn snapshots_op(
+        &self,
+        conn: &mut PgConnection,
+        rows: &[SnapshotRow],
+    ) -> Result<OpOutput, LeaderError> {
+        let op = self.cfg.op_timeout;
+        match timed(op, leader::fenced_snapshots(&mut *conn, rows)).await {
+            Ok(0) => return Err(LeaderError::Fenced),
+            Ok(n) => return Ok(OpOutput::Rows(n)),
+            Err(TimedError::Sql(e)) => {
+                if self.row_error("snapshots", &e).is_none() {
+                    return Err(LeaderError::Database(e.to_string()));
+                }
+            }
+            Err(e) => return Err(LeaderError::Database(e.to_string())),
+        }
+        // No transaction is open (one autocommit statement): retry row by row.
+        let mut written = 0;
+        for row in rows {
+            match timed(
+                op,
+                leader::fenced_snapshots(&mut *conn, std::slice::from_ref(row)),
+            )
+            .await
+            {
+                Ok(0) => return Err(LeaderError::Fenced),
+                Ok(n) => written += n,
+                Err(TimedError::Sql(e)) => {
+                    let Some(code) = self.row_error("snapshots", &e) else {
+                        return Err(LeaderError::Database(e.to_string()));
+                    };
+                    self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                    let log = {
+                        let now = Instant::now();
+                        let mut m = self
+                            .snapshot_row_logs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        m.retain(|_, t| now.saturating_duration_since(*t) < SNAPSHOT_ROW_LOG_EVERY);
+                        m.insert(row.server_id, now).is_none()
+                    };
+                    if log {
+                        tracing::error!(
+                            server = %row.server_id,
+                            sqlstate = %code,
+                            "engine snapshot rejected by the server; skipped"
+                        );
+                    }
+                }
+                Err(e) => return Err(LeaderError::Database(e.to_string())),
+            }
+        }
+        Ok(OpOutput::Rows(written))
+    }
+
     /// The fenced highlight transaction (Decision 4, "Fencing"): `BEGIN`, the fenced insert,
-    /// `hl` only when a row was inserted, `COMMIT`. A `54000` at the commit re-runs the whole
-    /// transaction once without `hl` (RE-9), raises the RE-18 flag after it commits, and keeps
-    /// the role. An insert of 0 rows is either a replay (the id exists) or a session that does
-    /// not own the role; the ownership predicate on its own tells them apart.
+    /// `hl` only when a row was inserted, `COMMIT`. A `54000` at the **commit** of an attempt
+    /// that sent `hl` re-runs the whole transaction once without `hl` (RE-9), raises the RE-18
+    /// flag after it commits, and keeps the role. A row error of the insert (T2.103 item 4)
+    /// rolls back on the same session and skips the highlight. An insert of 0 rows is either a
+    /// replay (the id exists) or a session that does not own the role; the ownership predicate
+    /// on its own tells them apart.
     async fn highlight_txn(
         &self,
         conn: &mut PgConnection,
@@ -1607,7 +1864,12 @@ impl ClusterStatus {
         let mut notify = true;
         let mut rerun = false;
         loop {
-            let attempt = timed(op, self.highlight_attempt(&mut *conn, row, notify)).await;
+            let mut progress = Progress::default();
+            let attempt = timed(
+                op,
+                self.highlight_attempt(&mut *conn, row, notify, &mut progress),
+            )
+            .await;
             match attempt {
                 Ok(Attempt::Done {
                     inserted,
@@ -1622,8 +1884,13 @@ impl ClusterStatus {
                     }));
                 }
                 Ok(Attempt::NotOwner) => return Err(LeaderError::Fenced),
-                Err(TimedError::Sql(e)) if notify && bus::is_queue_full(&e) => {
-                    // The failed COMMIT rolled the transaction back; the session is usable.
+                Err(TimedError::Sql(e))
+                    if notify
+                        && progress.stage == Stage::Commit
+                        && progress.sent_hl
+                        && bus::is_queue_full(&e) =>
+                {
+                    // The failed COMMIT ended the transaction; the session is usable.
                     self.bus
                         .stats()
                         .full_queue_reruns
@@ -1635,6 +1902,25 @@ impl ClusterStatus {
                     notify = false;
                     rerun = true;
                 }
+                Err(TimedError::Sql(e)) if progress.stage == Stage::Insert => {
+                    let key = row.id.to_string();
+                    let Some(code) = self.row_error(&key, &e) else {
+                        return Err(LeaderError::Database(e.to_string()));
+                    };
+                    // The insert aborted the transaction: roll it back on this session.
+                    if let Err(r) = timed(op, sqlx::query("ROLLBACK").execute(&mut *conn)).await {
+                        return Err(LeaderError::Database(format!("rollback failed: {r}")));
+                    }
+                    self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                    // Ids and the SQLSTATE only: never the body, the title or a user id.
+                    tracing::error!(
+                        highlight = %row.id,
+                        server = %row.server_id,
+                        sqlstate = %code,
+                        "highlight insert rejected by the server; skipped"
+                    );
+                    return Err(LeaderError::RowSkipped(code));
+                }
                 Err(e) => return Err(LeaderError::Database(e.to_string())),
             }
         }
@@ -1645,9 +1931,13 @@ impl ClusterStatus {
         conn: &mut PgConnection,
         row: &HighlightRow,
         notify: bool,
+        progress: &mut Progress,
     ) -> Result<Attempt, sqlx::Error> {
+        progress.stage = Stage::Begin;
         sqlx::query("BEGIN").execute(&mut *conn).await?;
+        progress.stage = Stage::Insert;
         let n = leader::fenced_highlight_insert(&mut *conn, row).await?;
+        progress.stage = Stage::Other;
         let mut unencoded = false;
         if n == 0 {
             if !leader::owns_engine(&mut *conn).await? {
@@ -1657,8 +1947,11 @@ impl ClusterStatus {
             let env = bus::Envelope::new(Message::Hl { highlight: row.id });
             if !self.bus.send_on(&mut *conn, &env).await? {
                 unencoded = true;
+            } else {
+                progress.sent_hl = true;
             }
         }
+        progress.stage = Stage::Commit;
         sqlx::query("COMMIT").execute(&mut *conn).await?;
         Ok(Attempt::Done {
             inserted: n > 0,
@@ -1687,14 +1980,13 @@ impl ClusterStatus {
     /// outage, which is nothing to blame on the listener, so it only skips the send.
     /// (T2.100: the ADR's task 20 test "A's session URL through a relay that stops" needs this.)
     async fn pool_hb(&self) {
+        // R102-04: at most once per interval, whatever the echoes do to the registrations.
         {
-            let e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
-            if e.sent
-                .back()
-                .is_some_and(|s| s.at.elapsed() < self.cfg.hb_interval)
-            {
+            let mut last = self.last_pool_hb.lock().unwrap_or_else(|p| p.into_inner());
+            if last.is_some_and(|t| t.elapsed() < self.cfg.hb_interval) {
                 return;
             }
+            *last = Some(Instant::now());
         }
         let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(t) = timed(self.cfg.op_timeout, db_now(&self.pool)).await else {
@@ -1709,17 +2001,28 @@ impl ClusterStatus {
                 db_us: t,
                 at: Instant::now(),
             });
-        let sent = timed(
-            self.cfg.op_timeout,
-            self.bus.send_standalone(
-                &self.pool,
-                Message::Hb {
-                    instance: self.bus.instance(),
-                    n,
-                    catch_up: false,
-                },
-            ),
-        )
+        // T2.103 ruling 1: the RE-19 form (non-durable, `lock_timeout = 1s`), never `c`.
+        let env = bus::Envelope::new(Message::Hb {
+            instance: self.bus.instance(),
+            n,
+            catch_up: 0,
+        });
+        let sent = timed(self.cfg.op_timeout, async {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query("SET LOCAL synchronous_commit = off")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL lock_timeout = '1s'")
+                .execute(&mut *tx)
+                .await?;
+            let queued = self.bus.send_on(&mut tx, &env).await?;
+            tx.commit().await?;
+            if !queued {
+                self.bus.flag_raise();
+            }
+            Ok::<(), sqlx::Error>(())
+        })
         .await;
         let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
         if sent.is_ok() {
@@ -1772,6 +2075,7 @@ impl ClusterStatus {
     async fn instance_task(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut t = tokio::time::interval(self.cfg.instance_upsert);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_identity_check: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
@@ -1782,25 +2086,83 @@ impl ClusterStatus {
             if let Err(e) = self.upsert_instance().await {
                 tracing::warn!(error = %e, "cluster instance row upsert failed");
             }
+            if last_identity_check.is_none_or(|t| t.elapsed() >= self.cfg.identity_check_interval) {
+                last_identity_check = Some(Instant::now());
+                self.check_identity().await;
+            }
         }
     }
 
+    /// The one writer of this instance's `api_instances` row (phase 1 wrote the minimal row;
+    /// task 16 extends this statement and adds no second writer): liveness, the leader pid,
+    /// `echo_at`, the roles held, `maintenance_since` (database time of the acquisition), the
+    /// process's job-panic counter and the identity (`config_fp`, `key_check`).
     async fn upsert_instance(&self) -> Result<(), sqlx::Error> {
+        let roles: Vec<&str> = Role::ALL
+            .iter()
+            .filter(|r| self.holds(**r))
+            .map(|r| r.name())
+            .collect();
+        let (fp, kc) = match &self.cfg.identity {
+            Some(i) => (Some(i.config_fp.clone()), Some(i.key_check.clone())),
+            None => (None, None),
+        };
         sqlx::query(
-            "INSERT INTO api_instances (id, started_at, last_seen_at, version, leader_pid, echo_at)
-             VALUES ($1, clock_timestamp(), clock_timestamp(), $2, $3,
-                     to_timestamp($4::bigint::float8 / 1000000.0))
+            "INSERT INTO api_instances (id, started_at, last_seen_at, version, roles, job_panics,
+                                        leader_pid, maintenance_since, echo_at, config_fp,
+                                        key_check)
+             VALUES ($1, clock_timestamp(), clock_timestamp(), $2, $3::text[], $4, $5,
+                     to_timestamp($6::bigint::float8 / 1000000.0),
+                     to_timestamp($7::bigint::float8 / 1000000.0), $8, $9)
              ON CONFLICT (id) DO UPDATE SET last_seen_at = clock_timestamp(),
-                 version = EXCLUDED.version, leader_pid = EXCLUDED.leader_pid,
-                 echo_at = EXCLUDED.echo_at",
+                 version = EXCLUDED.version, roles = EXCLUDED.roles,
+                 job_panics = EXCLUDED.job_panics, leader_pid = EXCLUDED.leader_pid,
+                 maintenance_since = EXCLUDED.maintenance_since, echo_at = EXCLUDED.echo_at,
+                 config_fp = EXCLUDED.config_fp, key_check = EXCLUDED.key_check",
         )
         .bind(self.bus.instance())
         .bind(env!("CARGO_PKG_VERSION"))
+        .bind(roles)
+        .bind(i64::try_from(crate::maintenance::job_panics()).unwrap_or(i64::MAX))
         .bind(self.leader_pid())
+        .bind(self.maintenance_since())
         .bind(self.echo_at())
+        .bind(fp)
+        .bind(kc)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Decision 7: another live instance with a different `config_fp` or `key_check` is an
+    /// `error` log, naming which check differs. Never a secret: only the names of the checks.
+    async fn check_identity(&self) {
+        let Some(own) = &self.cfg.identity else {
+            return;
+        };
+        match super::health::identity_mismatch(&self.pool, self.bus.instance(), own).await {
+            Ok((cfg_differs, key_differs)) => {
+                if cfg_differs {
+                    self.identity_mismatch_logs.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        check = "config_fp",
+                        "another live csl-api instance runs a different security-relevant \
+                         configuration (proxy trust, token lifetimes, socket limits, retention, \
+                         refresh grace or cluster mode); every instance must use the same \
+                         settings; see ADR-0018"
+                    );
+                }
+                if key_differs {
+                    self.identity_mismatch_logs.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        check = "key_check",
+                        "another live csl-api instance uses a different CSL_SECRET_KEY; game-server \
+                         secrets and CSRF tokens will not work across instances; see ADR-0018"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cluster identity check failed"),
+        }
     }
 
     // ------------------------------------------------------------------ readiness
@@ -1892,13 +2254,10 @@ impl ClusterStatus {
             if !peers {
                 r.latched = false;
             } else {
-                // R94-03: the generation comparison alone says "the catch-up after the last
-                // reconnect has finished"; a pending loss (a flood, a peer's flag) must not
-                // keep the instance out.
+                // T2.103 ruling 2: an own echo since the 503 releases the latch; catch-up is
+                // not a readiness input.
                 let echoed = self.echoes() > r.echoes_at_latch;
-                let caught_up = self.catch_up_ok_gen.load(Ordering::SeqCst)
-                    >= self.reconnect_gen.load(Ordering::SeqCst);
-                if echoed && caught_up && !fault {
+                if echoed && !fault {
                     r.latched = false;
                     return true;
                 }
@@ -2010,7 +2369,7 @@ impl ClusterStatus {
                 Message::Hb {
                     instance: self.bus.instance(),
                     n: 0,
-                    catch_up: false,
+                    catch_up: 0,
                 },
             )
             .await?;
@@ -2060,11 +2419,39 @@ enum SessionEnd {
     Failed(String),
 }
 
+/// R102-01: empties the `Roles` watch when the leader task is dropped.
+struct DemoteOnDrop(Arc<ClusterStatus>);
+
+impl Drop for DemoteOnDrop {
+    fn drop(&mut self) {
+        self.0.demote_all("leader task ended");
+        self.0.leader_connected.store(false, Ordering::Relaxed);
+        *self.0.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// Timestamps of the 60 s checks of one leader session.
 #[derive(Default)]
 struct Periodic {
     single: Option<Instant>,
     squat: Option<Instant>,
+}
+
+/// Which statement of a highlight attempt is running (T2.103 items 3 and 4).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Stage {
+    #[default]
+    Begin,
+    Insert,
+    Other,
+    Commit,
+}
+
+#[derive(Default)]
+struct Progress {
+    stage: Stage,
+    /// `hl` was queued in the attempt's transaction.
+    sent_hl: bool,
 }
 
 enum Attempt {
@@ -2186,6 +2573,8 @@ impl Cluster {
             ops_tx,
             demote_tx: watch::channel(0).0,
             instance_wake: Notify::new(),
+            maintenance_since_us: Mutex::new(None),
+            identity_mismatch_logs: AtomicU64::new(0),
             hb_seq: AtomicU64::new(0),
             listening_gen: AtomicU64::new(0),
             demotions: AtomicU64::new(0),
@@ -2199,6 +2588,10 @@ impl Cluster {
             tcp_warnings: AtomicU64::new(0),
             squatters: Mutex::new(Vec::new()),
             pool_hbs: AtomicU64::new(0),
+            last_pool_hb: Mutex::new(None),
+            fenced_row_errors: AtomicU64::new(0),
+            demoted_keys: Mutex::new(std::collections::HashMap::new()),
+            snapshot_row_logs: Mutex::new(std::collections::HashMap::new()),
             #[cfg(debug_assertions)]
             clock_skew_ns: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -2226,6 +2619,7 @@ impl Cluster {
             flagged_hb_seen: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             inject_listener_panic: AtomicBool::new(false),
+            inject_leader_panic: AtomicBool::new(false),
         });
         let (stop, stop_rx) = watch::channel(false);
         let prio_rx = Arc::new(tokio::sync::Mutex::new(prio_rx));

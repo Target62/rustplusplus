@@ -1,0 +1,21 @@
+{
+  "cluster": {
+    "config_mismatch": false,
+    "disabled_jobs": 1,
+    "engine_leader_present": true,
+    "engine_stats_age_s": 4,
+    "live_instances": 2,
+    "maintenance_leader_present": true,
+    "notify_queue_ppm": 977,
+    "oldest_job_age_s": 1800,
+    "stale_jobs": 0
+  },
+  "maintenance_job_panics": 0,
+  "sha256_pending": 0,
+  "total_bytes": 412316860416,
+  "total_clips": 1204,
+  "uploaded_clips": 1150,
+  "uploads_aborted": 17,
+  "uploads_in_progress": 3,
+  "verified_clips": 1098
+}
