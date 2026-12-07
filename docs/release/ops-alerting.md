@@ -165,8 +165,44 @@ alerts, matched on the literal text (logs come from `services/api/src/cluster.rs
 
 | Log (level) | Meaning | Action |
 |---|---|---|
-| `another csl-api instance in single mode uses this database; realtime, rate limits and highlights are wrong; see ADR-0018` (error, repeated every 60 s while it lasts) | Two single-mode API instances share one database. Realtime fan-out, rate limits and highlight engines are split between them. **Page.** | Stop the extra instance (old container, overlapping deploy, stray dev instance). Do not "fix" it with `CSL_CLUSTER_MODE=postgres`: that mode refuses to start until ADR-0018 phases 1-2 ship. The error stops within a minute of the second instance going away. |
+| `another csl-api instance in single mode uses this database; realtime, rate limits and highlights are wrong; see ADR-0018` (error, repeated every 60 s while it lasts) | Two single-mode API instances share one database. Realtime fan-out, rate limits and highlight engines are split between them. **Page.** | Stop the extra instance (old container, overlapping deploy, stray dev instance). Switching to `CSL_CLUSTER_MODE=postgres` does not fix two single-mode instances, and more than one instance is unsupported until ADR-0018 phase 3 ships. The error stops within a minute of the second instance going away. |
 | `cluster guard connection failed; serving is unaffected, retrying` (warn) | The guard connection dropped or timed out and is retrying with backoff. Informational: serving is unaffected. | None unless it persists for hours (check `CSL_DATABASE_SESSION_URL` is a direct or session-mode connection and `max_connections` leaves room, README "Connection sizing"). |
+
+## Cluster alerts (ADR-0018 phase 3, not active)
+
+Drafts only. Phase 2 is merged but more than one instance is unsupported until phase 3 (ADR-0018
+"Phase 3, supported" requires these alerts live). Source: the `cluster` object on
+`/v1/admin/storage` and `/v1/monitor/storage` (`ClusterHealth`, `crates/csl-contracts/src/api.rs`).
+Thresholds are the ones the ADR and the field docs state; where none is given, "TBD with Agent
+10's budget".
+
+| Field | Alert condition | Notes |
+|---|---|---|
+| `engine_leader_present` | `false` for 2 min | Leader presence. Page. |
+| `maintenance_leader_present` | `false` for 2 min | Leader presence. Page. |
+| `stale_jobs` | `> 0` | Job success: an enabled job's age exceeds 3 x its interval. `oldest_job_age_s` is context. |
+| `disabled_jobs` | `> 0` | Reported, never healthy (Decision 5). |
+| `engine_stats_age_s` | `> 120` s | Engine leader stopped writing stats. Absent = no row yet. |
+| `notify_queue_ppm` | `> 10000` (1 %), or growing for 5 min | Queue usage. Runbook full-queue step applies. |
+| `config_mismatch` | `true` | Which check differs is in the error log below. Page. |
+| `live_instances` | threshold TBD with Agent 10's budget | Compare with the deployed N. |
+
+Log lines from `services/api/src/cluster/` worth alerting on (literal text, matched as substring):
+
+| Log (level) | Meaning |
+|---|---|
+| `another live csl-api instance runs a different security-relevant configuration` (error, `check = "config_fp"`) | Instances differ in proxy trust, token lifetimes, socket limits, retention, refresh grace or cluster mode. Page. |
+| `another live csl-api instance uses a different CSL_SECRET_KEY` (error, `check = "key_check"`) | Game-server secrets and CSRF tokens fail across instances. Page. |
+| `cluster bus degraded: no heartbeat echo and no healthy peer` (error) | Delivery falls back to catch-up. Page if sustained (duration TBD with Agent 10's budget). |
+| `notification queue full (54000) at commit; re-running the transaction without notifications` (error) | Full-queue step of the runbook. Page. |
+| `cluster notification queue full; dropping, catch-up scheduled` (warn) | Local overflow; alert on repeats. |
+| `cluster instance not ready for over` (warn) | Instance told its sockets Goodbye(server_shutdown) while another is healthy. |
+| `cluster leader session down; retrying` (warn) | Leader session lost; alert if it persists (duration TBD). |
+| `cluster listener lost; reconnecting` / `cluster listener connection failed` (warn) | Listener down; alert if it persists (duration TBD). |
+| `engine leader tenure panicked; the engines were dropped` (error) | Engine leader restarts its tenure. Page. |
+| `cluster task panicked; restarting` (error) | Background cluster task crashed. Page. |
+| `cluster probe sent but not received; retrying` (error) | Startup probe cannot see its own notification. |
+| `engine leader: highlight write failed; tenure ends` (warn) | Engine leader gives up its tenure. |
 
 ## Out of scope
 
