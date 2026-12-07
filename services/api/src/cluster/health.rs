@@ -253,6 +253,18 @@ pub fn job_summary(
     (oldest, stale, disabled)
 }
 
+/// [`cluster_health`] for the storage routes: an error omits the `cluster` object (and is
+/// logged) instead of failing the whole route (R105-11).
+pub async fn cluster_health_or_omit(state: &AppState) -> Option<ClusterHealth> {
+    match cluster_health(state).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "cluster health unavailable; omitted from the storage report");
+            None
+        }
+    }
+}
+
 /// The `cluster` object of the storage views, `None` in `single` mode (the field is absent).
 /// Every value is read from the database, so any instance gives the same answer.
 pub async fn cluster_health(state: &AppState) -> Result<Option<ClusterHealth>, sqlx::Error> {

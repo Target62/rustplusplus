@@ -64,7 +64,7 @@ the same device flow.
 | `CSL_R2_REGION` / `CSL_R2_PATH_STYLE` | no | `auto` / `true` | As emitted by `terraform output backend_env` |
 | `CSL_ADMIN_DIR` | no | unset (no SPA) | Built admin SPA (`apps/admin/dist`), served under `/admin` with CSP + `frame-ancestors 'none'`; ignored (with a warning) unless it contains `index.html` |
 | `CSL_AUTO_MIGRATE` | no | `true` | Apply migrations at start; `false` = fail while any are pending |
-| `CSL_CLUSTER_MODE` | no | `single` | ADR-0018: `single` (exactly one instance, today's behaviour) or `postgres` (several instances; **not implemented yet**: phase 0 validates the value and refuses to start with `postgres`, see "Operations notes"). Any other value, `postgres` with the dev memory store, `postgres` without a usable session URL, and `postgres` with `CSL_WS_REVALIDATE_S` above 60 are startup errors |
+| `CSL_CLUSTER_MODE` | no | `single` | ADR-0018: `single` (exactly one instance, today's behaviour) or `postgres` (ADR-0018 phase 2: bus, leader election, engine and maintenance leaders; **more than one instance is unsupported until phase 3**). Connection budget per instance: pool (`CSL_DB_MAX_CONNECTIONS`) + 1 in `single` (guard), pool + 2 in `postgres` (listener + leader session, no guard); size PostgreSQL `max_connections` accordingly. See "Operations notes". Any other value, `postgres` with the dev memory store, `postgres` without a usable session URL, and `postgres` with `CSL_WS_REVALIDATE_S` above 60 are startup errors |
 | `CSL_DATABASE_SESSION_URL` | no | `CSL_DATABASE_URL` | ADR-0018: PostgreSQL URL for the dedicated session connections (the guard lock now; later the listener and the leader session). Must be a direct connection or a session-mode pooler, never a transaction-mode pooler (`LISTEN` and session advisory locks do not work through one). Must parse in either mode; the value is never echoed in an error |
 | `CSL_HIGHLIGHT_TICK_MS` | no | 500 | Highlight engine `tick(now)` period (100..=5000; AGENT-04: 250..=1000) |
 | `CSL_HIGHLIGHT_SNAPSHOT_S` | no | 5 | Interval for persisting dirty highlight-engine snapshots |
@@ -139,8 +139,9 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
   instance in single mode uses this database; realtime, rate limits and highlights are wrong;
   see ADR-0018" every 60 s (expected for a few seconds during a deploy, serious otherwise) and
   keeps serving. A guard connection failure logs `warn` and retries with backoff. Size
-  `max_connections` for one more connection. `CSL_CLUSTER_MODE=postgres` is refused at startup
-  until ADR-0018 phases 1 and 2 are implemented. The key-ring tick and the `refresh counters`
+  `max_connections` for one more connection. `CSL_CLUSTER_MODE=postgres` starts since phase 2 (no guard
+  connection there; pool + 2 connections instead), but more than one instance stays unsupported
+  until phase 3. The key-ring tick and the `refresh counters`
   log line each run on their own ticker (the counters at `CSL_MAINT_PRUNE_INTERVAL_S`).
 * Telemetry replay protection is the Postgres `SeqGuard` (`src/seqguard.rs`, ADR-0011 window
   1024) and runs inside the ingest transaction; highlight-engine snapshots live in

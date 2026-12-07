@@ -70,6 +70,9 @@ struct DriverStats {
     stats_rows: std::sync::atomic::AtomicU64,
 }
 
+/// Ceiling of the pause between failed tenures (R105-11).
+const RESTORE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 /// A task that is aborted when its owner is dropped or aborted.
 struct AbortOnDrop(JoinHandle<()>);
 
@@ -266,6 +269,10 @@ impl EngineDriver {
 
     async fn leader_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut roles = self.status.subscribe_roles();
+        // R105-11: a tenure that keeps failing (a deterministic engine panic, a restore that
+        // always fails) backs off from `restore_retry` (1 s) doubling to 60 s; a tenure that
+        // lasted at least a minute resets it.
+        let mut backoff = self.cfg.restore_retry;
         loop {
             // Wait for the role.
             let acquired = tokio::select! {
@@ -283,6 +290,7 @@ impl EngineDriver {
             let mut h = AbortOnDrop(tokio::spawn(
                 async move { me.tenure(roles_c, stop_c).await },
             ));
+            let started = tokio::time::Instant::now();
             let r = (&mut h.0).await;
             self.sink.end_tenure().await;
             if r.is_err() {
@@ -293,11 +301,20 @@ impl EngineDriver {
             }
             // A tenure that ended while the role is still held (a failed write, a failed
             // restore) starts over after a pause; the roles watch tells when it is lost.
+            // A lost role is not a failure: no escalation.
+            if !self.status.holds(Role::Engine) {
+                backoff = self.cfg.restore_retry;
+            }
             tokio::select! {
                 biased;
                 () = super::stopped(&mut stop) => return,
-                () = tokio::time::sleep(self.cfg.restore_retry) => {}
+                () = tokio::time::sleep(backoff) => {}
             }
+            backoff = if started.elapsed() >= RESTORE_BACKOFF_MAX {
+                self.cfg.restore_retry
+            } else {
+                (backoff * 2).min(RESTORE_BACKOFF_MAX)
+            };
         }
     }
 
