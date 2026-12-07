@@ -997,6 +997,11 @@ Clarifications (4–6 change no behaviour of the earlier text; 7 adds one phase-
    are user-settable and cost nothing), so its locks are released about 25 s after a silent
    loss on a direct connection, as the leader session's are.
 
+Lead decision on the T2.87 amendment (2026-12-07): accepted, including the phase-2 requirement in
+item 7 (the `single`-mode guard sets and `SHOW`-checks the four TCP options from phase 2 on); a
+wait of hours at the mode switch is not acceptable. The phase-0 prune (`maintenance.rs`) still
+compares with an inline `clock_timestamp()` and moves to `now()` with an `EXPLAIN` test in phase 1.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
