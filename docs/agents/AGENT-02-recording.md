@@ -1189,3 +1189,79 @@ behaviour. I did not run the TS apps: no TS changed.
 2. Optionally add an arena chunk count to the recorder stats so the real resident memory of
    the ring is observable.
 3. Agent 03: m-19's per-packet `Vec` on the WASAPI thread could reuse the same pattern.
+
+## 2026-12-07 - T2.92 Audio-engine figures in the "audio feed stopped" log line
+
+### Tasks completed
+1. The `CslAudioFeed::stop` summary is still **one** structured `tracing::info!` line
+   ("audio feed stopped"). It now carries the T2.84 and T2.90 `AudioStats` figures:
+
+   | Field | Content |
+   |---|---|
+   | `lifetime_ms` | Time from `start` to `stop` of the feed (an `Instant` taken at start). |
+   | `frames_sent`, `frames_dropped` | Unchanged. |
+   | `blocks_emitted`, `ready_blocks` | `ready_blocks` is the population of the lateness mean. |
+   | `engine_wakeups`, `wakeups_per_s` | Wake-ups per second over the feed's lifetime (one decimal; 0 for an empty lifetime). |
+   | `emit_lateness_mean_us`, `emit_lateness_max_us` | Engine figures since start. |
+   | `mix_limited_frames` | Engine figure. |
+   | `track_limited_frames` | Per role with an own track (`separate_tracks`), in track order, formatted `game:3,voice:12`. `none` without own tracks. Mix is covered by `mix_limited_frames`. A role without an own track is left out: its counter is always 0. |
+   | `voice_inputs`, `voice_inputs_attached` | Voice-app inputs (slots) and how many had a stream at stop. 0/0 without a Voice source. |
+
+   * No PII: counts only, no process or device names.
+   * Not on a hot path. The line is built once per feed stop; the only allocation is the
+     small per-role vector.
+2. The formatting is factored into pure code, which the tests cover:
+   * `StopSummary::new(&AudioStats, &track_roles, lifetime)`;
+   * the `TrackLimited` `Display`;
+   * `log_stop_summary`, which emits the line.
+
+   `Running` keeps the track roles from `start` and the start `Instant`.
+
+### Files modified
+* `crates/csl-capture/src/audio.rs`: `StopSummary`, `TrackLimited`, `log_stop_summary`,
+  `Running::{track_roles, started}`, and a new `tests` module (3 tests).
+
+### Tests performed
+New tests in `audio::tests`:
+* `stop_summary_takes_the_engine_figures` checks the following for 1234 wake-ups in 10 s:
+  * `wakeups_per_s == 123.4`;
+  * lateness, `mix_limited_frames` and `ready_blocks` are passed through;
+  * Microphone, which has no own track, is left out of `track_limited`;
+  * Voice reports 3 inputs, 2 of them attached.
+* `stop_summary_without_own_tracks_voice_or_lifetime` checks that a zero lifetime gives
+  0 wake-ups per second, that a Mix-only layout gives `none`, and that no Voice source
+  gives 0/0.
+* `stop_log_line_carries_every_field` captures the real `tracing` output through a
+  `tracing_subscriber::fmt` writer. It asserts exactly one line and every `key=value` field.
+
+```
+cargo fmt --all --check                                   -> clean
+cargo clippy --workspace --all-targets -- -D warnings     -> Finished
+cargo test -p csl-capture -p csl-audio
+  csl-audio lib:    test result: ok. 80 passed; 0 failed; 1 ignored
+  csl-capture lib:  test result: ok. 80 passed; 0 failed; 2 ignored
+  csl-recorder bin: test result: ok. 1 passed
+  arena_alloc:      ok (168 allocations, 84 chunks for 3600 packets ...)
+  clock_epoch:      test result: ok. 1 passed
+  latency_no_alloc: ok (...; 0 allocations in 14 400 records + snapshot + reset)
+  recorder_stdio:   test result: ok. 5 passed
+cargo check  --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -> Finished
+cargo clippy --target x86_64-pc-windows-msvc -p csl-capture --all-targets -- -D warnings -> Finished
+```
+I did not run `apps/desktop/src-tauri` `cargo check`. The feed lives in `csl-capture`, and no
+public API changed: every new item is private to `audio.rs`.
+
+### Outstanding issues
+* None. Every requested figure is exposed by `csl-audio`, so no change to Agent 03's crate
+  was needed.
+* `wakeups_per_s` uses the feed's wall-clock lifetime, including engine start-up and the
+  stop flush. That is negligible against a recording's length.
+
+### Dependencies on other agents
+* None.
+* For Agent 10 / hardware checklist steps 13-14: the stop line is now where the wake-up rate,
+  the lateness and the voice-slot attach state of a hardware run can be read.
+
+### Recommended next steps
+1. Hardware checklist step 13: record `wakeups_per_s` and `emit_lateness_mean_us` from this
+   line in BENCHMARKS.md.

@@ -22,6 +22,7 @@ use csl_contracts::settings::AudioSettings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// One encoded AAC access unit (the `csl-audio` type).
 pub use csl_audio::EncodedAudioFrame;
@@ -153,6 +154,9 @@ struct Running {
     engine: AudioEngine,
     settings: AudioSettings,
     pump: JoinHandle<()>,
+    /// Roles of the tracks the feed produces (MP4 order), for the stop summary.
+    track_roles: Vec<AudioRole>,
+    started: Instant,
 }
 
 impl CslAudioFeed {
@@ -210,6 +214,8 @@ impl AudioFeed for CslAudioFeed {
             engine,
             settings: settings.clone(),
             pump,
+            track_roles: tracks.iter().map(|t| t.role).collect(),
+            started: Instant::now(),
         });
         Ok(tracks)
     }
@@ -241,20 +247,289 @@ impl AudioFeed for CslAudioFeed {
     fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             let stats = r.engine.stop();
+            let lifetime = r.started.elapsed();
             if r.pump.join().is_err() {
                 tracing::error!("audio pump thread panicked");
             }
-            tracing::info!(
-                frames_sent = stats.frames_sent,
-                frames_dropped = stats.frames_dropped,
-                "audio feed stopped"
-            );
+            log_stop_summary(&StopSummary::new(&stats, &r.track_roles, lifetime));
         }
     }
+}
+
+/// Figures of the "audio feed stopped" log line, taken from the engine's final
+/// [`csl_audio::AudioStats`]. Counts only: no device or process names.
+#[derive(Debug, Clone, PartialEq)]
+struct StopSummary {
+    lifetime_ms: u64,
+    frames_sent: u64,
+    frames_dropped: u64,
+    blocks_emitted: u64,
+    /// Blocks emitted with every source present (the rest went out at their deadline).
+    ready_blocks: u64,
+    engine_wakeups: u64,
+    /// `engine_wakeups` per second of the feed's lifetime, one decimal (0 for an empty
+    /// lifetime).
+    wakeups_per_s: f64,
+    /// Mean / max `now − block end` at the emission of the `ready_blocks`.
+    emit_lateness_mean_us: i64,
+    emit_lateness_max_us: i64,
+    mix_limited_frames: u64,
+    /// Limited frames of each role's own track (`separate_tracks`), in track order; only roles
+    /// that have an own track.
+    track_limited: TrackLimited,
+    /// Inputs (capture sources, one per voice-app slot) of the Voice role and how many of them
+    /// had a stream at stop. 0/0 without a Voice source.
+    voice_inputs: usize,
+    voice_inputs_attached: usize,
+}
+
+impl StopSummary {
+    fn new(stats: &csl_audio::AudioStats, track_roles: &[AudioRole], lifetime: Duration) -> Self {
+        let secs = lifetime.as_secs_f64();
+        let wakeups_per_s = if secs > 0.0 {
+            (stats.engine_wakeups as f64 / secs * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let track_limited = TrackLimited(
+            track_roles
+                .iter()
+                .filter(|&&role| role != AudioRole::Mix)
+                .filter_map(|&role| {
+                    let s = stats.sources.iter().find(|s| s.role == role)?;
+                    Some((role, s.track_limited_frames))
+                })
+                .collect(),
+        );
+        let voice = stats.sources.iter().find(|s| s.role == AudioRole::Voice);
+        Self {
+            lifetime_ms: u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX),
+            frames_sent: stats.frames_sent,
+            frames_dropped: stats.frames_dropped,
+            blocks_emitted: stats.blocks_emitted,
+            ready_blocks: stats.ready_blocks,
+            engine_wakeups: stats.engine_wakeups,
+            wakeups_per_s,
+            emit_lateness_mean_us: stats.emit_lateness_mean_us,
+            emit_lateness_max_us: stats.emit_lateness_max_us,
+            mix_limited_frames: stats.mix_limited_frames,
+            track_limited,
+            voice_inputs: voice.map_or(0, |v| v.inputs.len()),
+            voice_inputs_attached: voice
+                .map_or(0, |v| v.inputs.iter().filter(|i| i.attached).count()),
+        }
+    }
+}
+
+/// Per-role limited-frame counts, logged as `game:0,voice:12` (no spaces or `=`, so the line
+/// stays key=value; `none` without own tracks).
+#[derive(Debug, Clone, PartialEq, Default)]
+struct TrackLimited(Vec<(AudioRole, u64)>);
+
+impl std::fmt::Display for TrackLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        for (i, (role, n)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            let name = match role {
+                AudioRole::Mix => "mix",
+                AudioRole::Game => "game",
+                AudioRole::Voice => "voice",
+                AudioRole::Microphone => "microphone",
+            };
+            write!(f, "{name}:{n}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The one structured "audio feed stopped" line.
+fn log_stop_summary(s: &StopSummary) {
+    tracing::info!(
+        lifetime_ms = s.lifetime_ms,
+        frames_sent = s.frames_sent,
+        frames_dropped = s.frames_dropped,
+        blocks_emitted = s.blocks_emitted,
+        ready_blocks = s.ready_blocks,
+        engine_wakeups = s.engine_wakeups,
+        wakeups_per_s = s.wakeups_per_s,
+        emit_lateness_mean_us = s.emit_lateness_mean_us,
+        emit_lateness_max_us = s.emit_lateness_max_us,
+        mix_limited_frames = s.mix_limited_frames,
+        track_limited_frames = %s.track_limited,
+        voice_inputs = s.voice_inputs,
+        voice_inputs_attached = s.voice_inputs_attached,
+        "audio feed stopped"
+    );
 }
 
 impl Drop for CslAudioFeed {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csl_audio::{AudioStats, InputStats, SourceRoute, SourceStats};
+    use std::sync::Mutex;
+
+    fn input(attached: bool) -> InputStats {
+        InputStats {
+            attached,
+            active: attached,
+            peak_dbfs: -120.0,
+            drift_ppm: 0.0,
+            adjust_ppm: 0.0,
+            phase_error_us: 0.0,
+            underruns: 0,
+            late_frames: 0,
+            overflow_frames: 0,
+            silence_inserted_frames: 0,
+            dropped_input_frames: 0,
+            discontinuities: 0,
+            reanchors: 0,
+            packets: 0,
+            buffered_frames: 0,
+            max_buffered_frames: 0,
+            errors: 0,
+            route: SourceRoute::Direct,
+        }
+    }
+
+    fn source(role: AudioRole, track_limited_frames: u64, inputs: Vec<InputStats>) -> SourceStats {
+        SourceStats {
+            role,
+            active: true,
+            peak_dbfs: -120.0,
+            rms_dbfs: -120.0,
+            gain: 1.0,
+            drift_ppm: 0.0,
+            adjust_ppm: 0.0,
+            phase_error_us: 0.0,
+            underruns: 0,
+            late_frames: 0,
+            overflow_frames: 0,
+            silence_inserted_frames: 0,
+            dropped_input_frames: 0,
+            discontinuities: 0,
+            reanchors: 0,
+            packets: 0,
+            buffered_frames: 0,
+            max_buffered_frames: 0,
+            errors: 0,
+            route: SourceRoute::Direct,
+            track_limited_frames,
+            inputs,
+        }
+    }
+
+    /// Separate tracks for Game and Voice only, three voice-app slots (two attached).
+    fn stats() -> AudioStats {
+        AudioStats {
+            sources: vec![
+                source(AudioRole::Game, 3, vec![input(true)]),
+                source(
+                    AudioRole::Voice,
+                    12,
+                    vec![input(true), input(false), input(true)],
+                ),
+                source(AudioRole::Microphone, 0, vec![input(true)]),
+            ],
+            mix_limited_frames: 480,
+            blocks_emitted: 1000,
+            frames_sent: 2000,
+            frames_dropped: 1,
+            engine_wakeups: 1234,
+            ready_blocks: 990,
+            emit_lateness_mean_us: 4321,
+            emit_lateness_max_us: 17_000,
+            ..AudioStats::default()
+        }
+    }
+
+    const TRACKS: [AudioRole; 3] = [AudioRole::Mix, AudioRole::Game, AudioRole::Voice];
+
+    #[test]
+    fn stop_summary_takes_the_engine_figures() {
+        let s = StopSummary::new(&stats(), &TRACKS, Duration::from_secs(10));
+        assert_eq!(s.lifetime_ms, 10_000);
+        assert_eq!(s.wakeups_per_s, 123.4);
+        assert_eq!(s.engine_wakeups, 1234);
+        assert_eq!(s.ready_blocks, 990);
+        assert_eq!(s.emit_lateness_mean_us, 4321);
+        assert_eq!(s.emit_lateness_max_us, 17_000);
+        assert_eq!(s.mix_limited_frames, 480);
+        // Microphone has no own track, so it is not listed; Mix is `mix_limited_frames`.
+        assert_eq!(
+            s.track_limited,
+            TrackLimited(vec![(AudioRole::Game, 3), (AudioRole::Voice, 12)])
+        );
+        assert_eq!(s.track_limited.to_string(), "game:3,voice:12");
+        assert_eq!((s.voice_inputs, s.voice_inputs_attached), (3, 2));
+    }
+
+    #[test]
+    fn stop_summary_without_own_tracks_voice_or_lifetime() {
+        let mut st = stats();
+        st.sources.retain(|s| s.role != AudioRole::Voice);
+        let s = StopSummary::new(&st, &[AudioRole::Mix], Duration::ZERO);
+        assert_eq!(s.wakeups_per_s, 0.0);
+        assert_eq!(s.track_limited.to_string(), "none");
+        assert_eq!((s.voice_inputs, s.voice_inputs_attached), (0, 0));
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stop_log_line_carries_every_field() {
+        let cap = Capture::default();
+        let writer = cap.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let s = StopSummary::new(&stats(), &TRACKS, Duration::from_secs(10));
+        tracing::subscriber::with_default(subscriber, || log_stop_summary(&s));
+        let out = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.lines().count(), 1, "one line: {out}");
+        for field in [
+            "audio feed stopped",
+            "lifetime_ms=10000",
+            "frames_sent=2000",
+            "frames_dropped=1",
+            "blocks_emitted=1000",
+            "ready_blocks=990",
+            "engine_wakeups=1234",
+            "wakeups_per_s=123.4",
+            "emit_lateness_mean_us=4321",
+            "emit_lateness_max_us=17000",
+            "mix_limited_frames=480",
+            "track_limited_frames=game:3,voice:12",
+            "voice_inputs=3",
+            "voice_inputs_attached=2",
+        ] {
+            assert!(out.contains(field), "missing {field:?} in {out}");
+        }
     }
 }
