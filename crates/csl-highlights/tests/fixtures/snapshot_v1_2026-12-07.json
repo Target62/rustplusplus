@@ -1,0 +1,1414 @@
+{
+  "note": "csl-highlights EngineSnapshot written by the engine; see tests/snapshot_compat.rs",
+  "snapshot": {
+    "config": {
+      "detection": {
+        "finisher_credit": "downer",
+        "longshot_default_m": 150.0,
+        "longshot_rules": [
+          {
+            "prefix": "rifle.bolt",
+            "threshold_m": 250.0
+          },
+          {
+            "prefix": "rifle.l96",
+            "threshold_m": 250.0
+          },
+          {
+            "prefix": "rifle.m39",
+            "threshold_m": 160.0
+          },
+          {
+            "prefix": "rifle.semiauto",
+            "threshold_m": 140.0
+          },
+          {
+            "prefix": "rifle.",
+            "threshold_m": 120.0
+          },
+          {
+            "prefix": "lmg.",
+            "threshold_m": 120.0
+          },
+          {
+            "prefix": "hmlmg",
+            "threshold_m": 120.0
+          },
+          {
+            "prefix": "smg.",
+            "threshold_m": 70.0
+          },
+          {
+            "prefix": "pistol.",
+            "threshold_m": 60.0
+          },
+          {
+            "prefix": "bow.",
+            "threshold_m": 60.0
+          },
+          {
+            "prefix": "crossbow",
+            "threshold_m": 70.0
+          },
+          {
+            "prefix": "shotgun.",
+            "threshold_m": 35.0
+          }
+        ],
+        "min_clutch_opponents": 2,
+        "min_team_wipe_size": 2,
+        "multikill_window_ms": 10000,
+        "rounds_to_win": null,
+        "standalone_match_win": true,
+        "standalone_round_win": false,
+        "streak_thresholds": [
+          3,
+          5,
+          8,
+          12
+        ],
+        "team_wipe_window_ms": 30000
+      },
+      "ingest": {
+        "accept_unverified": false,
+        "clock_grace_ms": 5000,
+        "dedupe_capacity": 4096,
+        "emit_provisional": true,
+        "max_event_age_ms": 600000,
+        "max_future_skew_ms": 300000,
+        "reorder_window_ms": 2000,
+        "scrim_policy": "free_for_all"
+      },
+      "scoring": {
+        "clutch_base": 25.0,
+        "clutch_per_doubling": 20.0,
+        "component_cap": 95.0,
+        "composition_decay": 0.8500000238418579,
+        "compression_bonus": 0.20000000298023224,
+        "emit_min_score": 15.0,
+        "headshot_cap": 14.0,
+        "headshot_extra_points": 2.0,
+        "headshot_points": 8.0,
+        "importance_deciding_round": 1.2999999523162842,
+        "importance_final_round": 1.100000023841858,
+        "importance_match_point": 1.149999976158142,
+        "kill_points": 22.0,
+        "longshot_base": 10.0,
+        "longshot_bonus": 15.0,
+        "match_win_points": 16.0,
+        "multikill_extra_per_kill": 3.0,
+        "multikill_points": [
+          40.0,
+          55.0,
+          68.0,
+          78.0
+        ],
+        "round_win_points": 6.0,
+        "streak_points": [
+          15.0,
+          26.0,
+          38.0,
+          48.0
+        ],
+        "wipe_base": 30.0,
+        "wipe_min_share_weight": 0.25,
+        "wipe_per_doubling": 22.0
+      },
+      "windows": {
+        "max_clip_ms": 90000,
+        "merge_gap_ms": 2000,
+        "post_roll_ms": 4000,
+        "pre_roll_base_ms": 8000,
+        "pre_roll_growth": 0.25,
+        "pre_roll_max_ms": 15000,
+        "replay_budget_ms": 100000
+      }
+    },
+    "servers": {
+      "5e5e0000-0000-0000-0000-000000000001": {
+        "active": "m1",
+        "buffer": [
+          {
+            "event": {
+              "event_id": "00000000-0000-0029-0000-000000000006",
+              "kind": {
+                "attacker": "76561197960265742",
+                "distance_m": null,
+                "headshot": false,
+                "type": "player_killed",
+                "victim": "76561197960265731",
+                "weapon": null
+              },
+              "match_key": "m1",
+              "occurred_at": 1800000021500,
+              "round": null,
+              "seq": 6
+            },
+            "verified": true
+          }
+        ],
+        "clock_offset": -250,
+        "floors": {},
+        "frontier": 1800000019500,
+        "last_received": 1800000021750,
+        "match_ids": {
+          "m1": "00000000-0000-0000-0000-00000000abc1"
+        },
+        "matches": {
+          "m1": {
+            "ended": false,
+            "external_ref": "8v8gg-m1",
+            "final_end": {},
+            "format": "5v5",
+            "key": "m1",
+            "last_round": null,
+            "last_round_winner": null,
+            "match_id": "00000000-0000-0000-0000-00000000abc1",
+            "orphans": [],
+            "pending": {
+              "76561197960265729": {
+                "dirty": false,
+                "id": "01a3185c-8a98-71a7-bd4a-d06dbd71a10b",
+                "moments": [
+                  {
+                    "at": 1800000015000,
+                    "event_ids": [
+                      "00000000-0000-0029-0000-000000000003"
+                    ],
+                    "extends": true,
+                    "kind": {
+                      "decisive": true,
+                      "distance_m": 35.0,
+                      "down_event": null,
+                      "headshot": true,
+                      "type": "elimination",
+                      "victim": "76561197960265739",
+                      "victim_team": 1,
+                      "weapon": "rifle.ak"
+                    },
+                    "provisional": false,
+                    "round": 1,
+                    "start": 1800000015000,
+                    "verified": true
+                  },
+                  {
+                    "at": 1800000017000,
+                    "event_ids": [
+                      "00000000-0000-0029-0000-000000000004"
+                    ],
+                    "extends": true,
+                    "kind": {
+                      "decisive": true,
+                      "distance_m": null,
+                      "down_event": null,
+                      "headshot": false,
+                      "type": "elimination",
+                      "victim": "76561197960265740",
+                      "victim_team": 1,
+                      "weapon": null
+                    },
+                    "provisional": false,
+                    "round": 1,
+                    "start": 1800000017000,
+                    "verified": true
+                  }
+                ],
+                "player": "76561197960265729",
+                "provisional_sent": true,
+                "start_floor": null
+              },
+              "76561197960265730": {
+                "dirty": false,
+                "id": "01a3185c-9844-744f-8c36-b0653af9b4cf",
+                "moments": [
+                  {
+                    "at": 1800000018500,
+                    "event_ids": [
+                      "00000000-0000-0029-0000-000000000005"
+                    ],
+                    "extends": true,
+                    "kind": {
+                      "decisive": true,
+                      "distance_m": null,
+                      "down_event": "00000000-0000-0029-0000-000000000005",
+                      "headshot": false,
+                      "type": "elimination",
+                      "victim": "76561197960265741",
+                      "victim_team": 1,
+                      "weapon": null
+                    },
+                    "provisional": true,
+                    "round": 1,
+                    "start": 1800000018500,
+                    "verified": true
+                  }
+                ],
+                "player": "76561197960265730",
+                "provisional_sent": false,
+                "start_floor": null
+              }
+            },
+            "players": {
+              "76561197960265729": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 2,
+                "team": 0
+              },
+              "76561197960265730": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 0
+              },
+              "76561197960265731": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 0
+              },
+              "76561197960265732": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 0
+              },
+              "76561197960265733": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 0
+              },
+              "76561197960265739": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "dead"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 1
+              },
+              "76561197960265740": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "dead"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 1
+              },
+              "76561197960265741": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "at": 1800000018500,
+                  "by": "76561197960265730",
+                  "event_id": "00000000-0000-0029-0000-000000000005",
+                  "type": "downed"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 1
+              },
+              "76561197960265742": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 1
+              },
+              "76561197960265743": {
+                "clutch": null,
+                "connected": true,
+                "life": {
+                  "type": "standing"
+                },
+                "participant": true,
+                "streak": 0,
+                "team": 1
+              }
+            },
+            "round": {
+              "deaths": {
+                "1": [
+                  {
+                    "at": 1800000015000,
+                    "credited": [
+                      [
+                        "76561197960265729",
+                        1800000015000
+                      ]
+                    ],
+                    "victim": "76561197960265739"
+                  },
+                  {
+                    "at": 1800000017000,
+                    "credited": [
+                      [
+                        "76561197960265729",
+                        1800000017000
+                      ]
+                    ],
+                    "victim": "76561197960265740"
+                  }
+                ]
+              },
+              "number": 1,
+              "started_at": 1800000005000,
+              "wiped": []
+            },
+            "round_based": true,
+            "round_importance": {},
+            "teams": [
+              {
+                "key": "a",
+                "players": [
+                  "76561197960265729",
+                  "76561197960265730",
+                  "76561197960265731",
+                  "76561197960265732",
+                  "76561197960265733"
+                ],
+                "rounds_won": 0
+              },
+              {
+                "key": "b",
+                "players": [
+                  "76561197960265739",
+                  "76561197960265740",
+                  "76561197960265741",
+                  "76561197960265742",
+                  "76561197960265743"
+                ],
+                "rounds_won": 0
+              }
+            ]
+          }
+        },
+        "scrim": null,
+        "seen_order": [
+          "00000000-0000-0029-0000-000000000001",
+          "00000000-0000-0029-0000-000000000002",
+          "00000000-0000-0029-0000-000000000003",
+          "00000000-0000-0029-0000-000000000004",
+          "00000000-0000-0029-0000-000000000005",
+          "00000000-0000-0029-0000-000000000006"
+        ],
+        "watermark": 1800000021500
+      },
+      "5e5e0000-0000-0000-0000-000000000002": {
+        "active": null,
+        "buffer": [],
+        "clock_offset": -250,
+        "floors": {},
+        "frontier": 1800000014500,
+        "last_received": 1800000009750,
+        "match_ids": {},
+        "matches": {},
+        "scrim": {
+          "ended": false,
+          "external_ref": null,
+          "final_end": {},
+          "format": "other",
+          "key": null,
+          "last_round": null,
+          "last_round_winner": null,
+          "match_id": null,
+          "orphans": [],
+          "pending": {
+            "76561197960265829": {
+              "dirty": false,
+              "id": "01a3185c-5dac-7bf0-8a3a-702f67b90397",
+              "moments": [
+                {
+                  "at": 1800000003500,
+                  "event_ids": [
+                    "00000000-0000-002a-0000-000000000001"
+                  ],
+                  "extends": true,
+                  "kind": {
+                    "decisive": true,
+                    "distance_m": null,
+                    "down_event": null,
+                    "headshot": false,
+                    "type": "elimination",
+                    "victim": "76561197960265830",
+                    "victim_team": 0,
+                    "weapon": null
+                  },
+                  "provisional": false,
+                  "round": null,
+                  "start": 1800000003500,
+                  "verified": true
+                },
+                {
+                  "at": 1800000006000,
+                  "event_ids": [
+                    "00000000-0000-002a-0000-000000000002"
+                  ],
+                  "extends": true,
+                  "kind": {
+                    "decisive": true,
+                    "distance_m": null,
+                    "down_event": null,
+                    "headshot": false,
+                    "type": "elimination",
+                    "victim": "76561197960265831",
+                    "victim_team": 2,
+                    "weapon": null
+                  },
+                  "provisional": false,
+                  "round": null,
+                  "start": 1800000006000,
+                  "verified": true
+                }
+              ],
+              "player": "76561197960265829",
+              "provisional_sent": true,
+              "start_floor": null
+            },
+            "76561197960265832": {
+              "dirty": false,
+              "id": "01a3185c-7134-74b9-b79b-573b35a919c1",
+              "moments": [
+                {
+                  "at": 1800000008500,
+                  "event_ids": [
+                    "00000000-0000-002a-0000-000000000003"
+                  ],
+                  "extends": true,
+                  "kind": {
+                    "decisive": true,
+                    "distance_m": null,
+                    "down_event": null,
+                    "headshot": false,
+                    "type": "elimination",
+                    "victim": "76561197960265829",
+                    "victim_team": 1,
+                    "weapon": null
+                  },
+                  "provisional": false,
+                  "round": null,
+                  "start": 1800000008500,
+                  "verified": true
+                },
+                {
+                  "at": 1800000009500,
+                  "event_ids": [
+                    "00000000-0000-002a-0000-000000000004"
+                  ],
+                  "extends": true,
+                  "kind": {
+                    "decisive": true,
+                    "distance_m": null,
+                    "down_event": null,
+                    "headshot": false,
+                    "type": "elimination",
+                    "victim": "76561197960265833",
+                    "victim_team": 4,
+                    "weapon": null
+                  },
+                  "provisional": false,
+                  "round": null,
+                  "start": 1800000009500,
+                  "verified": true
+                }
+              ],
+              "player": "76561197960265832",
+              "provisional_sent": true,
+              "start_floor": null
+            }
+          },
+          "players": {
+            "76561197960265829": {
+              "clutch": null,
+              "connected": true,
+              "life": {
+                "type": "dead"
+              },
+              "participant": true,
+              "streak": 0,
+              "team": 1
+            },
+            "76561197960265830": {
+              "clutch": null,
+              "connected": true,
+              "life": {
+                "type": "dead"
+              },
+              "participant": true,
+              "streak": 0,
+              "team": 0
+            },
+            "76561197960265831": {
+              "clutch": null,
+              "connected": true,
+              "life": {
+                "type": "dead"
+              },
+              "participant": true,
+              "streak": 0,
+              "team": 2
+            },
+            "76561197960265832": {
+              "clutch": null,
+              "connected": true,
+              "life": {
+                "type": "standing"
+              },
+              "participant": true,
+              "streak": 2,
+              "team": 3
+            },
+            "76561197960265833": {
+              "clutch": null,
+              "connected": true,
+              "life": {
+                "type": "dead"
+              },
+              "participant": true,
+              "streak": 0,
+              "team": 4
+            }
+          },
+          "round": {
+            "deaths": {
+              "0": [
+                {
+                  "at": 1800000003500,
+                  "credited": [
+                    [
+                      "76561197960265829",
+                      1800000003500
+                    ]
+                  ],
+                  "victim": "76561197960265830"
+                }
+              ],
+              "1": [
+                {
+                  "at": 1800000008500,
+                  "credited": [
+                    [
+                      "76561197960265832",
+                      1800000008500
+                    ]
+                  ],
+                  "victim": "76561197960265829"
+                }
+              ],
+              "2": [
+                {
+                  "at": 1800000006000,
+                  "credited": [
+                    [
+                      "76561197960265829",
+                      1800000006000
+                    ]
+                  ],
+                  "victim": "76561197960265831"
+                }
+              ],
+              "4": [
+                {
+                  "at": 1800000009500,
+                  "credited": [
+                    [
+                      "76561197960265832",
+                      1800000009500
+                    ]
+                  ],
+                  "victim": "76561197960265833"
+                }
+              ]
+            },
+            "number": null,
+            "started_at": 1800000003500,
+            "wiped": [
+              0,
+              1,
+              2,
+              4
+            ]
+          },
+          "round_based": false,
+          "round_importance": {},
+          "teams": [
+            {
+              "key": "76561197960265830",
+              "players": [
+                "76561197960265830"
+              ],
+              "rounds_won": 0
+            },
+            {
+              "key": "76561197960265829",
+              "players": [
+                "76561197960265829"
+              ],
+              "rounds_won": 0
+            },
+            {
+              "key": "76561197960265831",
+              "players": [
+                "76561197960265831"
+              ],
+              "rounds_won": 0
+            },
+            {
+              "key": "76561197960265832",
+              "players": [
+                "76561197960265832"
+              ],
+              "rounds_won": 0
+            },
+            {
+              "key": "76561197960265833",
+              "players": [
+                "76561197960265833"
+              ],
+              "rounds_won": 0
+            }
+          ]
+        },
+        "seen_order": [
+          "00000000-0000-002a-0000-000000000001",
+          "00000000-0000-002a-0000-000000000002",
+          "00000000-0000-002a-0000-000000000003",
+          "00000000-0000-002a-0000-000000000004"
+        ],
+        "watermark": 1800000009500
+      },
+      "5e5e0000-0000-0000-0000-000000000003": {
+        "active": null,
+        "buffer": [],
+        "clock_offset": -250,
+        "floors": {},
+        "frontier": 1800000014500,
+        "last_received": 1799996408250,
+        "match_ids": {},
+        "matches": {},
+        "scrim": null,
+        "seen_order": [
+          "00000000-0000-002b-0000-000000000001",
+          "00000000-0000-002b-0000-000000000002",
+          "00000000-0000-002b-0000-000000000003",
+          "00000000-0000-002b-0000-000000000004",
+          "00000000-0000-002b-0000-000000000005",
+          "00000000-0000-002b-0000-000000000006",
+          "00000000-0000-002b-0000-000000000007"
+        ],
+        "watermark": 1799996408000
+      }
+    },
+    "stats": {
+      "accepted": 17,
+      "clutches": 0,
+      "credited_eliminations": 8,
+      "environmental_deaths": 0,
+      "finalized": 2,
+      "ignored_clock": 0,
+      "ignored_duplicate": 0,
+      "ignored_late": 0,
+      "ignored_other": 0,
+      "ignored_outside_match": 0,
+      "ignored_outside_round": 0,
+      "ignored_stale": 0,
+      "ignored_unknown_player": 0,
+      "ignored_unverified": 0,
+      "late_credits": 0,
+      "late_moments": 0,
+      "processed": 16,
+      "provisional": 11,
+      "received": 17,
+      "retracted": 0,
+      "suicides": 0,
+      "suppressed_low_score": 0,
+      "team_wipes": 1,
+      "teamkills": 0,
+      "wipe_unattached": 0
+    },
+    "version": 1
+  },
+  "expected_finalized": [
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000002",
+      "match_key": null,
+      "external_ref": null,
+      "highlight": {
+        "id": "01a3185c-5dac-7bf0-8a3a-702f67b90397",
+        "player": "76561197960265829",
+        "kinds": [
+          {
+            "type": "multi_kill",
+            "count": 2
+          }
+        ],
+        "score": 46.0,
+        "window": {
+          "start_ms": 1799999994875,
+          "end_ms": 1800000010000
+        },
+        "peak_ms": 1800000006000,
+        "event_ids": [
+          "00000000-0000-002a-0000-000000000001",
+          "00000000-0000-002a-0000-000000000002"
+        ],
+        "match_id": null,
+        "round": null,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Double kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "multi_kill",
+              "count": 2
+            },
+            "points": 46.0
+          }
+        ],
+        "combined": 46.0,
+        "importance": "normal",
+        "score": 46.0
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000002",
+      "match_key": null,
+      "external_ref": null,
+      "highlight": {
+        "id": "01a3185c-7134-74b9-b79b-573b35a919c1",
+        "player": "76561197960265832",
+        "kinds": [
+          {
+            "type": "multi_kill",
+            "count": 2
+          }
+        ],
+        "score": 47.2,
+        "window": {
+          "start_ms": 1800000000250,
+          "end_ms": 1800000013500
+        },
+        "peak_ms": 1800000009500,
+        "event_ids": [
+          "00000000-0000-002a-0000-000000000003",
+          "00000000-0000-002a-0000-000000000004"
+        ],
+        "match_id": null,
+        "round": null,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Double kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "multi_kill",
+              "count": 2
+            },
+            "points": 47.2
+          }
+        ],
+        "combined": 47.2,
+        "importance": "normal",
+        "score": 47.2
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185c-9844-744f-8c36-b0653af9b4cf",
+        "player": "76561197960265730",
+        "kinds": [
+          {
+            "type": "team_wipe",
+            "team_size": 5
+          },
+          {
+            "type": "kill"
+          },
+          {
+            "type": "round_win"
+          }
+        ],
+        "score": 40.6,
+        "window": {
+          "start_ms": 1800000010500,
+          "end_ms": 1800000022500
+        },
+        "peak_ms": 1800000018500,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000005",
+          "00000000-0000-0029-0000-000000000007",
+          "00000000-0000-0029-0000-000000000009",
+          "00000000-0000-0029-0000-00000000000b"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 1,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Team wipe (5 players) · Kill · Round win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "team_wipe",
+              "team_size": 5
+            },
+            "points": 23.6
+          },
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          },
+          {
+            "kind": {
+              "type": "round_win"
+            },
+            "points": 6.0
+          }
+        ],
+        "combined": 40.6,
+        "importance": "normal",
+        "score": 40.6
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185c-a3fc-77ac-a2b0-9d1dce96ebbf",
+        "player": "76561197960265742",
+        "kinds": [
+          {
+            "type": "kill"
+          }
+        ],
+        "score": 22.0,
+        "window": {
+          "start_ms": 1800000013500,
+          "end_ms": 1800000025500
+        },
+        "peak_ms": 1800000021500,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000006"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 1,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          }
+        ],
+        "combined": 22.0,
+        "importance": "normal",
+        "score": 22.0
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185c-8a98-71a7-bd4a-d06dbd71a10b",
+        "player": "76561197960265729",
+        "kinds": [
+          {
+            "type": "multi_kill",
+            "count": 4
+          },
+          {
+            "type": "team_wipe",
+            "team_size": 5
+          },
+          {
+            "type": "kill_streak",
+            "count": 3
+          },
+          {
+            "type": "headshot"
+          },
+          {
+            "type": "round_win"
+          }
+        ],
+        "score": 88.8,
+        "window": {
+          "start_ms": 1800000004000,
+          "end_ms": 1800000031000
+        },
+        "peak_ms": 1800000027000,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000003",
+          "00000000-0000-0029-0000-000000000004",
+          "00000000-0000-0029-0000-000000000008",
+          "00000000-0000-0029-0000-000000000009",
+          "00000000-0000-0029-0000-00000000000b"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 1,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Quad kill · Team wipe (5 players) · 3-kill streak"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "multi_kill",
+              "count": 4
+            },
+            "points": 76.2
+          },
+          {
+            "kind": {
+              "type": "team_wipe",
+              "team_size": 5
+            },
+            "points": 50.2
+          },
+          {
+            "kind": {
+              "type": "kill_streak",
+              "count": 3
+            },
+            "points": 15.0
+          },
+          {
+            "kind": {
+              "type": "headshot"
+            },
+            "points": 8.0
+          },
+          {
+            "kind": {
+              "type": "round_win"
+            },
+            "points": 6.0
+          }
+        ],
+        "combined": 88.8,
+        "importance": "normal",
+        "score": 88.8
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000002",
+      "match_key": null,
+      "external_ref": null,
+      "highlight": {
+        "id": "01a3185c-c918-7f55-8448-db9872d05d64",
+        "player": "76561197960265830",
+        "kinds": [
+          {
+            "type": "kill"
+          }
+        ],
+        "score": 22.0,
+        "window": {
+          "start_ms": 1800000023000,
+          "end_ms": 1800000035000
+        },
+        "peak_ms": 1800000031000,
+        "event_ids": [
+          "00000000-0000-002a-0000-000000000006"
+        ],
+        "match_id": null,
+        "round": null,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          }
+        ],
+        "combined": 22.0,
+        "importance": "normal",
+        "score": 22.0
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-0860-79b2-8887-f4dc98fe8a1c",
+        "player": "76561197960265739",
+        "kinds": [
+          {
+            "type": "kill"
+          }
+        ],
+        "score": 22.0,
+        "window": {
+          "start_ms": 1800000039200,
+          "end_ms": 1800000051200
+        },
+        "peak_ms": 1800000047200,
+        "event_ids": [
+          "00000000-0000-0029-0000-00000000000d"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          }
+        ],
+        "combined": 22.0,
+        "importance": "normal",
+        "score": 22.0
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-0c48-7d90-8342-de4262fff7f7",
+        "player": "76561197960265740",
+        "kinds": [
+          {
+            "type": "kill"
+          }
+        ],
+        "score": 22.0,
+        "window": {
+          "start_ms": 1800000040200,
+          "end_ms": 1800000052200
+        },
+        "peak_ms": 1800000048200,
+        "event_ids": [
+          "00000000-0000-0029-0000-00000000000e"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Kill"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          }
+        ],
+        "combined": 22.0,
+        "importance": "normal",
+        "score": 22.0
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-8d30-7f03-a94a-d06dbd71a10b",
+        "player": "76561197960265729",
+        "kinds": [
+          {
+            "type": "match_win"
+          }
+        ],
+        "score": 17.5,
+        "window": {
+          "start_ms": 1800000073200,
+          "end_ms": 1800000085200
+        },
+        "peak_ms": 1800000081200,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000011"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Match win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "match_win"
+            },
+            "points": 16.0
+          }
+        ],
+        "combined": 16.0,
+        "importance": "final_round",
+        "score": 17.5
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-8d30-7090-b936-b0653af9b4cf",
+        "player": "76561197960265730",
+        "kinds": [
+          {
+            "type": "match_win"
+          }
+        ],
+        "score": 17.5,
+        "window": {
+          "start_ms": 1800000073200,
+          "end_ms": 1800000085200
+        },
+        "peak_ms": 1800000081200,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000011"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Match win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "match_win"
+            },
+            "points": 16.0
+          }
+        ],
+        "combined": 16.0,
+        "importance": "final_round",
+        "score": 17.5
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-8d30-7daa-8d3e-6469744a3607",
+        "player": "76561197960265731",
+        "kinds": [
+          {
+            "type": "match_win"
+          }
+        ],
+        "score": 17.5,
+        "window": {
+          "start_ms": 1800000073200,
+          "end_ms": 1800000085200
+        },
+        "peak_ms": 1800000081200,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000011"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Match win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "match_win"
+            },
+            "points": 16.0
+          }
+        ],
+        "combined": 16.0,
+        "importance": "final_round",
+        "score": 17.5
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-8d30-7e12-8663-e46c22302afd",
+        "player": "76561197960265732",
+        "kinds": [
+          {
+            "type": "match_win"
+          }
+        ],
+        "score": 17.5,
+        "window": {
+          "start_ms": 1800000073200,
+          "end_ms": 1800000085200
+        },
+        "peak_ms": 1800000081200,
+        "event_ids": [
+          "00000000-0000-0029-0000-000000000011"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Match win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "match_win"
+            },
+            "points": 16.0
+          }
+        ],
+        "combined": 16.0,
+        "importance": "final_round",
+        "score": 17.5
+      }
+    },
+    {
+      "server_id": "5e5e0000-0000-0000-0000-000000000001",
+      "match_key": "m1",
+      "external_ref": "8v8gg-m1",
+      "highlight": {
+        "id": "01a3185d-8178-7157-a673-ce4b77cd8d82",
+        "player": "76561197960265733",
+        "kinds": [
+          {
+            "type": "kill"
+          },
+          {
+            "type": "match_win"
+          },
+          {
+            "type": "round_win"
+          }
+        ],
+        "score": 38.3,
+        "window": {
+          "start_ms": 1800000070200,
+          "end_ms": 1800000082200
+        },
+        "peak_ms": 1800000078200,
+        "event_ids": [
+          "00000000-0000-0029-0000-00000000000f",
+          "00000000-0000-0029-0000-000000000010",
+          "00000000-0000-0029-0000-000000000011"
+        ],
+        "match_id": "00000000-0000-0000-0000-00000000abc1",
+        "round": 2,
+        "source": {
+          "type": "telemetry",
+          "verified": true
+        },
+        "title": "Kill · Match win · Round win"
+      },
+      "breakdown": {
+        "components": [
+          {
+            "kind": {
+              "type": "kill"
+            },
+            "points": 22.0
+          },
+          {
+            "kind": {
+              "type": "match_win"
+            },
+            "points": 16.0
+          },
+          {
+            "kind": {
+              "type": "round_win"
+            },
+            "points": 6.0
+          }
+        ],
+        "combined": 35.5,
+        "importance": "final_round",
+        "score": 38.3
+      }
+    }
+  ]
+}
