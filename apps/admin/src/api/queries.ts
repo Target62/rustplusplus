@@ -364,12 +364,24 @@ export function useUpdateCollection() {
   return useCollectionWrite<{ id: string; name?: string; description?: string | null }>(
     'collection_edit',
     async (v) => {
-      const updated = await api.request('PATCH', `/v1/admin/collections/${v.id}`, {
-        decode: decodeCollection,
-        body: { name: v.name, description: v.description } satisfies UpdateCollectionRequest,
-      });
-      applyUpdatedCollection(qc, updated);
-      return updated;
+      try {
+        const updated = await api.request('PATCH', `/v1/admin/collections/${v.id}`, {
+          decode: decodeCollection,
+          body: { name: v.name, description: v.description } satisfies UpdateCollectionRequest,
+        });
+        applyUpdatedCollection(qc, updated);
+        return updated;
+      } catch (e) {
+        // A 2xx whose body does not decode (version skew) means the write succeeded: treat it as
+        // success; onSettled refetches the collection so the UI shows server truth (T77-12).
+        if (isApiError(e) && e.kind === 'decode') {
+          if (import.meta.env.DEV) {
+            console.warn('PATCH collection: response did not decode; refetching', e.message);
+          }
+          return undefined;
+        }
+        throw e;
+      }
     },
     (v) => [['collections'], ['collection', v.id]],
   );
