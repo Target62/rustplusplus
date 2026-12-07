@@ -160,6 +160,20 @@ see ADR-0013 amendment); `csl_contracts::paths` local-path rules (SEC-206); `api
 `sha256_oldest_pending_at`, `maintenance_job_panics` (all `#[serde(default)]`);
 `AdminClipItem.contains_private_audio: bool` (`#[serde(default)]`, omitted when false; derived
 at read time; the server flags and logs, it does not reject — the voice opt-in is client-side).
+**Additive under this ADR (T2.32, lead-approved 2026-12-07, Agent 01):** module
+`csl_contracts::audio_names` (shared MP4 audio `hdlr` vocabulary, ADR-0013 amendment 3; no wire
+change); `AdminClipItem.file_audio_check: Option<FileAudioCheck>` (`#[serde(default)]`, omitted
+when `None` = not checked) with `FileAudioCheck { outcome, contains_private_audio: Option<bool>,
+declared_understates, unrecognised_tracks }` (all but `outcome` `#[serde(default)]`) and
+`FileAudioCheckOutcome` (`checked|beyond_scan_limit|no_moov|truncated|malformed`,
+`#[serde(other)] unknown`); P-H4 `RecorderStatus.encode_latency_histogram:
+Option<LatencyHistogram>` (`#[serde(default)]`, omitted when `None`) with `LatencyHistogram
+{ p50_us, p95_us, p99_us, max_us: u32, samples: u64 }` over a rolling
+`ENCODE_LATENCY_WINDOW_MS` = 10 s. The existing `encode_latency_us: u64` (smoothed mean) is
+unchanged — retyping it as first proposed would be breaking. Fixtures added
+(`api/admin_clip_item_file_audio_understated`, `api/file_audio_check_*`,
+`recorder/latency_histogram`, `recorder/status_encode_latency_histogram`); no existing fixture
+changed.
 
 ## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
 Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round
@@ -213,6 +227,21 @@ activation errors are transient. `RecorderStatus.game_audio_mode` (`process_loop
 `system_loopback`, `unavailable`, `#[serde(other)] unknown`) lets the desktop warn while it is
 active. SEC-313: Voice and Microphone tracks are private whatever their `sources` say. All
 additive under ADR-0011.
+
+Amendment 3 (Agent 01, SEC-305, T2.32, 2026-12-07): **one vocabulary, and the server checks the
+file.** The audio track handler names (amendment 1) are defined once in
+`csl_contracts::audio_names`: `audio_track_handler_name` (the writer, byte-for-byte what the
+recorder muxer writes) and `classify_audio_handler_name` (readers). Matching is exact bytes
+(case-sensitive, no trimming, canonical spelling only); bare `Mix`, `Voice`, `Microphone`,
+`Game (system loopback)`, any list naming Voice or Microphone, and **any unrecognised name** are
+private (fail closed). The recorder, the upload strip and the backend must use this module instead
+of their own copies (switch pending at T2.32: Agent 02 `mux/handler.rs`, Agent 08
+`mp4_tracks.rs`). After upload the backend reads the stored MP4's audio track names and records
+the result as `AdminClipItem.file_audio_check`, **visible to staff only**. The effective
+`contains_private_audio` is **declared OR found**; a file that could not be read keeps the
+declared value. When the file says more than the declaration (`declared_understates`) the
+backend logs a warning and staff see "declared vs found". It **never rejects** a clip on this:
+the voice-upload opt-in is client-side and invisible to the server.
 
 ## ADR-0014 — Verified highlights are server-authored · Accepted · 2026-12-06
 Context: SEC-002 — clients could cite real events while supplying forged kinds/score.

@@ -91,11 +91,30 @@ a panicking run is logged and retried at the next interval; `GET /v1/admin/stora
 backlog (`sha256_pending`, `sha256_oldest_pending_at`) so a verifier that is not running is
 visible (alert when the oldest pending clip is more than a few minutes old).
 
+**Server file audio check (SEC-305, ADR-0013 amendment 3).** The client's `audio_tracks[].sources`
+are only a declaration. After upload the backend reads the stored MP4's audio track `hdlr` names
+(bounded scan of the leading bytes; `moov` must end within the scan limit) and classifies them
+with `csl_contracts::audio_names::classify_audio_handler_name` (fail closed: unrecognised names
+count as private). The result is `AdminClipItem.file_audio_check` (staff-only; never in a player
+response or the account export):
+
+| Field | Meaning |
+|---|---|
+| `outcome` | `checked` (all tracks read), `beyond_scan_limit` (not faststart), `no_moov`, `truncated`, `malformed`; `unknown` = newer backend |
+| `contains_private_audio` | `true`/`false` from the file when `checked`; `null` = could not tell |
+| `declared_understates` | the file may carry Voice/Microphone audio but the declaration said it does not (logged at warn; show "declared vs found") |
+| `unrecognised_tracks` | audio tracks whose name the recorder never writes (each counts as private) |
+
+The field is absent when the file was not checked (not uploaded, check pending, object gone,
+checked before T2.32, or an older backend). `AdminClipItem.contains_private_audio` stays the
+effective flag: declared OR found (`FileAudioCheck::effective_contains_private_audio`). Nothing
+is rejected on this.
+
 Admin (`editor` or `admin` role):
 
 | Method & path | Role | Request → Response |
 |---|---|---|
-| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&sha256_verification=&assigned_to=&created_from=&created_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips; quarantined ones are excluded; `created_from` inclusive / `created_to` exclusive, Unix ms). Items carry `thumbnail_url` (presigned GET ≤ 10 min, when a thumbnail exists), `assigned_editor_name`, and (T2.9, additive) `sha256_verification` (`pending`/`verified`/`mismatch`/`error`; absent from older backends = `pending`) and `quarantined_at` (omitted unless quarantined). F-51: `sha256_verification=pending\|verified\|mismatch\|error` filters on the verification state (the `Sha256Verification` serde names; any other value, including `unknown`, is 400 `validation_failed` with `field: "sha256_verification"`; `mismatch` is always empty here because quarantined clips are excluded). F-53 (additive, ADR-0013 amendment): `clip.audio_tracks[].sources` is stored and returned unchanged (absent = unknown), and `contains_private_audio` is `true` (omitted when `false`) when any registered track may carry Voice or Microphone audio (`tracks_may_contain_private_audio`: a Voice/Microphone track, or a Mix whose `sources` are unknown or include them). Registration is never rejected for this (the user's opt-in to upload voice tracks is not visible to the server); it is logged at warn and flagged for staff |
+| `GET /v1/admin/highlights?tournament=&match=&team=&player=&kind=&min_score=&status=&verified=&sha256_verification=&assigned_to=&created_from=&created_to=&sort=newest\|oldest\|score&cursor=&limit=` | editor | → `Page<AdminClipItem>` (uploaded clips; quarantined ones are excluded; `created_from` inclusive / `created_to` exclusive, Unix ms). Items carry `thumbnail_url` (presigned GET ≤ 10 min, when a thumbnail exists), `assigned_editor_name`, and (T2.9, additive) `sha256_verification` (`pending`/`verified`/`mismatch`/`error`; absent from older backends = `pending`) and `quarantined_at` (omitted unless quarantined). F-51: `sha256_verification=pending\|verified\|mismatch\|error` filters on the verification state (the `Sha256Verification` serde names; any other value, including `unknown`, is 400 `validation_failed` with `field: "sha256_verification"`; `mismatch` is always empty here because quarantined clips are excluded). F-53 (additive, ADR-0013 amendment): `clip.audio_tracks[].sources` is stored and returned unchanged (absent = unknown), and `contains_private_audio` is `true` (omitted when `false`) when any registered track may carry Voice or Microphone audio (`tracks_may_contain_private_audio`: a Voice/Microphone track, or a Mix whose `sources` are unknown or include them). Registration is never rejected for this (the user's opt-in to upload voice tracks is not visible to the server); it is logged at warn and flagged for staff. SEC-305 (T2.32, additive, staff-only): `file_audio_check` (omitted when not checked; see "Server file audio check" below), and `contains_private_audio` is then the effective flag, declared OR found |
 | `GET /v1/admin/clips/{id}` | editor | → `AdminClipItem` (any upload/review state, including quarantined) |
 | `GET /v1/admin/clips/{id}/download` | editor | → `DownloadUrl` (presigned GET, 10 min); 409 not uploaded, 409 `reason: quarantined` |
 | `POST /v1/admin/clips/{id}/review` | editor | `ReviewRequest` → `AdminClipItem` |
@@ -184,6 +203,10 @@ calls `check_hello` and refuses a recorder whose `protocol != IPC_PROTOCOL_VERSI
 `SaveClip` with `end_us <= start_us` is answered with `nack{error: {code: invalid_request}}`.
 `RecorderStatus.audio` is a per-source `AudioSourceStatus[]` (role, level/peak dBFS, drift ppm,
 connected).
+`RecorderStatus.encode_latency_us` is the smoothed mean encode latency; P-H4 (T2.32, additive)
+`encode_latency_histogram` (omitted when no frame was encoded in the window) gives
+`{p50_us, p95_us, p99_us, max_us, samples}` over the last 10 s (`ENCODE_LATENCY_WINDOW_MS`,
+1 s aging granularity), not reset by reads; percentiles may round up by at most 1/16.
 
 ## 5. Desktop commands (UI ⇄ Tauri core)
 Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `settings` / `clip`.
