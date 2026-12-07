@@ -154,6 +154,55 @@ describe('collection ordering', () => {
 });
 
 describe('collection rename / delete / remove', () => {
+  async function rename(to: string) {
+    const user = userEvent.setup();
+    await screen.findByText('Alpha play');
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const dialog = screen.getByRole('dialog');
+    const name = within(dialog).getByLabelText('Name');
+    await user.clear(name);
+    await user.type(name, to);
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+  }
+
+  it('writes the decoded PATCH response (server-normalised name) into the cache', async () => {
+    let patched = false;
+    const { qc } = renderPage(
+      backend((c) => {
+        if (c.method === 'PATCH') {
+          patched = true;
+          return jsonResponse(200, detail([A, B, C], 'Server Name').collection);
+        }
+        // hold the post-write refetch so only the decoded PATCH value can be in the cache
+        if (patched && c.method === 'GET' && c.path === `/v1/admin/collections/${CID}`) {
+          return new Promise<Response>(() => undefined) as unknown as Response;
+        }
+        return undefined;
+      }).handler,
+    );
+    await rename('client name');
+    await waitFor(() => {
+      expect(qc.getQueryData<CollectionDetail>(['collection', CID])?.collection.name).toBe(
+        'Server Name',
+      );
+    });
+  });
+
+  it('rejects a PATCH response that does not match the contract and keeps the old cache', async () => {
+    const { qc } = renderPage(
+      backend((c) => (c.method === 'PATCH' ? jsonResponse(200, { id: CID, name: 42 }) : undefined))
+        .handler,
+    );
+    await rename('Garbage');
+    // the dialog stays open on failure and the cache never takes the malformed value
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+    expect(qc.getQueryData<CollectionDetail>(['collection', CID])?.collection.name).toBe(
+      'Week 3 recap',
+    );
+  });
+
   it('renames through PATCH with only the changed fields set', async () => {
     const user = userEvent.setup();
     const { calls } = renderPage(backend().handler);
