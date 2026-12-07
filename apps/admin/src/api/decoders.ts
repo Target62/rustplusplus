@@ -129,6 +129,7 @@ const audioTrack: Decoder<AudioTrackInfo> = obj<AudioTrackInfo>({
   sample_rate: num,
   channels: num,
   bitrate_kbps: num,
+  sources: opt(arr(literal('mix', 'game', 'voice', 'microphone'))),
 });
 
 export const decodeMatchContext: Decoder<MatchContext> = obj<MatchContext>({

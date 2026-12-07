@@ -100,10 +100,10 @@ export interface AudioTrackInfo {
   channels: number;
   bitrate_kbps: number;
   /**
-   * SEC-201: capture sources the track carries (never `mix`). Omitted = unknown: a Mix of
-   * unknown content (older clip) may carry voice; a separate track carries its own role.
+   * What was mixed into this track (SEC-201, ADR-0013 amendment). Absent on
+   * older clips: a `mix` track without it may contain voice or microphone.
    */
-  sources?: AudioRole[];
+  sources?: AudioRole[] | null;
 }
 
 export interface MatchContext {

@@ -230,7 +230,7 @@ export function splitEncoder(label: string): { name: string; vendor: string | nu
  */
 export function mixVoiceNote(t: AudioTrackInfo): string | null {
   if (t.role !== 'mix') return null;
-  if (t.sources === undefined) return 'Unknown mix content (older clip)';
+  if (t.sources === undefined || t.sources === null) return 'Unknown mix content (older clip)';
   if (t.sources.includes('voice') || t.sources.includes('microphone')) {
     return 'Voice is in the game-audio mix';
   }

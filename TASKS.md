@@ -84,9 +84,9 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.12 merged) F-41 Desktop: handle realtime `clip_quarantined` (mark not uploaded, inform, no retry) (Agent 07)
 - ⛔ F-42 Verify R2 `x-amz-checksum-sha256` support on multipart (needs developers.cloudflare.com allowed in network policy, or a live R2 test) (Agent 06)
 - ☐ F-43 Staging run of the sha256 verifier against real R2 (cost/throughput) — needs R2 credentials (human, then Agent 08)
-- ☐ F-44 Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
+- ✅ F-44 (T2.13b, 30/30 under load) Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
 - ✅ T2.13a (merged) Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
-- ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
+- ✅ T2.13b (merged 2026-12-07; desktop follow-ups → T2.13c) Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
 - ▶ T2.13c (+ installer "Official CSL partner", F-47, P-H8) Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
 - ✅ R-M1 (T2.13a merged) Upload create holds global lock + pooled conn across R2 call (Agent 08)
 - ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job red until T2.13c desktop lock update) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
@@ -100,7 +100,9 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
 - ☐ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
 - ▶ (T2.15) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
-- ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02)
+- ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
+- ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
+- ☐ F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
 - ☐ P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
 - ▶ (T2.13c) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
@@ -110,7 +112,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
-- ▶ (T2.13b recorder/contracts → then desktop) SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
+- ▶ (recorder/contracts ✅ T2.13b; desktop upload gate ▶ T2.13c) SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
 - ✅ (T2.13a merged) SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
 - ▶ (T2.13c) SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
 
