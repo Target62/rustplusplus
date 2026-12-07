@@ -1,0 +1,27 @@
+seeded 100000 clips in 6.9 s
+wrote /tmp/claude-0/s/380071030698/scratchpad/t271/seed_gin.json
+before|clips_tournament_name_trgm_idx|183|13610
+before|clips_team_names_trgm_idx|226|8881
+tourn_before tournament run 1: Buffers: shared hit=86 read=120 | Execution Time: 2.403 ms
+tourn_before tournament run 2: Buffers: shared hit=206 | Execution Time: 2.621 ms
+tourn_before tournament run 3: Buffers: shared hit=206 | Execution Time: 2.777 ms
+tourn_before tournament run 4: Buffers: shared hit=206 | Execution Time: 2.173 ms
+tourn_before tournament run 5: Buffers: shared hit=206 | Execution Time: 2.128 ms
+team_before team run 1: Buffers: shared hit=96 read=156 | Execution Time: 2.681 ms
+team_before team run 2: Buffers: shared hit=252 | Execution Time: 2.367 ms
+team_before team run 3: Buffers: shared hit=252 | Execution Time: 2.326 ms
+team_before team run 4: Buffers: shared hit=252 | Execution Time: 2.279 ms
+team_before team run 5: Buffers: shared hit=252 | Execution Time: 2.383 ms
+183|226
+after|clips_tournament_name_trgm_idx|0|0
+after|clips_team_names_trgm_idx|0|0
+tourn_after tournament run 1: Buffers: shared hit=24 | Execution Time: 0.180 ms
+tourn_after tournament run 2: Buffers: shared hit=24 | Execution Time: 0.182 ms
+tourn_after tournament run 3: Buffers: shared hit=24 | Execution Time: 0.654 ms
+tourn_after tournament run 4: Buffers: shared hit=24 | Execution Time: 0.159 ms
+tourn_after tournament run 5: Buffers: shared hit=24 | Execution Time: 0.194 ms
+team_after team run 1: Buffers: shared hit=24 | Execution Time: 0.175 ms
+team_after team run 2: Buffers: shared hit=24 | Execution Time: 0.282 ms
+team_after team run 3: Buffers: shared hit=24 | Execution Time: 0.243 ms
+team_after team run 4: Buffers: shared hit=24 | Execution Time: 0.181 ms
+team_after team run 5: Buffers: shared hit=24 | Execution Time: 0.228 ms

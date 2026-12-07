@@ -161,7 +161,7 @@ Limits: in a plain browser the production app shows the "open from the desktop a
 | H3 | Auth runs a 3-table join per request (`/v1/me` ~8 k req/s vs `/health` 39 k+) | Optional short-TTL cache keyed by token hash, honouring revocation. Low priority | Agent 08 |
 | H4 | Recorder reports only a mean `encode_latency_us`; encoder p95/p99 cannot be measured on Windows | Add a per-frame latency histogram to `RecorderStatus` | Agent 02 |
 | H5 | Highlights state of an ended match is as large as a live one for long matches (63 KiB at 50 rounds) | Confirm pruning of ended-match state | Agent 04 |
-| H6 | Replay cap: 1440p144 and 4K60 need more than a 1 GiB cap; resident is 1.06-1.09x payload | Surface the sizing arithmetic in settings; verify on Windows | Agent 07 / Agent 02 |
+| H6 | Replay cap: 1440p144 and 4K60 need more than a 1 GiB cap; resident is 1.06-1.09x payload | Surface the sizing arithmetic in settings (**done, T2.67**); verify on Windows (**open**, P-WIN) | Agent 07 / Agent 02 |
 | H7 | Save latency is disk-bound (file write adds 40-70 % over mux-to-memory) | None needed now; recheck on Windows | Agent 02 |
 | H8 | Home screen: 3 infinite CSS animations = 15 % of a core in software-GL Chromium | Reduce, or animate transform/opacity only; confirm the motion gate in WebView2 (F-36) | Agent 07 |
 
@@ -170,6 +170,15 @@ Not a performance issue but noticed: the admin queue does not filter quarantined
 ### Not measured here
 
 FPS impact, GPU use, encoder latency, VRAM, capture cost, WebView2 idle (all in `docs/perf/windows-benchmark-plan.md`); AAC encode cost; sha256 verifier throughput; real-network upload throughput.
+
+Added 2026-12-07 (T2.71, requested by Agent 07 in T2.67); both need Windows hardware (P-WIN):
+- **Real encoder bitrate per profile** at CQP 20: 1080p60, 1440p144 and 4K60. The desktop
+  replay-cap estimate (`CQP_BITS_PER_PIXEL` in `apps/desktop/src/lib/replayEstimate.ts`) scales
+  40 Mbps at 1080p60 by pixels x fps. That is an estimate, not a measurement; these numbers would
+  replace it.
+- **Recorder memory against the cap on Windows**: recorder RSS over a long session compared with
+  `replay.max_memory_mb`, for the same three profiles. The 1.06-1.09x resident/payload ratio above
+  is from the Linux synthetic ring only.
 
 ---
 
@@ -216,7 +225,7 @@ All 320 000 events were accepted. Every request returned HTTP 200.
 
 CPU during the run (`tools/perf/cpusplit.sh`): 332 100 events including warm-up, 41.7 s wall.
 - csl-api: 8.70 s, which is **~26 us per event**. T3.2 measured ~129 us before H1.
-- PostgreSQL: 29.91 s, which is ≤ ~90 us per event. T3.2 measured ~253 us. This is an upper bound only: the script sums every postgres process on the host, and other agents' databases were active at the time.
+- PostgreSQL: 29.91 s, which is ≤ ~90 us per event. T3.2 measured ~253 us. This is an upper bound only: the script sums every postgres process on the host, and other agents' databases were active at the time. **T2.71: this did not hold as an upper bound. The per-database figure on a quiet host is 101-107 us per event.**
 
 **Verdict.**
 - **The improvement reproduces.** At a similar or higher host load, every row is 2.6-3.9× the T3.2 pre-H1 numbers and 1.5-2.7× Agent 08's own "before" runs. Per-event csl-api CPU fell ~5×.
@@ -242,7 +251,7 @@ Self-reported by Agent 08. **Not re-measured by Agent 10** (out of scope for T2.
 
 The seq scans from T3.2 §5 (78-565 ms) are gone for the no-match cases. Queries that do match are 0-40 % slower at p50 (plausibly the trigram-index path; not verified), but stay at single-digit to low-double-digit ms.
 - The report shows no EXPLAIN output for "after". The claim that the plan uses the trigram index is Agent 08's.
-- Re-measuring H2 with `auto_explain` is a recommended next step.
+- Re-measuring H2 with `auto_explain` is a recommended next step. Done in T2.71 (below).
 
 **Correction to T3.2 §5.** "The admin queue does not filter quarantined clips" was wrong. Agent 08 showed that quarantine sets the upload status to `not_uploaded`, so quarantined clips never reached the queue. T2.15 adds an explicit `quarantined_at IS NULL` filter anyway.
 
@@ -314,6 +323,8 @@ The "before" row agrees with T3.2 §6 (15.0 %), which was measured independently
 
 ### Hotspot status after T2.22
 
+H1, H2 and H8 were re-measured in T2.71; see "Hotspot status after T2.71" at the end of this file.
+
 | # | Status | Evidence |
 |---|---|---|
 | H1 | Fixed. Improvement re-measured by Agent 10; absolute "after" figures 14-26 % below Agent 08's | this section |
@@ -341,3 +352,175 @@ rolling ~10 s window of one-second slots; single writer, no lock).
 At 60 fps the recording cost is below 0.0003 % of the 16.7 ms frame budget. This is the
 instrumentation's own cost only. **No real encode-latency percentile exists yet**: those need the
 Windows hardware run (MF/NVENC/AMF/QSV, `docs/perf/windows-benchmark-plan.md`).
+
+## 2026-12-07 - T2.71 P-RERUN: H1, H2 and H8 re-measured, 3 runs each (Agent 10)
+
+**Read this first.**
+- Every number is from the shared 4-vCPU Linux dev container. Nothing here measures FPS, GPU, encoders or WebView2. **P-WIN is still unmeasured.**
+- Base `4a03b7a`, plus this task's harness changes to `tools/perf` (listed under "Method").
+- **Host this time.** `nproc` 4, Intel Xeon @ 2.30 GHz (T3.2 and T2.22 saw @ 2.10 GHz, so this may be a different host model). 15.7 GiB RAM. Kernel 6.18.44. PostgreSQL 16.15 with default config (shared_buffers 128 MB, max_wal_size 1 GB).
+- **Load.** Each cycle started only when the 1-min load average was below 1.0. They were at 0.96-0.97 when each cycle started and 0.89-0.90 when telemetry started (every step is logged in the raw files). It rose to 1.1-2.9 during the runs, which is this benchmark's own load: the load generator, csl-api and PostgreSQL share the 4 vCPUs. `ps` showed no other busy process. All postgres processes other than the benchmark database's backends used 0.21-0.25 s of CPU per telemetry run, and that includes the checkpointer and WAL writer (see cpusplit below). The host was **quiet by these measures**, unlike T3.2 (load 10-22) and T2.22 (load 9.9-12.2). Another agent's light workload could still have run outside this container's view; nothing in the numbers points to one.
+- Raw outputs: `tools/perf/results/2026-12-07-t271/` (`api_run{1,2,3}.txt`, `summary.txt`, `queue_plan_table.md`, `queue_plans.txt`, `gin_*.txt`, `h8_run{1,2,3}.txt`, `host.txt`). Superseded runs are in `superseded/` (see below).
+
+### Method
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+cargo build --release -p csl-api --bin csl-api
+cargo build --release --manifest-path tools/perf/Cargo.toml
+export PGPASSWORD=postgres OUT=<dir> DB=csl_perf_a10_t271
+for r in 1 2 3; do
+  until awk '{exit !($1 < 1.0)}' /proc/loadavg; do sleep 5; done
+  tools/perf/scripts/api_cycle.sh $r        # fresh DB + csl-api + 100k-clip seed, then H1 and H2
+done
+tools/perf/scripts/queue_explain.sh 3       # auto_explain (analyze, buffers) on the run-3 DB
+python3 -I tools/perf/scripts/summarize_runs.py $OUT
+python3 -I tools/perf/scripts/queue_plans.py $OUT/explain_raw.log $OUT/queue_plans.txt
+tools/perf/scripts/ui_idle_runs.sh          # H8: ui_bench.mjs idle 4 20, three times
+```
+
+- **Each cycle is independent.** It drops and re-creates the database, starts a fresh release `csl-api` (`nice -n -5`, `CSL_MAINT_SHA256_INTERVAL_S=0`, dummy R2), seeds it (`api_load seed --clips 100000`), and runs `api_load run --scenario telemetry --n 200` and then `--scenario queue` (default n: 300 requests at 1 in flight, 800 at 8). Both scenarios run under `cpusplit.sh`, restricted to the benchmark database.
+- **Same scenarios, n and data generator as T3.2 and T2.22.** Percentiles are nearest-rank over all requests of a run. "Median" is the median of the 3 per-run values, and the range is min-max over the runs.
+- **Harness changes in this task, and why.**
+  - `api_load seed` now ends with `VACUUM ANALYZE`. It used to run `ANALYZE clips` only. Two artifacts made the earlier results depend on autovacuum timing; both are shown below.
+  - `cpusplit.sh` counts only the benchmark database's backends (see "cpusplit" below).
+- **How the runs were made.** The 3 runs and the explain pass used scratch copies of these scripts with the same commands. The committed versions differ only in paths and parameters.
+- **Check of the committed scripts.** One more full cycle (`api_cycle.sh 4`, `api_run4_scripts_check.txt`) gave 8920 / 17636 / 18057 / 15642 events/s and tournament/team no-match p50 1.3 / 1.7 ms, in line with the 3 runs below. It is not included in the medians.
+- **Superseded runs** (`superseded/`). Set A used the old seed (3 runs). Set B used `ANALYZE` of all tables but no `VACUUM` (3 runs). Their telemetry numbers are used only for the 9-run spread below; the seed change concerns statistics and index state of the seeded tables. Their queue numbers are not used, for the reasons in H2.
+
+### H1 - telemetry ingest (`POST /v1/telemetry/batch`, 200 batches per row, 8v8 flow, real highlight sink)
+
+| condition | run 1 / 2 / 3 (events/s) | median | range over 3 runs | p50 latency, median (range) | p95 median (range) | p99 median (range) |
+|---|---|---|---|---|---|---|
+| 1×1×500 | 8648 / 8598 / 9032 | **8648** | 8598-9032 (5 %) | 48.7 ms (47.7-54.0) | 102.1 (101.6-104.9) | 137.6 (124.6-141.2) |
+| 4×4×500 | 15248 / 15767 / 15158 | **15248** | 15158-15767 (4 %) | 108.4 ms (105.1-112.9) | 262.8 (243.9-276.5) | 342.5 (309.6-365.0) |
+| 16×16×500 | 17965 / 17385 / 16465 | **17385** | 16465-17965 (9 %) | 293.6 ms (269.1-304.9) | 1248 (1184-1312) | 1496 (1447-1516) |
+| 16×16×100 | 16622 / 14228 / 12506 | **14228** | 12506-16622 (29 %) | 63.7 ms (55.2-66.7) | 324.1 (258.8-366.3) | 433.3 (317.3-489.9) |
+
+All 320 000 events of each run were accepted, with HTTP 200 throughout.
+
+**Spread over all 9 runs** (sets A, B and this one):
+
+| condition | events/s range |
+|---|---|
+| 1×1×500 | 8256-10305 |
+| 4×4×500 | 9565-17326 |
+| 16×16×500 | 13726-20211 |
+| 16×16×100 | 6970-18273 |
+
+The low ends of the last three rows all come from one run, set B run 1. In that run the 4×4 p95 was 1181 ms against ~240 ms in the others. Its cause is **not identified**. Every cycle, including the normal ones, had a WAL-triggered checkpoint start about 13 s into the telemetry scenario: the seed plus telemetry write about 530 MB of WAL, and PostgreSQL logged "checkpoints are occurring too frequently". So the checkpoint alone does not explain the outlier.
+
+**CPU** (`cpusplit.sh`, benchmark DB only; 332 100 events per run including warm-up batches):
+
+| | run 1 / 2 / 3 | per event |
+|---|---|---|
+| csl-api | 9.78 / 9.64 / 9.93 s | **29-30 us** |
+| PostgreSQL backends of the benchmark DB | 33.62 / 35.54 / 35.69 s | **101-107 us** |
+| all postgres processes on the host | 33.86 / 35.75 / 35.94 s | - |
+| wall | 27.0-27.5 s | - |
+
+- Backends counted: 20 per run, none exited mid-run.
+- The T2.22 PostgreSQL figure (29.91 s, "≤ ~90 us per event, an upper bound") came from the old script at load 10-12. It does **not** hold as an upper bound: the per-database figure is now higher. The likely causes are the old script's process-set sampling and a different CPU, but this is not proven.
+
+**H1 verdict.**
+- **Agent 08's "after" figures reproduce on a quiet host.** The medians (8.6 k / 15.2 k / 17.4 k / 14.2 k events/s) all fall inside Agent 08's A/B ranges (7.6-10.2 k / 11.3-20.8 k / 14.5-18.0 k / 13.4-16.8 k).
+- The T2.22 shortfall (5.6-12.0 k) is consistent with that run's host load of 10-12.
+- **Quote "~8.6-17 k events/s on this 4-vCPU host (median of 3 quiet runs), about 4-6× the T3.2 pre-H1 path".** T3.2 measured 2.2-3.3 k at load 10-22, so the factor mixes the code change with the difference in load.
+
+### H2 - admin queue filters (`GET /v1/admin/highlights`, limit 50, 100 000 clips)
+
+Latency over HTTP, including the load generator on the same vCPUs. Median of the 3 per-run values, with the range in brackets.
+
+| query | 1 in flight p50 | 1 in flight p95 | 8 in flight p50 | 8 in flight p95 | Agent 08 "after" p50 (1 / 8) | T3.2 before p50 (1 / 8) |
+|---|---|---|---|---|---|---|
+| tournament ILIKE, no match | **1.5** (1.4-1.8) | 2.7 (1.9-3.0) | **3.0** (2.6-3.2) | 5.8 (4.4-6.6) | 1.3 / 3.9 | 78 / 233 |
+| team ILIKE, no match | **1.6** (1.4-1.6) | 2.2 (2.1-2.3) | **3.3** (3.2-3.6) | 6.0 (5.9-6.3) | 1.6 / 3.9 | 354 / - (p95 676) |
+| tournament ILIKE, match | 5.0 (4.1-5.7) | 7.7 (7.4-8.7) | 11.2 (11.2-11.6) | 20.1 (19.3-20.6) | 4.1 / 10.8 | - |
+| team ILIKE, match | 5.3 (5.3-5.3) | 7.9 (7.1-8.4) | 12.8 (12.0-14.3) | 23.1 (22.1-25.0) | 4.1 / 13.0 | - |
+| player name ILIKE, match | 3.5 (2.8-3.8) | 5.7 (4.5-7.3) | 8.6 (8.5-10.4) | 16.2 (14.9-18.5) | - | - |
+| player ILIKE, no match | 1.3 (1.2-1.8) | 2.1 (1.9-3.2) | 3.3 (2.6-4.1) | 5.9 (4.5-7.8) | 1.3 / - | - |
+| newest (indexed baseline) | 2.3 (2.0-2.5) | 3.8 (3.7-4.2) | 5.6 (4.9-5.9) | 9.9 (9.7-11.2) | 1.6 / - | ~1.6-2 |
+| keyset walk, 100 pages | 2.8 (2.5-3.1) | 4.2 (3.4-4.9) | - | - | - | p95 6.1 |
+
+All values in ms. The other indexed variants (oldest, score, status, kind, min_score, verified, assigned_to) have p50 1.4-2.6 ms at 1 in flight and p95 ≤ 12.6 ms at 8 in flight in every run (`summary.txt`).
+
+**Query plans** (`queue_explain.sh`: auto_explain with `log_analyze`, `log_buffers`, `log_min_duration 0`, set on the benchmark DB only and reset afterwards; 8 sequential requests per filter through csl-api, so these are the prepared statements with their real parameters). Full first and last plans per filter are in `queue_plans.txt`, every execution in `queue_plan_table.md`.
+
+| filter | access path on `clips` | rows | in-DB time, executions 2-8 | buffers (shared hit) |
+|---|---|---|---|---|
+| tournament, no match | Bitmap Index Scan on `clips_tournament_name_trgm_idx` | 0 | 0.03-0.06 ms | 18-21 |
+| team, no match | Bitmap Index Scan on `clips_team_names_trgm_idx` | 0 | 0.07 ms | 20 |
+| player, no match | Seq Scan on `users` (265 rows, none match); the `clips_owner_created_idx` scan is never executed | 0 | 0.08-0.14 ms | 3 |
+| tournament, match ("Cup 12") | Index Scan using `clips_queue_created_idx`, filter on the walk | 51 | 3.3-5.0 ms | 2426 |
+| team, match ("Team 7") | Index Scan using `clips_queue_created_idx` + filter | 51 | 3.4-4.9 ms | 1259 |
+| player, match ("Owner 17") | Index Scan using `clips_queue_created_idx` + Memoize on `users_pkey` | 51 | 2.4-3.3 ms | 1380 |
+| newest | Index Scan using `clips_queue_created_idx` | 51 | 0.46-0.75 ms | 142 |
+
+- Every plan was a custom plan. No switch to a generic plan was seen in 8 executions.
+- No sequential scan of `clips` appears in any plan. The only sequential scans are on tiny tables: `users` (265 rows), and `access_tokens`, `token_families` and `user_roles` in the auth query.
+- **The trigram indexes are used for the no-match case.** For terms that match many clips, the planner walks the `created_at` index and filters, which is the cheaper choice here.
+
+**Two artifacts in the earlier runs, now removed from the harness.** Both are real database behaviour; neither is a regression in the code.
+1. **GIN pending list.** With fast update on (the default), the 100 000-row bulk insert leaves the trigram indexes with a pending list until a vacuum flushes it. `gin_pending.sh` (fresh DB, autovacuum off on `clips`, `--no-vacuum` seed) showed:
+   - Pending list after the seed: tournament index 183 pages / 13 610 tuples; team index 226 / 8 881.
+   - EXPLAIN (ANALYZE, BUFFERS), 5 runs each:
+     - Tournament no-match: **2.13-2.78 ms, 206 buffers** before `gin_clean_pending_list()`, then **0.16-0.65 ms, 24 buffers** after.
+     - Team no-match: **2.28-2.68 ms, 252 buffers** before, **0.18-0.28 ms, 24 buffers** after.
+   - In set A, and in set B run 2, the no-match filters took 3.7-4.7 ms p50 over HTTP instead of ~1.5 ms. Set A's plans show the same ~190-230 extra buffers. In set B runs 1 and 3, autovacuum had flushed the list before the queue scenario (seen for run 3: `last_autovacuum` 12:45:26, queue at 12:45:58).
+   - **Production relevance.** Live inserts are row by row, so the pending list grows up to `gin_pending_list_limit` (4 MB) between autovacuums. A no-match search can then cost a few ms more in the database. That is small next to the 78-565 ms before H2, so it is not a hotspot.
+2. **Missing `users` statistics.** The old seed analysed only `clips`. Until autoanalyze reached `users` (seen at 12:38:05, during set A run 3's queue scenario), "player name ILIKE, match" took **p50 16.4-17.4 ms** at 1 in flight. With statistics it takes **2.8-4.0 ms** (sets B and C).
+
+**H2 verdict.**
+- **Agent 08's self-reported "Fixed" reproduces.**
+  - No-match tournament and team filters: p50 1.5 / 1.6 ms at 1 in flight and 3.0 / 3.3 ms at 8 in flight, against Agent 08's 1.3 / 1.6 and 3.9 / 3.9 ms.
+  - The plans use the trigram indexes, and no `clips` seq scan remains.
+- Queries that match are 20-30 % slower at p50 than Agent 08's figures at 1 in flight (5.0 / 5.3 against 4.1 / 4.1 ms) and within ±5 % at 8 in flight (11.2 / 12.8 against 10.8 / 13.0 ms). They stay single-digit ms.
+- Each no-match figure depends on the GIN pending-list state (≤ ~2.5 ms in the database at this size).
+
+### H8 - desktop home-screen idle CPU (headless Chromium proxy, **not WebView2**)
+
+- **Method.** `tools/perf/scripts/ui_idle_runs.sh`: `NODE_PATH=/opt/node-tools/node_modules nice -n -5 node tools/perf/ui_bench.mjs idle 4 20`, three independent runs.
+  - Same harness and settings as Agent 07's T2.13c run: Vite dev server in fixture mode, 1440×900, dark theme, software GL.
+  - Each run is 4 reps × 20 s per condition, interleaved, after a 3 s settle. CPU is % of one core, summed over all browser processes.
+  - Load average at the start of the runs: 0.92, 0.53 and 0.01. At the end: 0.53, 0.01 and 0.12.
+  - Desktop code at base `4a03b7a`.
+
+| route / condition | run 1 / 2 / 3, p50 | median (min-max over all 12 samples) | infinite animations | Agent 07 after (T2.13c) | before (Agent 07 / T3.2) |
+|---|---|---|---|---|---|
+| home, animations running | 0.8 / 0.8 / 0.8 % | **0.8 %** (0.7-1.0) | 0 in every sample | 0.5 % (0.5-0.9) | 15.7 % / 15.0 % |
+| home, `data-motion=paused` | 0.0 / 0.0 / 0.0 % | 0.0 % (0.0-0.1) | 0 | 0.0 % | 0.0 % |
+| home, reduced motion | 0.0 / 0.1 / 0.1 % | 0.1 % (0.0-0.1) | 0 | 0.0 % | 0.0 % |
+| tournament-live, running | 0.6 / 0.6 / 0.6 % | **0.6 %** (0.5-0.7) | 0 | 0.4 % (0.3-0.4) | 3.6 % / 3.8 % |
+| tournament-live, paused / reduced | 0.0-0.1 % | 0.0-0.1 % (max 0.3) | 0 | 0.0 % / 0.1 % | 0.1 % / 0.0 % |
+
+**H8 verdict.**
+- **Agent 07's self-reported fix reproduces in the Chromium proxy.**
+  - No infinite animation runs on either route.
+  - Home idle CPU fell from ~15-16 % to 0.8 %, and tournament-live from ~3.7 % to 0.6 % of one core.
+- My absolute "after" values are 0.2-0.3 percentage points above Agent 07's, and their range does not overlap mine on tournament-live. The difference is small, and its cause (host, or code changes since T2.13c) was not investigated.
+- **This is a software-GL headless Chromium proxy, not WebView2.** F-36 / plan Q7 on Windows hardware remains open.
+
+### cpusplit.sh: per-database accounting and self-check
+
+- **What it does.** `CPUSPLIT_DB=<datname> tools/perf/cpusplit.sh <cmd>` polls `/proc` every 0.2 s while the command runs.
+  - It attributes a postgres process to the database by its process title: client backends and autovacuum workers of that database, plus parallel workers whose leader is one of those backends.
+  - Per pid, CPU = last seen utime+stime minus the value at the start (0 for pids that appear during the run).
+  - It also prints the old host-wide "all postgres" figure.
+  - It refuses to guess when several `csl-api` processes exist (`CPUSPLIT_API_PID`).
+- **What it does not count.** The server's shared processes (checkpointer, WAL writer and so on). Also, a backend that exits mid-run loses up to one poll interval of CPU; the number of such backends is printed. csl-api's pool kept all its connections in every run here.
+- **Self-check** (`CPUSPLIT_DB=<db> CPUSPLIT_PGURL=<url of db> tools/perf/cpusplit.sh --self-check`):
+  1. The pids found from process titles must equal the pids `pg_stat_activity` lists for the database.
+  2. A 40 M-row `generate_series` burn runs in the database while the same burn runs in `postgres`. Checked per backend pid: the target backend must be counted and the decoy backend must not.
+  - Result after the final edit: `self-check 1: ok`, then `target backend 10257 3.62 s, counted: 1; decoy backend 10253 3.88 s, counted: 0`, then `self-check: PASS`.
+  - Run again with a third busy backend in the same database: it also passes. The database total was 7.25 s, which correctly includes the extra backend.
+  - The old script would have reported all 7.50 s (first case) as "postgres".
+  - An earlier version of check 2 compared the database total with the wall time. It failed when an autovacuum worker was busy in the same database, so it was replaced. The measuring code used for the runs above did not change.
+
+### Hotspot status after T2.71
+
+| # | Status | Evidence |
+|---|---|---|
+| H1 | Fixed. **Re-measured 3× on a quiet host. Agent 08's "after" range reproduces** (medians 8.6-17.4 k events/s) | this section |
+| H2 | Fixed. **Re-measured 3× with plans. The self-reported "Fixed" reproduces**: no-match 1.5-1.6 ms p50 via the trigram indexes; GIN pending list adds ≤ ~2.5 ms in-DB after bulk inserts | this section |
+| H8 | Fixed in the Chromium proxy. **Re-measured 3×; reproduces** (home 0.8 %, tournament-live 0.6 % of a core, 0 infinite animations). WebView2 still unconfirmed (F-36) | this section |
+| P-WIN | **Not measured.** No FPS-impact, GPU or encoder number exists | `docs/perf/windows-benchmark-plan.md` |

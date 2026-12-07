@@ -1,0 +1,362 @@
+===== newest, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:17.412 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 0.894 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL ORDER BY c.created_at DESC, c.id DESC LIMIT $1
+	Query Parameters: $1 = '51'
+	Limit  (cost=0.72..40.88 rows=51 width=851) (actual time=0.041..0.426 rows=51 loops=1)
+	  Buffers: shared hit=96 read=46
+	  ->  Nested Loop Left Join  (cost=0.72..70892.77 rows=90034 width=851) (actual time=0.040..0.417 rows=51 loops=1)
+	        Buffers: shared hit=96 read=46
+	        ->  Nested Loop  (cost=0.57..56017.14 rows=90034 width=841) (actual time=0.038..0.389 rows=51 loops=1)
+	              Buffers: shared hit=96 read=46
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53738.16 rows=90034 width=823) (actual time=0.027..0.270 rows=51 loops=1)
+	                    Filter: (quarantined_at IS NULL)
+	                    Buffers: shared hit=8 read=46
+	              ->  Memoize  (cost=0.16..0.18 rows=1 width=34) (actual time=0.002..0.002 rows=1 loops=51)
+	                    Cache Key: c.owner_id
+	                    Cache Mode: logical
+	                    Hits: 7  Misses: 44  Evictions: 0  Overflows: 0  Memory Usage: 7kB
+	                    Buffers: shared hit=88
+	                    ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=44)
+	                          Index Cond: (id = c.owner_id)
+	                          Buffers: shared hit=88
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== newest, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:17.484 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 0.564 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL ORDER BY c.created_at DESC, c.id DESC LIMIT $1
+	Query Parameters: $1 = '51'
+	Limit  (cost=0.72..40.88 rows=51 width=851) (actual time=0.024..0.249 rows=51 loops=1)
+	  Buffers: shared hit=142
+	  ->  Nested Loop Left Join  (cost=0.72..70892.77 rows=90034 width=851) (actual time=0.023..0.242 rows=51 loops=1)
+	        Buffers: shared hit=142
+	        ->  Nested Loop  (cost=0.57..56017.14 rows=90034 width=841) (actual time=0.022..0.215 rows=51 loops=1)
+	              Buffers: shared hit=142
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53738.16 rows=90034 width=823) (actual time=0.013..0.114 rows=51 loops=1)
+	                    Filter: (quarantined_at IS NULL)
+	                    Buffers: shared hit=54
+	              ->  Memoize  (cost=0.16..0.18 rows=1 width=34) (actual time=0.002..0.002 rows=1 loops=51)
+	                    Cache Key: c.owner_id
+	                    Cache Mode: logical
+	                    Hits: 7  Misses: 44  Evictions: 0  Overflows: 0  Memory Usage: 7kB
+	                    Buffers: shared hit=88
+	                    ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=44)
+	                          Index Cond: (id = c.owner_id)
+	                          Buffers: shared hit=88
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== tournament-match, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:17.547 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 4.408 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND c.tournament_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%Cup 12%', $2 = '51'
+	Limit  (cost=0.71..1173.28 rows=51 width=851) (actual time=0.157..4.040 rows=51 loops=1)
+	  Buffers: shared hit=1726 read=6
+	  ->  Nested Loop Left Join  (cost=0.71..54789.43 rows=2383 width=851) (actual time=0.155..4.032 rows=51 loops=1)
+	        Buffers: shared hit=1726 read=6
+	        ->  Nested Loop  (cost=0.56..54376.21 rows=2383 width=841) (actual time=0.151..4.003 rows=51 loops=1)
+	              Buffers: shared hit=1726 read=6
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53963.25 rows=2383 width=823) (actual time=0.143..3.908 rows=51 loops=1)
+	                    Filter: ((quarantined_at IS NULL) AND (tournament_name ~~* '%Cup 12%'::text))
+	                    Rows Removed by Filter: 1565
+	                    Buffers: shared hit=1624 read=6
+	              ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=51)
+	                    Index Cond: (id = c.owner_id)
+	                    Buffers: shared hit=102
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== tournament-match, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:17.638 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 3.219 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND c.tournament_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%Cup 12%', $2 = '51'
+	Limit  (cost=0.71..1173.28 rows=51 width=851) (actual time=0.098..2.753 rows=51 loops=1)
+	  Buffers: shared hit=1732
+	  ->  Nested Loop Left Join  (cost=0.71..54789.43 rows=2383 width=851) (actual time=0.097..2.703 rows=51 loops=1)
+	        Buffers: shared hit=1732
+	        ->  Nested Loop  (cost=0.56..54376.21 rows=2383 width=841) (actual time=0.096..2.679 rows=51 loops=1)
+	              Buffers: shared hit=1732
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53963.25 rows=2383 width=823) (actual time=0.091..2.600 rows=51 loops=1)
+	                    Filter: ((quarantined_at IS NULL) AND (tournament_name ~~* '%Cup 12%'::text))
+	                    Rows Removed by Filter: 1565
+	                    Buffers: shared hit=1630
+	              ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=51)
+	                    Index Cond: (id = c.owner_id)
+	                    Buffers: shared hit=102
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== tournament-nomatch, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:17.695 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 4.507 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND c.tournament_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%zzznomatch%', $2 = '51'
+	Limit  (cost=890.49..890.49 rows=1 width=851) (actual time=4.500..4.504 rows=0 loops=1)
+	  Buffers: shared hit=18 read=189
+	  ->  Sort  (cost=890.49..890.49 rows=1 width=851) (actual time=4.498..4.501 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=18 read=189
+	        ->  Nested Loop Left Join  (cost=868.54..890.48 rows=1 width=851) (actual time=4.473..4.475 rows=0 loops=1)
+	              Join Filter: (ae.id = c.assigned_editor)
+	              Buffers: shared hit=15 read=189
+	              ->  Nested Loop  (cost=868.54..881.51 rows=1 width=841) (actual time=4.472..4.474 rows=0 loops=1)
+	                    Join Filter: (u.id = c.owner_id)
+	                    Buffers: shared hit=15 read=189
+	                    ->  Bitmap Heap Scan on clips c  (cost=868.54..872.55 rows=1 width=823) (actual time=4.471..4.472 rows=0 loops=1)
+	                          Recheck Cond: ((tournament_name ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+	                          Filter: (quarantined_at IS NULL)
+	                          Buffers: shared hit=15 read=189
+	                          ->  Bitmap Index Scan on clips_tournament_name_trgm_idx  (cost=0.00..868.54 rows=1 width=0) (actual time=4.466..4.466 rows=0 loops=1)
+	                                Index Cond: (tournament_name ~~* '%zzznomatch%'::text)
+	                                Buffers: shared hit=15 read=189
+	                    ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (never executed)
+	              ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+
+===== tournament-nomatch, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:17.772 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 2.446 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND c.tournament_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%zzznomatch%', $2 = '51'
+	Limit  (cost=890.49..890.49 rows=1 width=851) (actual time=2.442..2.444 rows=0 loops=1)
+	  Buffers: shared hit=204
+	  ->  Sort  (cost=890.49..890.49 rows=1 width=851) (actual time=2.440..2.442 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=204
+	        ->  Nested Loop Left Join  (cost=868.54..890.48 rows=1 width=851) (actual time=2.435..2.437 rows=0 loops=1)
+	              Join Filter: (ae.id = c.assigned_editor)
+	              Buffers: shared hit=204
+	              ->  Nested Loop  (cost=868.54..881.51 rows=1 width=841) (actual time=2.435..2.436 rows=0 loops=1)
+	                    Join Filter: (u.id = c.owner_id)
+	                    Buffers: shared hit=204
+	                    ->  Bitmap Heap Scan on clips c  (cost=868.54..872.55 rows=1 width=823) (actual time=2.434..2.434 rows=0 loops=1)
+	                          Recheck Cond: ((tournament_name ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+	                          Filter: (quarantined_at IS NULL)
+	                          Buffers: shared hit=204
+	                          ->  Bitmap Index Scan on clips_tournament_name_trgm_idx  (cost=0.00..868.54 rows=1 width=0) (actual time=2.431..2.431 rows=0 loops=1)
+	                                Index Cond: (tournament_name ~~* '%zzznomatch%'::text)
+	                                Buffers: shared hit=204
+	                    ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (never executed)
+	              ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+
+===== team-match, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:17.836 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 3.692 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND csl_team_names_text(c.team_names) ILIKE $1 AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE $2) ORDER BY c.created_at DESC, c.id DESC LIMIT $3
+	Query Parameters: $1 = '%Team 7%', $2 = '%Team 7%', $3 = '51'
+	Limit  (cost=0.71..2035.30 rows=51 width=851) (actual time=0.153..3.368 rows=51 loops=1)
+	  Buffers: shared hit=1037
+	  ->  Nested Loop Left Join  (cost=0.71..88724.82 rows=2224 width=851) (actual time=0.152..3.361 rows=51 loops=1)
+	        Buffers: shared hit=1037
+	        ->  Nested Loop  (cost=0.56..88337.83 rows=2224 width=841) (actual time=0.150..3.337 rows=51 loops=1)
+	              Buffers: shared hit=1037
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..87951.08 rows=2224 width=823) (actual time=0.145..3.263 rows=51 loops=1)
+	                    Filter: ((quarantined_at IS NULL) AND (SubPlan 1) AND (csl_team_names_text(team_names) ~~* '%Team 7%'::text))
+	                    Rows Removed by Filter: 875
+	                    Buffers: shared hit=935
+	                    SubPlan 1
+	                      ->  Function Scan on unnest tn  (cost=0.00..0.13 rows=1 width=0) (actual time=0.001..0.001 rows=0 loops=926)
+	                            Filter: (tn ~~* '%Team 7%'::text)
+	                            Rows Removed by Filter: 2
+	              ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=51)
+	                    Index Cond: (id = c.owner_id)
+	                    Buffers: shared hit=102
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== team-match, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:17.929 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 3.967 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND csl_team_names_text(c.team_names) ILIKE $1 AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE $2) ORDER BY c.created_at DESC, c.id DESC LIMIT $3
+	Query Parameters: $1 = '%Team 7%', $2 = '%Team 7%', $3 = '51'
+	Limit  (cost=0.71..2035.30 rows=51 width=851) (actual time=0.160..3.599 rows=51 loops=1)
+	  Buffers: shared hit=1037
+	  ->  Nested Loop Left Join  (cost=0.71..88724.82 rows=2224 width=851) (actual time=0.159..3.590 rows=51 loops=1)
+	        Buffers: shared hit=1037
+	        ->  Nested Loop  (cost=0.56..88337.83 rows=2224 width=841) (actual time=0.157..3.562 rows=51 loops=1)
+	              Buffers: shared hit=1037
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..87951.08 rows=2224 width=823) (actual time=0.152..3.477 rows=51 loops=1)
+	                    Filter: ((quarantined_at IS NULL) AND (SubPlan 1) AND (csl_team_names_text(team_names) ~~* '%Team 7%'::text))
+	                    Rows Removed by Filter: 875
+	                    Buffers: shared hit=935
+	                    SubPlan 1
+	                      ->  Function Scan on unnest tn  (cost=0.00..0.13 rows=1 width=0) (actual time=0.002..0.002 rows=0 loops=926)
+	                            Filter: (tn ~~* '%Team 7%'::text)
+	                            Rows Removed by Filter: 2
+	              ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=51)
+	                    Index Cond: (id = c.owner_id)
+	                    Buffers: shared hit=102
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== team-nomatch, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:17.977 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 3.792 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND csl_team_names_text(c.team_names) ILIKE $1 AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE $2) ORDER BY c.created_at DESC, c.id DESC LIMIT $3
+	Query Parameters: $1 = '%zzznomatch%', $2 = '%zzznomatch%', $3 = '51'
+	Limit  (cost=1099.59..1099.60 rows=4 width=851) (actual time=3.783..3.789 rows=0 loops=1)
+	  Buffers: shared hit=18 read=231
+	  ->  Sort  (cost=1099.59..1099.60 rows=4 width=851) (actual time=3.781..3.787 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=18 read=231
+	        ->  Hash Left Join  (cost=1065.00..1099.55 rows=4 width=851) (actual time=3.773..3.779 rows=0 loops=1)
+	              Hash Cond: (c.assigned_editor = ae.id)
+	              Buffers: shared hit=18 read=231
+	              ->  Hash Join  (cost=1056.04..1090.58 rows=4 width=841) (actual time=3.772..3.776 rows=0 loops=1)
+	                    Hash Cond: (c.owner_id = u.id)
+	                    Buffers: shared hit=18 read=231
+	                    ->  Bitmap Heap Scan on clips c  (cost=1047.07..1081.61 rows=4 width=823) (actual time=3.688..3.690 rows=0 loops=1)
+	                          Recheck Cond: ((csl_team_names_text(team_names) ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+	                          Filter: ((quarantined_at IS NULL) AND (SubPlan 1))
+	                          Buffers: shared hit=15 read=231
+	                          ->  Bitmap Index Scan on clips_team_names_trgm_idx  (cost=0.00..1047.07 rows=8 width=0) (actual time=3.684..3.685 rows=0 loops=1)
+	                                Index Cond: (csl_team_names_text(team_names) ~~* '%zzznomatch%'::text)
+	                                Buffers: shared hit=15 read=231
+	                          SubPlan 1
+	                            ->  Function Scan on unnest tn  (cost=0.00..0.13 rows=1 width=0) (never executed)
+	                                  Filter: (tn ~~* '%zzznomatch%'::text)
+	                    ->  Hash  (cost=5.65..5.65 rows=265 width=34) (actual time=0.078..0.079 rows=265 loops=1)
+	                          Buckets: 1024  Batches: 1  Memory Usage: 26kB
+	                          Buffers: shared hit=3
+	                          ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (actual time=0.008..0.037 rows=265 loops=1)
+	                                Buffers: shared hit=3
+	              ->  Hash  (cost=5.65..5.65 rows=265 width=26) (never executed)
+	                    ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+
+===== team-nomatch, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:18.064 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 2.776 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND csl_team_names_text(c.team_names) ILIKE $1 AND EXISTS (SELECT 1 FROM unnest(c.team_names) tn WHERE tn ILIKE $2) ORDER BY c.created_at DESC, c.id DESC LIMIT $3
+	Query Parameters: $1 = '%zzznomatch%', $2 = '%zzznomatch%', $3 = '51'
+	Limit  (cost=1099.59..1099.60 rows=4 width=851) (actual time=2.769..2.774 rows=0 loops=1)
+	  Buffers: shared hit=249
+	  ->  Sort  (cost=1099.59..1099.60 rows=4 width=851) (actual time=2.768..2.772 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=249
+	        ->  Hash Left Join  (cost=1065.00..1099.55 rows=4 width=851) (actual time=2.761..2.765 rows=0 loops=1)
+	              Hash Cond: (c.assigned_editor = ae.id)
+	              Buffers: shared hit=249
+	              ->  Hash Join  (cost=1056.04..1090.58 rows=4 width=841) (actual time=2.760..2.763 rows=0 loops=1)
+	                    Hash Cond: (c.owner_id = u.id)
+	                    Buffers: shared hit=249
+	                    ->  Bitmap Heap Scan on clips c  (cost=1047.07..1081.61 rows=4 width=823) (actual time=2.687..2.688 rows=0 loops=1)
+	                          Recheck Cond: ((csl_team_names_text(team_names) ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+	                          Filter: ((quarantined_at IS NULL) AND (SubPlan 1))
+	                          Buffers: shared hit=246
+	                          ->  Bitmap Index Scan on clips_team_names_trgm_idx  (cost=0.00..1047.07 rows=8 width=0) (actual time=2.684..2.684 rows=0 loops=1)
+	                                Index Cond: (csl_team_names_text(team_names) ~~* '%zzznomatch%'::text)
+	                                Buffers: shared hit=246
+	                          SubPlan 1
+	                            ->  Function Scan on unnest tn  (cost=0.00..0.13 rows=1 width=0) (never executed)
+	                                  Filter: (tn ~~* '%zzznomatch%'::text)
+	                    ->  Hash  (cost=5.65..5.65 rows=265 width=34) (actual time=0.069..0.070 rows=265 loops=1)
+	                          Buckets: 1024  Batches: 1  Memory Usage: 26kB
+	                          Buffers: shared hit=3
+	                          ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (actual time=0.006..0.032 rows=265 loops=1)
+	                                Buffers: shared hit=3
+	              ->  Hash  (cost=5.65..5.65 rows=265 width=26) (never executed)
+	                    ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+
+===== player-match, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:18.128 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 2.381 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND u.display_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%Owner 17%', $2 = '51'
+	Limit  (cost=0.72..655.95 rows=51 width=851) (actual time=0.048..2.092 rows=51 loops=1)
+	  Buffers: shared hit=1346
+	  ->  Nested Loop Left Join  (cost=0.72..56748.14 rows=4417 width=851) (actual time=0.047..2.087 rows=51 loops=1)
+	        Buffers: shared hit=1346
+	        ->  Nested Loop  (cost=0.57..56018.34 rows=4417 width=841) (actual time=0.046..2.070 rows=51 loops=1)
+	              Buffers: shared hit=1346
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53738.16 rows=90034 width=823) (actual time=0.011..1.645 rows=943 loops=1)
+	                    Filter: (quarantined_at IS NULL)
+	                    Buffers: shared hit=952
+	              ->  Memoize  (cost=0.16..0.18 rows=1 width=34) (actual time=0.000..0.000 rows=0 loops=943)
+	                    Cache Key: c.owner_id
+	                    Cache Mode: logical
+	                    Hits: 746  Misses: 197  Evictions: 0  Overflows: 0  Memory Usage: 17kB
+	                    Buffers: shared hit=394
+	                    ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=0 loops=197)
+	                          Index Cond: (id = c.owner_id)
+	                          Filter: (display_name ~~* '%Owner 17%'::text)
+	                          Rows Removed by Filter: 1
+	                          Buffers: shared hit=394
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== player-match, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:18.205 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 2.042 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND u.display_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%Owner 17%', $2 = '51'
+	Limit  (cost=0.72..655.95 rows=51 width=851) (actual time=0.036..1.735 rows=51 loops=1)
+	  Buffers: shared hit=1346
+	  ->  Nested Loop Left Join  (cost=0.72..56748.14 rows=4417 width=851) (actual time=0.036..1.729 rows=51 loops=1)
+	        Buffers: shared hit=1346
+	        ->  Nested Loop  (cost=0.57..56018.34 rows=4417 width=841) (actual time=0.035..1.711 rows=51 loops=1)
+	              Buffers: shared hit=1346
+	              ->  Index Scan using clips_queue_created_idx on clips c  (cost=0.42..53738.16 rows=90034 width=823) (actual time=0.007..1.296 rows=943 loops=1)
+	                    Filter: (quarantined_at IS NULL)
+	                    Buffers: shared hit=952
+	              ->  Memoize  (cost=0.16..0.18 rows=1 width=34) (actual time=0.000..0.000 rows=0 loops=943)
+	                    Cache Key: c.owner_id
+	                    Cache Mode: logical
+	                    Hits: 746  Misses: 197  Evictions: 0  Overflows: 0  Memory Usage: 17kB
+	                    Buffers: shared hit=394
+	                    ->  Index Scan using users_pkey on users u  (cost=0.15..0.17 rows=1 width=34) (actual time=0.001..0.001 rows=0 loops=197)
+	                          Index Cond: (id = c.owner_id)
+	                          Filter: (display_name ~~* '%Owner 17%'::text)
+	                          Rows Removed by Filter: 1
+	                          Buffers: shared hit=394
+	        ->  Index Scan using users_pkey on users ae  (cost=0.15..0.17 rows=1 width=26) (actual time=0.000..0.000 rows=0 loops=51)
+	              Index Cond: (id = c.assigned_editor)
+
+===== player-nomatch, execution 1 of 8 (custom plan) =====
+2026-12-07 12:38:18.260 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 0.135 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND u.display_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%zzznomatch%', $2 = '51'
+	Limit  (cost=1735.95..1736.07 rows=51 width=851) (actual time=0.133..0.134 rows=0 loops=1)
+	  Buffers: shared hit=3
+	  ->  Sort  (cost=1735.95..1736.80 rows=340 width=851) (actual time=0.132..0.133 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=3
+	        ->  Hash Left Join  (cost=33.24..1724.60 rows=340 width=851) (actual time=0.126..0.127 rows=0 loops=1)
+	              Hash Cond: (c.assigned_editor = ae.id)
+	              Buffers: shared hit=3
+	              ->  Nested Loop  (cost=24.28..1714.75 rows=340 width=841) (actual time=0.126..0.126 rows=0 loops=1)
+	                    Buffers: shared hit=3
+	                    ->  Seq Scan on users u  (cost=0.00..6.31 rows=1 width=34) (actual time=0.125..0.125 rows=0 loops=1)
+	                          Filter: (display_name ~~* '%zzznomatch%'::text)
+	                          Rows Removed by Filter: 265
+	                          Buffers: shared hit=3
+	                    ->  Bitmap Heap Scan on clips c  (cost=24.28..1703.94 rows=450 width=823) (never executed)
+	                          Recheck Cond: (u.id = owner_id)
+	                          Filter: ((quarantined_at IS NULL) AND (upload_status = 'uploaded'::text))
+	                          ->  Bitmap Index Scan on clips_owner_created_idx  (cost=0.00..24.17 rows=500 width=0) (never executed)
+	                                Index Cond: (owner_id = u.id)
+	              ->  Hash  (cost=5.65..5.65 rows=265 width=26) (never executed)
+	                    ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+
+===== player-nomatch, execution 8 of 8 (custom plan) =====
+2026-12-07 12:38:18.314 UTC [28327] postgres@csl_perf_a10_t271 LOG:  duration: 0.124 ms  plan:
+	Query Text: SELECT c.id, c.owner_id, c.metadata, c.upload_status, c.uploaded_at, c.size_bytes, c.verified, c.object_key, c.sha256, c.created_at, c.highlight_score, c.review_status, c.review_note, c.assigned_editor, c.tournament_name, u.steam_id AS owner_steam, u.display_name AS owner_name, c.has_thumbnail, ae.display_name AS assigned_editor_name, c.sha256_verified, c.quarantined_at, c.file_audio_outcome, c.file_private_audio, c.file_audio_declared_understates, c.file_audio_unrecognised FROM clips c JOIN users u ON u.id = c.owner_id LEFT JOIN users ae ON ae.id = c.assigned_editor WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL AND u.display_name ILIKE $1 ORDER BY c.created_at DESC, c.id DESC LIMIT $2
+	Query Parameters: $1 = '%zzznomatch%', $2 = '51'
+	Limit  (cost=1735.95..1736.07 rows=51 width=851) (actual time=0.122..0.123 rows=0 loops=1)
+	  Buffers: shared hit=3
+	  ->  Sort  (cost=1735.95..1736.80 rows=340 width=851) (actual time=0.121..0.122 rows=0 loops=1)
+	        Sort Key: c.created_at DESC, c.id DESC
+	        Sort Method: quicksort  Memory: 25kB
+	        Buffers: shared hit=3
+	        ->  Hash Left Join  (cost=33.24..1724.60 rows=340 width=851) (actual time=0.117..0.118 rows=0 loops=1)
+	              Hash Cond: (c.assigned_editor = ae.id)
+	              Buffers: shared hit=3
+	              ->  Nested Loop  (cost=24.28..1714.75 rows=340 width=841) (actual time=0.116..0.117 rows=0 loops=1)
+	                    Buffers: shared hit=3
+	                    ->  Seq Scan on users u  (cost=0.00..6.31 rows=1 width=34) (actual time=0.116..0.116 rows=0 loops=1)
+	                          Filter: (display_name ~~* '%zzznomatch%'::text)
+	                          Rows Removed by Filter: 265
+	                          Buffers: shared hit=3
+	                    ->  Bitmap Heap Scan on clips c  (cost=24.28..1703.94 rows=450 width=823) (never executed)
+	                          Recheck Cond: (u.id = owner_id)
+	                          Filter: ((quarantined_at IS NULL) AND (upload_status = 'uploaded'::text))
+	                          ->  Bitmap Index Scan on clips_owner_created_idx  (cost=0.00..24.17 rows=500 width=0) (never executed)
+	                                Index Cond: (owner_id = u.id)
+	              ->  Hash  (cost=5.65..5.65 rows=265 width=26) (never executed)
+	                    ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+

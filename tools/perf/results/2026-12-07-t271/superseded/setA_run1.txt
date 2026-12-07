@@ -1,0 +1,57 @@
+[12:33:00] run 1 start
+# loadavg 0.98 1.78 2.45 at 12:33:00 UTC (cycle start)
+[12:33:01] csl-api pid 9465 up
+seeded 100000 clips in 7.5 s
+wrote /tmp/claude-0/s/380071030698/scratchpad/t271/seed1.json
+# loadavg 0.91 1.73 2.42 at 12:33:13 UTC (before telemetry)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg at start: 0.91 1.73 2.42 1/163 9528
+# build: release profile
+# base http://127.0.0.1:18771; 100000 clips seeded; n=200 requests per configuration
+## telemetry ingest: signed batches of 500 events (8v8 match flow: MatchStarted, rounds, kills/downs/revives), real highlight engine sink
+1 servers, 1 in flight, 500 events/batch: 200 req in 11.0 s = 18.2 req/s | 9082 events/s | latency n=200 p50=46.3 p95=112.6 p99=135.2 p99.9=144.6 max=144.6 mean=55.1 ms | status {200: 200}
+    accepted 100000 of 100000 events sent
+4 servers, 4 in flight, 500 events/batch: 200 req in 6.1 s = 32.8 req/s | 16400 events/s | latency n=200 p50=103.3 p95=242.2 p99=307.1 p99.9=381.0 max=381.0 mean=121.7 ms | status {200: 200}
+    accepted 100000 of 100000 events sent
+16 servers, 16 in flight, 500 events/batch: 200 req in 5.2 s = 38.4 req/s | 19210 events/s | latency n=200 p50=267.9 p95=1090.4 p99=1405.8 p99.9=1692.8 max=1692.8 mean=391.8 ms | status {200: 200}
+    accepted 100000 of 100000 events sent
+16 servers, 16 in flight, 100 events/batch: 200 req in 1.1 s = 182.7 req/s | 18273 events/s | latency n=200 p50=49.3 p95=230.5 p99=295.6 p99.9=344.0 max=344.0 mean=81.6 ms | status {200: 200}
+    accepted 20000 of 20000 events sent
+# CPU during run: csl-api 9.10 s (pid 9465), postgres backends of db csl_perf_a10_t271 31.83 s (20 backends, 0 exited mid-run), all postgres processes 32.03 s, wall 25.54 s
+# loadavg 2.13 1.93 2.47 at 12:33:39 UTC (after telemetry)
+# loadavg 1.96 1.90 2.46 at 12:33:44 UTC (before queue)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg at start: 1.96 1.90 2.46 2/182 12066
+# build: release profile
+# base http://127.0.0.1:18771; 100000 clips seeded; n=1000 requests per configuration
+## admin queue: GET /v1/admin/highlights over the seeded clips table (limit 50)
+newest                   1 in flight: 300 req in 0.8 s = 378.4 req/s | latency n=300 p50=2.5 p95=3.9 p99=4.6 p99.9=5.7 max=5.7 mean=2.6 ms | status {200: 300}
+newest                   8 in flight: 800 req in 0.6 s = 1342.6 req/s | latency n=800 p50=5.7 p95=9.5 p99=11.4 p99.9=15.4 max=15.4 mean=5.9 ms | status {200: 800}
+oldest                   1 in flight: 300 req in 0.9 s = 321.4 req/s | latency n=300 p50=2.5 p95=6.0 p99=12.5 p99.9=42.6 max=42.6 mean=3.1 ms | status {200: 300}
+oldest                   8 in flight: 800 req in 0.6 s = 1356.4 req/s | latency n=800 p50=5.6 p95=9.8 p99=12.4 p99.9=16.2 max=16.2 mean=5.9 ms | status {200: 800}
+score                    1 in flight: 300 req in 0.8 s = 399.6 req/s | latency n=300 p50=2.4 p95=3.6 p99=5.6 p99.9=16.7 max=16.7 mean=2.5 ms | status {200: 300}
+score                    8 in flight: 800 req in 0.5 s = 1750.3 req/s | latency n=800 p50=4.1 p95=8.0 p99=11.3 p99.9=23.9 max=23.9 mean=4.6 ms | status {200: 800}
+status=pending newest    1 in flight: 300 req in 0.7 s = 440.6 req/s | latency n=300 p50=2.2 p95=3.4 p99=5.1 p99.9=6.9 max=6.9 mean=2.3 ms | status {200: 300}
+status=pending newest    8 in flight: 800 req in 0.5 s = 1574.4 req/s | latency n=800 p50=4.7 p95=8.5 p99=11.1 p99.9=13.4 max=13.4 mean=5.1 ms | status {200: 800}
+kind=clutch newest       1 in flight: 300 req in 0.7 s = 404.8 req/s | latency n=300 p50=2.2 p95=3.8 p99=6.5 p99.9=14.1 max=14.1 mean=2.5 ms | status {200: 300}
+kind=clutch newest       8 in flight: 800 req in 0.6 s = 1400.2 req/s | latency n=800 p50=5.4 p95=9.8 p99=12.3 p99.9=17.5 max=17.5 mean=5.7 ms | status {200: 800}
+min_score=80 score       1 in flight: 300 req in 0.7 s = 448.5 req/s | latency n=300 p50=2.1 p95=3.0 p99=4.5 p99.9=7.1 max=7.1 mean=2.2 ms | status {200: 300}
+min_score=80 score       8 in flight: 800 req in 0.5 s = 1640.2 req/s | latency n=800 p50=4.7 p95=8.1 p99=9.8 p99.9=11.6 max=11.6 mean=4.8 ms | status {200: 800}
+tournament name ILIKE    1 in flight: 300 req in 1.4 s = 209.8 req/s | latency n=300 p50=4.5 p95=6.8 p99=10.0 p99.9=21.0 max=21.0 mean=4.8 ms | status {200: 300}
+tournament name ILIKE    8 in flight: 800 req in 1.1 s = 757.0 req/s | latency n=800 p50=9.8 p95=19.2 p99=23.3 p99.9=36.6 max=36.6 mean=10.5 ms | status {200: 800}
+team ILIKE               1 in flight: 300 req in 1.5 s = 200.2 req/s | latency n=300 p50=4.7 p95=6.8 p99=8.0 p99.9=13.1 max=13.1 mean=5.0 ms | status {200: 300}
+team ILIKE               8 in flight: 800 req in 1.2 s = 674.5 req/s | latency n=800 p50=11.1 p95=19.9 p99=24.4 p99.9=27.2 max=27.2 mean=11.8 ms | status {200: 800}
+player name ILIKE        1 in flight: 300 req in 5.2 s = 57.3 req/s | latency n=300 p50=16.6 p95=23.8 p99=34.7 p99.9=48.2 max=48.2 mean=17.5 ms | status {200: 300}
+player name ILIKE        8 in flight: 800 req in 2.9 s = 279.1 req/s | latency n=800 p50=26.9 p95=46.3 p99=54.4 p99.9=71.9 max=71.9 mean=28.6 ms | status {200: 800}
+verified=true newest     1 in flight: 300 req in 0.7 s = 424.4 req/s | latency n=300 p50=2.1 p95=3.6 p99=5.8 p99.9=10.8 max=10.8 mean=2.4 ms | status {200: 300}
+verified=true newest     8 in flight: 800 req in 0.6 s = 1334.5 req/s | latency n=800 p50=5.6 p95=10.3 p99=15.2 p99.9=21.7 max=21.7 mean=6.0 ms | status {200: 800}
+tournament ILIKE no match 1 in flight: 300 req in 1.3 s = 237.3 req/s | latency n=300 p50=3.9 p95=6.1 p99=7.5 p99.9=31.3 max=31.3 mean=4.2 ms | status {200: 300}
+tournament ILIKE no match 8 in flight: 800 req in 0.8 s = 988.2 req/s | latency n=800 p50=7.6 p95=14.5 p99=16.9 p99.9=20.7 max=20.7 mean=8.1 ms | status {200: 800}
+team ILIKE no match      1 in flight: 300 req in 1.4 s = 219.0 req/s | latency n=300 p50=4.6 p95=5.9 p99=7.5 p99.9=27.1 max=27.1 mean=4.6 ms | status {200: 300}
+team ILIKE no match      8 in flight: 800 req in 1.1 s = 706.6 req/s | latency n=800 p50=10.8 p95=20.4 p99=26.1 p99.9=33.0 max=33.0 mean=11.3 ms | status {200: 800}
+player ILIKE no match    1 in flight: 300 req in 0.6 s = 512.8 req/s | latency n=300 p50=1.8 p95=3.0 p99=4.7 p99.9=7.6 max=7.6 mean=1.9 ms | status {200: 300}
+player ILIKE no match    8 in flight: 800 req in 0.4 s = 2162.9 req/s | latency n=800 p50=3.5 p95=6.1 p99=7.5 p99.9=9.2 max=9.2 mean=3.7 ms | status {200: 800}
+assigned_to (none) newest 1 in flight: 300 req in 0.4 s = 741.1 req/s | latency n=300 p50=1.2 p95=2.2 p99=3.6 p99.9=4.7 max=4.7 mean=1.3 ms | status {200: 300}
+assigned_to (none) newest 8 in flight: 800 req in 0.3 s = 2455.5 req/s | latency n=800 p50=3.2 p95=5.4 p99=6.8 p99.9=10.2 max=10.2 mean=3.2 ms | status {200: 800}
+keyset pagination, newest, pages 1..100: n=100 p50=2.8 p95=4.7 p99=6.0 p99.9=7.1 max=7.1 mean=3.0 ms
+# CPU during run: csl-api 11.09 s (pid 9465), postgres backends of db csl_perf_a10_t271 42.66 s (21 backends, 0 exited mid-run), all postgres processes 42.72 s, wall 29.00 s
+# loadavg 2.93 2.11 2.51 at 12:34:13 UTC (after queue)
+[12:34:13] run 1 end

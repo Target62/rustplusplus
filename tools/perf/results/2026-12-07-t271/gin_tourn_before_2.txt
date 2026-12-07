@@ -1,0 +1,25 @@
+Limit  (cost=873.49..873.49 rows=1 width=851) (actual time=2.514..2.516 rows=0 loops=1)
+  Buffers: shared hit=206
+  ->  Sort  (cost=873.49..873.49 rows=1 width=851) (actual time=2.512..2.514 rows=0 loops=1)
+        Sort Key: c.created_at DESC, c.id DESC
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=206
+        ->  Nested Loop Left Join  (cost=851.54..873.48 rows=1 width=851) (actual time=2.484..2.485 rows=0 loops=1)
+              Join Filter: (ae.id = c.assigned_editor)
+              Buffers: shared hit=200
+              ->  Nested Loop  (cost=851.54..864.51 rows=1 width=841) (actual time=2.483..2.484 rows=0 loops=1)
+                    Join Filter: (u.id = c.owner_id)
+                    Buffers: shared hit=200
+                    ->  Bitmap Heap Scan on clips c  (cost=851.54..855.55 rows=1 width=823) (actual time=2.483..2.483 rows=0 loops=1)
+                          Recheck Cond: ((tournament_name ~~* '%zzznomatch%'::text) AND (upload_status = 'uploaded'::text))
+                          Filter: (quarantined_at IS NULL)
+                          Buffers: shared hit=200
+                          ->  Bitmap Index Scan on clips_tournament_name_trgm_idx  (cost=0.00..851.54 rows=1 width=0) (actual time=2.477..2.478 rows=0 loops=1)
+                                Index Cond: (tournament_name ~~* '%zzznomatch%'::text)
+                                Buffers: shared hit=200
+                    ->  Seq Scan on users u  (cost=0.00..5.65 rows=265 width=34) (never executed)
+              ->  Seq Scan on users ae  (cost=0.00..5.65 rows=265 width=26) (never executed)
+Planning:
+  Buffers: shared hit=559
+Planning Time: 2.002 ms
+Execution Time: 2.621 ms
