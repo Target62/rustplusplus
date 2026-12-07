@@ -1077,3 +1077,80 @@ phase-3 gate. Performance budget has a catch-up line.
 
 ### Recommended next steps
 1. Lead decides on ADR-0018. Phase 0 (`single` unchanged) can start in parallel.
+
+## 2026-12-07 — T2.87: ADR-0018 amended with the T2.86 phase-0 findings
+
+### Tasks completed
+Read ADR-0018 (accepted 2026-12-07), the AGENT-08a T2.86 section "ADR ambiguities resolved and
+defects found" (items 1–7), `services/api/src/cluster.rs`, `services/api/src/config.rs`
+(`is_pg_url`, `validate_cluster`), `services/api/src/maintenance.rs` (prune) and migration
+`20261219100001_adr0018_cluster.sql`. Amended the accepted ADR in the style of its earlier
+amendments: a dated paragraph "Amendment (2026-12-07, from T2.86; Agent 01, T2.87)" after the
+review notes listing items 1–7, the affected statements fixed in place with a "(T2.87)" marker,
+and the heading's amendment list extended. No decision changes; no wire or contract change.
+
+Defects fixed in place:
+1. `pg_locks` database filter: the Decision 1 `CSLSINGL` existence query now has
+   `AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`; Decision 4's
+   key-layout paragraph states the general rule (every `pg_locks` query not filtered by
+   `pid = pg_backend_pid()` filters by database); the squatter check (Decision 4) and "Leader
+   present" (Decision 7, RE-16) say so; the ownership predicate is noted as safe as written.
+2. Catch-up step 2: the cutoff `t_lost − 60 s` is a bound `timestamptz` parameter (or the stable
+   `$1::timestamptz - interval '60 seconds'`), never an inline `clock_timestamp()`. Extended to
+   the 10 min prune of `realtime_outbox`/`api_instances` (`now()` or a bound value); the `in`
+   handler's PK-lookup horizon is noted as unaffected.
+3. Guard liveness: Decision 1 has a new bullet: `SELECT pg_backend_pid()` compared with the
+   session's pid on every tick, also when all locks are held; any error/timeout/mismatch ends the
+   session and reconnects with backoff, never a retry on the same session. Failure-modes row
+   "Transaction pooler in the session URL" mentions the pid check.
+
+Clarifications recorded (amendment items 4–7; 4–6 also in place in Decisions 1 and 2):
+4. Usable session URL = `postgres://`/`postgresql://` URL that sqlx parses; a set
+   `CSL_DATABASE_SESSION_URL` is validated in both modes; no pooler heuristics; no URL in messages.
+5. The guard connects with the session URL in both modes; in `postgres` mode the `CSLSINGL`
+   check moves to the leader session in phase 1 (as Decision 1 and the connection budget say).
+6. `realtime_outbox` column types as built (`id bigint identity`, `created_at timestamptz
+   DEFAULT clock_timestamp()`, `server_id uuid`, `secret_epoch integer`, `seqs bigint[]`,
+   `touched uuid[]`, `ended jsonb` = array of `[match id, winner or null]`), no foreign keys;
+   `event_matches` left to phase 1 (expand-only column if needed).
+7. Guard without the Decision 4 TCP options in phase 0. **One addition beyond a pure
+   clarification:** the T2.86 wording "until phase 2 moves the roles to the leader session" holds
+   for `postgres` mode only. In `single` mode the guard keeps holding `CSLLDENG`/`CSLLDMNT`
+   (Decision 1, RE-3) after phase 2, and a `postgres` instance started at the mode switch waits
+   for them; after a silent host loss that wait would be the server's TCP defaults (hours). So the
+   ADR now requires the `single`-mode guard to set and `SHOW`-check the same four options from
+   phase 2 (Decision 1 bullet, task 11). The lead may strike this if the wait is accepted instead.
+
+Implementation tasks updated so the tests carry the fixes: Agent 08 task 2 (pid check, retake
+after reconnect, other-database test, already done in T2.86), task 7 (`EXPLAIN` with the bound
+cutoff), task 11 (database filter, reuse `cluster::single_instance_live`, TCP options on the
+`single` guard), task 12 (squatter on another database not logged).
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0018 only), `docs/agents/AGENT-01-architecture.md`.
+* Checked, not changed: `API.md` and `ARCHITECTURE.md` restate none of these queries (only the
+  "process-local (F-08d)" notes, which change with phases 1–2). No code, no `csl-contracts`.
+
+### Tests
+* `cargo fmt --all --check`: clean (exit 0). Docs-only change; clippy/test/Windows/pnpm are
+  unaffected and were not run.
+* Added ADR prose lines are within 100 columns (script over the diff; table rows excepted).
+
+### Outstanding issues
+* `services/api/src/maintenance.rs:189,195` (phase 0) prune with
+  `created_at < clock_timestamp() - interval '10 minutes'` / the same on `last_seen_at`: the
+  volatile form the amendment now rules out (a sequential scan of each table per prune run;
+  small tables today, so low impact).
+* The heading line of ADR-0018 is over 100 columns, as before.
+
+### Dependencies on other agents
+* **Agent 08:** (a) change the two prune deletes to `now() - interval '10 minutes'` or a bound
+  value (amendment item 2); (b) build phase 1–2 against the amended text: database filter in the
+  squatter and leader-present queries, bound cutoff in catch-up step 2, TCP options on the
+  `single`-mode guard in phase 2 (item 7).
+* **Agent 11:** carry items 1–3 and 7 into the phase-1/2 implementation reviews (§12).
+* **Lead:** confirm the item-7 phase-2 requirement (or accept the longer wait and strike it).
+
+### Recommended next steps
+1. Agent 08 phase 1 (bus, listener, `hb`, catch-up) against the amended ADR.
+2. Agent 08 small follow-up for the prune cutoff (item 2), with an `EXPLAIN` test.

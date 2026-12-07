@@ -895,7 +895,7 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86) · 2026-12-07
 
 Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74.
 
@@ -932,6 +932,70 @@ server) and RE-23 (catch-up indexes). RE-24 (optional) is declined, in one line:
 fact transactions last only for a full-queue incident, which the alerts and the runbook end
 within minutes, and a second sender mode adds state to test for little gain at N ≤ 3. The
 review's B.8 adds items 12–16 to the §12 checklist.
+
+Amendment (2026-12-07, from T2.86; Agent 01, T2.87): the phase-0 implementation
+(`services/api/src/cluster.rs`, migration `20261219100001_adr0018_cluster.sql`, Agent 08 report
+T2.86 items 1–7) found three defects in this text and resolved four ambiguities. The defects
+are fixed in place below, each marked "(T2.87)"; phases 1 and 2 are built against the fixed
+text. No decision changes, no wire or contract change (ADR-0003).
+1. **Every `pg_locks` query that is not filtered by `pid = pg_backend_pid()` also filters
+   `database = (SELECT oid FROM pg_database WHERE datname = current_database())`.**
+   Advisory locks are per database, but `pg_locks` lists those of every database of the
+   server, so without the condition a `single` instance, a leader or a squatter on another
+   database of the same server (a second deployment, a test database) is counted here. Fixed
+   in Decision 1 (the `CSLSINGL` existence check), Decision 4 (key layout, squatter check)
+   and Decision 7 (leader present). The Decision 4 ownership predicate is already safe: it
+   filters `pid = pg_backend_pid()`, a backend of this database.
+2. **A range predicate on an indexed timestamp never compares with an inline
+   `clock_timestamp()`.** It is volatile, so the planner cannot use it as an index bound and
+   scans the table (T2.86: `EXPLAIN` of catch-up step 2 written that way shows a sequential
+   scan of `realtime_outbox`, not `realtime_outbox_created_idx`). The cutoff is a bound
+   parameter computed from database time the instance has already read (`t_lost`; `S` is read
+   with its own statement before step 1), or a stable expression of bound parameters
+   (`$1::timestamptz - interval '60 seconds'`). Fixed in catch-up step 2. The same rule applies
+   to the 10 min prune of `realtime_outbox` and `api_instances` (Decision 5); there `now()`
+   (stable, the transaction start) is precise enough. A single-row check by primary key (the
+   `in` handler's 10 min horizon) is unaffected.
+3. **The guard proves its session every tick.** It runs `SELECT pg_backend_pid()` first on
+   every tick and compares the result with the pid it read when the session opened, also when
+   it already holds every lock it wants (otherwise it sends nothing and never notices a dropped
+   connection). Any error, timeout or mismatch ends the session: close, reconnect with backoff,
+   compete again; never a retry on the same session. A mismatch also catches a
+   transaction-mode pooler that moved the session to another backend, which then holds none
+   of the guard's locks. Fixed in Decision 1.
+
+Clarifications (4–6 change no behaviour of the earlier text; 7 adds one phase-2 requirement):
+4. **Usable session URL:** a `postgres://` or `postgresql://` URL that sqlx parses (sqlx
+   itself accepts any scheme and would fail only at connect time). A set
+   `CSL_DATABASE_SESSION_URL` must be usable in either mode, because the `single`-mode guard
+   connects with it; `postgres` mode also requires the effective session URL (the main URL by
+   default) to be usable. Both are startup errors whose messages never echo a URL. There is no
+   pooler detection by host name or port: the phase-1 startup probe and the guard's pid check
+   (3) are the checks for a transaction pooler.
+5. **The guard connects with the session URL in both modes** (the earlier text named it only
+   for the listener and the leader session). With the default it is the main URL, so existing
+   deployments need no new setting. In `postgres` mode the `CSLSINGL` check moves onto the
+   leader session in phase 1, as Decision 1 and the connection budget say; the phase-0 guard
+   runs it on its own connection only because `postgres` mode cannot start before phase 2.
+6. **`realtime_outbox` column types:** `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`,
+   `created_at timestamptz NOT NULL DEFAULT clock_timestamp()`, `server_id uuid`,
+   `secret_epoch integer`, `seqs bigint[]`, `touched uuid[]` (match ids whose live state
+   changed, `IngestOutcome.touched`) and `ended jsonb` (a JSON array of `[match id, winner team
+   key or null]`, `IngestOutcome.ended`); no foreign keys. `api_instances` and
+   `maintenance_runs` carry no foreign keys either (`UNLOGGED` or pruned). Whether
+   `telemetry_events.match_id` always equals `IngestOutcome.event_matches` is still decided in
+   phase 1 (task 10); if it does not, phase 1 adds `event_matches uuid[]` in a later
+   expand-only migration.
+7. **Keepalive options and the guard.** The phase-0 guard does not set the Decision 4 TCP
+   options (`tcp_keepalives_*`, `tcp_user_timeout`); they are specified for the leader
+   session, which holds the `postgres`-mode roles from phase 2. So after a silent loss of the
+   guard's host the server releases the guard's locks only after its own TCP defaults (hours).
+   That is harmless in phase 0, where no `postgres` instance can wait for them. It is not
+   harmless from phase 2: a `single` guard still holds `CSLLDENG` and `CSLLDMNT` (Decision 1),
+   and a `postgres` instance started at the mode switch would wait for them. **With phase 2 the
+   `single`-mode guard therefore sets the same four options and checks them with `SHOW`** (they
+   are user-settable and cost nothing), so its locks are released about 25 s after a silent
+   loss on a direct connection, as the leader session's are.
 
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
@@ -984,7 +1048,11 @@ Decision:
    * `CSL_DATABASE_SESSION_URL` (optional, default `CSL_DATABASE_URL`) is used for two dedicated
      connections per instance: the listener (2) and the leader session (4). Both need a real
      session: `LISTEN` and session advisory locks do not work through a transaction-mode pooler
-     (PgBouncer `pool_mode=transaction`, the pooled endpoints of hosted Postgres). At startup in
+     (PgBouncer `pool_mode=transaction`, the pooled endpoints of hosted Postgres). The guard
+     below connects with it too, in both modes (T2.87). A set `CSL_DATABASE_SESSION_URL` must be
+     usable in either mode, and in `postgres` mode the effective session URL must be: a
+     `postgres://` or `postgresql://` URL that sqlx parses; otherwise startup fails, and the
+     message never echoes the URL (T2.87). At startup in
      `postgres` mode the instance runs `LISTEN` on the listener connection, sends a probe
      notification **over the main pool**, and fails startup if it does not arrive within 5 s.
      The probe must use a different connection: through a transaction pooler, a `LISTEN` and a
@@ -1003,9 +1071,14 @@ Decision:
      at startup and then every 60 s:
      ```sql
      SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                      AND database = (SELECT oid FROM pg_database
+                                       WHERE datname = current_database())
                       AND classid = x'43534C53'::bigint::oid AND objid = x'494E474C'::bigint::oid
                       AND objsubid = 1 AND granted)
      ```
+     The `database` condition is required (T2.87): `pg_locks` lists the advisory locks of every
+     database of the server, so without it a `single` instance of another deployment or a test
+     database on the same server would count as live here.
      `true` means a `single` instance is live and logs the same error. Taking and releasing the
      lock instead would make two `postgres` instances that check at the same moment each see the
      other's brief hold as a `single` instance (verified in review A.4). Warn only, never refuse
@@ -1019,7 +1092,18 @@ Decision:
        or not it holds them.
      * The guard is started only from the binary's `serve` path. `build_state`, the test suite
        and library users see no change, and parallel test states never contend for `CSLSINGL`.
+     * **Liveness statement every tick (T2.87).** Each tick first runs `SELECT pg_backend_pid()`
+       and compares the result with the pid read when the session opened, also when the guard
+       already holds every lock it wants (otherwise it would send nothing and never notice a
+       dropped connection). Any error, timeout or mismatch ends the session: the guard closes
+       the connection, reconnects with backoff and competes again, never retrying a statement
+       on the same session (Decision 4, re-entrant locks). A mismatch means the session was
+       moved to another backend (a transaction-mode pooler), which holds none of its locks.
      * A guard connection failure logs `warn` with backoff and never affects serving.
+     * From phase 2 the `single`-mode guard also sets and checks (`SHOW`) the four TCP options
+       of the leader session (Decision 4), because it still holds the role locks that a
+       `postgres` instance started at the mode switch waits for (T2.87; phase 0 runs without
+       them).
      * The cost in `single` mode is one idle connection.
 2. **Cross-instance delivery: `LISTEN/NOTIFY`, payloads are ids only and only hints.**
    * One channel, `csl_cluster_v1`. Every instance holds one `LISTEN` connection
@@ -1048,14 +1132,20 @@ Decision:
      server_id, secret_epoch, seqs bigint[], touched uuid[], ended jsonb)`, written in the same
      transaction as the events. A listener reloads the accepted events by the primary key
      `(server_id, secret_epoch, seq = ANY(seqs))` and the per-event match id from
-     `telemetry_events.match_id` (Agent 08 confirms that column always equals
-     `IngestOutcome.event_matches`; otherwise add an `event_matches uuid[]` column).
+     `telemetry_events.match_id` (Agent 08 confirms in phase 1 that this column always equals
+     `IngestOutcome.event_matches`; otherwise phase 1 adds an `event_matches uuid[]` column in a
+     later expand-only migration). Column types as built in phase 0 (T2.87): `id bigint
+     GENERATED ALWAYS AS IDENTITY PRIMARY KEY`, `created_at timestamptz DEFAULT
+     clock_timestamp()`, `server_id uuid`, `secret_epoch integer`, `touched` the match ids whose
+     live state changed (`IngestOutcome.touched`), `ended` a JSON array of `[match id, winner
+     team key or null]` (`IngestOutcome.ended`); no foreign keys (rows live 10 min).
      * The outbox row is the **last statement** of the ingest transaction before the `in`
        notification: after the seq-guard row lock (`seqguard.rs:200`), so one server's outbox
        ids are in commit order, and with `created_at = clock_timestamp()`, so `created_at` is
        close to the commit.
      * Prune deletes rows older than 10 min, in both modes (a rollback to `single` leaves rows
-       behind).
+       behind). Its cutoff is `now() - interval '10 minutes'` (stable) or a bound parameter, not
+       an inline `clock_timestamp()`, so the delete can use the `created_at` index (T2.87).
    * **Atomicity and ordering.** `rf`, `hl`, `cq` and `in` are each sent inside the transaction
      that makes their fact true. A notification sent inside a transaction is delivered only at
      commit and never after a rollback. PostgreSQL delivers notifications in commit order, so
@@ -1161,7 +1251,12 @@ Decision:
           insert and the commit (the insert is the transaction's last statement) and identity
           values that commit out of order across servers. The step first selects only the ids
           in the window (index `realtime_outbox (created_at)`, RE-23), drops the processed ones,
-          and loads only the new rows, so a wide margin costs only an index read;
+          and loads only the new rows, so a wide margin costs only an index read. The cutoff
+          `t_lost − 60 s` is a bound `timestamptz` parameter (or the stable expression
+          `$1::timestamptz - interval '60 seconds'` of one), computed from database time the
+          instance has already read; it is never written with an inline `clock_timestamp()`,
+          which is volatile, so the planner cannot use it as an index bound and scans the table
+          (T2.87; T2.86 verified both plans with `EXPLAIN`);
        3. highlights: deliver rows with `status IN ('detected','delivered')` and
           `created_at >= max(t_lost_ms − 60000, $now_ms − 300000)` (`bigint` ms, RE-14) whose
           `user_id` has a local socket. The partial index
@@ -1256,7 +1351,11 @@ Decision:
    `0x4353_4C4C_4445_4E47`) and `maintenance` (`CSLLDMNT`, `0x4353_4C4C_444D_4E54`). They share
    the bigint advisory key space with the existing transaction locks (`CSLUPCAP`, `CSLMONCR`,
    `hashtextextended` keys); the constants differ. In `pg_locks` a key appears as
-   `classid` = high 32 bits (`0x4353_4C4C`), `objid` = low 32 bits, `objsubid = 1`.
+   `classid` = high 32 bits (`0x4353_4C4C`), `objid` = low 32 bits, `objsubid = 1`, and
+   `database` = the oid of the database the lock was taken in. `pg_locks` lists the advisory
+   locks of **every** database of the server, so every `pg_locks` query that is not filtered by
+   `pid = pg_backend_pid()` also filters `database = (SELECT oid FROM pg_database WHERE datname =
+   current_database())` (T2.87).
    * **Leader session.** Each instance holds one leader-session connection on the session URL:
      one dedicated `PgConnection`, never a pool connection, and never reconnected while it
      holds a role. Any error or timeout on it demotes first (except a failed `hb` send and a
@@ -1335,6 +1434,8 @@ Decision:
                        AND classid = x'43534C4C'::bigint::oid AND objid = x'44454E47'::bigint::oid
                        AND objsubid = 1 AND granted)
      ```
+     It needs no `database` condition: `pid = pg_backend_pid()` already restricts it to this
+     session's own backend, which is connected to this database (T2.87).
      **Statement form (RE-11).** Fenced upserts are written
      `INSERT … SELECT … WHERE <ownership predicate> ON CONFLICT … DO UPDATE …` (batches:
      `INSERT … SELECT … FROM unnest(…) WHERE <ownership predicate> ON CONFLICT …`), and the
@@ -1361,8 +1462,10 @@ Decision:
      (`pg_backend_pid()`) in its `api_instances` row. The elector logs `error` every 60 s when a
      role lock is held by a backend that is not the leader session of a live `api_instances`
      row (`pg_locks` joined with `pg_stat_activity`; the log names the holder's `usename` and
-     `application_name`). A `single` instance holding the roles (Decision 1) shows up there too,
-     which is correct.
+     `application_name`). The query filters `pg_locks.database` to the current database
+     (T2.87), so a role lock held on another database of the same server (another deployment,
+     a test database) is not reported. A `single` instance holding the roles (Decision 1) shows
+     up there too, which is correct.
    * **Engine leader.** In `postgres` mode, ingest no longer calls `sink.process`
      (`telemetry.rs:198,203-219`): it persists, writes the outbox row and sends `in`, and the
      plugin's ack returns after that commit (it no longer waits for the engine; ingest never
@@ -1505,8 +1608,9 @@ Decision:
      8 MB of queue) and a configuration-mismatch flag. Agent 13's alerts read these over the
      existing monitor route instead of running SQL from the backup container.
      * **Leader present (RE-16)** means a live `api_instances` row lists the role **and** its
-       `leader_pid` holds the role's lock in `pg_locks` (`granted`). A lock held by a squatter,
-       or a row whose pid does not hold the lock, does not count.
+       `leader_pid` holds the role's lock in `pg_locks` (`granted`, and `database` = the
+       current database, T2.87). A lock held by a squatter, or a row whose pid does not hold
+       the lock, does not count.
    * Refresh counters and `dropped_slow` stay per-instance log lines (they carry the instance
      id).
 8. **Deploys.** Run `csl-api migrate` as the release step with `CSL_AUTO_MIGRATE=false`
@@ -1539,7 +1643,7 @@ Failure modes:
 | A maintenance job hangs while the leader's heartbeat is fine | That job stops | `last_success_at` alert (5). |
 | Maintenance leader dies mid-run | The run stops | Jobs are idempotent and bounded; the next leader runs them at its next interval. |
 | PostgreSQL down | Everything down (as today) | Re-election and catch-up when it returns; sockets stay open meanwhile (2). |
-| Transaction pooler in the session URL | `LISTEN` and session locks silently broken | Startup probe over the main pool fails startup when sent but not received (1; a `54000` on the probe does not, RE-20); fenced writes fail closed (4). |
+| Transaction pooler in the session URL | `LISTEN` and session locks silently broken | Startup probe over the main pool fails startup when sent but not received (1; a `54000` on the probe does not, RE-20); fenced writes fail closed (4); the guard's per-tick pid check ends a session moved to another backend (1, T2.87). |
 | A `single`-mode instance next to others | Its revocations and batches are not pushed. While it holds `CSLLDENG`, the batches the `postgres` instances receive reach no engine (they no longer call `sink.process`), so those highlights are lost until the mode is fixed (correctness only; review A.2) | Guard lock logs `error` every 60 s (the `postgres`-mode check reads `pg_locks` and never takes the lock, RE-13); it holds the role locks so no second engine starts (1); the engine-leader-present alert fires (7). |
 | Configuration or `CSL_SECRET_KEY` differs between instances | Secret decryption, CSRF or proxy trust differ (row 17) | Fingerprint mismatch logs `error` and shows in health (7). |
 | Mixed versions during a deploy | Unknown kinds ignored | Counter, backstops, expand/contract migrations (8). |
@@ -1726,8 +1830,12 @@ migration.
    parsing; each startup error; `single` still accepts `CSL_WS_REVALIDATE_S=3600`.
 2. Guard in `single` mode (1): a dedicated `PgConnection`, started only from `serve`, holding
    `CSLSINGL` and trying `CSLLDENG`/`CSLLDMNT` every 60 s; connection failure logs `warn` with
-   backoff. Tests: a second `single` guard on the same database logs `error` and gets no role
-   lock; `build_state` takes no lock; a dropped guard connection does not affect serving.
+   backoff; a `SELECT pg_backend_pid()` liveness check against the session's pid on every tick
+   (T2.87). Tests: a second `single` guard on the same database logs `error` and gets no role
+   lock; `build_state` takes no lock; a dropped guard connection does not affect serving and,
+   with every lock held, is noticed at the next tick and the locks are taken again after the
+   reconnect; a `single` instance on another database of the same server is not a conflict
+   (done in T2.86).
 3. Migration `…_adr0018_cluster.sql` with the four tables (2, 5, 7; `api_instances` with
    `echo_at` and `maintenance_since`; `realtime_outbox` with indexes on `(created_at)` and
    `(server_id, id)`, RE-22, RE-23), the partial index `highlights (created_at) WHERE status
@@ -1776,8 +1884,10 @@ migration.
    it; each run reads its start `S` in database time before step 1, and `t_lost` advances to
    `S` only after every step succeeded (RE-21); step 1 with the fail-closed predicate; step 2
    with the 60 s margin and a 10 min processed set, selecting ids first and loading only new
-   rows (RE-23); step 3 over `detected` and `delivered` rows within 5 min, compared in `bigint`
-   ms (RE-14); a handler's database error, a failed `hb` send and an `hb` with `c` schedule
+   rows (RE-23), its cutoff a bound parameter, never an inline `clock_timestamp()` (T2.87;
+   test: `EXPLAIN` of the statement as sent, with the cutoff bound, uses
+   `realtime_outbox_created_idx`); step 3 over `detected` and `delivered` rows within 5 min,
+   compared in `bigint` ms (RE-14); a handler's database error, a failed `hb` send and an `hb` with `c` schedule
    catch-up (RE-12, RE-18). Tests: a handler error during a 90 s database outage while echoes
    keep arriving still delivers the lost `hl` and `in` rows on the retry; a run whose step 3
    fails leaves `t_lost` unchanged; a family row deleted during the gap closes the socket; an
@@ -1811,11 +1921,13 @@ migration.
     holding a role; keepalive settings and `tcp_user_timeout` checked with `SHOW`; 5 s
     `pg_try_advisory_lock` without retry on the same session; release by close or
     `pg_advisory_unlock_all()`; the pid recorded in `api_instances`; the `CSLSINGL` check every
-    60 s as a read-only `pg_locks` existence check that never takes the lock (RE-13); a `watch`
-    of roles. Tests: two electors give one leader per role; killing the leader's session moves
-    the role within 40 s; a lock taken twice is released by `pg_advisory_unlock_all()`; a
-    `SHOW` mismatch logs `warn`; two `postgres` instances checking `CSLSINGL` at the same moment
-    (repeated many times) never log the guard `error`.
+    60 s as a read-only `pg_locks` existence check that never takes the lock (RE-13), filtered
+    to the current database (T2.87; reuse `cluster::single_instance_live`); a `watch` of roles;
+    the four TCP options also on the `single`-mode guard (T2.87). Tests: two electors give one
+    leader per role; killing the leader's session moves the role within 40 s; a lock taken
+    twice is released by `pg_advisory_unlock_all()`; a `SHOW` mismatch logs `warn`, on the
+    leader session and on the `single` guard; two `postgres` instances checking `CSLSINGL` at
+    the same moment (repeated many times) never log the guard `error`.
 12. Heartbeat, lease check and squatter check (4): the 5 s/3 s lease heartbeat
     (`SELECT clock_timestamp()`); demote then close on any error or timeout of the lease
     statement, and on a connection failure or the 3 s client timeout of the `hb` transaction;
@@ -1823,7 +1935,8 @@ migration.
     since the last lease heartbeat, monotonic clock) before every leader action; the `error`
     log for a role lock held by a backend that is not a live instance's leader session. Tests:
     with the heartbeat stalled for 9 s (injected clock), the next action demotes instead of
-    running; a foreign session holding `CSLLDMNT` is logged with its `usename`; a `55P03` and a
+    running; a foreign session holding `CSLLDMNT` is logged with its `usename`, and one holding
+    it on another database of the same server is not (T2.87); a `55P03` and a
     `54000` in the `hb` transaction keep the roles and the session; `SHOW synchronous_commit`
     inside the `hb` transaction reads `off`.
 13. Fenced writes (4): the ownership predicate on snapshot upserts, the stats row and the
