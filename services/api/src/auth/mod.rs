@@ -204,24 +204,32 @@ pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sq
 }
 
 /// Apply the staff lifetime to `family_id` if its user holds editor/admin; returns the
-/// family's (possibly shortened) `expires_at` and whether it is a staff session.
+/// family's (possibly shortened) `expires_at`, whether it is a staff session, and its
+/// `revoked_at`. The `UPDATE` takes the family row lock and `RETURNING` reads the latest
+/// committed version, so under READ COMMITTED this is the fresh read that a joined
+/// `SELECT … FOR UPDATE OF t` cannot give (ADR-0017, D17-04 (i)). Lock order everywhere is
+/// token row, then family row; the revoke paths lock only families, so there is no cycle.
 async fn clamp_staff_family(
     conn: &mut sqlx::PgConnection,
     family_id: Uuid,
-) -> Result<(i64, bool), sqlx::Error> {
+) -> Result<(i64, bool, Option<i64>), sqlx::Error> {
     let row = sqlx::query(&format!(
         "UPDATE token_families f
             SET expires_at = CASE WHEN {STAFF_ROLES_SQL}
                                   THEN LEAST(f.expires_at, f.created_at + $2)
                                   ELSE f.expires_at END
           WHERE f.id = $1
-          RETURNING f.expires_at, {STAFF_ROLES_SQL} AS staff"
+          RETURNING f.expires_at, f.revoked_at, {STAFF_ROLES_SQL} AS staff"
     ))
     .bind(family_id)
     .bind(to_ms(browser::POLICY.staff_session_max_s))
     .fetch_one(&mut *conn)
     .await?;
-    Ok((row.try_get("expires_at")?, row.try_get("staff")?))
+    Ok((
+        row.try_get("expires_at")?,
+        row.try_get("staff")?,
+        row.try_get("revoked_at")?,
+    ))
 }
 
 fn to_ms(secs: u64) -> i64 {
@@ -240,7 +248,7 @@ pub async fn issue_tokens(
     let now = now_ms();
     let access = random_token();
     let refresh = random_token();
-    let (family_expires, staff) = clamp_staff_family(conn, family_id).await?;
+    let (family_expires, staff, _) = clamp_staff_family(conn, family_id).await?;
     let refresh_ttl = if staff {
         state
             .cfg
@@ -353,8 +361,7 @@ pub async fn rotate_refresh(
     let now = now_ms();
     let mut tx = state.db.begin().await?;
     let Some(row) = sqlx::query(
-        "SELECT t.id, t.family_id, t.expires_at AS t_exp, t.used_at, f.user_id,
-                f.revoked_at, f.expires_at AS f_exp
+        "SELECT t.id, t.family_id, t.expires_at AS t_exp, t.used_at, f.user_id
          FROM refresh_tokens t JOIN token_families f ON f.id = t.family_id
          WHERE t.token_hash = $1 FOR UPDATE OF t",
     )
@@ -368,10 +375,11 @@ pub async fn rotate_refresh(
     let family_id: Uuid = row.try_get("family_id")?;
     let user_id = UserId(row.try_get("user_id")?);
     let used_at: Option<i64> = row.try_get("used_at")?;
-    let revoked_at: Option<i64> = row.try_get("revoked_at")?;
     let t_exp: i64 = row.try_get("t_exp")?;
     // A player promoted to staff mid-session gets the staff lifetime from now on (SEC-005).
-    let (f_exp, _) = clamp_staff_family(&mut tx, family_id).await?;
+    // D17-04 (i): the family is re-read after the token row lock (the joined row may be a
+    // stale snapshot if we waited on a transaction that revoked the family).
+    let (f_exp, _, revoked_at) = clamp_staff_family(&mut tx, family_id).await?;
 
     if revoked_at.is_some() || t_exp <= now || f_exp <= now {
         return Ok(RefreshOutcome::Invalid);

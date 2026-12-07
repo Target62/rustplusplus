@@ -1157,3 +1157,49 @@ the audit log or the list; `last_used` and `.use`/`.rejected` throttling; prune 
    and poller once this is deployed (the migration is the only schema change).
 2. After deploy: create the first credential by `curl`, run the poller against the two new routes,
    then retire the staff refresh token.
+
+## 2026-12-07 — T2.48: ADR-0017 present-day refresh fixes (D17-04 i, D17-11)
+
+**Tasks completed.** The retry window itself is not implemented.
+* **D17-04 (i).** `clamp_staff_family` is an `UPDATE … RETURNING`, so it locks the family row and
+  reads the latest committed version. It now also returns `revoked_at`. `rotate_refresh` drops
+  `revoked_at` and `expires_at` from the joined locking `SELECT` and decides on the values read
+  after the token row lock. Lock order: token row, then family row. `revoke_family`,
+  `revoke_user_families` and the reuse branch only lock families (the reuse branch has already
+  locked the token), so there is no cycle. `issue_tokens` ignores the new third value. A waiter
+  now sees a family revoked by the transaction it waited for and answers 401 without issuing a
+  pair.
+* **D17-11.** `no_store()` in `app.rs` wraps routes in `Cache-Control: no-store` and
+  `Pragma: no-cache`, overriding any value, on 200 and error responses. Applied to
+  `POST /v1/auth/refresh`, `/v1/auth/device/token`, `/v1/auth/device` (returns the device code), and
+  the server-secret routes `POST /v1/admin/servers` and `.../{id}/rotate` (the list GET shares the
+  route, so it gets the headers too). Steam sign-in completion (`/auth/steam/callback`) returns
+  an HTML page and no tokens, so it is not wrapped (asserted in a test). The T2.46 monitoring
+  credential route is not in this base. After the merge, wrap it with `no_store(...)` so it matches
+  (a one-line change; its inline header can stay or go).
+
+**Files.** Modified `services/api/src/auth/mod.rs`, `services/api/src/app.rs`. Created
+`services/api/tests/t248_backend.rs`. `authenticate_token` was not touched.
+
+**Tests.**
+* `refresh_waiting_on_token_lock_sees_family_revoked_meanwhile`: connection 1 holds the token row
+  lock and revokes the family uncommitted, the refresh blocks (checked via `pg_stat_activity`),
+  then commit. Before the fix: `left: 200` (rotated in a revoked family), test failed. After: 401,
+  no new refresh row.
+* `token_responses_are_no_store`: device start, device token (pending, complete, consumed,
+  unknown), refresh (200, reuse 401, unknown 401), server register and rotate.
+* `cargo fmt --all --check` OK; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5187 cargo test --workspace` with
+  PostgreSQL 16 and moto: every `test result` line `ok`, 0 failed.
+* `tools/qa/e2e.sh --strict`: `1 passed; 0 failed` on 3 of 4 runs. The first run failed in
+  `e2e_server_pipeline` after about 41 s and I did not capture the cause; three immediate
+  reruns passed (about 57 s). I believe it is a transient (it ran straight after the full
+  workspace test run), but did not prove it.
+
+**Outstanding.** The e2e transient above. D17-04 (ii) (successor `FOR SHARE`) belongs to the window
+work and is not done.
+
+**Dependencies on other agents.** None. The desktop client's D17-09 is T2.49 (Agent 06/07).
+
+**Next steps.** Merge with T2.46 and wrap the monitoring-credential create route in `no_store()`.
+Then the retry window (RC-5 successor lock, RC-6 audit and counters).

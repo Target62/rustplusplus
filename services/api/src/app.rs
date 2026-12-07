@@ -152,6 +152,22 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/v1/admin/matches", Bearer),
 ];
 
+/// RFC 6749 §5.1 / ADR-0017 D17-11: responses that carry (or may carry) a credential must not
+/// be cached. Wraps a route so every response, errors included, has these headers.
+fn no_store<S: Clone + Send + Sync + 'static>(
+    route: axum::routing::MethodRouter<S, std::convert::Infallible>,
+) -> axum::routing::MethodRouter<S, std::convert::Infallible> {
+    route
+        .layer::<_, std::convert::Infallible>(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+        .layer::<_, std::convert::Infallible>(SetResponseHeaderLayer::overriding(
+            header::PRAGMA,
+            HeaderValue::from_static("no-cache"),
+        ))
+}
+
 pub fn router(state: AppState) -> Router {
     let cfg = &state.cfg;
     let mut app = Router::new()
@@ -159,9 +175,15 @@ pub fn router(state: AppState) -> Router {
         .route("/health/ready", get(ready))
         .route("/v1/time", get(time))
         // auth
-        .route("/v1/auth/device", post(auth::routes::device_start))
-        .route("/v1/auth/device/token", post(auth::routes::device_token))
-        .route("/v1/auth/refresh", post(auth::routes::refresh))
+        .route(
+            "/v1/auth/device",
+            no_store(post(auth::routes::device_start)),
+        )
+        .route(
+            "/v1/auth/device/token",
+            no_store(post(auth::routes::device_token)),
+        )
+        .route("/v1/auth/refresh", no_store(post(auth::routes::refresh)))
         .route("/v1/auth/logout", post(auth::routes::logout))
         .route("/v1/me", get(auth::routes::me).delete(account::delete))
         .route("/v1/me/export", get(account::export))
@@ -220,9 +242,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/admin/stats/telemetry", get(admin::telemetry_stats))
         .route(
             "/v1/admin/servers",
-            get(admin::servers_list).post(admin::servers_register),
+            no_store(get(admin::servers_list).post(admin::servers_register)),
         )
-        .route("/v1/admin/servers/{id}/rotate", post(admin::servers_rotate))
+        .route(
+            "/v1/admin/servers/{id}/rotate",
+            no_store(post(admin::servers_rotate)),
+        )
         .route("/v1/admin/servers/{id}", delete(admin::servers_deactivate))
         .route("/v1/admin/users", get(admin::users_list))
         .route(
@@ -231,7 +256,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/admin/monitoring-credentials",
-            get(monitoring::list).post(monitoring::create),
+            no_store(get(monitoring::list).post(monitoring::create)),
         )
         .route(
             "/v1/admin/monitoring-credentials/{id}",
