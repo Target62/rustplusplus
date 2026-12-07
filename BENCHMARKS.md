@@ -165,8 +165,163 @@ Limits: in a plain browser the production app shows the "open from the desktop a
 | H7 | Save latency is disk-bound (file write adds 40-70 % over mux-to-memory) | None needed now; recheck on Windows | Agent 02 |
 | H8 | Home screen: 3 infinite CSS animations = 15 % of a core in software-GL Chromium | Reduce, or animate transform/opacity only; confirm the motion gate in WebView2 (F-36) | Agent 07 |
 
-Not a performance issue but noticed: the admin queue does not filter quarantined clips (Agent 08).
+Not a performance issue but noticed: the admin queue does not filter quarantined clips (Agent 08). **Withdrawn 2026-12-07 (T2.22): this was wrong; see the correction in the T2.22 section below.**
 
 ### Not measured here
 
 FPS impact, GPU use, encoder latency, VRAM, capture cost, WebView2 idle (all in `docs/perf/windows-benchmark-plan.md`); AAC encode cost; sha256 verifier throughput; real-network upload throughput.
+
+---
+
+## 2026-12-07 - T2.22 hotspot follow-ups H1, H2, H5, H8 (recorded by Agent 10)
+
+**Read this first.**
+- Every number in this section is from the shared 4 vCPU Linux dev container (Intel Xeon @ 2.10 GHz, 15.7 GiB RAM), or from headless Chromium in that container.
+- **The Windows FPS-impact target (ARCHITECTURE.md: < 3-5 % average FPS loss; plan Q1/Q2) is still unmeasured.** Nothing here measures FPS, GPU, encoder latency or WebView2. That needs the NVIDIA / AMD / Intel hardware run in `docs/perf/windows-benchmark-plan.md` (P-WIN, blocked on hardware).
+- "Self-reported" means the number comes from another agent's report and Agent 10 copied it unchanged. "Re-measured" means Agent 10 ran it again on this branch (base `bd37e77`, plus harness fix `56bbbad`).
+- The host was never idle. Load average is given for each run. Rows taken at different load averages are not directly comparable.
+
+### H1 - telemetry ingest, set-based persistence (Agent 08, T2.15 commit 77a5c04)
+
+**Method (both sources).**
+- Harness: `tools/perf` `api_load run --scenario telemetry`. Each batch is an HMAC-signed 8v8 match flow. Sink: the real highlight engine.
+- Builds: release `csl-api` and release `api_load`.
+- Database: PostgreSQL 16.15 with default config on the same host. Seeded with `api_load seed --clips 100000`.
+- Server settings: `CSL_MAINT_SHA256_INTERVAL_S=0`, dummy R2 endpoint.
+- Row label: servers × batches in flight × events per batch.
+- Source: AGENT-08a report, T2.15 section, "Measurements". It gives two runs per condition, "run A / run B". The report states neither n per row nor the time of day.
+
+**Agent 08, self-reported** (load average 5-9, "noisy"; events/s, with p50 latency where reported):
+
+| condition | before H1 (A / B) | after H1 (A / B) |
+|---|---|---|
+| 1×1×500 | 3513 / 3626 ev/s, p50 114 / 139 ms | 7591 / 10219 ev/s, p50 54.5 / 41 ms |
+| 4×4×500 | 3858 / 4399 ev/s | 11343 / 20806 ev/s |
+| 16×16×500 | 4437 / 5288 ev/s, p50 1132 / 935 ms | 14542 / 17984 ev/s, p50 296 / 273 ms |
+| 16×16×100 | 4299 / 5575 ev/s | 13405 / 16842 ev/s |
+
+**Agent 10, re-measured once.**
+- When: 2026-12-07, 04:54:12-04:54:54 UTC.
+- Load: loadavg 9.93 at start and 12.20 at end. Another agent was compiling at the same time.
+- Run: n = 200 batches per row (same n as T3.2), one warm-up batch per server, `nice -n -5`, fresh database `csl_perf_a10_t222` (dropped afterwards).
+
+| condition | events/s | latency p50 / p95 / p99 | vs Agent 08 "after" (lower run) | vs T3.2 pre-H1 (loadavg 10-22) |
+|---|---|---|---|---|
+| 1×1×500 | **5607** | 68.2 / 178.2 / 263.4 ms | -26 % (7591) | 2.6× (2174) |
+| 4×4×500 | **9804** | 172.7 / 385.3 / 573.8 ms | -14 % (11343) | 3.7× (2686) |
+| 16×16×500 | **11956** | 492.0 / 1686.3 / 2198.6 ms | -18 % (14542) | 3.6× (3302) |
+| 16×16×100 | **10702** | 94.0 / 374.9 / 486.3 ms | -20 % (13405) | 3.9× (2734) |
+
+All 320 000 events were accepted. Every request returned HTTP 200.
+
+CPU during the run (`tools/perf/cpusplit.sh`): 332 100 events including warm-up, 41.7 s wall.
+- csl-api: 8.70 s, which is **~26 us per event**. T3.2 measured ~129 us before H1.
+- PostgreSQL: 29.91 s, which is ≤ ~90 us per event. T3.2 measured ~253 us. This is an upper bound only: the script sums every postgres process on the host, and other agents' databases were active at the time.
+
+**Verdict.**
+- **The improvement reproduces.** At a similar or higher host load, every row is 2.6-3.9× the T3.2 pre-H1 numbers and 1.5-2.7× Agent 08's own "before" runs. Per-event csl-api CPU fell ~5×.
+- **Agent 08's absolute "after" throughput did not reproduce within its stated range.** My single run is 14-26 % below the lower of their two runs on every row, and the 1×1 p50 is 68 ms against their 41-54.5 ms.
+  - My load average was higher (10-12 against 5-9). That is the likely cause, but this run does not prove it.
+  - Their own two runs differ by up to 1.8× (4×4: 11343 against 20806), so the noise band is wide.
+- Quote **"~5.6-12 k events/s on this 4 vCPU host, about 3× the pre-H1 path"**. Do not quote their 20 k figure.
+- The statements-per-event reduction was not checked independently. No `pg_stat_statements` or `auto_explain` run was done this time.
+
+### H2 - admin queue ILIKE filters, pg_trgm (Agent 08, T2.15 commit 9285063, migration `20261211100002_t215_queue_trigram.sql`)
+
+Self-reported by Agent 08. **Not re-measured by Agent 10** (out of scope for T2.22).
+- Method: `api_load run --scenario queue`, 100 000 clips, limit 50, p50 latency at 1 / 8 in flight. Load average 5-9.
+
+| query | before (1 / 8 in flight) | after (1 / 8 in flight) |
+|---|---|---|
+| tournament ILIKE, no match | 68.3 / 197.6 ms | **1.3 / 3.9 ms** |
+| team ILIKE, no match | 231 / 494.6 ms | **1.6 / 3.9 ms** |
+| team ILIKE, match | 4.1 / 10.5 ms | 4.1 / 13.0 ms |
+| tournament ILIKE, match | 3.0 / 7.7 ms | 4.1 / 10.8 ms |
+| player ILIKE, no match | 1.0 ms | 1.3 ms |
+| newest (indexed baseline) | 1.5 ms | 1.6 ms |
+
+The seq scans from T3.2 §5 (78-565 ms) are gone for the no-match cases. Queries that do match are 0-40 % slower at p50 (plausibly the trigram-index path; not verified), but stay at single-digit to low-double-digit ms.
+- The report shows no EXPLAIN output for "after". The claim that the plan uses the trigram index is Agent 08's.
+- Re-measuring H2 with `auto_explain` is a recommended next step.
+
+**Correction to T3.2 §5.** "The admin queue does not filter quarantined clips" was wrong. Agent 08 showed that quarantine sets the upload status to `not_uploaded`, so quarantined clips never reached the queue. T2.15 adds an explicit `quarantined_at IS NULL` filter anyway.
+
+### H5 - highlights state after a match ends (Agent 04, T2.18 commits c2f30d7, a1d20db)
+
+Agent 04 self-reported at load average 5-8. Agent 10 re-measured at 2026-12-07 04:51-04:53 UTC, load average 8.2-9.0, `nice -n -5`, release builds.
+
+**(a) `highlights_bench mem 8v8 <rounds>`** (tools/perf).
+- Method: 1000 concurrent matches, a fresh process per case, 60 % of events fed, then finished plus `tick(far future)`.
+- The "after match end" figure is the engine-wide JSON snapshot divided by 1000 servers.
+
+| rounds to win | 3 | 13 | 50 |
+|---|---|---|---|
+| JSON after match end, before (T3.2 §4) | 3.5 KiB | 15.9 KiB | 63.0 KiB |
+| JSON after match end, after - Agent 04 | 0.2 KiB | 0.2 KiB | 0.2 KiB |
+| JSON after match end, after - **Agent 10 re-run** | **0.2 KiB** | **0.2 KiB** | **0.2 KiB** |
+| JSON mid-match - Agent 04 / Agent 10 | 7.2 / 7.2 KiB | 14.8 / 14.8 KiB | 43.2 / 43.2 KiB |
+| RSS per live match - T3.2 / Agent 04 / **Agent 10** | 16.4 / 17.1 / **17.3** KiB | 27.2 / 27.9 / **28.0** KiB | 63.9 / 64.7 / **64.8** KiB |
+
+**(b) `cargo test -p csl-highlights --release --test state_bounds -- --ignored --nocapture`.**
+- Method: 20 synthetic 8v8 matches back to back on one server, 60 s apart, tick every 500 ms. The snapshot JSON size is taken 30 s after each match ends.
+- Before is Agent 04's measurement. After is the same for Agent 04 and Agent 10.
+
+| rounds to win | before: first / max / last | after (Agent 04 = Agent 10, byte-identical) | peak dedupe ids while live |
+|---|---|---|---|
+| 3 | 6,109 / 63,868 / 63,868 B | 2,875 / 2,992 / 2,992 B | 98 |
+| 13 | 21,362 / 162,663 / 162,596 B | 2,918 / 3,000 / 2,933 B | 524 |
+| 50 | 60,411 / 162,678 / 162,678 B | 2,889 / 3,015 / 3,015 B | 1,838 |
+
+Two more cases from the same test:
+- **Unended 8v8 match, then 24 h of silence.** Before: the match was kept, 5,442 B. After (both): it expires at 6 h; 0 matches remain and the snapshot is 2,597 B.
+- **FFA scrim, 5000 kills by distinct players over about 21 h.** Before: 2,845,358 B and growing. After (both): 638,262 B, peak 2,878 players, 1,980 at the end, with a 4096-id dedupe ring still live.
+
+**(c) Ingest throughput.**
+- Method: `tests/throughput.rs`, 8v8, one thread, events/s with provisional updates on.
+
+| source | runs |
+|---|---|
+| Agent 04, before | 212,988; 200,312 |
+| Agent 04, after | 246,540; 177,685; 195,635; 213,918 |
+| **Agent 10, after** (load 8.8-9.0) | **226,993; 188,080; 179,555** |
+
+**Verdict: H5 reproduces.**
+- Snapshot sizes are deterministic and byte-identical to Agent 04's.
+- Per-match RSS is within 0.2 KiB of Agent 04's figures.
+- Throughput falls inside Agent 04's spread, with no regression detectable at this noise level (roughly ±15 %).
+
+### H8 - desktop home-screen idle animation CPU (Agent 07, T2.13c commit 589d74a)
+
+Self-reported by Agent 07. **Not re-measured by Agent 10.**
+- Method: `NODE_PATH=/opt/node-tools/node_modules nice -n -5 node tools/perf/ui_bench.mjs idle 4 20`.
+- Environment: headless Chromium with software GL, Vite dev server in fixture mode, 1440×900, dark theme.
+- Sampling: 4 reps × 20 s per condition, interleaved. CPU is % of one core summed over all browser processes.
+- Load average: 2.64 for the before run, 1.09 for the after run.
+
+| route / condition | before p50 (min-max), infinite animations | after p50 (min-max), infinite animations |
+|---|---|---|
+| home, animations running | 15.7 % (15.4-16.5), 3 | **0.5 % (0.5-0.9), 0** |
+| home, `data-motion=paused` | 0.0 % | 0.0 % |
+| home, reduced motion | 0.0 % | 0.0 % |
+| tournament-live, running | 3.6 % (3.4-4.5), 1 | **0.4 % (0.3-0.4), 0** |
+| tournament-live, paused / reduced | 0.1 % / 0.0 % | 0.0 % / 0.1 % |
+
+The change:
+- The REC/LIVE pulse now plays 3 times (about 4.8 s) and then rests on a static halo.
+- The uploading spinner is replaced by a static icon; the percentage and progress bar still show progress.
+
+The "before" row agrees with T3.2 §6 (15.0 %), which was measured independently by Agent 10 at load 10-22. **This is a software-GL Chromium proxy, not WebView2.** The WebView2 idle check (F-36, plan Q7) remains open on Windows hardware.
+
+### Hotspot status after T2.22
+
+| # | Status | Evidence |
+|---|---|---|
+| H1 | Fixed. Improvement re-measured by Agent 10; absolute "after" figures 14-26 % below Agent 08's | this section |
+| H2 | Fixed (self-reported, not re-measured) | this section |
+| H3 | Declined by Agent 08: a token cache would break immediate revocation (F-31) | AGENT-08a T2.15 |
+| H4 | Open: needs a `RecorderStatus` contract field | TASKS P-H4 |
+| H5 | Fixed, re-measured, reproduces | this section |
+| H6 | Open | TASKS P-H6 |
+| H7 | No action; recheck on Windows | T3.2 |
+| H8 | Fixed in the Chromium proxy (self-reported). WebView2 unconfirmed (F-36) | this section |
+| P-WIN | **Not measured.** No FPS-impact, GPU or encoder number exists for this product yet | `docs/perf/windows-benchmark-plan.md` |
