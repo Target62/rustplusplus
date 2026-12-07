@@ -36,6 +36,7 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 futures-util = "0.3"
 hex = "0.4"
+hmac = "0.12"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
@@ -46,6 +47,7 @@ tower-http = { version = "0.6", features = ["trace", "cors", "limit", "timeout",
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 subtle = "2"
+zeroize = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"

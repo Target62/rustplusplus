@@ -154,6 +154,13 @@ pub struct Config {
     /// slow store never turns an erasure into a 504. Not an environment variable (tests).
     pub account_delete_inline_budget: Duration,
 
+    /// ADR-0017: refresh retry window G in seconds (`CSL_REFRESH_GRACE_S`): `0` (default, off,
+    /// exactly the previous behaviour) or `30..=120` and below `access_ttl_s`. Turn it on only
+    /// after the deployment's client-IP resolution was verified (runbook gate).
+    pub refresh_grace_s: u64,
+    /// `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP`: arm the window for private/loopback client addresses
+    /// too (tests and LAN deployments only; default false, a startup `warn!` when set).
+    pub refresh_grace_allow_local_ip: bool,
     pub access_ttl_s: u64,
     pub refresh_ttl_s: u64,
     pub device_code_ttl_s: u64,
@@ -242,6 +249,8 @@ impl Config {
             upload_inflight_max_bytes: 256 * GIB,
             upload_inflight_stale: Duration::from_secs(12 * 3600),
             account_delete_inline_budget: Duration::from_secs(10),
+            refresh_grace_s: 0,
+            refresh_grace_allow_local_ip: false,
             access_ttl_s: 15 * 60,
             refresh_ttl_s: 60 * 24 * 3600,
             device_code_ttl_s: 600,
@@ -385,6 +394,14 @@ impl Config {
             c.upload_inflight_stale.as_secs(),
         )?);
         c.access_ttl_s = num("CSL_ACCESS_TTL_S", opt("CSL_ACCESS_TTL_S"), c.access_ttl_s)?;
+        c.refresh_grace_s = num(
+            "CSL_REFRESH_GRACE_S",
+            opt("CSL_REFRESH_GRACE_S"),
+            c.refresh_grace_s,
+        )?;
+        if let Some(v) = opt("CSL_REFRESH_GRACE_ALLOW_LOCAL_IP") {
+            c.refresh_grace_allow_local_ip = parse_bool("CSL_REFRESH_GRACE_ALLOW_LOCAL_IP", &v)?;
+        }
         c.refresh_ttl_s = num(
             "CSL_REFRESH_TTL_S",
             opt("CSL_REFRESH_TTL_S"),
@@ -524,6 +541,16 @@ impl Config {
         if self.access_ttl_s == 0 || self.refresh_ttl_s <= self.access_ttl_s {
             bail!("token TTLs invalid: refresh must outlive access");
         }
+        // ADR-0017: 0 (off) or at least the clients' 30 s retry budget, and below the access TTL.
+        if !(self.refresh_grace_s == 0 || (30..=120).contains(&self.refresh_grace_s))
+            || self.refresh_grace_s >= self.access_ttl_s
+        {
+            bail!(
+                "CSL_REFRESH_GRACE_S must be 0 (off) or 30..=120 and below CSL_ACCESS_TTL_S, \
+                 got {}",
+                self.refresh_grace_s
+            );
+        }
         let steam = url::Url::parse(&self.steam_openid_endpoint)
             .with_context(|| "CSL_STEAM_OPENID_ENDPOINT is not a valid URL")?;
         if steam.scheme() != "https" && !matches!(steam.host_str(), Some("127.0.0.1" | "localhost"))
@@ -658,6 +685,43 @@ mod tests {
             c.maintenance,
             crate::maintenance::MaintenanceConfig::default()
         );
+    }
+
+    #[test]
+    fn adr0017_refresh_grace_settings() {
+        let base = [
+            ("CSL_DATABASE_URL", "postgres://x"),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v))
+        };
+        let c = with(&[]).unwrap();
+        assert_eq!(c.refresh_grace_s, 0, "default: the window is off");
+        assert!(!c.refresh_grace_allow_local_ip);
+        for ok in ["0", "30", "60", "120"] {
+            assert_eq!(
+                with(&[("CSL_REFRESH_GRACE_S", ok)])
+                    .unwrap()
+                    .refresh_grace_s,
+                ok.parse::<u64>().unwrap()
+            );
+        }
+        for bad in ["1", "29", "121", "900", "-5", "abc"] {
+            assert!(with(&[("CSL_REFRESH_GRACE_S", bad)]).is_err(), "{bad}");
+        }
+        // below the access TTL
+        assert!(with(&[("CSL_REFRESH_GRACE_S", "60"), ("CSL_ACCESS_TTL_S", "60")]).is_err());
+        assert!(with(&[("CSL_REFRESH_GRACE_S", "60"), ("CSL_ACCESS_TTL_S", "61")]).is_ok());
+        assert!(
+            with(&[("CSL_REFRESH_GRACE_ALLOW_LOCAL_IP", "1")])
+                .unwrap()
+                .refresh_grace_allow_local_ip
+        );
+        assert!(with(&[("CSL_REFRESH_GRACE_ALLOW_LOCAL_IP", "maybe")]).is_err());
     }
 
     #[test]

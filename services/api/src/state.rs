@@ -24,6 +24,10 @@ pub struct Inner {
     pub http: reqwest::Client,
     pub sink: Arc<dyn HighlightSink>,
     pub secrets: SecretBox,
+    /// ADR-0017: ephemeral refresh-successor derivation keys (memory only, never persisted).
+    pub refresh_keys: crate::crypto::EpochKeyRing,
+    /// ADR-0017 Decision 7: refresh outcome counters.
+    pub refresh_stats: crate::auth::refresh::RefreshStats,
 }
 
 /// Building [`AppState`] failed (m-12: typed; only the binary uses `anyhow`).
@@ -57,6 +61,9 @@ impl AppState {
             .build()?;
         let secrets = SecretBox::new(&cfg.secret_key);
         let hub = Hub::new(cfg.ws_queue);
+        let refresh_keys = crate::crypto::EpochKeyRing::new(std::time::Duration::from_secs(
+            cfg.refresh_grace_s.max(1),
+        ));
         Ok(Self(Arc::new(Inner {
             cfg,
             db,
@@ -66,6 +73,8 @@ impl AppState {
             http,
             sink,
             secrets,
+            refresh_keys,
+            refresh_stats: Default::default(),
         })))
     }
 

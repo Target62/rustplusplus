@@ -166,6 +166,19 @@ async fn serve_api() -> anyhow::Result<()> {
     // F-25: fail fast on invalid CSL_TRUSTED_PROXIES / CSL_CLIENT_IP_HEADER, quota and
     // retention variables instead of silently using defaults.
     csl_api::validate_policy_env().context("invalid configuration")?;
+    // ADR-0017: the refresh retry window (default off).
+    if cfg.refresh_grace_s > 0 {
+        tracing::info!(
+            grace_s = cfg.refresh_grace_s,
+            "refresh retry window ON (ADR-0017); only valid once client-IP resolution was verified"
+        );
+    }
+    if cfg.refresh_grace_allow_local_ip {
+        tracing::warn!(
+            "CSL_REFRESH_GRACE_ALLOW_LOCAL_IP is set: private and loopback client addresses arm \
+             the refresh retry window (tests and LAN deployments only)"
+        );
+    }
     let store = build_store(&cfg)?;
     let pool = csl_api::db::connect(&cfg)
         .await

@@ -1203,3 +1203,130 @@ work and is not done.
 
 **Next steps.** Merge with T2.46 and wrap the monitoring-credential create route in `no_store()`.
 Then the retry window (RC-5 successor lock, RC-6 audit and counters).
+
+## 2026-12-07 — T2.55: ADR-0017 refresh retry window (F-54)
+
+**Tasks completed.** The window is implemented as ADR-0017 specifies, **default off**
+(`CSL_REFRESH_GRACE_S=0`, today's behaviour; existing tests unchanged and green). Nothing in the
+checklist was wrong or impossible against the code; one item is only partly testable (item 3f).
+
+### Checklist status
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Migration `20261216100001_adr0017_refresh_retry_window.sql` (all columns, all-or-none CHECK, `successor_armed`, both indexes, `access_tokens.first_used_at`) | done, verbatim from the ADR |
+| 2 | `EpochKeyRing` (current + previous, random 63-bit epoch ids, redraw on collision with the previous, lazy + timer rotation, zeroized, `Debug` redacted, never persisted) on `AppState`; `derive_successor` (RC-7 encoding), `ip_mac`; `issue_tokens` split into `issue_pair`; `vouched_ip` | done (`crypto.rs`, `ratelimit.rs`, `auth/mod.rs`, `state.rs`) |
+| 3 | `rotate_refresh(state, token, client_ip)` in new `auth/refresh.rs`: Decision 6 lock order (token `FOR UPDATE`, successor `FOR SHARE`, then family), (d) read after the locks, reasons in the ADR's order, `RefreshOutcome::Replayed`, arm only when G>0 + vouched + 43 base64url bytes, predecessor erasure in the rotating transaction, family erasure in `revoke_family`, `revoke_user_families` and the reuse branch, (d) branch erases and commits, `authenticate_token` sets `first_used_at` before serving (an error fails the request, no spawn), RE-4 a to e | done |
+| 3f | `clamp_staff_family` on the refresh path uses `fetch_optional` (`clamp_staff_family_opt`; a deleted family is `Invalid`) | done; **no test**: a family deleted under a refresh needs the cascade delete, which deadlocks with the refresh's token lock (the pre-existing RE-3 case), so it cannot be made deterministic |
+| 4 | Audit once per token (`auth.refresh_grace {seconds_since_use}`), `auth.refresh_reuse {reason}`, per-reason counters, logged every prune tick | done (counters in `AppState.refresh_stats`) |
+| 5 | Config: `CSL_REFRESH_GRACE_S` (0 or 30..=120, below the access TTL, default 0), `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` (default false, `warn!` at startup) | done; documented in `services/api/README.md` (`.env.example` does not exist; `infra/deploy/env.example` is Agent 13's, see below) |
+| 6 | `prune` erasure with `WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)` and `used_at < now - G` | done |
+| 7 | `Cache-Control: no-store` on token responses | already done in T2.48 (asserted again for the 401 reuse here) |
+| 8 | API.md and README notes | README done; API.md edits below for the lead |
+| 9 | Tests | done, see below |
+
+**Design notes (all within the ADR).**
+* With `G = 0` a reuse is labelled `outside_window` (condition (a) fails for any elapsed time), so
+  the audit row of every reuse now carries `{reason}`. This is the only visible change with the
+  window off (the audit `details` were `{}`); behaviour, status codes and revocation are as before.
+* A used row whose `successor_id` row no longer exists is `successor_used` (fail closed).
+* The key ring is also driven by a maintenance timer (every `ceil(G/2)` s, only when G>0) so an
+  idle process drops expired keys.
+* `revoke_family_in(conn, family, reason)` is the transaction body of `revoke_family`, made `pub`
+  so tests can interleave a revocation with a refresh.
+* The refresh handler passes the already-resolved `ClientIp` string; `vouched_ip` additionally
+  rejects an address inside `CSL_TRUSTED_PROXIES`. 6to4 `2002::/16` and the whole IETF block
+  `2001::/23` (Teredo and the like) are not vouched, a superset of the ADR's Teredo rule.
+
+### Files
+
+Created: `services/api/src/auth/refresh.rs`,
+`services/api/migrations/20261216100001_adr0017_refresh_retry_window.sql`,
+`services/api/tests/t255_refresh_window.rs`.
+Modified: `services/api/src/{auth/mod.rs, auth/routes.rs, crypto.rs, config.rs, ratelimit.rs,
+maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `zeroize 1`),
+`services/api/README.md`. **`Cargo.lock` (repo root) changed**: two dependency lines added to
+`csl-api` (`hmac 0.12.1`, `zeroize`, both already in the lock file).
+
+### Tests (PostgreSQL 16, moto)
+
+* `tests/t255_refresh_window.rs`, 29 tests: lost response (replay x3 byte-identical, no new rows,
+  `last_refreshed_at` and expiries unchanged, one `auth.refresh_grace` audit row, no `Goodbye`,
+  `A1` works, `R1` rotates and erases `R0`'s nonce, a later `R0` replay is `successor_used`);
+  IPv6 /64 bucket; two concurrent refreshes with one token (6 rounds, identical pairs); G=0 is
+  today's behaviour; every reason code (`outside_window`, `successor_used`, `not_armed` for a
+  private address and for a pre-migration row, `no_nonce`, `key_unavailable` after a ring reset
+  and with a second `AppState` on the same database, `ip_mismatch`, `consecutive_replay`,
+  `derivation_mismatch`, `access_used` via `GET /v1/me` and via the realtime upgrade), each
+  asserting 401, family revoked as `refresh_reuse`, access tokens deleted, nonce material erased,
+  one audit row with that reason and `Goodbye{session_revoked}` on a socket; unvouched address
+  classes never arm; the local-IP override; counters; `first_used_at` set once, and a failing
+  write fails the request closed (trigger raising); revoke paths erase; prune erases old nonces and
+  keeps young ones; logout during a replay (T3/T7: skipped rows, then 401 and no armed row);
+  revocation committed while a replay waited on the token lock; **prune never waits for rows a
+  replay holds** (T4); rotation of `R1` vs replay of `R0` (40 rounds: 12 replayed before the
+  rotation, 28 `successor_used`, never a used successor); the race matrix (all 20 ordered pairs of
+  rotate, replay, logout, revoke-all, prune, both spawn orders, 2 reps, for a fresh and an old
+  chain, then all five at once x 12 x 2) asserting no database error (so no 40P01) and the
+  invariants; no token, hash, nonce, MAC or epoch in captured TRACE logs or audit rows.
+* Unit tests: derivation (deterministic, label/epoch/key/nonce/`R0` separation, 43-byte rule),
+  IP MAC, ring (two keys, drop after two rotations, lazy time rotation, reset), `vouched_ip`
+  (global unicast, mapped v4, Teredo, 6to4, proxy set, override), config bounds (0, 30, 60, 120 ok;
+  1, 29, 121, 900, -5, abc and G >= access TTL are errors).
+* Mutation check: replacing prune's `SKIP LOCKED` subselect with a blocking `ORDER BY id DESC FOR
+  UPDATE` makes `prune_never_waits_for_rows_a_replay_holds` fail (prune waited). The random matrix
+  alone did **not** catch that mutation (the windows are microseconds), which is why the
+  deterministic T3/T4 tests exist; treat the matrix as a smoke test.
+* `cargo fmt --all --check` OK. `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5137 cargo test --workspace`:
+  `passed 755, failed 0, ignored 12` (sum of every `test result` line; moto on 5137, stopped).
+* `CSL_QA_E2E_DB=csl_qa_e2e_t255 CSL_QA_E2E_PORT=18755 CSL_QA_VENV=/home/user/.moto-venv
+  tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `test result: ok. 1 passed; 0 failed`
+  (56.03 s). The e2e runs with G=0, so it checks only that nothing changed.
+
+### Outstanding issues
+
+* No test for a family deleted under a refresh (see 3f).
+* The window is untested against a real reverse proxy; the proxy-trust path is covered by
+  `X-Forwarded-For` in tests only. That is the runbook gate below.
+* The counters are logged, not yet exposed in admin stats or the ADR-0016 monitor view
+  (follow-up in the ADR).
+
+### Dependencies on other agents
+
+* **Agent 01 / lead, API.md.** In the `POST /v1/auth/refresh` row replace "**Planned (ADR-0017 …;
+  not implemented, off by default …)**" with "**ADR-0017, implemented (T2.55), off by default**"
+  and keep the rest. Add after it: "A replayed token inside the window answers 200 with the same
+  body as its first use; the first replay writes audit `auth.refresh_grace {seconds_since_use}`
+  (later replays are only counted). Reuse audit rows carry `{reason}`: `outside_window`,
+  `successor_used`, `not_armed`, `no_nonce`, `key_unavailable`, `ip_mismatch`,
+  `consecutive_replay`, `derivation_mismatch`, `access_used`." In the environment table add
+  `CSL_REFRESH_GRACE_S` (0, or 30..=120 and below `CSL_ACCESS_TTL_S`, default 0) and
+  `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` (default false; tests and LAN only). Note under the access
+  token description that the first authenticated request of each access token writes
+  `first_used_at` (one conditional UPDATE per token; the realtime upgrade counts).
+* **Agent 13 (runbook, and `infra/deploy/env.example`).** Add both variables, commented, default
+  `0`. Runbook text:
+  > **Refresh retry window (ADR-0017).** `CSL_REFRESH_GRACE_S` ships as `0` (off). The window
+  > treats two refresh requests from the same client IP as the same client, so it is meaningful
+  > only when the API resolves the real client IP. Gate, once per deployment and again after any
+  > proxy or edge change: (1) behind Caddy or Fly set `CSL_TRUST_PROXY=1`; behind Cloudflare or any
+  > additional edge set `CSL_TRUSTED_PROXIES` to the edge ranges and `CSL_CLIENT_IP_HEADER`
+  > (`cf-connecting-ip`), and lock the origin to the edge; (2) sign in from a known network and
+  > read the `ip` of the newest `auth.*` audit row: it must be your real public address, not the
+  > proxy's or a private one; (3) only then set `CSL_REFRESH_GRACE_S=60`, restart, and watch the
+  > `refresh counters` log line: many `replays` with `ip_mismatch` near 0 suggests misresolved
+  > addresses (turn it off again); `key_unavailable` spikes right after a deploy are expected.
+  > Never set `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` in production. With `CSL_TRUST_PROXY=1` behind
+  > an extra public CDN hop every client resolves to the CDN's address: keep the window off.
+* **Agent 11.** Re-verify the ADR-0017 SECURITY.md rows against `auth/refresh.rs`, and check the
+  RE-4 notes in this change (a: plain unlocked predecessor read in `evaluate_replay`; b:
+  `authenticate_token`; c: `Successor::NoLink`; d/e: `vouched_ip` and `EpochKey::draw`; f:
+  `clamp_staff_family_opt`).
+* **Agents 07 and 09.** No change from this work; the client rules in the ADR still apply.
+
+### Recommended next steps
+
+1. Lead merges and applies the API.md edits; Agent 13 adds the runbook gate and env vars.
+2. Keep G=0 in every deployment until the gate has passed; then turn it on in staging first.
+3. Follow-up: expose the refresh counters in admin stats or the monitor view.
