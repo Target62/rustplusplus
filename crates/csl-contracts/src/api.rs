@@ -97,6 +97,75 @@ impl std::fmt::Display for ApiErrorCode {
     }
 }
 
+/// The optional `reason` field of an [`ApiError`] body (API.md §1; review m-25, T2.15). It
+/// refines `code` for clients whose behaviour depends on it (retry classification of the
+/// uploader). On the wire a plain snake_case string next to `code` and `message`; unknown
+/// strings deserialize as [`ApiReason::Unknown`], so new reasons never break older clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiReason {
+    /// `413 too_large`: the account's stored-bytes quota is used up.
+    QuotaExceeded,
+    /// `429 rate_limited`: the per-24 h upload cap is reached (`Retry-After`).
+    DailyUploadCap,
+    /// `429 rate_limited`: the server's global in-flight upload cap is full; retry after
+    /// `Retry-After` (T2.8, F-25). Waiting is expected.
+    UploadCapacity,
+    /// `400 validation_failed` on upload complete: the object is not an MP4 (F-25). Permanent.
+    NotMp4,
+    /// `409 conflict`: the clip was quarantined after a sha256 mismatch (T2.9, F-27).
+    /// Permanent; delete and re-register.
+    Quarantined,
+    /// A reason this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ApiReason {
+    /// Every reason this build knows (not `Unknown`).
+    pub const ALL: [Self; 5] = [
+        Self::QuotaExceeded,
+        Self::DailyUploadCap,
+        Self::UploadCapacity,
+        Self::NotMp4,
+        Self::Quarantined,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::DailyUploadCap => "daily_upload_cap",
+            Self::UploadCapacity => "upload_capacity",
+            Self::NotMp4 => "not_mp4",
+            Self::Quarantined => "quarantined",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Typed view of a wire string; unknown strings map to [`ApiReason::Unknown`].
+    pub fn from_reason(reason: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str() == reason)
+            .unwrap_or(Self::Unknown)
+    }
+}
+
+impl std::fmt::Display for ApiReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Only the optional `reason` of an error body, for clients that decode [`ApiError`] and the
+/// reason separately (`ApiError` itself stays `{code, message}` so existing struct literals and
+/// older peers are unaffected).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorReason {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApiReason>,
+}
+
 // ---------------------------------------------------------------- auth (device flow)
 
 /// `POST /v1/auth/device` (public). The desktop starts a login; the user completes Steam
@@ -597,6 +666,54 @@ pub struct StorageAnalytics {
     pub top_users: Vec<StorageByUser>,
     /// Last 30 days, oldest first, only days with uploads.
     pub by_day: Vec<StorageByDay>,
+}
+
+/// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game
+/// server was created; they survive restarts through the engine snapshot. Process-local: with
+/// several API instances each reports the servers whose telemetry it received (F-08d).
+/// Additive; unknown fields are ignored and missing ones read as 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightEngineCounters {
+    /// Events handed to the engine.
+    pub received: u64,
+    /// Events accepted into the reorder buffer.
+    pub accepted: u64,
+    /// Events whose `occurred_at` is implausibly far from their batch's receive time (too old
+    /// or too far in the future); `ignored_stale` is the too-old subset.
+    pub ignored_clock: u64,
+    /// Events older than `max_event_age_ms` at receive time (e.g. a plugin replaying spilled
+    /// telemetry after a long outage). A dropped `match_started` loses that match's highlights:
+    /// alert on any increase.
+    pub ignored_stale: u64,
+    /// Events behind the engine's processing frontier.
+    pub ignored_late: u64,
+    /// Events already seen (event-id dedupe).
+    pub ignored_duplicate: u64,
+    /// Kill events outside an active match.
+    pub ignored_outside_match: u64,
+    /// Highlights not yet final.
+    pub pending: u64,
+}
+
+/// One game server's highlight engine in [`TelemetryEngineStats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEngineCounters {
+    pub server_id: ServerId,
+    #[serde(flatten)]
+    pub counters: HighlightEngineCounters,
+}
+
+/// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryEngineStats {
+    /// The engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`).
+    pub max_event_age_ms: i64,
+    /// Sum over `servers`.
+    pub totals: HighlightEngineCounters,
+    /// Ordered by server id.
+    #[serde(default)]
+    pub servers: Vec<ServerEngineCounters>,
 }
 
 /// `POST /v1/admin/servers`
@@ -1150,5 +1267,87 @@ mod tests {
             serde_json::from_value::<AccountClipState>(v).unwrap(),
             state
         );
+    }
+
+    /// m-25 (T2.15): golden wire strings of `ApiReason`; unknown reasons stay decodable.
+    #[test]
+    fn api_reason_golden_and_forward_compatible() {
+        let golden = [
+            (ApiReason::QuotaExceeded, "quota_exceeded"),
+            (ApiReason::DailyUploadCap, "daily_upload_cap"),
+            (ApiReason::UploadCapacity, "upload_capacity"),
+            (ApiReason::NotMp4, "not_mp4"),
+            (ApiReason::Quarantined, "quarantined"),
+        ];
+        assert_eq!(golden.len(), ApiReason::ALL.len());
+        for (r, wire) in golden {
+            assert_eq!(serde_json::to_value(r).unwrap(), wire);
+            assert_eq!(r.as_str(), wire);
+            assert_eq!(ApiReason::from_reason(wire), r);
+            assert_eq!(serde_json::from_value::<ApiReason>(wire.into()).unwrap(), r);
+        }
+        assert_eq!(ApiReason::from_reason("future_reason"), ApiReason::Unknown);
+        let body = r#"{"code":"rate_limited","message":"m","reason":"upload_capacity","x":1}"#;
+        let e: ApiError = serde_json::from_str(body).unwrap();
+        assert_eq!(e.kind(), ApiErrorCode::RateLimited);
+        let r: ApiErrorReason = serde_json::from_str(body).unwrap();
+        assert_eq!(r.reason, Some(ApiReason::UploadCapacity));
+        let r: ApiErrorReason =
+            serde_json::from_str(r#"{"code":"x","message":"m","reason":"later"}"#).unwrap();
+        assert_eq!(r.reason, Some(ApiReason::Unknown));
+        let r: ApiErrorReason = serde_json::from_str(r#"{"code":"x","message":"m"}"#).unwrap();
+        assert_eq!(r.reason, None);
+        assert_eq!(
+            serde_json::to_string(&ApiErrorReason::default()).unwrap(),
+            "{}"
+        );
+    }
+
+    /// F-34 (T2.15): golden `TelemetryEngineStats`; counters are flattened per server and
+    /// missing counters read as 0.
+    #[test]
+    fn telemetry_engine_stats_golden() {
+        let server = ServerId(uuid::Uuid::from_u128(1));
+        let stats = TelemetryEngineStats {
+            max_event_age_ms: 600_000,
+            totals: HighlightEngineCounters {
+                received: 10,
+                accepted: 7,
+                ignored_clock: 3,
+                ignored_stale: 2,
+                ..Default::default()
+            },
+            servers: vec![ServerEngineCounters {
+                server_id: server,
+                counters: HighlightEngineCounters {
+                    received: 10,
+                    accepted: 7,
+                    ignored_clock: 3,
+                    ignored_stale: 2,
+                    ..Default::default()
+                },
+            }],
+        };
+        let golden = serde_json::json!({
+            "max_event_age_ms": 600000,
+            "totals": {"received": 10, "accepted": 7, "ignored_clock": 3, "ignored_stale": 2,
+                       "ignored_late": 0, "ignored_duplicate": 0, "ignored_outside_match": 0,
+                       "pending": 0},
+            "servers": [{"server_id": "00000000-0000-0000-0000-000000000001",
+                         "received": 10, "accepted": 7, "ignored_clock": 3, "ignored_stale": 2,
+                         "ignored_late": 0, "ignored_duplicate": 0, "ignored_outside_match": 0,
+                         "pending": 0}]
+        });
+        assert_eq!(serde_json::to_value(&stats).unwrap(), golden);
+        assert_eq!(
+            serde_json::from_value::<TelemetryEngineStats>(golden).unwrap(),
+            stats
+        );
+        let sparse: TelemetryEngineStats = serde_json::from_value(serde_json::json!({
+            "max_event_age_ms": 1, "totals": {"ignored_stale": 1, "new_counter": 5}
+        }))
+        .unwrap();
+        assert_eq!(sparse.totals.ignored_stale, 1);
+        assert!(sparse.servers.is_empty());
     }
 }
