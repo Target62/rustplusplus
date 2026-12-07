@@ -6,7 +6,7 @@
 //! holds one async lock while refreshing so concurrent callers (uploader, realtime, commands)
 //! trigger a single `POST /v1/auth/refresh` and all receive the rotated token.
 
-use crate::contracts_ext::{AuthEvent, CommandError};
+use crate::contracts_ext::{AuthEvent, CommandError, ErrorCode};
 use crate::token_store::TokenStore;
 use crate::util::now_ms;
 use csl_contracts::api::{
@@ -61,9 +61,11 @@ impl From<AuthError> for CommandError {
                 status: 403,
                 ref error,
             } if error.as_ref().is_some_and(|e| e.code == "reauth_required") => {
-                let mut c = CommandError::not_signed_in();
-                c.message = "For your security, sign in with Steam again, then retry.".into();
-                c
+                // SEC-204: the UI offers a fresh Steam login, then retries.
+                CommandError::new(
+                    ErrorCode::ReauthRequired,
+                    "For your security, log in with Steam again to confirm it is you.",
+                )
             }
             AuthError::Api { status: 429, .. } => CommandError::network(
                 "CSL Capture cloud is busy (too many requests). Try again in a minute.",
@@ -692,7 +694,7 @@ pub(crate) mod tests {
                 message: "x".into(),
             }),
         });
-        assert_eq!(reauth.code, crate::contracts_ext::ErrorCode::NotSignedIn);
+        assert_eq!(reauth.code, crate::contracts_ext::ErrorCode::ReauthRequired);
         let busy = CommandError::from(AuthError::Api {
             status: 429,
             error: None,

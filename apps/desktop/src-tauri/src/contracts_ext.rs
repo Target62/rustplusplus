@@ -28,6 +28,8 @@ pub enum ErrorCode {
     /// from another crate, no backend URL configured).
     NotIntegrated,
     NotSignedIn,
+    /// SEC-204: the action needs a fresh login (`403 reauth_required`); sign in again, then retry.
+    ReauthRequired,
     NotFound,
     ValidationFailed,
     /// The CSL Capture backend could not be reached or answered with an error.

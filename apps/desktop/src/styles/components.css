@@ -949,6 +949,11 @@
   color: var(--text-1);
 }
 
+.inline-note__list {
+  margin: var(--s-1) 0 0;
+  padding-left: 1.1em;
+}
+
 .path {
   display: block;
   overflow: hidden;

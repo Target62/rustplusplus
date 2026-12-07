@@ -1,8 +1,6 @@
 import {
   CheckCircle2,
   Circle,
-  Copy,
-  ExternalLink,
   Link2,
   Link2Off,
   LogIn,
@@ -12,24 +10,21 @@ import {
   Swords,
   Unplug,
 } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { FormatBanner } from '../components/brand/FormatBanner';
 import { LEAGUE_BACKGROUND, brandAsset } from '../components/brand/assets';
 import { Crown } from '../components/brand/Crown';
 import { PARTNER_DESCRIPTOR } from '../components/brand/partner';
 import { Wordmark } from '../components/Logo';
-import { Dialog } from '../components/Dialog';
+import { useSteamSignIn } from '../components/SteamSignIn';
 import { LiveScore } from '../components/LiveScore';
 import { FeedList } from '../components/FeedList';
 import { Badge, Button, Card, CardHeader, EmptyState, cx } from '../components/ui';
-import { api, isCommandError } from '../lib/api';
-import type { DeviceAuthStart } from '../lib/contracts';
+import { api } from '../lib/api';
 import { formatDate } from '../lib/format';
 import {
-  authEventStore,
   feedStore,
   meStore,
-  pushToast,
   refreshMe,
   settingsStore,
   statusStore,
@@ -40,64 +35,9 @@ import { useStore } from '../state/store';
 function AccountCard() {
   const { me, loaded } = useStore(meStore);
   const status = useStore(statusStore);
-  const [auth, setAuth] = useState<DeviceAuthStart | null>(null);
-  const [unavailable, setUnavailable] = useState<string | null>(null);
+  const signIn = useSteamSignIn();
+  const { unavailable, dialog } = signIn;
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const open = auth !== null;
-
-  // The core reports the outcome of the browser sign-in (`app://auth`). The effect runs after
-  // the dialog has opened, so an outcome may already be in the store by then (a fast core, a
-  // busy machine): handle the current value first, then every change (F-38).
-  useEffect(() => {
-    if (!open) return undefined;
-    const handle = () => {
-      const ev = authEventStore.get();
-      if (!ev || ev.state === 'pending') return;
-      authEventStore.set(null);
-      setAuth(null);
-      switch (ev.state) {
-        case 'complete':
-          pushToast({ level: 'success', title: 'Logged in', body: 'This PC is linked to Steam.' });
-          void refreshMe();
-          break;
-        case 'denied':
-          pushToast({
-            level: 'warning',
-            title: 'Login cancelled',
-            body: 'The request was denied.',
-          });
-          break;
-        case 'expired':
-          pushToast({
-            level: 'warning',
-            title: 'Login expired',
-            body: 'The code expired before it was approved. Try again.',
-          });
-          break;
-        case 'failed':
-          pushToast({ level: 'error', title: 'Login failed', body: ev.message });
-          break;
-      }
-    };
-    const unsubscribe = authEventStore.subscribe(handle);
-    handle();
-    return unsubscribe;
-  }, [open]);
-
-  const signIn = async () => {
-    setBusy(true);
-    setUnavailable(null);
-    authEventStore.set(null);
-    try {
-      setAuth(await api.signIn());
-    } catch (err) {
-      if (isCommandError(err, 'not_integrated')) setUnavailable(err.message);
-      else toastError('Login failed', err);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const signOut = async () => {
     setBusy(true);
@@ -110,54 +50,6 @@ function AccountCard() {
       setBusy(false);
     }
   };
-
-  const dialog = (
-    <Dialog
-      open={auth !== null}
-      title="Finish logging in"
-      onClose={() => setAuth(null)}
-      description="We opened Steam login in your browser. Check that it shows this code, then approve."
-      footer={
-        <Button variant="ghost" onClick={() => setAuth(null)}>
-          Cancel
-        </Button>
-      }
-    >
-      {auth && (
-        <div className="device-code">
-          <p
-            className="device-code__code display tabular"
-            aria-label={`Code ${auth.user_code.split('').join(' ')}`}
-          >
-            {auth.user_code}
-          </p>
-          <p className="subtle">
-            Expires in {Math.round(auth.expires_in_s / 60)} minutes. This window updates when you
-            approve.
-          </p>
-          <div className="device-code__url">
-            <ExternalLink size={14} aria-hidden />
-            <span className="path" title={auth.verification_url}>
-              {auth.verification_url}
-            </span>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={Copy}
-              onClick={() =>
-                void navigator.clipboard.writeText(auth.verification_url).then(
-                  () => setCopied(true),
-                  () => setCopied(false),
-                )
-              }
-            >
-              {copied ? 'Copied' : 'Copy link'}
-            </Button>
-          </div>
-        </div>
-      )}
-    </Dialog>
-  );
 
   if (!me) {
     // Login screen: CSL league art behind a dark scrim, the call to action on top.
@@ -196,8 +88,8 @@ function AccountCard() {
             variant="primary"
             size="lg"
             icon={LogIn}
-            busy={busy || !loaded}
-            onClick={signIn}
+            busy={signIn.busy || !loaded}
+            onClick={() => void signIn.start()}
             disabled={Boolean(status?.signed_in)}
           >
             Login with Steam

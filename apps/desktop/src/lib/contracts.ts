@@ -506,6 +506,8 @@ export type ErrorCode =
   | 'recorder_error'
   | 'not_integrated'
   | 'not_signed_in'
+  /** SEC-204: sign in again (fresh login), then retry (e.g. account deletion). */
+  | 'reauth_required'
   | 'not_found'
   | 'validation_failed'
   | 'network'

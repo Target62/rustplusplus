@@ -697,6 +697,7 @@ pub fn all() -> Vec<(&'static str, Value)> {
                     ErrorCode::RecorderError,
                     ErrorCode::NotIntegrated,
                     ErrorCode::NotSignedIn,
+                    ErrorCode::ReauthRequired,
                     ErrorCode::NotFound,
                     ErrorCode::ValidationFailed,
                     ErrorCode::Network,

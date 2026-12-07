@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { settingsStore, statusStore, toastStore } from '../state/app';
-import { setupApp } from '../test/harness';
+import { emitEvent, setupApp } from '../test/harness';
 import { Settings } from './Settings';
 
 let teardown: () => void = () => undefined;
@@ -102,11 +102,46 @@ describe('Settings form', () => {
     );
   });
 
+  it('says what deletion removes and what CSL keeps (SEC-207)', async () => {
+    const user = userEvent.setup();
+    render(<Settings section="account" />);
+    await user.click(await screen.findByRole('button', { name: /Delete account/ }));
+    const dialog = await screen.findByRole('dialog', { name: /Delete your CSL Capture account/ });
+    expect(dialog).toHaveTextContent(/your highlights and your name as editor/);
+    expect(dialog).toHaveTextContent(/Match telemetry .* up to 90 days/);
+    expect(dialog).toHaveTextContent(/Match rosters and results/);
+  });
+
   it('shows recorder health and the cloud endpoint in About', async () => {
     render(<Settings section="about" />);
     expect(await screen.findByText('https://api.example.invalid')).toBeInTheDocument();
     expect(screen.getByText('Running')).toBeInTheDocument();
     expect(screen.getByText('0 since the app started')).toBeInTheDocument();
+  });
+});
+
+describe('Account deletion that needs a fresh login (SEC-204)', () => {
+  beforeEach(async () => {
+    teardown = await setupApp('live', { delete_reauth: '1', device_auth: 'manual' });
+  });
+
+  it('asks to log in again, then retries the deletion', async () => {
+    const user = userEvent.setup();
+    render(<Settings section="account" />);
+    await user.click(await screen.findByRole('button', { name: /Delete account/ }));
+    let dialog = await screen.findByRole('dialog', { name: /Delete your CSL Capture account/ });
+    await user.click(within(dialog).getByRole('button', { name: /Delete account/ }));
+    dialog = await screen.findByRole('dialog', { name: /Delete your CSL Capture account/ });
+    expect(await within(dialog).findByText(/log in with Steam again/)).toBeInTheDocument();
+    expect(statusStore.get()?.signed_in).toBe(true);
+
+    await user.click(within(dialog).getByRole('button', { name: /Log in again/ }));
+    expect(await screen.findByRole('dialog', { name: /Finish logging in/ })).toBeInTheDocument();
+    emitEvent('app://auth', { state: 'complete' });
+    await waitFor(() => expect(statusStore.get()?.signed_in).toBe(false));
+    await waitFor(() =>
+      expect(toastStore.get().some((t) => t.title === 'Account deleted')).toBe(true),
+    );
   });
 });
 
