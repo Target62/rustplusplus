@@ -824,3 +824,100 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Agent 01 applies RE-9..RE-12, and I confirm those edits in a short check.
 2. Lead approves. Phase 0 (`single` unchanged) can start in parallel, because none of the new
    changes touches phase 0.
+
+## 2026-12-07 — T2.73 ADR-0018 re-check (after Agent 01's T2.72 amendment)
+
+### Tasks completed
+* I re-checked ADR-0018 (DECISIONS.md at `2c5f9bd`, amendment `60c75db`) against my T2.70
+  addendum A and Agent 01's T2.72 report section. The result is recorded as addendum B
+  (B.0–B.8) in `docs/reviews/adr-0018-design-review-2026-12-07.md`.
+* **Verdict: approve with required changes RE-18..RE-20 (all Low).**
+* RE-9..RE-12 are applied correctly (B.1):
+  * RE-9: the `54000` re-run without notifications covers all three revocation sites
+    (including refresh reuse), quarantine, the highlight insert and ingest, and the engine
+    leader does not demote.
+  * RE-10: readiness and `Goodbye` react only to a local fault, with hysteresis.
+  * RE-11: the fenced form `INSERT … SELECT … WHERE <pred> ON CONFLICT`, with tests for an
+    existing and a new key.
+  * RE-12: a handler's database error counts as a loss and runs catch-up.
+* RE-13..RE-17 are applied (B.3).
+* Agent 01's extra choices (B.2):
+  * Two heartbeat statements: right about `54000`. But the `hb` `NOTIFY` is a durable commit
+    (40 B of WAL, measured) on the leader session, and a timeout there demotes. A WAL or standby
+    stall of more than 3 s would demote every leader at once → **RE-19**.
+  * A failed `hb` send runs catch-up: accepted. At N = 3 the estimated extra load is about 6
+    statements/s for the whole cluster. Step 3 measured 40 ms per query with today's indexes and
+    0.5 ms with a partial index. The engine replay reads about 8,000 rows/s → recommended
+    RE-22/RE-23.
+  * `t_lost` advanced to the start of the last completed catch-up: it cannot skip a revocation,
+    because step 1 has no time window. The windowed steps are safe if the start time is read
+    before step 1 and `t_lost` advances only after every step succeeds (checklist item 14).
+  * Engine replay on every catch-up: idempotent (dedupe ring, frontier, deterministic id,
+    `ON CONFLICT DO NOTHING`). But it cannot recover events behind the frontier (wall clock
+    − 7 s), and it inflates `EngineStats` → recommended RE-22.
+  * Queue usage in ppm and `maintenance_since`: agreed.
+* New findings D18-24..D18-30 (B.5): 3 Low, 4 Info.
+  * **D18-24 → RE-18.** When the queue drains, a fact committed without its notification is
+    missed by instances whose own `hb` sends then succeed. Agent 12 test 11 cannot pass as
+    written, because a constraint trigger never fires on the autocommit `hb`. Fix: a `c` flag
+    on `hb` after a `54000` re-run.
+  * **D18-25 → RE-19.** Send `hb` in its own transaction with `synchronous_commit = off` and
+    `lock_timeout`. Any SQL error there is a failed send, and only the lease statement decides
+    leadership.
+  * **D18-26 → RE-20.** A full queue makes the startup probe fail, so no instance can restart.
+    Fix: a `54000` on the probe does not fail startup; the instance retries the probe in the
+    background.
+  * Info: pending-loss `t_lost` semantics (RE-21); gap-free engine feed from the outbox and
+    replay kept out of the counters (RE-22); catch-up indexes (RE-23); halving the doubled work
+    under a full queue (RE-24, optional).
+
+### Files created/modified
+* `docs/reviews/adr-0018-design-review-2026-12-07.md`: addendum B appended.
+* `docs/agents/AGENT-11-security.md`: this section.
+* Not changed: DECISIONS.md, code, SECURITY.md.
+
+### Tests performed + results
+* Scratch PostgreSQL 16.15 database `csl_a11_t273`, dropped afterwards
+  (`SELECT count(*) FROM pg_database WHERE datname = 'csl_a11_t273'` → 0):
+  * WAL written: autocommit `SELECT pg_notify(…)` 40 bytes; `SELECT clock_timestamp()` 0.
+  * An `hb` transaction with `SET LOCAL synchronous_commit = off` and `lock_timeout = '1s'` was
+    delivered to a listener on another session.
+  * Notify commit lock: a 2 M-notification commit held it 272 ms; 10 M held it 409 ms (826 MB
+    of backend memory, 10.3 s to queue). With 12 concurrent 2 M sessions, the worst `hb`
+    latency was 336 ms.
+  * Test-only deferred `54000` trigger: `COMMIT` fails with the error; the listener got nothing;
+    the fact rolled back (`revoked = false`). The re-run on the same connection committed
+    (`revoked = true`).
+  * RE-11 with the ADR's exact predicate (`unnest` batch with an existing and a new key, plus
+    the singleton stats row): non-holder 0/0 both times, holder 2/1.
+  * Step 3 on 1.2 M highlight rows: 40.1 ms and 4,869 buffers read with today's indexes; 0.48 ms
+    and 300 buffers with `(created_at) WHERE status IN ('detected','delivered')`.
+* `cargo fmt --all --check`: clean (no output). This is a docs-only change, so clippy, tests,
+  the Windows check and pnpm are unaffected and were not run.
+
+### Commits
+* `2e4335e` security: ADR-0018 re-check of T2.72 amendment (T2.73)
+* (this section) security: T2.73 report section
+
+### Outstanding issues
+* ADR-0018 stays Proposed. I approve it once RE-18..RE-20 are in the text. A one-line
+  confirmation of those three edits is enough.
+* No EAC relevance: server-side only.
+
+### Dependencies on other agents
+* **Agent 01:** apply RE-18..RE-20 to ADR-0018 (B.6); optionally RE-21..RE-24 (B.7).
+* **Lead:** decide on ADR-0018 after those edits.
+* **Agent 08 (at implementation):**
+  * the `hb` transaction settings and the demotion rule (RE-19);
+  * the `c` flag (RE-18);
+  * the `54000` handling of the startup probe (RE-20);
+  * the catch-up indexes (RE-23);
+  * checklist items 12–16 (B.8).
+* **Agent 12:** test 11 in two variants: the trigger on A's fact transactions only, and the
+  trigger also on `hb` (RE-18).
+* **Agent 13:** runbook note that during a full-queue incident new instances start without the
+  probe (RE-20).
+
+### Recommended next steps
+1. Agent 01 applies RE-18..RE-20, and I confirm. The lead then decides.
+2. Phase 0 (`single` unchanged) can proceed in parallel; none of these changes touches it.
