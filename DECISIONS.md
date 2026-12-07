@@ -152,6 +152,14 @@ readers decode `Unknown`). Fixtures regenerated (+`api/error_code_reauth_require
 Option<UnixMillis>` (omitted when `None`); `ServerMessage::ClipQuarantined { clip_id, reason }`
 (older desktops decode `unknown` and ignore it). Fixtures added (`api/admin_clip_item_*`,
 `api/sha256_verification_*`, `realtime/server_clip_quarantined`); nothing renamed or removed.
+**Additive under this ADR (T2.13b/T2.15/T2.17, lead-approved 2026-12-07):**
+`AudioTrackInfo.sources: Option<Vec<AudioRole>>` (SEC-201; absent ⇒ a Mix may contain voice/mic,
+see ADR-0013 amendment); `csl_contracts::paths` local-path rules (SEC-206); `api::ApiReason`
+(`#[serde(other)] Unknown`) and `ApiErrorReason` beside the unchanged `ApiError`;
+`TelemetryEngineStats` (`GET /v1/admin/stats/telemetry`); `StorageAnalytics.sha256_pending`,
+`sha256_oldest_pending_at`, `maintenance_job_panics` (all `#[serde(default)]`);
+`AdminClipItem.contains_private_audio: bool` (`#[serde(default)]`, omitted when false; derived
+at read time; the server flags and logs, it does not reject — the voice opt-in is client-side).
 
 ## ADR-0012 — No live competitive information to players · Accepted · 2026-12-06
 Context: SEC-003 — pushing enemy alive counts and a live kill feed to players during a round
