@@ -321,7 +321,7 @@ The "before" row agrees with T3.2 §6 (15.0 %), which was measured independently
 | H3 | Declined by Agent 08: a token cache would break immediate revocation (F-31) | AGENT-08a T2.15 |
 | H4 | Instrumented (T2.32 field, T2.36 recorder, T2.38 desktop); recording cost measured below. Real encode-latency percentiles still need the Windows run | section below |
 | H5 | Fixed, re-measured, reproduces | this section |
-| H6 | Open | TASKS P-H6 |
+| H6 | Addressed in the desktop UI (T2.67): estimate uses the measured 1.06-1.09x overhead, CBR/VBR from settings, CQP bitrate scaled by pixels x fps from 40 Mbps at 1080p60 QP 20 (**an estimate, not a measurement**); per-profile guidance for 1080p60/1440p144/4K60. Windows check of real CQP bitrates and recorder memory vs cap still open (P-WIN) | AGENT-07 T2.67 |
 | H7 | No action; recheck on Windows | T3.2 |
 | H8 | Fixed in the Chromium proxy (self-reported). WebView2 unconfirmed (F-36) | this section |
 | P-WIN | **Not measured.** No FPS-impact, GPU or encoder number exists for this product yet | `docs/perf/windows-benchmark-plan.md` |

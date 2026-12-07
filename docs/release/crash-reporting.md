@@ -60,11 +60,14 @@ that registry key and leaves the folder and its files in place. On per-user inst
 not written and only mechanisms 1 and 2 apply. The hook is untested on Windows (no NSIS toolchain
 in the dev container); verify against the generated `installer.nsi`.
 
+## Desktop UI (T2.67)
+
+Settings → About has "Open crash folder" next to the crash count and shows the path under
+Folders; Home offers the same button while the recorder restarts after an unexpected stop.
+`FolderKind::Crashes` resolves through `csl_capture::crash::crash_dir()` (the UI never sends a path).
+
 ## Not built yet
 
-* **Desktop UI**: Settings has no "Open crash folder"; `FolderKind` in
-  `apps/desktop/src-tauri/src/contracts_ext.rs` is `clips | logs | data`, and the supervisor does
-  not link to the crash folder. Needs Agent 07 (`csl_capture::crash::crash_dir()`).
 * Panic hooks / error boundaries in the app core, backend and WebView, and a scrubbed log tail in
   reports (recorder reports have none).
 * **Opt-in upload** (`POST /v1/crash-reports`, R2 `crash/` prefix, 30-day expiry, admin-only
