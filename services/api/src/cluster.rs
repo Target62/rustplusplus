@@ -274,13 +274,18 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 async fn connect(url: &str) -> Result<PgConnection, String> {
     let opts = PgConnectOptions::from_str(url)
         .map_err(|_| "the session URL is not a valid PostgreSQL URL".to_owned())?
-        .application_name(GUARD_APPLICATION_NAME)
-        // Decision 4 / T2.87 item 7: the guard holds the role locks of a `single` instance, so
-        // a silent loss of its host must release them as the leader session's are released.
-        .options(leader::TCP_OPTIONS);
+        .application_name(GUARD_APPLICATION_NAME);
     // The error text of a failed connect can carry the host but never the password.
     match tokio::time::timeout(GUARD_CONNECT_TIMEOUT, opts.connect()).await {
-        Ok(Ok(c)) => Ok(c),
+        Ok(Ok(mut c)) => {
+            // Decision 4 / T2.87 item 7: the guard holds the role locks of a `single` instance,
+            // so a silent loss of its host must release them as the leader session's are
+            // released. `SET` after connect, not startup options (R102-08): a pooler that
+            // rejects unknown startup parameters must not stop the guard connecting.
+            let _ = tokio::time::timeout(GUARD_CONNECT_TIMEOUT, leader::apply_tcp_options(&mut c))
+                .await;
+            Ok(c)
+        }
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("connect timed out".to_owned()),
     }

@@ -52,7 +52,6 @@ use super::bus::{self, Decoded, Message, PgBus};
 use super::handlers::Handlers;
 use super::leader::{
     self, HighlightOutcome, HighlightRow, LeaderError, Role, Roles, SnapshotRow, Squatter,
-    TCP_OPTIONS,
 };
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
@@ -356,6 +355,13 @@ pub struct ClusterStatus {
     tcp_warnings: AtomicU64,
     squatters: Mutex<Vec<Squatter>>,
     pool_hbs: AtomicU64,
+    last_pool_hb: Mutex<Option<Instant>>,
+    fenced_row_errors: AtomicU64,
+    /// T2.103 item 4 backstop: the fenced writes whose server error demoted this instance,
+    /// with the time (kept 10 min, at most [`DEMOTED_KEYS_MAX`]).
+    demoted_keys: Mutex<std::collections::HashMap<String, Instant>>,
+    /// Last log time of a skipped snapshot row per server (at most once per 60 s).
+    snapshot_row_logs: Mutex<std::collections::HashMap<Uuid, Instant>>,
     #[cfg(debug_assertions)]
     clock_skew_ns: AtomicU64,
     #[cfg(debug_assertions)]
@@ -388,6 +394,13 @@ pub struct ClusterStatus {
     #[cfg(debug_assertions)]
     inject_leader_panic: AtomicBool,
 }
+
+/// The backstop set of a demoting fenced-write error holds at most this many keys.
+const DEMOTED_KEYS_MAX: usize = 1024;
+/// How long an entry of the backstop set lives.
+const DEMOTED_KEY_TTL: Duration = Duration::from_secs(600);
+/// A skipped snapshot row of one server is logged at most this often.
+const SNAPSHOT_ROW_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// `clock_timestamp()` of the database in microseconds since the Unix epoch.
 const NOW_US_SQL: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint";
@@ -463,8 +476,7 @@ fn session_options(url: &str, app: &str) -> Result<PgConnectOptions, ClusterErro
     }
     Ok(PgConnectOptions::from_str(url)
         .map_err(|_| ClusterError::BadUrl)?
-        .application_name(app)
-        .options(TCP_OPTIONS))
+        .application_name(app))
 }
 
 impl ClusterStatus {
@@ -623,6 +635,11 @@ impl ClusterStatus {
         self.tcp_warnings.load(Ordering::Relaxed)
     }
     /// Heartbeats sent over the main pool because the leader session was down.
+    /// Fenced writes skipped as row errors (T2.103 item 4).
+    pub fn fenced_row_errors(&self) -> u64 {
+        self.fenced_row_errors.load(Ordering::Relaxed)
+    }
+
     pub fn pool_hbs(&self) -> u64 {
         self.pool_hbs.load(Ordering::Relaxed)
     }
@@ -945,6 +962,12 @@ impl ClusterStatus {
                 .max_lifetime(None)
                 .idle_timeout(None)
                 .acquire_timeout(self.cfg.connect_timeout)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        leader::apply_tcp_options(conn).await;
+                        Ok(())
+                    })
+                })
                 .connect_with(opts),
         )
         .await
@@ -1315,7 +1338,18 @@ impl ClusterStatus {
     async fn connect_leader(&self, app: &str) -> Result<PgConnection, String> {
         let opts = session_options(&self.cfg.leader_url, app).map_err(|e| e.to_string())?;
         match tokio::time::timeout(self.cfg.connect_timeout, opts.connect()).await {
-            Ok(Ok(c)) => Ok(c),
+            Ok(Ok(mut c)) => {
+                // R102-08: `SET` after connect, not startup options.
+                match tokio::time::timeout(
+                    self.cfg.connect_timeout,
+                    leader::apply_tcp_options(&mut c),
+                )
+                .await
+                {
+                    Ok(()) => Ok(c),
+                    Err(_) => Err("setting the TCP options timed out".to_owned()),
+                }
+            }
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("connect timed out".to_owned()),
         }
@@ -1651,19 +1685,26 @@ impl ClusterStatus {
         }
         let op = self.cfg.op_timeout;
         let result: Result<OpOutput, LeaderError> = match kind {
-            OpKind::Snapshots(rows) => {
-                match timed(op, leader::fenced_snapshots(&mut *conn, &rows)).await {
+            OpKind::Snapshots(rows) => self.snapshots_op(&mut *conn, &rows).await,
+            OpKind::Stats(stats) => {
+                match timed(op, leader::fenced_stats(&mut *conn, &stats)).await {
                     Ok(0) => Err(LeaderError::Fenced),
                     Ok(n) => Ok(OpOutput::Rows(n)),
+                    Err(TimedError::Sql(e)) => {
+                        if let Some(code) = self.row_error("stats", &e) {
+                            self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(
+                                sqlstate = %code,
+                                "engine stats write rejected by the server; skipped"
+                            );
+                            Err(LeaderError::RowSkipped(code))
+                        } else {
+                            Err(LeaderError::Database(e.to_string()))
+                        }
+                    }
                     Err(e) => Err(LeaderError::Database(e.to_string())),
                 }
             }
-            OpKind::Stats(stats) => match timed(op, leader::fenced_stats(&mut *conn, &stats)).await
-            {
-                Ok(0) => Err(LeaderError::Fenced),
-                Ok(n) => Ok(OpOutput::Rows(n)),
-                Err(e) => Err(LeaderError::Database(e.to_string())),
-            },
             OpKind::Highlight(row) => self.highlight_txn(&mut *conn, &row).await,
             #[cfg(debug_assertions)]
             OpKind::TestSql(_) => Ok(OpOutput::Done),
@@ -1685,6 +1726,11 @@ impl ClusterStatus {
                 let _ = reply.send(result);
                 None
             }
+            // A row error: rolled back, skipped, session and role kept.
+            Err(LeaderError::RowSkipped(_)) => {
+                let _ = reply.send(result);
+                None
+            }
             Err(e) => {
                 // Any error or timeout on the leader session demotes first, then closes it.
                 if matches!(e, LeaderError::Fenced) {
@@ -1698,11 +1744,105 @@ impl ClusterStatus {
         }
     }
 
+    /// Is this server error a *row error* of the fenced write `key` (T2.103 item 4)? Classes 22
+    /// (data exception), 23 (integrity constraint) and 54 (program limit) are. So is a repeat,
+    /// within 10 min, of a server error that already demoted this instance for the same key
+    /// (the backstop: at most one demotion per key, 1,024 keys): the first time such an error
+    /// is remembered and `None` is returned, so the instance demotes. Connection failures,
+    /// timeouts and the classes 08 and 57 are never row errors.
+    fn row_error(&self, key: &str, e: &sqlx::Error) -> Option<String> {
+        let sqlx::Error::Database(d) = e else {
+            return None;
+        };
+        let code = d.code()?.to_string();
+        let class = code.get(..2).unwrap_or("");
+        if matches!(class, "22" | "23" | "54") {
+            return Some(code);
+        }
+        if matches!(class, "08" | "57") {
+            return None;
+        }
+        let now = Instant::now();
+        let mut m = self.demoted_keys.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, t| now.saturating_duration_since(*t) < DEMOTED_KEY_TTL);
+        let k = format!("{key}|{code}");
+        if m.contains_key(&k) {
+            return Some(code);
+        }
+        if m.len() >= DEMOTED_KEYS_MAX
+            && let Some(oldest) = m.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+        {
+            m.remove(&oldest);
+        }
+        m.insert(k, now);
+        None
+    }
+
+    /// The snapshot batch. A row error of the batch retries the rows one by one in the same
+    /// flush, so one server's bad snapshot does not stop the others; rows that fail again are
+    /// skipped, logged at most once per server per 60 s, and counted.
+    async fn snapshots_op(
+        &self,
+        conn: &mut PgConnection,
+        rows: &[SnapshotRow],
+    ) -> Result<OpOutput, LeaderError> {
+        let op = self.cfg.op_timeout;
+        match timed(op, leader::fenced_snapshots(&mut *conn, rows)).await {
+            Ok(0) => return Err(LeaderError::Fenced),
+            Ok(n) => return Ok(OpOutput::Rows(n)),
+            Err(TimedError::Sql(e)) => {
+                if self.row_error("snapshots", &e).is_none() {
+                    return Err(LeaderError::Database(e.to_string()));
+                }
+            }
+            Err(e) => return Err(LeaderError::Database(e.to_string())),
+        }
+        // No transaction is open (one autocommit statement): retry row by row.
+        let mut written = 0;
+        for row in rows {
+            match timed(
+                op,
+                leader::fenced_snapshots(&mut *conn, std::slice::from_ref(row)),
+            )
+            .await
+            {
+                Ok(0) => return Err(LeaderError::Fenced),
+                Ok(n) => written += n,
+                Err(TimedError::Sql(e)) => {
+                    let Some(code) = self.row_error("snapshots", &e) else {
+                        return Err(LeaderError::Database(e.to_string()));
+                    };
+                    self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                    let log = {
+                        let now = Instant::now();
+                        let mut m = self
+                            .snapshot_row_logs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        m.retain(|_, t| now.saturating_duration_since(*t) < SNAPSHOT_ROW_LOG_EVERY);
+                        m.insert(row.server_id, now).is_none()
+                    };
+                    if log {
+                        tracing::error!(
+                            server = %row.server_id,
+                            sqlstate = %code,
+                            "engine snapshot rejected by the server; skipped"
+                        );
+                    }
+                }
+                Err(e) => return Err(LeaderError::Database(e.to_string())),
+            }
+        }
+        Ok(OpOutput::Rows(written))
+    }
+
     /// The fenced highlight transaction (Decision 4, "Fencing"): `BEGIN`, the fenced insert,
-    /// `hl` only when a row was inserted, `COMMIT`. A `54000` at the commit re-runs the whole
-    /// transaction once without `hl` (RE-9), raises the RE-18 flag after it commits, and keeps
-    /// the role. An insert of 0 rows is either a replay (the id exists) or a session that does
-    /// not own the role; the ownership predicate on its own tells them apart.
+    /// `hl` only when a row was inserted, `COMMIT`. A `54000` at the **commit** of an attempt
+    /// that sent `hl` re-runs the whole transaction once without `hl` (RE-9), raises the RE-18
+    /// flag after it commits, and keeps the role. A row error of the insert (T2.103 item 4)
+    /// rolls back on the same session and skips the highlight. An insert of 0 rows is either a
+    /// replay (the id exists) or a session that does not own the role; the ownership predicate
+    /// on its own tells them apart.
     async fn highlight_txn(
         &self,
         conn: &mut PgConnection,
@@ -1712,7 +1852,12 @@ impl ClusterStatus {
         let mut notify = true;
         let mut rerun = false;
         loop {
-            let attempt = timed(op, self.highlight_attempt(&mut *conn, row, notify)).await;
+            let mut progress = Progress::default();
+            let attempt = timed(
+                op,
+                self.highlight_attempt(&mut *conn, row, notify, &mut progress),
+            )
+            .await;
             match attempt {
                 Ok(Attempt::Done {
                     inserted,
@@ -1727,8 +1872,13 @@ impl ClusterStatus {
                     }));
                 }
                 Ok(Attempt::NotOwner) => return Err(LeaderError::Fenced),
-                Err(TimedError::Sql(e)) if notify && bus::is_queue_full(&e) => {
-                    // The failed COMMIT rolled the transaction back; the session is usable.
+                Err(TimedError::Sql(e))
+                    if notify
+                        && progress.stage == Stage::Commit
+                        && progress.sent_hl
+                        && bus::is_queue_full(&e) =>
+                {
+                    // The failed COMMIT ended the transaction; the session is usable.
                     self.bus
                         .stats()
                         .full_queue_reruns
@@ -1740,6 +1890,25 @@ impl ClusterStatus {
                     notify = false;
                     rerun = true;
                 }
+                Err(TimedError::Sql(e)) if progress.stage == Stage::Insert => {
+                    let key = row.id.to_string();
+                    let Some(code) = self.row_error(&key, &e) else {
+                        return Err(LeaderError::Database(e.to_string()));
+                    };
+                    // The insert aborted the transaction: roll it back on this session.
+                    if let Err(r) = timed(op, sqlx::query("ROLLBACK").execute(&mut *conn)).await {
+                        return Err(LeaderError::Database(format!("rollback failed: {r}")));
+                    }
+                    self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                    // Ids and the SQLSTATE only: never the body, the title or a user id.
+                    tracing::error!(
+                        highlight = %row.id,
+                        server = %row.server_id,
+                        sqlstate = %code,
+                        "highlight insert rejected by the server; skipped"
+                    );
+                    return Err(LeaderError::RowSkipped(code));
+                }
                 Err(e) => return Err(LeaderError::Database(e.to_string())),
             }
         }
@@ -1750,9 +1919,13 @@ impl ClusterStatus {
         conn: &mut PgConnection,
         row: &HighlightRow,
         notify: bool,
+        progress: &mut Progress,
     ) -> Result<Attempt, sqlx::Error> {
+        progress.stage = Stage::Begin;
         sqlx::query("BEGIN").execute(&mut *conn).await?;
+        progress.stage = Stage::Insert;
         let n = leader::fenced_highlight_insert(&mut *conn, row).await?;
+        progress.stage = Stage::Other;
         let mut unencoded = false;
         if n == 0 {
             if !leader::owns_engine(&mut *conn).await? {
@@ -1762,8 +1935,11 @@ impl ClusterStatus {
             let env = bus::Envelope::new(Message::Hl { highlight: row.id });
             if !self.bus.send_on(&mut *conn, &env).await? {
                 unencoded = true;
+            } else {
+                progress.sent_hl = true;
             }
         }
+        progress.stage = Stage::Commit;
         sqlx::query("COMMIT").execute(&mut *conn).await?;
         Ok(Attempt::Done {
             inserted: n > 0,
@@ -1792,14 +1968,13 @@ impl ClusterStatus {
     /// outage, which is nothing to blame on the listener, so it only skips the send.
     /// (T2.100: the ADR's task 20 test "A's session URL through a relay that stops" needs this.)
     async fn pool_hb(&self) {
+        // R102-04: at most once per interval, whatever the echoes do to the registrations.
         {
-            let e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
-            if e.sent
-                .back()
-                .is_some_and(|s| s.at.elapsed() < self.cfg.hb_interval)
-            {
+            let mut last = self.last_pool_hb.lock().unwrap_or_else(|p| p.into_inner());
+            if last.is_some_and(|t| t.elapsed() < self.cfg.hb_interval) {
                 return;
             }
+            *last = Some(Instant::now());
         }
         let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(t) = timed(self.cfg.op_timeout, db_now(&self.pool)).await else {
@@ -1814,17 +1989,28 @@ impl ClusterStatus {
                 db_us: t,
                 at: Instant::now(),
             });
-        let sent = timed(
-            self.cfg.op_timeout,
-            self.bus.send_standalone(
-                &self.pool,
-                Message::Hb {
-                    instance: self.bus.instance(),
-                    n,
-                    catch_up: 0,
-                },
-            ),
-        )
+        // T2.103 ruling 1: the RE-19 form (non-durable, `lock_timeout = 1s`), never `c`.
+        let env = bus::Envelope::new(Message::Hb {
+            instance: self.bus.instance(),
+            n,
+            catch_up: 0,
+        });
+        let sent = timed(self.cfg.op_timeout, async {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query("SET LOCAL synchronous_commit = off")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL lock_timeout = '1s'")
+                .execute(&mut *tx)
+                .await?;
+            let queued = self.bus.send_on(&mut tx, &env).await?;
+            tx.commit().await?;
+            if !queued {
+                self.bus.flag_raise();
+            }
+            Ok::<(), sqlx::Error>(())
+        })
         .await;
         let mut e = self.echo.lock().unwrap_or_else(|p| p.into_inner());
         if sent.is_ok() {
@@ -2056,13 +2242,10 @@ impl ClusterStatus {
             if !peers {
                 r.latched = false;
             } else {
-                // R94-03: the generation comparison alone says "the catch-up after the last
-                // reconnect has finished"; a pending loss (a flood, a peer's flag) must not
-                // keep the instance out.
+                // T2.103 ruling 2: an own echo since the 503 releases the latch; catch-up is
+                // not a readiness input.
                 let echoed = self.echoes() > r.echoes_at_latch;
-                let caught_up = self.catch_up_ok_gen.load(Ordering::SeqCst)
-                    >= self.reconnect_gen.load(Ordering::SeqCst);
-                if echoed && caught_up && !fault {
+                if echoed && !fault {
                     r.latched = false;
                     return true;
                 }
@@ -2242,6 +2425,23 @@ struct Periodic {
     squat: Option<Instant>,
 }
 
+/// Which statement of a highlight attempt is running (T2.103 items 3 and 4).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Stage {
+    #[default]
+    Begin,
+    Insert,
+    Other,
+    Commit,
+}
+
+#[derive(Default)]
+struct Progress {
+    stage: Stage,
+    /// `hl` was queued in the attempt's transaction.
+    sent_hl: bool,
+}
+
 enum Attempt {
     /// Committed.
     Done { inserted: bool, unencoded: bool },
@@ -2376,6 +2576,10 @@ impl Cluster {
             tcp_warnings: AtomicU64::new(0),
             squatters: Mutex::new(Vec::new()),
             pool_hbs: AtomicU64::new(0),
+            last_pool_hb: Mutex::new(None),
+            fenced_row_errors: AtomicU64::new(0),
+            demoted_keys: Mutex::new(std::collections::HashMap::new()),
+            snapshot_row_logs: Mutex::new(std::collections::HashMap::new()),
             #[cfg(debug_assertions)]
             clock_skew_ns: AtomicU64::new(0),
             #[cfg(debug_assertions)]

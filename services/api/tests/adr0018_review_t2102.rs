@@ -257,7 +257,6 @@ async fn r102_03_a_demotion_during_a_tick_never_reacquires_on_the_same_session()
 /// R102-04 (nit). `pool_hb` is meant to send "at most once per heartbeat interval", but its gate
 /// looks at the newest *unechoed* registration, and an echo removes it: with a healthy listener
 /// the watchdog sends one every watchdog period (half an interval), twice the intended rate.
-#[ignore = "R102-04: pool_hb runs at twice the intended rate"]
 #[tokio::test]
 async fn r102_04_the_pool_hb_goes_out_at_most_once_per_interval() {
     let app = pg_app().await;
@@ -287,7 +286,6 @@ async fn r102_04_the_pool_hb_goes_out_at_most_once_per_interval() {
 /// fails deterministically (a `54000` program limit, see the review) makes that a loop.
 /// This test asserts the proposed narrowing: a class 22/23 error of the insert is rolled back on
 /// the same session, reported to the caller, and does not demote.
-#[ignore = "R102-05: a data error of the highlight insert demotes (ADR reading pending)"]
 #[tokio::test]
 async fn r102_05_a_data_error_of_the_highlight_insert_does_not_demote() {
     let app = pg_app().await;
