@@ -74,3 +74,12 @@ The updater **private** key must live only in CI secrets (`TAURI_SIGNING_PRIVATE
 `release.yml` build step). Recommended hardening, not applied here because it needs repository
 settings: create a GitHub `release` environment with required reviewers, move the signing secrets
 into it and add `environment: release` to the release job.
+
+## Dev-loopback guard (R-DEV, T2.26)
+
+`lint-meta` runs `.github/scripts/check-release-features.sh` (no `dev-loopback` / `--all-features`
+in release or bundle steps); `desktop-check` runs `.github/scripts/assert-release-guard.sh`, which
+requires `cargo check --release --features dev-loopback` on the desktop crate to fail with the
+`compile_error!` guard. Details and the local dev command: [dev-loopback.md](dev-loopback.md).
+`release.yml` also exports the repository variable `CSL_UPLOAD_HOSTS` to the desktop build
+([upload-hosts.md](upload-hosts.md)).
