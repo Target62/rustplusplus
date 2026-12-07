@@ -20,7 +20,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ T2.0b CI compile job for the C# plugin against Oxide/Carbon reference assemblies (Agent 13) — plugin currently uncompiled
 - ✅ T2.1a (merged cf48c60; Windows paths type-checked only) Recorder ← csl-audio AudioFeed, AAC priming, ADR-0013 mix, remux_without_roles, crash handler (Agent 02)
 - ✅ T2.1b/T2.3 (merged; 126 UI + 50 core tests) Desktop integration: recorder supervisor, localdb, uploader, auth, realtime + time sync, ADR-0012/13 UX, packaging (Agent 07)
-- ▶ T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
+- ✅ (T2.61 triage: verified in code) T2.2 Backend integration: R2Store, telemetry ingest + PG SeqGuard, highlights engine, ADR-0012 realtime, /admin serving, migrate (Agent 08a)
 - ✅ T2.2b (merged 817e64b) Backend security blockers SEC-001/005/006/007/008/009, F-06a, admin API gaps, supply chain (Agent 08b)
 - ✅ T2.4b Admin round 2 (Agent 09) — 118 tests, a11y 0 violations, brand unified (CSL Volt); new endpoint calls await T2.2b for live verification
 - ✅ T2.7 SEC-016 (+SEC-020), plugin flush ≤2 s, UUID match keys (Agent 05)
@@ -44,18 +44,18 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
 - ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
 - ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
-- ☐ F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
+- ✅ (T2.61 triage: verified in code) F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
 - ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
 - ☐ F-03d Capture multiple voice apps (currently first running of `voice_process_names`)
-- ☐ F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
+- ✅ (T2.61 triage: verified in code) F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
 - ✅ F-04a (done; confirmed by T3.3 review) Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
 - ☐ F-04b Plugin: flush ≤ 5 s, seq monotonic; recalibrate scoring weights on real telemetry (needs live data)
 - ✅ F-13a (done; confirmed by T3.3 review) Backend: serve `CSL_ADMIN_DIR` under `/admin`, `migrate` subcommand, wire R2Store (T2.2)
 - ☐ F-13b Apply docs/release/tauri-bundle-config.md to tauri.conf.json (externalBin csl-recorder, updater pubkey/endpoints, NSIS hooks) after T1.07 merge
-- ☐ F-13c Recorder: crash handler/minidumps, version resource; Windows tests skip without GPU/audio device
+- ✅ (T2.61 triage: verified in code) F-13c Recorder: crash handler/minidumps, version resource; Windows tests skip without GPU/audio device
 - ⛔ F-13d Repo secrets (Tauri updater key, code signing) + hosting decision (recommended: Hetzner VM + compose) — human
-- ☐ F-07a Desktop integration (T2.1b/T2.3): recorder supervisor + IPC client, csl-localdb ClipRepository, csl-uploader, backend device auth + realtime WS + time sync, audio device/encoder lists; promote contracts_ext.rs types to csl-contracts
+- ✅ (T2.61 triage: verified in code) F-07a Desktop integration (T2.1b/T2.3): recorder supervisor + IPC client, csl-localdb ClipRepository, csl-uploader, backend device auth + realtime WS + time sync, audio device/encoder lists; promote contracts_ext.rs types to csl-contracts
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
 - ✅ F-09a (done; confirmed by T3.3 review) Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
@@ -72,7 +72,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-29 (T2.10 merged) Telemetry: `is_valid_map_name` in `csl_telemetry::batch::validate_batch`; plugin `server.level`/`levelurl` staging check (Agent 05)
 - ✅ F-30 (T2.10 merged; counter `EngineStats::ignored_stale`) Highlights: matches whose start is > 10 min old are dropped whole on backlog replay — document for plugin authors + stale-drop metric (QA-E2E-03, Agent 04)
 - ✅ F-31 (T2.9 merged; single-instance, see F-08d) Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
-- ☐ F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
+- ✅ obsolete (T2.61: SEC-207 deletes highlights with the account, `services/api/src/account.rs:374`) F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
 - ✅ F-33 (e2e job added; MinIO leg open) CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
 - ✅ (T2.15) F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)
 - ✅ F-35 (T2.11 merged; desktop mapping in T2.12) Uploader: carry API `reason` (e.g. `not_mp4`) as typed error; honour `Retry-After` on 429 `upload_capacity`, don't count capacity waits against max_attempts, add a "waiting for capacity" status (Agent 06)
@@ -125,22 +125,22 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.13c: audit 0 vulns, deny ok) SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
 
 ## Release blockers from security round 1 (must close before pilot)
-- ☐ SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
-- ☐ SEC-002 (H) Forged verified highlights → ADR-0014 server-authored highlights — Agent 08 (+contracts)
-- ☐ SEC-003 (H) Live enemy info to players → ADR-0012 — Agent 08 realtime + Agent 07 tournament view
-- ☐ SEC-004 (H) Voice/mic default on → ADR-0013 — contracts defaults + Agent 02 mix routing + Agent 06/07 upload stripping
-- ☐ SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
-- ☐ SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
-- ☐ SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
+- ✅ (T2.61 triage: verified in code) SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
+- ✅ (T2.61 triage: verified in code) SEC-002 (H) Forged verified highlights → ADR-0014 server-authored highlights — Agent 08 (+contracts)
+- ✅ (T2.61 triage: verified in code) SEC-003 (H) Live enemy info to players → ADR-0012 — Agent 08 realtime + Agent 07 tournament view
+- ✅ (T2.61 triage: verified in code) SEC-004 (H) Voice/mic default on → ADR-0013 — contracts defaults + Agent 02 mix routing + Agent 06/07 upload stripping
+- ✅ (T2.61 triage: verified in code) SEC-006/007 (M) Part-size not bound in presign; 50 GiB free quota → sign Content-Length, tiered quotas — Agent 06/08
+- ✅ (T2.61 triage: verified in code) SEC-008 (M) Rate limiter IPv6 rotation / O(n) scan → /64 bucketing, sharded LRU — Agent 08
+- ✅ (T2.61 triage: verified in code) SEC-009 (M) Account deletion/export, retention — Agent 08 + Agent 09
 - ✅ SEC-015/016 (L) fixed (T2.0, T2.7); regression tests un-ignored
-- ☐ Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
-- ☐ Security round 2: apps/desktop + apps/admin (now merged)
+- ✅ (T2.61 triage: verified in code) Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
+- ✅ (T2.61 triage: verified in code) Security round 2: apps/desktop + apps/admin (now merged)
 - ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
 - ✅ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
 - ✅ (T2.23 recorder/contracts, T2.24 desktop toggle+warning+gate tests; Windows hardware run pending) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
 - ✅ (T2.20, desktop-side owner record; uploader owner field optional) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
 - ✅ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
-- ▶ (✅ SEC-304 desktop, SEC-306, SEC-309, SEC-312, SEC-313; open SEC-305, 307, 308, 310, R2 wildcard host list) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
+- ✅ (T2.61 triage: verified in code; was ▶ ✅ SEC-304 desktop, SEC-306, SEC-309, SEC-312, SEC-313; open SEC-305, 307, 308, 310, R2 wildcard host list) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
 - ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
@@ -153,7 +153,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.24) SEC-314 System-loopback refusal message blamed "Voice in the mix"; desktop gate test with a `Game (system loopback)` file
 - ✅ (T2.28) SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)
 - ✅ (T2.28 desktop, T2.31 admin) SEC-310 Brand-art copy: remove destination or `lstat` before `writeFileSync` (both vite configs) (Agents 07/09)
-- ▶ (T2.30: SEC-307 ✅ delayed stats, SEC-308 ✅ 503 after shutdown; SEC-305 parser only → F-65) SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)
+- ✅ (T2.61 triage: verified in code; was ▶ T2.30: SEC-307 ✅ delayed stats, SEC-308 ✅ 503 after shutdown; SEC-305 parser only → F-65) SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)
 - ✅ (T2.33 4779ca2; CI assert-release-guard.sh covers it) SEC-304c csl-uploader `dev-loopback` needs the same release `compile_error!` guard as the desktop (Agent 06)
 - ✅ (T2.32 contracts, T2.33 storage tap, T2.35 backend verifier + migration `20261212100001_t235_file_audio_check`, T2.37 admin "declared vs found") F-65 SEC-305 wiring: chunk callback on csl-storage `streaming_sha256` (Agent 06), verifier runs `mp4_tracks::Mp4Scanner`, migration + admin item (Agents 08/09); handler-name vocabulary in csl-contracts `audio_names` (Agent 01)
 - ✅ (T2.39 77dd3c1: scanner skips boxes by length up to the object size; `moov` buffer cap 16 MiB) F-66 SEC-305 follow-up: non-faststart MP4s are checked (Agent 08)
@@ -170,3 +170,10 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.58 67df399: code fixed, ADR's 2G now accurate; SECURITY.md row updated) F-74 ADR-0017 follow-up (T2.57 I-02, Info): an epoch key can live about 3G in an idle process vs the ADR's 2G; tighten the ring's drop rule or correct the ADR text (Agents 08/01)
 - ✅ (T2.59 e5f0533: infra/deploy/README.md section + env.example; compose and Fly publish no API port; Fly origin lock to verify once on the real app) F-75 ADR-0017 ops: runbook gate before `CSL_REFRESH_GRACE_S>0` (text in AGENT-08a T2.55 section), plus I-05 (prune must stay enabled while the window is on) and I-06 (confirm the API port is reachable only through the proxy); add both variables, commented, default 0, to `infra/deploy/env.example`; optionally expose the refresh counters in the monitor view (Agent 13)
 - ✅ (T2.60 88c153e) F-76 `infra/deploy/check-env-reference.sh` (CI step) failed with 23 undocumented variables; all documented in env.example, `CSL_GIT_SHA` excluded as build-time (Agent 13)
+- ⛔ (human/GitHub; split from T2.0b by T2.61) T2.0c First GitHub run of the `plugin (oxide compile)` job, make it blocking; Carbon coverage
+- ⛔ (needs live CSL data; split from F-04b) F-04c Recalibrate highlight scoring weights on real telemetry
+- ⛔ (needs the human-held updater key F-13d; split from F-13b) F-13e Updater `pubkey` and `tauri-plugin-updater` dependency
+- ☐ F-77 F-08c remainder: maintenance reaper for uploads stuck in `created`/`uploading` past the bucket multipart lifecycle (abort multipart, reset clip upload status, audit); decide/document realtime 400 vs 401 on missing upgrade headers (Agent 08)
+- ☐ F-78 Crash folders: in-process handler writes `crashes`, WER LocalDumps writes `crashdumps`; pick one folder, align installer hook and docs/release/crash-reporting.md (F-23) (Agents 13/02)
+- ☐ F-79 m-15: remove or port the four `#[ignore]` placeholder tests in `tests/integration/tests/e2e_pipeline.rs` (Agent 12)
+- ☐ F-80 n-1: `#![forbid(unsafe_code)]` in crates without FFI (csl-contracts, csl-highlights, csl-telemetry, csl-storage, csl-uploader, desktop crate if feasible) (crate owners; lead batch)
