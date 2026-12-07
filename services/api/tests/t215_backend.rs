@@ -21,7 +21,11 @@ type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn ws(app: &TestApp, token: &str) -> Ws {
-    let mut req = format!("{}/v1/realtime", app.ws_base)
+    ws_at(&app.ws_base, token).await
+}
+
+async fn ws_at(ws_base: &str, token: &str) -> Ws {
+    let mut req = format!("{ws_base}/v1/realtime")
         .into_client_request()
         .unwrap();
     req.headers_mut().insert(
@@ -501,4 +505,46 @@ async fn set_based_persist_keeps_per_event_semantics() {
     assert_eq!((ack.accepted, ack.duplicates), (2, 1));
     assert!(alive(P1).await && alive(P3).await && alive(P4).await);
     assert!(!alive(P2).await);
+}
+
+// ------------------------------------------------------------------ m-5
+
+#[tokio::test]
+async fn graceful_shutdown_says_goodbye_server_shutdown_to_open_sockets() {
+    let app = TestApp::spawn_with(|c| {
+        c.ws_revalidate = Duration::from_secs(3600);
+        c.ws_idle_timeout = Duration::from_secs(3600);
+    })
+    .await;
+    let a = app.login(P1).await;
+    let b = app.login(P2).await;
+    // A second server over the same state, with a shutdown signal this test controls.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(csl_api::serve(app.state.clone(), listener, async {
+        let _ = rx.await;
+    }));
+    let base = format!("ws://{addr}");
+    let mut ws_a = ws_at(&base, &a.bearer()).await;
+    let mut ws_b = ws_at(&base, &b.bearer()).await;
+    assert_eq!(next_msg(&mut ws_a, Duration::from_millis(200)).await, None);
+
+    tx.send(()).unwrap();
+    for w in [&mut ws_a, &mut ws_b] {
+        match next_msg(w, Duration::from_secs(3)).await {
+            Some(ServerMessage::Goodbye {
+                reason: GoodbyeReason::ServerShutdown,
+            }) => {}
+            other => panic!("expected Goodbye(server_shutdown), got {other:?}"),
+        }
+        assert_eq!(expect_close(w).await, 1001);
+    }
+    // The graceful drain does not hang on the (now closed) sockets.
+    drop((ws_a, ws_b));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server drained")
+        .unwrap()
+        .unwrap();
 }

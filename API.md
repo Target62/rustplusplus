@@ -159,6 +159,9 @@ Access-token expiry (T2.15, F-45): a socket lives no longer than the access toke
 with (15 min, `CSL_ACCESS_TTL_S`). A per-socket timer sends `goodbye{token_expired}` at the
 token's `expires_at` and closes with code 1008; the desktop refreshes its token and reconnects
 at once (no backoff). The session (refresh family) is unaffected.
+Graceful shutdown (T2.15, m-5): on SIGTERM/Ctrl-C the server sends `goodbye{server_shutdown}`
+to every open socket and closes it with code 1001 (going away) before draining HTTP requests;
+clients reconnect with backoff (to another instance behind the load balancer).
 Unknown message types on either side deserialize to `unknown` and are ignored.
 ADR-0012 / ADR-0012a (SEC-202, T2.13a): **every** subscriber, staff included, gets the player view:
 no `LiveTeam.alive` ever, `match_update` only on match/round boundaries, and `feed_event`s only

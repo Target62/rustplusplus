@@ -241,6 +241,11 @@ async fn run_session(
             // Revocation first: once signalled, nothing else is delivered.
             biased;
             r = &mut *revoked, if revocable => match r {
+                Ok(GoodbyeReason::ServerShutdown) => {
+                    // m-5: 1001 "going away", not a policy close: the client just reconnects.
+                    goodbye(socket, GoodbyeReason::ServerShutdown, 1001, "server shutting down").await;
+                    return;
+                }
                 Ok(reason) => {
                     goodbye(socket, reason, 1008, "session revoked").await;
                     return;

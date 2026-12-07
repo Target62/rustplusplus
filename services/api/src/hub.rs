@@ -245,6 +245,12 @@ impl Hub {
         self.revoke_where(GoodbyeReason::SessionRevoked, |u, _| *u == user)
     }
 
+    /// m-5: graceful shutdown. Tell every open socket `Goodbye { server_shutdown }` so clients
+    /// reconnect (to another instance) at once instead of waiting for a dropped TCP connection.
+    pub fn shutdown_all(&self) -> usize {
+        self.revoke_where(GoodbyeReason::ServerShutdown, |_, _| true)
+    }
+
     pub fn unsubscribe(&self, user: UserId, id: u64) {
         let mut map = self.lock();
         if let Some(v) = map.get_mut(&user) {

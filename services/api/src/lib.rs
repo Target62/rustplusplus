@@ -79,7 +79,16 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    let st = state.clone();
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    // m-5: once the shutdown signal fires, tell every realtime socket `Goodbye
+    // { server_shutdown }` (close 1001) so the graceful drain does not wait on them and clients
+    // reconnect elsewhere at once.
+    let shutdown = async move {
+        shutdown.await;
+        let n = st.hub.shutdown_all();
+        tracing::info!(sockets = n, "shutdown: closing realtime sockets");
+    };
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
