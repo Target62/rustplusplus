@@ -1037,6 +1037,7 @@ pub async fn storage(
         sha256_pending: c.sha256_pending,
         sha256_oldest_pending_at: c.sha256_oldest_pending_at,
         maintenance_job_panics: crate::maintenance::job_panics(),
+        cluster: None,
     }))
 }
 
