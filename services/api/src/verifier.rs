@@ -61,7 +61,7 @@
 //! `pending_object_deletions`; an `audit_log` row `clip.quarantine` records the declared and
 //! the actual hash. After the commit the objects are deleted right away (failures stay queued
 //! for the pending-deletions job) and the owner's open sockets get
-//! `ServerMessage::ClipQuarantined` (in-process hub; F-08d multi-instance limitation applies).
+//! `ServerMessage::ClipQuarantined` (through the hub; in `postgres` mode the bus reaches every instance, ADR-0018).
 //! The clip row stays (the owner sees it as not uploaded; `GET /v1/admin/clips/{id}` shows
 //! `sha256_verification: mismatch`); uploading it again is refused, the owner deletes it.
 //!

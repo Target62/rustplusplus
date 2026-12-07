@@ -1,5 +1,6 @@
-//! In-memory rate limiter and client-IP resolution (SEC-008). Single-instance deployment; a
-//! multi-instance deployment needs a shared (Redis) limiter (F-08d).
+//! In-memory rate limiter and client-IP resolution (SEC-008). Per instance in both cluster
+//! modes (ADR-0018 Decision 3, which rejected a shared limiter): with N instances a client gets
+//! up to N times each budget, the accepted bound for N <= 3.
 //!
 //! * **Sliding-window counter**, one minute: `estimate = ceil(prev * remaining/window) + cur`.
 //!   The `ceil` keeps it at least as strict as "`limit` requests in any 60 s" for small counts.

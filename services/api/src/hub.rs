@@ -1,29 +1,20 @@
 //! Per-user realtime fan-out. Each WebSocket connection owns a bounded queue; a consumer that
 //! cannot keep up (queue full) is dropped instead of back-pressuring ingest or other users.
 //!
-//! # Scaling to several API instances (F-08d, documented, not implemented)
+//! # Several API instances (ADR-0018)
 //!
-//! The hub is process-local, which is correct for the single-instance deployment. All realtime
-//! delivery goes through two entry points, [`Hub::send`] (one user) and [`Hub::send_staff`]
-//! (staff observers), plus `connected_users`/`connected_staff`/`is_connected` (cheap "anyone
-//! listening?" checks). To run N instances, replace only the *inside* of these:
+//! In `CSL_CLUSTER_MODE=single` (the default) the hub is process-local and is the whole story.
+//! In `postgres` mode (phase 2) the hub stays the per-process delivery layer: revocations,
+//! highlights, quarantine notices and the match fan-out reach every instance through the
+//! PostgreSQL `LISTEN/NOTIFY` bus in `crate::cluster` (a lost notification is recovered by
+//! catch-up), and each instance delivers to its own connections. The highlight engine runs on
+//! one elected engine leader and the maintenance jobs on one maintenance leader. The rate limiter
+//! ([`crate::ratelimit`]) is per instance in both modes (ADR-0018 Decision 3 rejected a shared
+//! limiter). **Exactly one instance is supported, in either mode, until ADR-0018 phase 3.**
 //!
-//! 1. `send*` publishes `(target, ServerMessage)` as JSON on a Postgres channel with
-//!    `SELECT pg_notify('csl_rt', $1)` (payload <= 8000 bytes: send the message id/row key and
-//!    let receivers load it when larger, e.g. highlights by id from `highlights`).
-//! 2. Every instance runs one dedicated `LISTEN csl_rt` connection (`sqlx::PgListener`) and, on
-//!    each notification, performs today's local delivery (the current `send` body) to its own
-//!    connections. Delivery counts become best-effort, so `highlights.status = 'delivered'`
-//!    must move to the instance that actually delivered (the listener), or be derived from the
-//!    client's `HighlightAck`.
-//! 3. The "anyone connected?" short-circuits stay local-only (a miss only skips work on an
-//!    instance with no sockets) or consult a `ws_connections` presence table.
-//! 4. The in-process rate limiter ([`crate::ratelimit`]) needs the same treatment (shared
-//!    counters in Postgres/Redis) and the highlight engine must run on exactly one instance per
-//!    game server (advisory lock `pg_try_advisory_lock(hashtext(server_id))` around
-//!    [`crate::highlights::EngineSink`]), since its state is per server.
-//!
-//! No caller outside this module and `highlights`/`realtime` fan-out touches connection maps.
+//! All realtime delivery goes through [`Hub::send`] (one user) and [`Hub::send_staff`] (staff
+//! observers), plus `connected_users`/`connected_staff`/`is_connected` (cheap "anyone
+//! listening?" checks, local to the instance).
 //!
 //! # Socket caps (SEC-021)
 //!
@@ -31,8 +22,8 @@
 //! `CSL_WS_MAX_PER_USER` and the client IP bucket (IPv4 /32, IPv6 /64) fewer than
 //! `CSL_WS_MAX_PER_IP` open sockets. The returned [`SocketPermit`] is held for the socket's
 //! lifetime and releases the slot when dropped (also when the upgrade never completes).
-//! Process-local like the rest of the hub (F-08d): with N instances the effective cap is N
-//! times the configured value.
+//! Per instance in both cluster modes (ADR-0018 Decision 3): with N instances the effective cap
+//! is N times the configured value.
 
 use csl_contracts::ids::UserId;
 use csl_contracts::realtime::{GoodbyeReason, ServerMessage};
@@ -258,8 +249,9 @@ impl Hub {
     }
 
     /// Close the sockets of these token families now (logout, refresh-token reuse, role
-    /// change, account deletion) with `Goodbye { session_revoked }`. Process-local (F-08d):
-    /// sockets on other instances are closed by their periodic re-check.
+    /// change, account deletion) with `Goodbye { session_revoked }`. Closes the sockets of
+    /// this instance; in `postgres` mode the bus calls it on every instance (ADR-0018), and the
+    /// periodic re-check is the backstop for a lost notification.
     pub fn revoke_families(&self, families: &[Uuid]) -> usize {
         if families.is_empty() {
             return 0;

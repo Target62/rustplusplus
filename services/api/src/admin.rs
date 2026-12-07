@@ -907,7 +907,7 @@ fn rotation_grace_until(now: i64) -> Option<i64> {
 }
 
 /// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health counters,
-/// notably `ignored_stale` / `ignored_clock`. Process-local (F-08d). 404 when this build runs
+/// notably `ignored_stale` / `ignored_clock`. The process's own counters in `single` mode, cluster-wide in `postgres` mode (ADR-0018; delayed, SEC-307). 404 when this build runs
 /// without a highlight engine.
 pub async fn telemetry_stats(
     State(state): State<AppState>,

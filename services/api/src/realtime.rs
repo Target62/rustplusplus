@@ -21,9 +21,9 @@
 //! `auth::revoke_user_families` — logout, `DELETE /v1/me`, role changes — and refresh-token
 //! reuse in `auth::rotate_refresh`) calls [`crate::hub::Hub::revoke_families`] after its commit,
 //! which signals the socket out of band (not through the bounded message queue); the session
-//! sends `Goodbye { session_revoked }` and closes at once. The hub is process-local (F-08d), so
-//! the periodic re-check every `CSL_WS_REVALIDATE_S` (default 60 s) stays as the backstop for
-//! revocations made on another instance and for family expiry. An unparsable client frame is
+//! sends `Goodbye { session_revoked }` and closes at once. In `postgres` mode the bus (ADR-0018)
+//! carries the revocation to every instance; the periodic re-check every `CSL_WS_REVALIDATE_S`
+//! (default 60 s) stays as the backstop for a lost notification and for family expiry. An unparsable client frame is
 //! answered with `Error` (after 10 of them: `Goodbye { protocol_violation }` + close); an
 //! unknown-but-well-formed message type is ignored (ADR-0011). A consumer whose bounded queue
 //! overflows is disconnected (see [`crate::hub`]).
