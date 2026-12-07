@@ -212,3 +212,5 @@ After merging T2.63 (admin F-09d), T2.65 (crash folder), T2.66 (e2e placeholders
 After merging T2.64 (F-77 upload reaper, 7 new tests in `services/api/tests/f77_upload_reaper.rs`): fmt/clippy clean; `cargo test -p csl-api` (moto 5121) **271 passed, 0 failed, 1 ignored**; `check-env-reference.sh` → `in sync (74 variables)`.
 
 After merging T2.67 (desktop F-81 crash folder, P-H6 replay estimate): desktop typecheck/lint OK, `Test Files 23 passed (23)`, `Tests 405 passed (405)`, no dev fixture data in the bundle, no serious/critical axe violations (15 pages); desktop core fmt/clippy clean, `97 passed` + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` ok; updater config OK; security_round2 8 passed.
+
+T2.71 (P-RERUN, Agent 10): H1 telemetry ingest medians 8648 / 15248 / 17385 / 14228 events/s (1x1x500, 4x4x500, 16x16x500, 16x16x100; 3 runs each, ranges in BENCHMARKS.md), H2 admin queue p50 1.5-5.3 ms at 1 in flight, H8 idle Home 0.8 % of a core in headless Chromium; all reproduce the earlier "after" figures. `cpusplit.sh` self-check passes; tools/perf fmt/clippy and shellcheck clean.

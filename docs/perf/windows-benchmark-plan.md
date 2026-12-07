@@ -207,6 +207,8 @@ BENCHMARKS.md, which showed resident memory about 1.07x the stored payload): pay
 | C3 1440p144 | 60 to 80 Mbit/s | 1073 to 1431 MiB | **no**: set the cap to 2048 MiB or the buffer shortens |
 | C5 4K60 | 80 to 100 Mbit/s | 1431 to 1788 MiB | **no**: same |
 
+**CQP calibration (P-H6 follow-up, T2.67/T2.71).** The desktop's replay-memory estimate (`apps/desktop/src/lib/replayEstimate.ts`) scales the CQP bitrate linearly with width x height x fps from an assumed 40 Mbit/s at 1080p60 QP 20. That gives about 170 Mbit/s for 1440p144 and 160 Mbit/s for 4K60, roughly twice the 60-100 Mbit/s in the table above; real encoders scale sub-linearly, so the UI's suggested caps (3.5 GB / 3.3 GB at 150 s) are likely conservative. Neither figure is measured. In this run, also record the mean and p95 video bitrate of CQP 20 (and CQP 18/23 if time allows) for C1, C3 and C5 on each encoder, and the recorder's private bytes against the cap; Agent 07 then recalibrates the estimate (TASKS F-83).
+
 Pass condition for Q5: after the buffer first holds its configured length, private bytes of the
 recorder stay flat (least-squares slope below 1 MiB per 10 min, R^2 reported) and
 `buffered_bytes` never exceeds the cap. If the cap is smaller than the payload, the buffer must
