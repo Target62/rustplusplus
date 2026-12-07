@@ -24,18 +24,28 @@
 //!    [`crate::highlights::EngineSink`]), since its state is per server.
 //!
 //! No caller outside this module and `highlights`/`realtime` fan-out touches connection maps.
+//!
+//! # Socket caps (SEC-021)
+//!
+//! [`Hub::acquire_socket`] admits a WebSocket upgrade only while the user has fewer than
+//! `CSL_WS_MAX_PER_USER` and the client IP bucket (IPv4 /32, IPv6 /64) fewer than
+//! `CSL_WS_MAX_PER_IP` open sockets. The returned [`SocketPermit`] is held for the socket's
+//! lifetime and releases the slot when dropped (also when the upgrade never completes).
+//! Process-local like the rest of the hub (F-08d): with N instances the effective cap is N
+//! times the configured value.
 
 use csl_contracts::ids::UserId;
 use csl_contracts::realtime::{GoodbyeReason, ServerMessage};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 struct Conn {
     id: u64,
-    /// Staff (editor/admin) connection: may receive observer views (ADR-0012).
+    /// Staff (editor/admin) connection: also receives the matches it is not rostered on, with
+    /// the same player view as everyone else (ADR-0012a).
     staff: bool,
     /// Token family (session) the socket authenticated with (F-31).
     family: Option<Uuid>,
@@ -50,6 +60,56 @@ pub struct Hub {
     next_id: AtomicU64,
     queue: usize,
     dropped_slow: AtomicU64,
+    sockets: Arc<Mutex<SocketCounts>>,
+}
+
+/// SEC-021: maximum concurrent sockets per user and per client IP bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketCaps {
+    pub per_user: usize,
+    pub per_ip: usize,
+}
+
+/// Which [`SocketCaps`] limit refused a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapExceeded {
+    User,
+    Ip,
+}
+
+#[derive(Default)]
+struct SocketCounts {
+    users: HashMap<UserId, usize>,
+    ips: HashMap<String, usize>,
+}
+
+fn lock_counts(m: &Mutex<SocketCounts>) -> std::sync::MutexGuard<'_, SocketCounts> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One admitted socket ([`Hub::acquire_socket`]); releases its slot when dropped.
+pub struct SocketPermit {
+    counts: Arc<Mutex<SocketCounts>>,
+    user: UserId,
+    ip: String,
+}
+
+impl Drop for SocketPermit {
+    fn drop(&mut self) {
+        let mut c = lock_counts(&self.counts);
+        if let Some(n) = c.users.get_mut(&self.user) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.users.remove(&self.user);
+            }
+        }
+        if let Some(n) = c.ips.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.ips.remove(&self.ip);
+            }
+        }
+    }
 }
 
 pub struct Subscription {
@@ -69,7 +129,42 @@ impl Hub {
             next_id: AtomicU64::new(1),
             queue: queue.max(1),
             dropped_slow: AtomicU64::new(0),
+            sockets: Arc::new(Mutex::new(SocketCounts::default())),
         }
+    }
+
+    /// SEC-021: reserve a socket slot for `user` connecting from `ip_bucket` (see
+    /// [`crate::ratelimit::ip_bucket`]). Check and increment are atomic, so concurrent
+    /// upgrades cannot overrun the caps.
+    pub fn acquire_socket(
+        &self,
+        user: UserId,
+        ip_bucket: &str,
+        caps: SocketCaps,
+    ) -> Result<SocketPermit, CapExceeded> {
+        let mut c = lock_counts(&self.sockets);
+        if c.users.get(&user).copied().unwrap_or(0) >= caps.per_user {
+            return Err(CapExceeded::User);
+        }
+        if c.ips.get(ip_bucket).copied().unwrap_or(0) >= caps.per_ip {
+            return Err(CapExceeded::Ip);
+        }
+        *c.users.entry(user).or_default() += 1;
+        *c.ips.entry(ip_bucket.to_owned()).or_default() += 1;
+        Ok(SocketPermit {
+            counts: Arc::clone(&self.sockets),
+            user,
+            ip: ip_bucket.to_owned(),
+        })
+    }
+
+    /// Sockets currently admitted (held [`SocketPermit`]s) for `user`.
+    pub fn open_sockets_of(&self, user: UserId) -> usize {
+        lock_counts(&self.sockets)
+            .users
+            .get(&user)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Vec<Conn>>> {
@@ -188,7 +283,8 @@ impl Hub {
         self.send_filtered(user, msg, false)
     }
 
-    /// Deliver to the **staff** connections of `user` only (observer views; ADR-0012).
+    /// Deliver to the **staff** connections of `user` only (matches the user is not rostered
+    /// on; same player view, ADR-0012a).
     pub fn send_staff(&self, user: UserId, msg: &ServerMessage) -> usize {
         self.send_filtered(user, msg, true)
     }
@@ -279,6 +375,37 @@ mod tests {
         );
         assert!(!hub.is_connected(b));
         assert!(s3.rx.recv().await.is_none(), "detached queue is closed");
+    }
+
+    #[test]
+    fn socket_caps_per_user_and_ip_are_released_on_drop() {
+        let hub = Hub::new(4);
+        let caps = SocketCaps {
+            per_user: 2,
+            per_ip: 3,
+        };
+        let (a, b, c) = (UserId::new(), UserId::new(), UserId::new());
+        let a1 = hub.acquire_socket(a, "203.0.113.1", caps).unwrap();
+        let a2 = hub.acquire_socket(a, "203.0.113.2", caps).unwrap();
+        assert_eq!(
+            hub.acquire_socket(a, "203.0.113.3", caps).err(),
+            Some(CapExceeded::User)
+        );
+        assert_eq!(hub.open_sockets_of(a), 2);
+        let b1 = hub.acquire_socket(b, "198.51.100.1", caps).unwrap();
+        let b2 = hub.acquire_socket(b, "198.51.100.1", caps).unwrap();
+        let c1 = hub.acquire_socket(c, "198.51.100.1", caps).unwrap();
+        assert_eq!(
+            hub.acquire_socket(c, "198.51.100.1", caps).err(),
+            Some(CapExceeded::Ip)
+        );
+        drop(a1);
+        assert_eq!(hub.open_sockets_of(a), 1);
+        let _a3 = hub.acquire_socket(a, "203.0.113.3", caps).unwrap();
+        drop((b1, b2, c1, a2));
+        assert_eq!(hub.open_sockets_of(b), 0);
+        assert!(!lock_counts(&hub.sockets).ips.contains_key("198.51.100.1"));
+        let _c2 = hub.acquire_socket(c, "198.51.100.1", caps).unwrap();
     }
 
     #[tokio::test]

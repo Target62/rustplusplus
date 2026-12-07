@@ -22,6 +22,17 @@
 //!   `reason: upload_capacity`, `Retry-After` ([`check_capacity`]). The bytes never pass
 //!   through the API, so "in flight" means "promised to the provider and not yet completed".
 //!
+//! T2.13a (code review M-1) — **two-phase create**: the checks above run in a short
+//! transaction that reserves the upload as a `creating` row (counted by quota, daily cap,
+//! capacity and the one-active-upload-per-clip index) and commits, releasing the user row lock,
+//! the capacity advisory lock and the pooled connection; the provider's
+//! `CreateMultipartUpload` runs with no transaction open; a second short statement records
+//! `provider_upload_id` and `state = 'created'`. A failed provider call marks the reservation
+//! `aborted` (compensation); a reservation orphaned by a crash is aborted by
+//! [`abort_stale_reservations`] (maintenance prune). The cap semantics are unchanged: the
+//! reservation is committed under the advisory lock, so concurrent creates on any instance
+//! cannot overshoot.
+//!
 //! T2.9 (F-27): `complete` still cannot hash the bytes (it never sees them), so the clip's
 //! `sha256` stays client-declared (`sha256_verified = 'pending'`) until the asynchronous
 //! verifier ([`crate::verifier`]) streams the object and either marks it `verified` or
@@ -55,11 +66,14 @@ const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 200;
 pub const CAPACITY_RETRY_AFTER_S: u64 = 60;
 /// `pg_advisory_xact_lock` key serialising capacity decisions ("CSLUPCAP").
 const CAPACITY_LOCK_KEY: i64 = 0x4353_4C55_5043_4150;
+/// A `creating` reservation older than this is orphaned (the provider call has its own, much
+/// shorter, HTTP timeout) and is aborted by [`abort_stale_reservations`].
+pub const CREATING_STALE_MS: i64 = 10 * 60 * 1000;
 
 /// F-25: refuse a new upload of `size` bytes when the active uploads' declared bytes plus `size`
-/// exceed `CSL_UPLOAD_INFLIGHT_MAX_BYTES`. Runs in the transaction that records the upload,
-/// under a transaction-scoped advisory lock, so concurrent creates (on any API instance) cannot
-/// overshoot the cap. Uploads created longer than `CSL_UPLOAD_INFLIGHT_STALE_S` ago are
+/// exceed `CSL_UPLOAD_INFLIGHT_MAX_BYTES`. Runs in the (short) transaction that records the
+/// `creating` reservation, under a transaction-scoped advisory lock, so concurrent creates (on
+/// any API instance) cannot overshoot the cap. Uploads created longer than `CSL_UPLOAD_INFLIGHT_STALE_S` ago are
 /// considered abandoned and do not count.
 pub async fn check_capacity(
     tx: &mut sqlx::PgConnection,
@@ -77,7 +91,7 @@ pub async fn check_capacity(
     let stale_ms = i64::try_from(state.cfg.upload_inflight_stale.as_millis()).unwrap_or(i64::MAX);
     let used: i64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(size_bytes), 0)::bigint FROM uploads
-         WHERE state IN ('created', 'uploading') AND created_at >= $1",
+         WHERE state IN ('creating', 'created', 'uploading') AND created_at >= $1",
     )
     .bind(now_ms().saturating_sub(stale_ms))
     .fetch_one(&mut *tx)
@@ -319,9 +333,12 @@ pub async fn create(
         }
     }
 
-    // Quota + daily cap under the user's row lock, in the transaction that records the upload
-    // (SEC-007, SEC-023). The provider session is created inside it so a failed check costs
-    // no storage operation; it is released again if anything after it fails.
+    // Phase 1 (M-1): quota + daily cap under the user's row lock and the capacity check under
+    // the advisory lock (SEC-007, SEC-023, F-25), in a short transaction that reserves the
+    // upload as a `creating` row and commits. No network call while the locks are held; a
+    // failed check costs no storage operation.
+    let (part_size, part_count) = plan_parts(req.size_bytes, state.cfg.default_part_size);
+    let upload_id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     crate::quota::check_upload(&mut tx, &state, &user, clip_id.0, req.size_bytes).await?;
     check_capacity(&mut tx, &state, req.size_bytes).await?;
@@ -342,49 +359,73 @@ pub async fn create(
             Err(e) => return Err(e.into()),
         }
     }
-
-    let (part_size, part_count) = plan_parts(req.size_bytes, state.cfg.default_part_size);
-    let provider_id = state
-        .store
-        .create_multipart(&key, &req.content_type)
-        .await
-        .map_err(storage_err)?;
-    let upload_id = Uuid::now_v7();
     let now = now_ms();
-    let recorded = async {
-        sqlx::query(
-            "INSERT INTO uploads (id, clip_id, owner_id, object_key, provider_upload_id, state,
-                size_bytes, sha256, content_type, part_size, part_count, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,'created',$6,$7,$8,$9,$10,$11,$11)",
-        )
-        .bind(upload_id)
-        .bind(clip_id.0)
-        .bind(user.user_id.0)
-        .bind(&key)
-        .bind(&provider_id)
-        .bind(i64::try_from(req.size_bytes).unwrap_or(i64::MAX))
-        .bind(&sha)
-        .bind(&req.content_type)
-        .bind(i64::try_from(part_size).unwrap_or(i64::MAX))
-        .bind(i32::try_from(part_count).unwrap_or(i32::MAX))
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("UPDATE clips SET upload_status = 'uploading' WHERE id = $1")
-            .bind(clip_id.0)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await
-    }
+    let reserved = sqlx::query(
+        "INSERT INTO uploads (id, clip_id, owner_id, object_key, provider_upload_id, state,
+            size_bytes, sha256, content_type, part_size, part_count, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'','creating',$5,$6,$7,$8,$9,$10,$10)",
+    )
+    .bind(upload_id)
+    .bind(clip_id.0)
+    .bind(user.user_id.0)
+    .bind(&key)
+    .bind(i64::try_from(req.size_bytes).unwrap_or(i64::MAX))
+    .bind(&sha)
+    .bind(&req.content_type)
+    .bind(i64::try_from(part_size).unwrap_or(i64::MAX))
+    .bind(i32::try_from(part_count).unwrap_or(i32::MAX))
+    .bind(now)
+    .execute(&mut *tx)
     .await;
-    if let Err(e) = recorded {
-        // Lost a race with a concurrent create (or the DB failed): release our provider session.
-        let _ = state.store.abort_multipart(&key, &provider_id).await;
+    if let Err(e) = reserved {
         return Err(if is_unique_violation(&e) {
             ApiErr::conflict("an upload for this clip is already in progress; retry to resume")
         } else {
             e.into()
         });
+    }
+    sqlx::query("UPDATE clips SET upload_status = 'uploading' WHERE id = $1")
+        .bind(clip_id.0)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Phase 2: the provider session, with no transaction or lock held.
+    let provider_id = match state.store.create_multipart(&key, &req.content_type).await {
+        Ok(id) => id,
+        Err(e) => {
+            if let Err(db) = release_reservation(&state, upload_id, clip_id.0).await {
+                tracing::warn!(error = %db, "could not release an upload reservation; the maintenance prune will");
+            }
+            return Err(storage_err(e));
+        }
+    };
+
+    // Phase 3: record the provider session. Zero rows: the reservation disappeared meanwhile
+    // (clip or account deleted, or aborted as stale), so the provider session is released.
+    let recorded = sqlx::query(
+        "UPDATE uploads SET provider_upload_id = $2, state = 'created', updated_at = $3
+         WHERE id = $1 AND state = 'creating'",
+    )
+    .bind(upload_id)
+    .bind(&provider_id)
+    .bind(now_ms())
+    .execute(&state.db)
+    .await;
+    match recorded {
+        Ok(r) if r.rows_affected() == 1 => {}
+        other => {
+            let _ = state.store.abort_multipart(&key, &provider_id).await;
+            return Err(match other {
+                Err(e) => {
+                    if let Err(db) = release_reservation(&state, upload_id, clip_id.0).await {
+                        tracing::warn!(error = %db, "could not release an upload reservation");
+                    }
+                    e.into()
+                }
+                Ok(_) => ApiErr::conflict("the upload was cancelled while it was being created"),
+            });
+        }
     }
     Ok(Json(CreateUploadResponse {
         upload_id: UploadId(upload_id),
@@ -393,6 +434,61 @@ pub async fn create(
         part_count,
         completed_parts: vec![],
     }))
+}
+
+/// M-1 compensation: abort a `creating` reservation whose provider call failed and, unless the
+/// clip has another active upload, return the clip to `not_uploaded` (so it stops counting
+/// against the quota).
+async fn release_reservation(
+    state: &AppState,
+    upload: Uuid,
+    clip: Uuid,
+) -> Result<(), sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1 AND state = 'creating'")
+        .bind(upload)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?;
+    reset_idle_clips(&mut tx, &[clip]).await?;
+    tx.commit().await
+}
+
+/// Clips in `uploading` without any active upload go back to `not_uploaded`.
+async fn reset_idle_clips(
+    conn: &mut sqlx::PgConnection,
+    clips: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE clips c SET upload_status = 'not_uploaded'
+         WHERE c.id = ANY($1) AND c.upload_status = 'uploading'
+           AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.clip_id = c.id
+                           AND u.state IN ('creating', 'created', 'uploading'))",
+    )
+    .bind(clips)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Maintenance (M-1): abort `creating` reservations older than [`CREATING_STALE_MS`] (an
+/// instance crashed between reserving and recording the provider session; no provider session
+/// id was ever stored, and the bucket's abort-incomplete-multipart rule cleans up a session the
+/// provider may have created). Returns how many were aborted.
+pub async fn abort_stale_reservations(state: &AppState) -> Result<u64, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+    let clips: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE uploads SET state = 'aborted', updated_at = $1
+         WHERE state = 'creating' AND created_at < $2
+         RETURNING clip_id",
+    )
+    .bind(now_ms())
+    .bind(now_ms() - CREATING_STALE_MS)
+    .fetch_all(&mut *tx)
+    .await?;
+    reset_idle_clips(&mut tx, &clips).await?;
+    tx.commit().await?;
+    Ok(u64::try_from(clips.len()).unwrap_or(0))
 }
 
 /// `POST /v1/uploads/{id}/parts` — presigned PUT URLs (TTL <= 15 min).
@@ -472,6 +568,7 @@ pub async fn complete(
             return Ok(Json(clip));
         }
         "aborted" => return Err(ApiErr::conflict("upload was aborted")),
+        "creating" => return Err(ApiErr::conflict("upload is still being created")),
         _ => {}
     }
     let count = u32::try_from(u.part_count).unwrap_or(0);

@@ -547,7 +547,8 @@ async fn steam_callback_inner(
     };
     if !bound {
         return Err(ApiErr::validation(
-            "this sign-in must be finished in the browser where it was started; start again              from CSL Capture",
+            "this sign-in must be finished in the browser where it was started; start again \
+             from CSL Capture",
         )
         .into());
     }

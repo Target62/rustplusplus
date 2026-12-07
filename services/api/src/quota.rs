@@ -200,7 +200,7 @@ pub async fn check_upload(
         let row: (i64, Option<i64>) = sqlx::query_as(
             "SELECT COALESCE(SUM(size_bytes), 0)::bigint, MIN(created_at) FROM uploads
              WHERE owner_id = $1 AND created_at > $2
-               AND state IN ('created', 'uploading', 'completed')",
+               AND state IN ('creating', 'created', 'uploading', 'completed')",
         )
         .bind(user.user_id.0)
         .bind(since)

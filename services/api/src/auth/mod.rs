@@ -3,7 +3,8 @@
 //! SEC-005: sessions (token families) of editors/admins are short-lived: refresh tokens expire
 //! after `CSL_STAFF_REFRESH_IDLE_S` (12 h) without use and the family after
 //! `CSL_STAFF_SESSION_MAX_S` (7 d) from login, also when a player is promoted mid-session
-//! (applied at the next refresh). Role changes require a recent login ([`require_recent_login`]).
+//! (applied at the next refresh). Role changes and account deletion (SEC-204) require a recent
+//! login ([`require_recent_login`]).
 
 pub mod browser;
 pub mod routes;
@@ -150,9 +151,10 @@ impl FromRequestParts<AppState> for RequireAdmin {
     }
 }
 
-/// SEC-005 step-up: sensitive staff actions (role changes) need a session that started at
-/// most `CSL_STAFF_REAUTH_WINDOW_S` ago. `403 {code: "reauth_required"}` otherwise; the client
-/// signs in again (device flow) and retries.
+/// SEC-005 step-up: sensitive actions need a session that started at most
+/// `CSL_STAFF_REAUTH_WINDOW_S` (default 600 s) ago: staff role changes and server-secret
+/// operations, and (SEC-204) `DELETE /v1/me` for every user. `403 {code: "reauth_required"}`
+/// otherwise; the client signs in again (device flow) and retries.
 pub fn require_recent_login(user: &AuthUser) -> ApiResult<()> {
     let window = browser::POLICY.staff_reauth_window_s;
     if now_ms() - user.session_started_at <= to_ms(window) {

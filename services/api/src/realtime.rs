@@ -1,12 +1,19 @@
 //! Realtime: `GET /v1/realtime` WebSocket, live-match queries and ingest fan-out.
 //!
-//! Auth: `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` (preferred; keeps the token out of
-//! URLs and logs) or `?access_token=<token>`. The server selects `csl.v1`, sends
+//! Auth (SEC-013): `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` (what the desktop sends;
+//! keeps the token out of URLs and therefore out of proxy/CDN access logs) or, for non-browser
+//! clients, `Authorization: Bearer <token>`. A token in the query string (`?access_token=`) is
+//! refused with `400` and never looked up. The server selects `csl.v1`, sends
 //! `Hello` first, answers `Ping` with `Pong`, pushes `MatchUpdate` / `MatchEnded` /
 //! `FeedEvent` / `HighlightDetected`, and processes `HighlightAck`. It pings every
 //! `ws_heartbeat`, closes after `ws_idle_timeout` without any inbound frame, and closes when the
 //! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends; each of these
 //! deliberate closes is preceded by `Goodbye { reason }`.
+//!
+//! SEC-021: upgrades are rate limited per client IP bucket (before the token is looked up) and
+//! per user, and the number of concurrent sockets is capped per user and per IP bucket
+//! ([`crate::hub::Hub::acquire_socket`]); over a limit the handshake is answered `429
+//! rate_limited` with `Retry-After`.
 //!
 //! F-31: revocation is pushed. Every revocation path (`auth::revoke_family`,
 //! `auth::revoke_user_families` — logout, `DELETE /v1/me`, role changes — and refresh-token
@@ -21,11 +28,12 @@
 
 use crate::auth::{AuthUser, authenticate_token, bearer_from_headers};
 use crate::error::{ApiErr, ApiResult};
-use crate::state::{AppState, now_ms};
+use crate::hub::{CapExceeded, SocketCaps, SocketPermit};
+use crate::state::{AppState, ClientIp, now_ms};
 use crate::telemetry::IngestOutcome;
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use csl_contracts::PROTOCOL_VERSION;
@@ -33,18 +41,14 @@ use csl_contracts::api::{ApiErrorCode, Role};
 use csl_contracts::ids::{EventId, HighlightId, MatchId, UserId};
 use csl_contracts::realtime::{ClientMessage, GoodbyeReason, LiveMatch, LiveTeam, ServerMessage};
 use csl_contracts::telemetry::TelemetryEventKind;
-use serde::Deserialize;
 use sqlx::Row;
 use std::collections::HashMap;
 use uuid::Uuid;
 
 pub const SUBPROTOCOL: &str = "csl.v1";
 const MAX_WS_MESSAGE: usize = 64 * 1024;
-
-#[derive(Deserialize)]
-pub struct WsQuery {
-    access_token: Option<String>,
-}
+/// `Retry-After` for a refused socket over the concurrency cap (SEC-021).
+const CAP_RETRY_AFTER_S: u64 = 30;
 
 fn token_from_subprotocol(headers: &HeaderMap) -> Option<String> {
     headers
@@ -56,23 +60,71 @@ fn token_from_subprotocol(headers: &HeaderMap) -> Option<String> {
         .find_map(|p| p.strip_prefix("bearer.").map(str::to_owned))
 }
 
+/// SEC-013: whether the query string carries a credential parameter.
+fn query_has_token(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .any(|(k, _)| k.eq_ignore_ascii_case("access_token") || k.eq_ignore_ascii_case("token"))
+    })
+}
+
+/// Rate-limit / cap bucket of a resolved client IP string (IPv4 /32, IPv6 /64).
+fn ip_bucket(ip: &str) -> String {
+    ip.parse()
+        .map(crate::ratelimit::ip_bucket)
+        .unwrap_or_else(|_| ip.to_owned())
+}
+
 /// `GET /v1/realtime`
 pub async fn ws_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<WsQuery>,
+    RawQuery(query): RawQuery,
+    ClientIp(ip): ClientIp,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiErr> {
+    if query_has_token(query.as_deref()) {
+        return Err(ApiErr::validation(
+            "tokens in the URL are not accepted; send `Sec-WebSocket-Protocol: csl.v1, \
+             bearer.<token>`",
+        ));
+    }
+    let bucket = ip_bucket(&ip);
+    // SEC-021: counted before the token lookup, so unauthenticated floods are limited too.
+    state.check_rate(
+        &format!("ws_upgrade_ip:{bucket}"),
+        state.cfg.rl_ws_upgrade_ip_per_min,
+    )?;
     let token = token_from_subprotocol(&headers)
         .or_else(|| bearer_from_headers(&headers))
-        .or(q.access_token)
         .ok_or_else(|| ApiErr::unauthorized("missing bearer token"))?;
     let user = authenticate_token(&state, &token).await?;
+    state.check_rate(
+        &format!("ws_upgrade_user:{}", user.user_id),
+        state.cfg.rl_ws_upgrade_user_per_min,
+    )?;
+    let caps = SocketCaps {
+        per_user: state.cfg.ws_max_per_user,
+        per_ip: state.cfg.ws_max_per_ip,
+    };
+    let permit = state
+        .hub
+        .acquire_socket(user.user_id, &bucket, caps)
+        .map_err(|which| {
+            tracing::warn!(user = %user.user_id, ?which, "realtime socket cap reached");
+            let mut e = ApiErr::rate_limited(CAP_RETRY_AFTER_S);
+            e.message = match which {
+                CapExceeded::User => "too many open realtime connections for this account",
+                CapExceeded::Ip => "too many open realtime connections from this address",
+            }
+            .to_owned();
+            e
+        })?;
     Ok(ws
         .protocols([SUBPROTOCOL])
         .max_message_size(MAX_WS_MESSAGE)
         .max_frame_size(MAX_WS_MESSAGE)
-        .on_upgrade(move |socket| session(socket, state, user)))
+        .on_upgrade(move |socket| session(socket, state, user, permit)))
 }
 
 async fn send_msg(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
@@ -98,7 +150,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
         .await;
 }
 
-async fn session(mut socket: WebSocket, state: AppState, user: AuthUser) {
+async fn session(mut socket: WebSocket, state: AppState, user: AuthUser, permit: SocketPermit) {
     // F-31: registered with its token family, so a revocation reaches it immediately.
     let mut sub = state.hub.subscribe_session(
         user.user_id,
@@ -108,6 +160,8 @@ async fn session(mut socket: WebSocket, state: AppState, user: AuthUser) {
     let (id, user_id) = (sub.id, user.user_id);
     run_session(&mut socket, &state, &user, &mut sub.rx, &mut sub.revoked).await;
     state.hub.unsubscribe(user_id, id);
+    // SEC-021: the slot is released only once the socket is gone.
+    drop(permit);
 }
 
 /// Whether the socket's token family is still valid (not revoked, not past its lifetime).
@@ -271,11 +325,12 @@ async fn ack_highlight(
 
 // ------------------------------------------------------------------ live matches
 
-pub async fn live_match(
+/// The ADR-0012 view of a match: score, size and round, **never** the alive count (ADR-0012a,
+/// SEC-202: this is the only view any realtime or REST caller gets, staff included).
+async fn live_match(
     state: &AppState,
     match_id: Uuid,
     own_team_key: Option<String>,
-    include_alive: bool,
 ) -> Result<Option<LiveMatch>, sqlx::Error> {
     let Some(m) = sqlx::query(
         "SELECT format, region, tournament_name, current_round, started_at, map
@@ -289,8 +344,7 @@ pub async fn live_match(
     };
     let teams = sqlx::query(
         "SELECT t.team_key, t.name, t.score,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size,
-                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key AND p.alive) AS alive
+                (SELECT count(*) FROM match_players p WHERE p.match_id = t.match_id AND p.team_key = t.team_key) AS size
          FROM match_teams t WHERE t.match_id = $1 ORDER BY t.team_key",
     )
     .bind(match_id)
@@ -300,14 +354,12 @@ pub async fn live_match(
     for t in teams {
         let score: i32 = t.try_get("score")?;
         let size: i64 = t.try_get("size")?;
-        let alive: i64 = t.try_get("alive")?;
         live_teams.push(LiveTeam {
             team_key: t.try_get("team_key")?,
             name: t.try_get("name")?,
             score: u32::try_from(score).unwrap_or(0),
-            // ADR-0012 (SEC-003): players never get the live alive count; only the staff
-            // observer view (`include_alive`) carries it.
-            alive: include_alive.then(|| u32::try_from(alive).unwrap_or(0)),
+            // ADR-0012 / ADR-0012a: the live alive count is withheld from everyone.
+            alive: None,
             size: u32::try_from(size).unwrap_or(0),
         });
     }
@@ -340,8 +392,9 @@ pub async fn current_live_match(state: &AppState, user: &AuthUser) -> ApiResult<
     .fetch_optional(&state.db)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    // Players (incl. rostered staff) always get the ADR-0012 view without alive counts.
-    Ok(live_match(state, row.try_get("id")?, row.try_get("team_key")?, false).await?)
+    // ADR-0012 / ADR-0012a: the same view without alive counts for every caller; a staff
+    // account that is not on a live roster gets `null`, like any other non-player.
+    Ok(live_match(state, row.try_get("id")?, row.try_get("team_key")?).await?)
 }
 
 /// `GET /v1/matches/live`
@@ -354,17 +407,19 @@ pub async fn matches_live(
 
 // ------------------------------------------------------------------ fan-out
 //
-// ADR-0012 (SEC-003) enforcement. What a *player* (roster member) receives while a round is live:
-// `MatchUpdate` only on match/round boundaries (never per kill: the timing of an update would
-// reveal that someone died), always with `alive: None`; **no** `FeedEvent`s. When a round ends,
-// the round's kill feed is sent first (replayed from the stored telemetry, ascending), followed
-// by `RoundEnded` and the score `MatchUpdate`. A kill that arrives after its round already ended
-// (late/out-of-order delivery) is sent immediately. Own highlights (`HighlightDetected`) are
-// pushed as soon as they finalize; the desktop holds the notification until `RoundEnded`.
+// ADR-0012 (SEC-003) and ADR-0012a (SEC-202) enforcement. Every recipient of a match's
+// messages gets the *player view*, whether it is a roster member or a staff observer (an
+// editor/admin connection that is not on the roster; it receives the same messages with
+// `own_team_key: None`). While a round is live: `MatchUpdate` only on match/round boundaries
+// (never per kill: the timing of an update would reveal that someone died), always with
+// `alive: None`; **no** `FeedEvent`s. When a round ends, the round's kill feed is sent first
+// (replayed from the stored telemetry, ascending), followed by `RoundEnded` and the score
+// `MatchUpdate`. A kill that arrives after its round already ended (late/out-of-order delivery)
+// is sent immediately. Own highlights (`HighlightDetected`) are pushed to their owner as soon as
+// they finalize; the desktop holds the notification until `RoundEnded`.
 //
-// Staff observers (editor/admin connections that are **not** on the match roster) keep the live
-// view: alive counts, live feed, every update. A staff user who is on a roster always gets the
-// player view, so a competing staff member never sees live enemy information.
+// There is no live staff branch any more (SEC-202): a caster/observer view with a broadcast
+// delay needs a CSL product decision first (ADR-0012a).
 
 struct Member {
     user: UserId,
@@ -485,6 +540,25 @@ async fn display_names(
     )
 }
 
+/// Who receives a match's messages: a connected roster member (`team_key` set, every
+/// connection of the user) or a staff observer (`team_key: None`, staff connections only).
+/// Both get exactly the same ADR-0012 player view (ADR-0012a).
+struct Recipient {
+    user: UserId,
+    team_key: Option<String>,
+    observer: bool,
+}
+
+impl Recipient {
+    fn send(&self, state: &AppState, msg: &ServerMessage) {
+        if self.observer {
+            state.hub.send_staff(self.user, msg);
+        } else {
+            state.hub.send(self.user, msg);
+        }
+    }
+}
+
 async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), sqlx::Error> {
     if state.hub.connected_users().is_empty() {
         return Ok(());
@@ -493,7 +567,7 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
 
     // (match, round) pairs whose round ended in this batch.
     let mut round_ends: Vec<(Uuid, u32, Option<String>)> = Vec::new();
-    // Matches whose *player-visible* state changed (boundaries only; ADR-0012).
+    // Matches whose visible state changed (boundaries only; ADR-0012).
     let mut boundary: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
     for (ev, mid) in outcome.accepted.iter().zip(&outcome.event_matches) {
         let Some(mid) = mid else { continue };
@@ -512,40 +586,52 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         }
     }
 
-    let mut members: HashMap<Uuid, Vec<Member>> = HashMap::new();
+    // Recipients per match: connected roster members, then staff observers (connected staff
+    // not on the roster). A staff member on the roster is a member like everyone else.
+    let mut recipients: HashMap<Uuid, Vec<Recipient>> = HashMap::new();
     for id in outcome
         .touched
         .iter()
         .copied()
         .chain(outcome.ended.iter().map(|(id, _)| *id))
-        .chain(round_ends.iter().map(|(id, ..)| *id))
+        .chain(outcome.event_matches.iter().flatten().copied())
     {
-        if let std::collections::hash_map::Entry::Vacant(slot) = members.entry(id) {
-            slot.insert(connected_members(state, id).await?);
+        if let std::collections::hash_map::Entry::Vacant(slot) = recipients.entry(id) {
+            let members = connected_members(state, id).await?;
+            let mut list: Vec<Recipient> = members
+                .iter()
+                .map(|m| Recipient {
+                    user: m.user,
+                    team_key: Some(m.team_key.clone()),
+                    observer: false,
+                })
+                .collect();
+            list.extend(
+                staff
+                    .iter()
+                    .filter(|u| !members.iter().any(|m| m.user == **u))
+                    .map(|u| Recipient {
+                        user: *u,
+                        team_key: None,
+                        observer: true,
+                    }),
+            );
+            slot.insert(list);
         }
     }
-    // Staff observers of a match = connected staff that are not on its roster.
-    let observers = |mid: &Uuid| -> Vec<UserId> {
-        let roster: Vec<UserId> = members
-            .get(mid)
-            .map(|m| m.iter().map(|m| m.user).collect())
-            .unwrap_or_default();
-        staff
-            .iter()
-            .copied()
-            .filter(|u| !roster.contains(u))
-            .collect()
-    };
+    let to = |mid: &Uuid| -> &[Recipient] { recipients.get(mid).map_or(&[], Vec::as_slice) };
 
-    // Kill feed. Staff observers see kills live; players only after their round has ended.
     let mut steam_ids: Vec<i64> = Vec::new();
     for ev in &outcome.accepted {
         kill_steam_ids(ev, &mut steam_ids);
     }
-    // Rounds that already ended before this batch (late kills) and the round-end dumps.
+    // The withheld kill feed of every round that ended in this batch.
     let mut round_dumps: Vec<(Uuid, u32, Vec<csl_contracts::telemetry::TelemetryEvent>)> =
         Vec::new();
     for (mid, round, _) in &round_ends {
+        if to(mid).is_empty() {
+            continue;
+        }
         let r = i32::try_from(*round).unwrap_or(i32::MAX);
         let rows = sqlx::query(
             "SELECT payload FROM telemetry_events
@@ -572,24 +658,25 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
     }
     let names = display_names(state, &steam_ids).await?;
 
+    // Kills in this batch are never sent live. A kill of a round that had already ended before
+    // this batch (late delivery) is sent now; kills of a round ending in this batch go out with
+    // its dump below; everything else waits for its `RoundEnded`.
     for (ev, mid) in outcome.accepted.iter().zip(&outcome.event_matches) {
         let Some(mid) = mid else { continue };
         let Some(msg) = feed_event(&names, ev) else {
             continue;
         };
-        for u in observers(mid) {
-            state.hub.send_staff(u, &msg);
+        let rs = to(mid);
+        if rs.is_empty() {
+            continue;
         }
         let round = ev.round;
         let in_this_dump = round_ends
             .iter()
             .any(|(m, r, _)| m == mid && Some(*r) == round);
         if in_this_dump {
-            continue; // delivered with the round-end dump below
-        }
-        let Some(ms) = members.get(mid).filter(|m| !m.is_empty()) else {
             continue;
-        };
+        }
         let Some(r) = round.and_then(|r| i32::try_from(r).ok()) else {
             continue; // unknown round: withhold (never leak)
         };
@@ -601,15 +688,14 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         .fetch_one(&state.db)
         .await?;
         if ended {
-            for m in ms {
-                state.hub.send(m.user, &msg);
+            for rc in rs {
+                rc.send(state, &msg);
             }
         }
     }
 
     // Round end: the withheld feed first, then `RoundEnded`.
     for (mid, round, evs) in &round_dumps {
-        let Some(ms) = members.get(mid) else { continue };
         let winner = round_ends
             .iter()
             .find(|(m, r, _)| m == mid && r == round)
@@ -620,46 +706,29 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
             round: *round,
             winner_team_key: winner,
         };
-        for m in ms {
+        for rc in to(mid) {
             for f in &feed {
-                state.hub.send(m.user, f);
+                rc.send(state, f);
             }
-            state.hub.send(m.user, &end);
-        }
-        for u in observers(mid) {
-            state.hub.send_staff(u, &end);
+            rc.send(state, &end);
         }
     }
 
-    // Match state.
+    // Match state, on boundaries only.
     let ended: Vec<Uuid> = outcome.ended.iter().map(|(id, _)| *id).collect();
     for id in &outcome.touched {
-        if ended.contains(id) {
+        if ended.contains(id) || !boundary.contains(id) {
             continue;
         }
-        let obs = observers(id);
-        let players = members
-            .get(id)
-            .filter(|m| !m.is_empty() && boundary.contains(id));
-        if players.is_none() && obs.is_empty() {
+        let rs = to(id);
+        if rs.is_empty() {
             continue;
         }
-        if let Some(ms) = players
-            && let Some(base) = live_match(state, *id, None, false).await?
-        {
-            for m in ms {
+        if let Some(base) = live_match(state, *id, None).await? {
+            for rc in rs {
                 let mut live = base.clone();
-                live.own_team_key = Some(m.team_key.clone());
-                state.hub.send(m.user, &ServerMessage::MatchUpdate { live });
-            }
-        }
-        if !obs.is_empty()
-            && let Some(live) = live_match(state, *id, None, true).await?
-        {
-            for u in obs {
-                state
-                    .hub
-                    .send_staff(u, &ServerMessage::MatchUpdate { live: live.clone() });
+                live.own_team_key = rc.team_key.clone();
+                rc.send(state, &ServerMessage::MatchUpdate { live });
             }
         }
     }
@@ -668,13 +737,8 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
             match_id: MatchId(*id),
             winner_team_key: winner.clone(),
         };
-        if let Some(ms) = members.get(id) {
-            for m in ms {
-                state.hub.send(m.user, &msg);
-            }
-        }
-        for u in observers(id) {
-            state.hub.send_staff(u, &msg);
+        for rc in to(id) {
+            rc.send(state, &msg);
         }
     }
     Ok(())

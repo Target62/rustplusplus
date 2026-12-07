@@ -1,27 +1,40 @@
 //! SEC-009: self-service account export and deletion, plus the retention hooks of
 //! `docs/security/privacy-data-inventory.md` §2.
 //!
-//! * `GET /v1/me/export` — [`AccountExport`]: profile, roles, clips (metadata), sessions and
-//!   the highlights detected for the user's SteamID (GDPR Art. 15 / 20).
-//! * `DELETE /v1/me` — erasure (Art. 17), staged so that the database is consistent first and
-//!   no object is ever orphaned:
+//! * `GET /v1/me/export` — [`AccountExport`]: profile, roles, clips (metadata), sessions,
+//!   the highlights detected for the user's SteamID and (SEC-208, format 2) the server-side
+//!   clip state (review status/note, thumbnail, integrity check), the audit entries about the
+//!   user (own actions with their IP; actions on the account without the actor), the matches
+//!   whose roster names the SteamID with teams and round results, and the number of raw
+//!   telemetry events naming the SteamID (GDPR Art. 15 / 20).
+//! * `DELETE /v1/me` — erasure (Art. 17). SEC-204: needs a recent sign-in (session at most
+//!   `CSL_STAFF_REAUTH_WINDOW_S`, default 10 min, old; else `403 reauth_required`), like role
+//!   changes. Staged so that the database is consistent first and no object is ever orphaned:
 //!   1. all sessions are revoked, open multipart uploads aborted (best effort; the bucket's
 //!      abort-incomplete-multipart rule covers failures);
 //!   2. in one transaction: every object key of the user (clip, `approved/` copy, thumbnail) is
 //!      queued in `pending_object_deletions`, the audit trail is anonymised (actor, IP, user
-//!      target and personal detail fields), and the `users` row is deleted — which cascades to
-//!      roles, sessions, device requests, clips, uploads and unlinks highlights/collections;
+//!      target and personal detail fields `steam_id`, `owner`, `editor`), the highlights
+//!      detected for the user's SteamID are deleted (SEC-207), and the `users` row is deleted
+//!      — which cascades to roles, sessions, device requests, clips, uploads and unlinks
+//!      collections, review/assignment references;
 //!   3. the queued objects are deleted right away; failures stay queued and are retried by
 //!      [`process_pending_deletions`] (hook for the maintenance loop).
 //!
 //!   The last remaining admin cannot delete their account (`409`).
+//!
+//!   Kept after deletion (SEC-207, documented in SECURITY.md): tournament records produced by
+//!   the game servers about every player, users and non-users alike — raw `telemetry_events`
+//!   naming the SteamID (deleted by the telemetry retention, default 90 d) and the
+//!   `matches`/`match_teams`/`match_players`/`rounds` rosters and results (no retention rule
+//!   yet: lead/CSL decision). They are keyed by SteamID, not by the deleted account.
 //! * [`retention_tick`] applies the proposed retention periods (audit log, raw telemetry,
 //!   unclipped highlights, clip rows whose object expired). Intended to be called from the
 //!   maintenance loop (Agent 08a owns `maintenance.rs`); every period is configurable and `0`
 //!   disables that rule.
 
 use crate::audit;
-use crate::auth::{AuthUser, revoke_user_families};
+use crate::auth::{AuthUser, require_recent_login, revoke_user_families};
 use crate::clips::{CLIP_COLS, clip_from_row};
 use crate::error::{ApiErr, ApiResult};
 use crate::state::{AppState, now_ms};
@@ -29,17 +42,23 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use csl_contracts::api::{AccountExport, AccountProfile, AccountSession};
+use csl_contracts::api::{
+    AccountAuditEntry, AccountClipState, AccountExport, AccountMatch, AccountProfile,
+    AccountRoundResult, AccountSession, AdminMatchTeam,
+};
 use csl_contracts::highlight::Highlight;
-use csl_contracts::ids::{ClipId, SteamId, UserId};
+use csl_contracts::ids::{ClipId, MatchId, SteamId, UserId};
 use serde_json::json;
 use sqlx::Row;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
 /// Version of the [`AccountExport`] layout.
-pub const EXPORT_FORMAT_VERSION: u32 = 1;
+pub const EXPORT_FORMAT_VERSION: u32 = 2;
 const EXPORT_MAX_HIGHLIGHTS: i64 = 10_000;
+const EXPORT_MAX_AUDIT: i64 = 10_000;
+const EXPORT_MAX_MATCHES: i64 = 5_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// `GET /v1/me/export`
@@ -109,6 +128,16 @@ pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<
         .filter_map(|b| serde_json::from_value(b).ok())
         .collect();
 
+    let clip_states = export_clip_states(&state, user.user_id).await?;
+    let audit = export_audit(&state, user.user_id).await?;
+    let matches = export_matches(&state, steam).await?;
+    let telemetry_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM telemetry_events WHERE involved @> ARRAY[$1]::bigint[]",
+    )
+    .bind(steam)
+    .fetch_one(&state.db)
+    .await?;
+
     let body = AccountExport {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: now_ms(),
@@ -116,6 +145,10 @@ pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<
         clips,
         sessions,
         highlights,
+        clip_states,
+        audit,
+        matches,
+        telemetry_events_count: u64::try_from(telemetry_events).unwrap_or(0),
     };
     let mut resp = Json(body).into_response();
     resp.headers_mut().insert(
@@ -127,9 +160,145 @@ pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<
     Ok(resp)
 }
 
+/// SEC-208: server-side state of the user's clips, in the order of the exported `clips`.
+async fn export_clip_states(
+    state: &AppState,
+    uid: UserId,
+) -> Result<Vec<AccountClipState>, sqlx::Error> {
+    sqlx::query(
+        "SELECT id, review_status, review_note, reviewed_at, has_thumbnail, sha256_verified,
+                quarantined_at
+         FROM clips WHERE owner_id = $1 ORDER BY created_at, id",
+    )
+    .bind(uid.0)
+    .fetch_all(&state.db)
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(AccountClipState {
+            clip_id: ClipId(r.try_get("id")?),
+            review_status: crate::admin::parse_review(&r.try_get::<String, _>("review_status")?),
+            review_note: r.try_get("review_note")?,
+            reviewed_at: r.try_get("reviewed_at")?,
+            has_thumbnail: r.try_get("has_thumbnail")?,
+            sha256_verification: crate::admin::parse_sha256_state(
+                &r.try_get::<String, _>("sha256_verified")?,
+            ),
+            quarantined_at: r.try_get("quarantined_at")?,
+        })
+    })
+    .collect()
+}
+
+/// SEC-208: audit entries about the user. Own actions carry their IP; entries where another
+/// user acted on this account carry neither that user's id nor their IP.
+async fn export_audit(
+    state: &AppState,
+    uid: UserId,
+) -> Result<Vec<AccountAuditEntry>, sqlx::Error> {
+    sqlx::query(
+        "SELECT at, action, target_type, target_id,
+                COALESCE(actor_user_id = $1, false) AS by_me,
+                CASE WHEN actor_user_id = $1 THEN ip END AS ip
+         FROM audit_log
+         WHERE actor_user_id = $1 OR (target_type = 'user' AND target_id = $2)
+         ORDER BY at, id LIMIT $3",
+    )
+    .bind(uid.0)
+    .bind(uid.0.to_string())
+    .bind(EXPORT_MAX_AUDIT)
+    .fetch_all(&state.db)
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(AccountAuditEntry {
+            at: r.try_get("at")?,
+            action: r.try_get("action")?,
+            target_type: r.try_get("target_type")?,
+            target_id: r.try_get("target_id")?,
+            by_me: r.try_get("by_me")?,
+            ip: r.try_get("ip")?,
+        })
+    })
+    .collect()
+}
+
+/// SEC-208: matches whose roster names `steam`, newest first, with teams and round results.
+async fn export_matches(state: &AppState, steam: i64) -> Result<Vec<AccountMatch>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT m.id, mp.team_key, m.tournament_name, m.map, m.started_at, m.ended_at,
+                m.winner_team_key
+         FROM match_players mp JOIN matches m ON m.id = mp.match_id
+         WHERE mp.steam_id = $1 ORDER BY m.started_at DESC, m.id LIMIT $2",
+    )
+    .bind(steam)
+    .bind(EXPORT_MAX_MATCHES)
+    .fetch_all(&state.db)
+    .await?;
+    let ids: Vec<Uuid> = rows
+        .iter()
+        .map(|r| r.try_get("id"))
+        .collect::<Result<_, _>>()?;
+    let mut teams: HashMap<Uuid, Vec<AdminMatchTeam>> = HashMap::new();
+    for t in sqlx::query(
+        "SELECT match_id, team_key, name, score FROM match_teams
+         WHERE match_id = ANY($1) ORDER BY match_id, team_key",
+    )
+    .bind(&ids)
+    .fetch_all(&state.db)
+    .await?
+    {
+        let score: i32 = t.try_get("score")?;
+        teams
+            .entry(t.try_get("match_id")?)
+            .or_default()
+            .push(AdminMatchTeam {
+                team_key: t.try_get("team_key")?,
+                name: t.try_get("name")?,
+                score: u32::try_from(score).unwrap_or(0),
+            });
+    }
+    let mut rounds: HashMap<Uuid, Vec<AccountRoundResult>> = HashMap::new();
+    for r in sqlx::query(
+        "SELECT match_id, round, winner_team_key FROM rounds
+         WHERE match_id = ANY($1) ORDER BY match_id, round",
+    )
+    .bind(&ids)
+    .fetch_all(&state.db)
+    .await?
+    {
+        let round: i32 = r.try_get("round")?;
+        rounds
+            .entry(r.try_get("match_id")?)
+            .or_default()
+            .push(AccountRoundResult {
+                round: u32::try_from(round).unwrap_or(0),
+                winner_team_key: r.try_get("winner_team_key")?,
+            });
+    }
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.try_get("id")?;
+            Ok(AccountMatch {
+                match_id: MatchId(id),
+                team_key: r.try_get("team_key")?,
+                tournament_name: r.try_get("tournament_name")?,
+                map: r.try_get("map")?,
+                started_at: r.try_get("started_at")?,
+                ended_at: r.try_get("ended_at")?,
+                winner_team_key: r.try_get("winner_team_key")?,
+                teams: teams.remove(&id).unwrap_or_default(),
+                rounds: rounds.remove(&id).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 /// `DELETE /v1/me` — `204`. See the module docs for the stages.
 pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
     state.check_rate(&format!("account_delete:{}", user.user_id), 3)?;
+    // SEC-204: irreversible, so a stolen (still valid) access token alone is not enough.
+    require_recent_login(&user)?;
     let uid = user.user_id;
 
     if user.is_admin() {
@@ -197,6 +366,16 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<
     .execute(&mut *tx)
     .await?;
     anonymise_audit(&mut tx, uid).await?;
+    // SEC-207: the highlights detected for the user exist to serve the user's clipping; they go
+    // with the account (no other account can reference them: ADR-0014 binds a highlight to the
+    // SteamID of the clip owner).
+    let highlights_deleted =
+        sqlx::query("DELETE FROM highlights WHERE player_steam_id = $1 OR user_id = $2")
+            .bind(i64::try_from(user.steam_id.0).unwrap_or(-1))
+            .bind(uid.0)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(uid.0)
         .execute(&mut *tx)
@@ -213,14 +392,19 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<
         None,
         // No IP: the record must not re-identify the erased user.
         None,
-        json!({ "clips": clip_rows.len(), "objects_pending": left }),
+        json!({
+            "clips": clip_rows.len(),
+            "highlights": highlights_deleted,
+            "objects_pending": left,
+        }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Remove the user from the audit trail: actor id and IP of their own actions, the user id as a
-/// target, and personal fields (`owner`, `steam_id`) in details.
+/// target, and personal fields (`owner`, `steam_id`, and `editor` of `clip.assign`, SEC-207)
+/// in details.
 async fn anonymise_audit(conn: &mut sqlx::PgConnection, uid: UserId) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE audit_log SET actor_user_id = NULL, ip = NULL, details = details - 'steam_id'
@@ -240,6 +424,14 @@ async fn anonymise_audit(conn: &mut sqlx::PgConnection, uid: UserId) -> Result<(
         .bind(uid.0.to_string())
         .execute(&mut *conn)
         .await?;
+    // SEC-207: the deleted user as the assigned editor of a clip.
+    sqlx::query(
+        "UPDATE audit_log SET details = details - 'editor' || '{\"editor_deleted\": true}'
+         WHERE details->>'editor' = $1",
+    )
+    .bind(uid.0.to_string())
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

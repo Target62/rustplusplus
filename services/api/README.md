@@ -52,7 +52,7 @@ the same device flow.
 | `CSL_PUBLIC_BASE_URL` | yes | – | External base URL, no path; builds the OpenID `return_to`/`realm` and the device `verification_url`. `https` required unless host is localhost |
 | `CSL_SECRET_KEY` | yes | – | 32 bytes (64 hex chars or base64): encrypts game-server HMAC secrets at rest (XChaCha20-Poly1305). Losing it invalidates every registered server secret |
 | `CSL_BIND_ADDR` | no | `0.0.0.0:8080` | Listen address |
-| `CSL_DB_MAX_CONNECTIONS` | no | 10 | Pool size |
+| `CSL_DB_MAX_CONNECTIONS` | no | 20 | Pool size (M-1: raised from 10 for end-of-match upload bursts) |
 | `CSL_ADMIN_ORIGINS` | no | none | Comma separated CORS origins for the admin SPA (no origin allowed when unset) |
 | `CSL_STEAM_API_KEY` | no | – | Enables display name/avatar lookup (Steam Web API). Login works without it |
 | `CSL_STEAM_OPENID_ENDPOINT` | no | `https://steamcommunity.com/openid/login` | Override (tests / mock only) |
