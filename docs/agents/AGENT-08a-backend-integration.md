@@ -1394,3 +1394,74 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 
 ### Recommended next steps
 * None required; keep `CSL_REFRESH_GRACE_S=0` until the deployment gate passes.
+
+## 2026-12-07 — T2.64 / F-77: stuck-upload reaper, realtime 400
+
+### Tasks completed
+* **Reaper** `uploads::reap_stale_uploads` (`services/api/src/uploads.rs`), run by a new
+  maintenance job `upload_reaper` (`maintenance.rs`). Selects uploads in `created`/`uploading`
+  with `created_at` older than the age (matches the bucket lifecycle, which counts from
+  initiation), one upload per transaction with `FOR UPDATE SKIP LOCKED` (a row held by a live
+  request is skipped, never waited for; no cross-row lock order, so no deadlock). Per row: provider
+  `abort_multipart` (`Ok`/`NotFound` = success; any other error leaves the row for the next
+  run and is counted as `provider_abort_failed`), then in the same transaction `state='aborted'`
+  (existing terminal state, no migration), `reset_idle_clips` (the same helper client abort and
+  M-1 use: clip -> `not_uploaded` unless another active upload exists, which is what releases
+  the quota/daily-cap reservation), and an `audit_log` row `upload.reaped` (actor NULL,
+  target `upload`, details `{clip_id, owner_id, state, age_s}`). Logged as
+  `reaped stuck uploads {reaped, provider_abort_failed}`.
+* Race: completion committing first removes the row from the candidate set (clip stays
+  `uploaded`); reaper first makes `complete` answer `409 upload was aborted` (exactly the
+  client-abort answer). Residual (same as a client abort today): a `complete` that already
+  finished the provider-side assemble but loses the DB update leaves an orphan object under the
+  clip's key, overwritten by the next upload of that clip.
+* **Config deviation**: `CSL_UPLOAD_INFLIGHT_STALE_S` already exists (F-25, default 12 h, "active
+  uploads older than this stop counting towards the capacity cap"), so reusing it would have
+  changed capacity semantics. The reaper age is the new `CSL_UPLOAD_REAP_AFTER_S`, default
+  259200 (3 days = `multipart_abort_after_days` default in `infra/terraform/r2/variables.tf`,
+  ARCHITECTURE.md §8). Bounds in `Config::validate`: 3600..=31536000 and >= `CSL_UPLOAD_INFLIGHT_STALE_S`.
+  Also `CSL_MAINT_UPLOAD_REAPER_INTERVAL_S` (3600, 0 disables, max 604800) and
+  `CSL_MAINT_UPLOAD_REAPER_BATCH` (100, 1..=100000).
+* **Realtime**: `GET /v1/realtime` without upgrade headers answers **400** and this is kept.
+  `WebSocketUpgrade` is an extractor, so axum rejects a non-upgrade request before the handler
+  body (rate limit and token check) runs; it is 400 with and without a valid token, the body is
+  axum's plain-text rejection (not the JSON error envelope). It leaks nothing and is correct HTTP
+  semantics for a non-upgrade request. Pinned by a test; no code change.
+  Suggested API.md wording (append to the `GET /v1/realtime` row): "A plain GET without the
+  WebSocket upgrade headers answers `400` (plain-text body) before authentication is checked,
+  with or without a token; `401` applies only to an upgrade request without a valid token."
+* README row added for the three variables.
+
+### Files created/modified
+* `services/api/src/uploads.rs`, `maintenance.rs`, `config.rs`, `services/api/README.md`
+* `services/api/tests/f77_upload_reaper.rs` (new), this report
+
+### Tests performed + results
+* `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5133 cargo test -p csl-api` (own moto on 5133, stopped
+  afterwards; lead's 5121 untouched): 271 passed, 0 failed (1 doc test ignored).
+* `f77_upload_reaper`: 7 passed: stale reaped / young untouched, idempotent (no second audit
+  row or provider call), quota released (413 while stuck, 200 after reap), NotFound provider
+  session = success, race (completion wins; reaper wins -> 409; locked row skipped within 5 s),
+  moto (multipart session gone from `?uploads` listing; already-missing session = success),
+  realtime 400, default age = 3 d. Config unit tests cover bounds.
+
+### Outstanding issues
+* Provider abort errors other than NotFound are retried every run, indefinitely, until the
+  bucket lifecycle removes the session (the row then still reaps on the next success).
+
+### Dependencies on other agents
+* **Agent 13 (infra/deploy/env.example)**: `check-env-reference.sh` fails until these exist
+  (put next to `#CSL_UPLOAD_INFLIGHT_STALE_S=43200`, line ~109, and next to the other
+  `CSL_MAINT_*` lines):
+  ```
+  #CSL_UPLOAD_REAP_AFTER_S=259200
+  #CSL_MAINT_UPLOAD_REAPER_INTERVAL_S=3600
+  #CSL_MAINT_UPLOAD_REAPER_BATCH=100
+  ```
+  Keep `CSL_UPLOAD_REAP_AFTER_S` >= the Terraform `multipart_abort_after_days` * 86400 if that is
+  raised (the bucket rule would otherwise drop parts first; harmless, NotFound is success).
+* Lead: API.md realtime wording above; mark F-77 done; note the variable name differs from the task text.
+
+### Recommended next steps
+* None required.

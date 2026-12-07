@@ -5,6 +5,7 @@
 //! | prune | 600 s | `CSL_MAINT_PRUNE_INTERVAL_S` | expired credentials and replay-protection state ([`prune`]) |
 //! | pending deletions | 300 s | `CSL_MAINT_DELETIONS_INTERVAL_S`, batch `CSL_MAINT_DELETIONS_BATCH` (100) | retry queued object deletions ([`crate::account::process_pending_deletions`], SEC-009) |
 //! | retention | 3600 s | `CSL_MAINT_RETENTION_INTERVAL_S`, batch `CSL_MAINT_RETENTION_BATCH` (1000) | retention periods of `CSL_RETENTION_*` ([`crate::account::retention_tick`], SEC-009) |
+//! | upload reaper | 3600 s | `CSL_MAINT_UPLOAD_REAPER_INTERVAL_S`, batch `CSL_MAINT_UPLOAD_REAPER_BATCH` (100); age `CSL_UPLOAD_REAP_AFTER_S` (3 d) | abort uploads stuck in `created`/`uploading` ([`crate::uploads::reap_stale_uploads`], F-77) |
 //! | sha256 verifier | 60 s | `CSL_MAINT_SHA256_INTERVAL_S`, `CSL_MAINT_SHA256_BATCH` (20), `CSL_MAINT_SHA256_MAX_BYTES` (20 GiB), `CSL_MAINT_SHA256_CONCURRENCY` (2), `CSL_MAINT_SHA256_MAX_ATTEMPTS` (5) | hash uploaded objects, quarantine mismatches ([`crate::verifier`], F-27) |
 //!
 //! An interval of `0` disables that job. Each job first runs one interval after start, so a
@@ -40,6 +41,10 @@ pub struct MaintenanceConfig {
     pub retention_every: Option<Duration>,
     /// Rows (and clip `HEAD`s) per retention rule per run.
     pub retention_batch: i64,
+    /// F-77 stuck-upload reaper.
+    pub upload_reaper_every: Option<Duration>,
+    /// Uploads reaped per run.
+    pub upload_reaper_batch: i64,
     /// F-27 sha256 verifier.
     pub sha256: crate::verifier::VerifierConfig,
 }
@@ -52,6 +57,8 @@ impl Default for MaintenanceConfig {
             deletions_batch: 100,
             retention_every: Some(Duration::from_secs(3600)),
             retention_batch: 1000,
+            upload_reaper_every: Some(Duration::from_secs(3600)),
+            upload_reaper_batch: 100,
             sha256: crate::verifier::VerifierConfig::default(),
         }
     }
@@ -113,6 +120,11 @@ impl MaintenanceConfig {
             deletions_batch: batch("CSL_MAINT_DELETIONS_BATCH", d.deletions_batch)?,
             retention_every: every("CSL_MAINT_RETENTION_INTERVAL_S", d.retention_every)?,
             retention_batch: batch("CSL_MAINT_RETENTION_BATCH", d.retention_batch)?,
+            upload_reaper_every: every(
+                "CSL_MAINT_UPLOAD_REAPER_INTERVAL_S",
+                d.upload_reaper_every,
+            )?,
+            upload_reaper_batch: batch("CSL_MAINT_UPLOAD_REAPER_BATCH", d.upload_reaper_batch)?,
         })
     }
 }
@@ -184,6 +196,18 @@ pub async fn run_retention(
         state,
         &crate::account::RETENTION,
         state.cfg.maintenance.retention_batch,
+    )
+    .await
+}
+
+/// One run of the F-77 stuck-upload reaper with the process-wide `CSL_UPLOAD_REAP_AFTER_S`.
+pub async fn run_upload_reaper(
+    state: &AppState,
+) -> Result<crate::uploads::ReapReport, sqlx::Error> {
+    crate::uploads::reap_stale_uploads(
+        state,
+        state.cfg.upload_reap_after,
+        state.cfg.maintenance.upload_reaper_batch,
     )
     .await
 }
@@ -364,6 +388,7 @@ pub fn spawn(state: AppState) -> Maintenance {
             prune_s = m.prune_every.map(|d| d.as_secs()),
             deletions_s = m.deletions_every.map(|d| d.as_secs()),
             retention_s = m.retention_every.map(|d| d.as_secs()),
+            upload_reaper_s = m.upload_reaper_every.map(|d| d.as_secs()),
             sha256_s = m.sha256.every.map(|d| d.as_secs()),
             "maintenance scheduled"
         );
@@ -371,10 +396,11 @@ pub fn spawn(state: AppState) -> Maintenance {
             (state.cfg.refresh_grace_s > 0)
                 .then(|| crate::crypto::tick_every(state.cfg.refresh_grace_s)),
         );
-        let (mut prune_t, mut del_t, mut ret_t) = (
+        let (mut prune_t, mut del_t, mut ret_t, mut reap_t) = (
             ticker(m.prune_every),
             ticker(m.deletions_every),
             ticker(m.retention_every),
+            ticker(m.upload_reaper_every),
         );
         loop {
             tokio::select! {
@@ -394,6 +420,17 @@ pub fn spawn(state: AppState) -> Maintenance {
                     Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => tracing::warn!(error = %e, "pending object deletions failed"),
+                },
+                () = tick(&mut reap_t) => match supervised("upload_reaper", run_upload_reaper(&state)).await {
+                    Some(Ok(r)) if r != crate::uploads::ReapReport::default() => {
+                        tracing::info!(
+                            reaped = r.reaped,
+                            provider_abort_failed = r.provider_abort_failed,
+                            "reaped stuck uploads"
+                        );
+                    }
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => tracing::warn!(error = %e, "upload reaper failed"),
                 },
                 () = tick(&mut ret_t) => match supervised("retention", run_retention(&state)).await {
                     Some(Ok(r)) if r != crate::account::RetentionReport::default() => tracing::info!(

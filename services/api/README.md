@@ -81,6 +81,8 @@ the same device flow.
 | `CSL_TLS_TERMINATED_UPSTREAM` | no | `false` | TLS ends at a proxy/edge in front of the API: send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on every response. Leave off for plain-HTTP deployments |
 | `CSL_UPLOAD_INFLIGHT_MAX_BYTES` | no | 256 GiB | Global cap on the declared bytes of all active multipart uploads (`0` = off; else ≥ `CSL_MAX_CLIP_BYTES`). Over it: `429 rate_limited`, `reason: upload_capacity`, `Retry-After: 60` |
 | `CSL_UPLOAD_INFLIGHT_STALE_S` | no | 43200 (12 h) | Active uploads older than this no longer count towards the cap (≥ 900) |
+| `CSL_UPLOAD_REAP_AFTER_S` | no | 259200 (3 d) | F-77: uploads still `created`/`uploading` this long after creation are aborted by the maintenance reaper (provider abort best effort, row `aborted`, clip back to `not_uploaded` so its quota is released, audit `upload.reaped`). Default = the bucket's abort-incomplete-multipart lifecycle (`multipart_abort_after_days`, 3). 3600..=31536000 and ≥ `CSL_UPLOAD_INFLIGHT_STALE_S` |
+| `CSL_MAINT_UPLOAD_REAPER_INTERVAL_S` / `CSL_MAINT_UPLOAD_REAPER_BATCH` | no | 3600 / 100 | Upload reaper run interval (`0` disables) and uploads per run (`src/uploads.rs` `reap_stale_uploads`) |
 | `CSL_MAINT_PRUNE_INTERVAL_S` | no | 600 | Expired-credential pruning (`0` disables) |
 | `CSL_MAINT_DELETIONS_INTERVAL_S` / `CSL_MAINT_DELETIONS_BATCH` | no | 300 / 100 | Retry queued object deletions (SEC-009) |
 | `CSL_MAINT_RETENTION_INTERVAL_S` / `CSL_MAINT_RETENTION_BATCH` | no | 3600 / 1000 | Apply `CSL_RETENTION_*` periods (SEC-009, `src/account.rs`) |
