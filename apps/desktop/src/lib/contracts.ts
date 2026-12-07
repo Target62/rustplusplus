@@ -595,6 +595,33 @@ export interface ExportResult {
   bytes: number;
 }
 
+/**
+ * API `reason` values the desktop maps to player-facing text (API.md §1, F-35/F-41). The wire
+ * keeps a plain string: any other value is a reason this build does not know.
+ */
+export type ApiReason =
+  | 'not_mp4'
+  | 'quota_exceeded'
+  | 'daily_upload_cap'
+  | 'upload_capacity'
+  | 'quarantined';
+
+/**
+ * `app://upload-detail` / `get_upload_details` (desktop addition, F-35/F-41): what the upload
+ * queue knows beyond `UploadStatus`.
+ */
+export interface UploadDetail {
+  clip_id: ClipId;
+  /** Queued/uploading but the server is at upload capacity: a wait, not a failure. */
+  waiting_for_capacity: boolean;
+  /** API `reason` of the last failure, verbatim (see {@link ApiReason}; others are unknown). */
+  reason: string | null;
+  http_status: number | null;
+  retryable: boolean;
+  /** Server `Retry-After` as an absolute time (Unix ms). */
+  retry_after_at: UnixMillis | null;
+}
+
 /** `set_clip_thumbnail` argument (JPEG ≤ 512 KiB, base64). */
 export interface ClipThumbnail {
   id: ClipId;
