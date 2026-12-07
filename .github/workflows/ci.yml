@@ -391,6 +391,13 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo test
 
+      # R-DEV / SEC-211: prove the release guard in src/lib.rs. A release check with the
+      # dev-only `dev-loopback` feature must FAIL with the guard's message. Linux only: the
+      # guard is cfg-independent and this job already has the Tauri system libraries.
+      - name: Release guard rejects dev-loopback (must fail to compile)
+        if: steps.detect.outputs.present == 'true'
+        run: .github/scripts/assert-release-guard.sh
+
   # ------------------------------------------------------------------ Oxide/Carbon plugin
   # Compiles plugins/oxide-csl-telemetry/CSLTelemetry.cs against the Rust dedicated server's
   # managed assemblies (SteamCMD app 258550, anonymous) plus the Oxide.Rust release. The
@@ -496,6 +503,8 @@ jobs:
         run: infra/deploy/check-env-reference.sh
       - name: Updater config guard (SEC-216)
         run: .github/scripts/check-updater-config.sh
+      - name: No dev-loopback / --all-features in release or bundle builds (R-DEV)
+        run: .github/scripts/check-release-features.sh
       - name: Versions consistent (workspace, tauri.conf.json, package.json)
         run: .github/scripts/sync-version.sh --check
       - name: hadolint

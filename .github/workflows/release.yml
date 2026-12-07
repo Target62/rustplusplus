@@ -211,10 +211,25 @@ jobs:
           $body = $lines -join "`n"
           "body<<EOF`n$body`nEOF" >> $env:GITHUB_OUTPUT
 
+      # SEC-211/304: explicit upload host list compiled into the app (option_env! in
+      # apps/desktop/src-tauri/src/url_policy.rs). A repository VARIABLE, not a secret: it is a
+      # host list. Empty is allowed (default R2 wildcard + API host) but weakens SEC-304.
+      - name: Check CSL_UPLOAD_HOSTS
+        shell: pwsh
+        env:
+          UPLOAD_HOSTS: ${{ vars.CSL_UPLOAD_HOSTS }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UPLOAD_HOSTS)) {
+            Write-Output "::warning title=CSL_UPLOAD_HOSTS empty::repository variable CSL_UPLOAD_HOSTS is not set; the build accepts any *.r2.cloudflarestorage.com host (any Cloudflare account). Set it to the explicit bucket host (docs/release/upload-hosts.md)."
+          } else {
+            Write-Output "CSL_UPLOAD_HOSTS = $($env:UPLOAD_HOSTS)"
+          }
+
       - name: Build and upload (tauri-action)
         id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
+          CSL_UPLOAD_HOSTS: ${{ vars.CSL_UPLOAD_HOSTS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
