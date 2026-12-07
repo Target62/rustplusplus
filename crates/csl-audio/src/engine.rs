@@ -24,6 +24,14 @@
 //! carries the [`SourceSet`] it may contain (SEC-201): the Mix track's frames name every source
 //! mixed into the blocks they can carry, so a clip says truthfully whether its Mix has voice
 //! even when "voice in the mix" was toggled live inside the replay window.
+//!
+//! ## Capture routes (SEC-301)
+//! A source reports how it captures with [`SourceEvent::Route`]. On
+//! [`SourceRoute::SystemLoopback`] (the opt-in Game fallback: the whole output device, voice
+//! chat included) its blocks are labelled `{role, Game, Voice}`, so the Game track's frames and,
+//! through the mix, the Mix track's frames say they may carry voice. When the route changes
+//! back, the wide label stays on until everything captured on the old route has left the FIFO,
+//! the resampler and the encoders (fail closed).
 
 use crate::aac::{
     AAC_FRAME_SAMPLES, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame, TrackEncoder,
@@ -31,11 +39,12 @@ use crate::aac::{
 use crate::error::{AudioError, Result};
 use crate::mixer::{GainRamp, LIMITER_THRESHOLD, Level, Limiter, MeterWindow};
 use crate::resampler::ResamplerQuality;
+use crate::route::SourceRoute;
 use crate::sources::SourceSet;
 use crate::sync::{SourcePacket, SourceSync, SyncConfig};
 use crate::timeline::TimelineFifo;
 use csl_contracts::clip::AudioRole;
-use csl_contracts::recorder::{AudioSourceStatus, RecorderError};
+use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode, RecorderError};
 use csl_contracts::settings::{AudioSettings, AudioSourceSettings};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -43,17 +52,22 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const BLOCK: usize = AAC_FRAME_SAMPLES;
-/// Blocks of mix-source history a Mix AU is stamped with (SEC-201). An AU emitted while
-/// encoding block `k` carries samples of blocks `k - delay - 1 ..= k` (encoder delay in AUs,
-/// plus one block of MDCT overlap); 8 covers an encoder delay of up to 6 AUs (MF AAC: 1,
-/// FDK/HE-AAC: ≤ 3). With a longer delay the Mix is stamped with every source mixed since
-/// start instead (fail closed, logged by [`EngineCore::new`]).
-const MIX_SOURCE_HISTORY_BLOCKS: u32 = 8;
+/// Blocks of source history an AU is stamped with (SEC-201). An AU emitted while encoding
+/// block `k` carries samples of blocks `k - delay - 1 ..= k` (encoder delay in AUs, plus one
+/// block of MDCT overlap); 8 covers an encoder delay of up to 6 AUs (MF AAC: 1, FDK/HE-AAC:
+/// ≤ 3). With a longer delay a track is stamped with every source it carried since start
+/// instead (fail closed, logged by [`EngineCore::new`]).
+const SOURCE_HISTORY_BLOCKS: u32 = 8;
 
-/// Union of the per-block source bytes in `history` (see `EngineCore::mix_history`).
-fn mix_history_sources(history: u64) -> SourceSet {
+/// After a source leaves [`SourceRoute::SystemLoopback`], its blocks keep the wide label for
+/// this many frames past its production frontier: the resampler still holds a few input
+/// frames of the old stream (a sinc filter's length, far below one block).
+const ROUTE_TAIL_FRAMES: i64 = 2 * BLOCK as i64;
+
+/// Union of the per-block source bytes in `history` (see [`Track::stamp`]).
+fn history_sources(history: u64) -> SourceSet {
     let mut bits = 0u8;
-    for i in 0..MIX_SOURCE_HISTORY_BLOCKS {
+    for i in 0..SOURCE_HISTORY_BLOCKS {
         bits |= (history >> (8 * i)) as u8;
     }
     SourceSet::from_bits(bits)
@@ -73,9 +87,15 @@ pub enum SourceEvent {
     Packet(SourcePacket),
     /// A recoverable problem (device lost, target process gone, …). The source keeps retrying.
     Error(AudioError),
+    /// How the following packets are captured (SEC-301). Must be sent **before** the first
+    /// packet captured on a new route. A source that never sends one is
+    /// [`SourceRoute::Direct`] (it carries only its own role).
+    Route(SourceRoute),
 }
 
 /// A producer of timestamped audio packets. Implementations must not block in `poll`.
+/// A source that may capture more than its own role (system loopback) must say so with
+/// [`SourceEvent::Route`].
 pub trait CaptureSource: Send {
     fn role(&self) -> AudioRole;
     /// Drain everything captured since the previous call.
@@ -175,6 +195,7 @@ pub fn requires_restart(old: &AudioSettings, new: &AudioSettings) -> bool {
         || old.game.device_id != new.game.device_id
         || old.voice.device_id != new.voice.device_id
         || old.microphone.device_id != new.microphone.device_id
+        || old.allow_system_loopback_fallback != new.allow_system_loopback_fallback
 }
 
 fn target_gain(s: &AudioSourceSettings) -> f32 {
@@ -210,6 +231,8 @@ pub struct SourceStats {
     pub buffered_frames: usize,
     pub max_buffered_frames: usize,
     pub errors: u64,
+    /// How the source is capturing (last [`SourceEvent::Route`]).
+    pub route: SourceRoute,
 }
 
 /// Engine statistics snapshot.
@@ -240,12 +263,49 @@ struct SourceSlot {
     underruns: u64,
     errors: u64,
     last_packet_wall_us: Option<i64>,
+    route: SourceRoute,
+    /// Sources captured on an earlier, wider route, still buffered before `wide_until`.
+    wide: SourceSet,
+    wide_until: i64,
+}
+
+impl SourceSlot {
+    /// Sources the block starting at timeline index `cursor` may carry from this source.
+    fn block_sources(&self, cursor: i64) -> SourceSet {
+        let current = self.route.sources(self.role);
+        if cursor < self.wide_until {
+            current.union(self.wide)
+        } else {
+            current
+        }
+    }
 }
 
 struct Track {
     encoder: TrackEncoder,
     limiter: Limiter,
     buf: Vec<f32>,
+    /// Sources in each of the last [`SOURCE_HISTORY_BLOCKS`] blocks, one byte per block (newest
+    /// in the low byte): the AUs are stamped with their union (SEC-201, SEC-301).
+    history: u64,
+    /// Every source carried since start; stamped instead of the history when the encoder's
+    /// delay is longer than the history (fail closed).
+    ever: SourceSet,
+    history_exact: bool,
+}
+
+impl Track {
+    /// Record what the block about to be encoded carries and stamp the AUs it can produce.
+    /// Allocation-free (a shift and a byte fold).
+    fn stamp(&mut self, block: SourceSet) {
+        self.history = (self.history << 8) | u64::from(block.bits());
+        self.ever = self.ever.union(block);
+        self.encoder.set_sources(if self.history_exact {
+            history_sources(self.history)
+        } else {
+            self.ever
+        });
+    }
 }
 
 /// The single-threaded pipeline.
@@ -260,13 +320,6 @@ pub struct EngineCore {
     mix_level: Level,
     /// ADR-0013: whether Voice/Microphone are added to the Mix track.
     include_voice_in_mix: bool,
-    /// Sources mixed into each of the last [`MIX_SOURCE_HISTORY_BLOCKS`] blocks, one byte per
-    /// block (newest in the low byte): the Mix AUs are stamped with their union (SEC-201).
-    mix_history: u64,
-    /// Every source mixed since start; stamped instead of the history when the encoder's
-    /// delay is longer than the history (fail closed).
-    mix_ever: SourceSet,
-    mix_history_exact: bool,
     /// Metering windows since the last [`EngineCore::take_meters`]: index 0 = Mix, then one
     /// per source.
     meters: Vec<MeterWindow>,
@@ -297,10 +350,22 @@ impl EngineCore {
                     enc.info().channels
                 )));
             }
+            let priming = enc.info().priming_samples;
+            let history_exact = priming.div_ceil(BLOCK as u32) + 2 <= SOURCE_HISTORY_BLOCKS;
+            if !history_exact {
+                tracing::warn!(
+                    role = ?role,
+                    priming,
+                    "AAC encoder delay exceeds the source history: frames are stamped with every source carried since start"
+                );
+            }
             tracks.push(Track {
                 encoder: TrackEncoder::new(role, enc, epoch_us, 0),
                 limiter: Limiter::new(rate, LIMITER_THRESHOLD, LIMITER_RELEASE_SECS),
                 buf: vec![0.0; BLOCK * 2],
+                history: 0,
+                ever: SourceSet::EMPTY,
+                history_exact,
             });
             Ok(tracks.len() - 1)
         };
@@ -329,20 +394,13 @@ impl EngineCore {
                 underruns: 0,
                 errors: 0,
                 last_packet_wall_us: None,
+                route: SourceRoute::Direct,
+                wide: SourceSet::EMPTY,
+                wide_until: i64::MIN,
             });
         }
         let deadline_frames = cfg.deadline_us * rate as i64 / 1_000_000;
         let meters = vec![MeterWindow::default(); 1 + sources.len()];
-        let mix_priming = tracks
-            .first()
-            .map_or(0, |t| t.encoder.info().priming_samples);
-        let mix_history_exact = mix_priming.div_ceil(BLOCK as u32) + 2 <= MIX_SOURCE_HISTORY_BLOCKS;
-        if !mix_history_exact {
-            tracing::warn!(
-                priming = mix_priming,
-                "AAC encoder delay exceeds the mix-source history: Mix frames are stamped with every source mixed since start"
-            );
-        }
         Ok(Self {
             cfg,
             epoch_us,
@@ -352,9 +410,6 @@ impl EngineCore {
             tracks,
             mix_level: Level::default(),
             include_voice_in_mix: settings.include_voice_in_mix,
-            mix_history: 0,
-            mix_ever: SourceSet::EMPTY,
-            mix_history_exact,
             meters,
             mix_limiter_min_gain: 1.0,
             blocks_emitted: 0,
@@ -400,6 +455,21 @@ impl EngineCore {
             s.sync.push(pkt, &mut s.fifo);
             s.last_packet_wall_us = Some(wall_us);
         }
+    }
+
+    /// Source `index` now captures on `route` (SEC-301; call before pushing packets captured
+    /// on it). Leaving a wider route keeps the wide label on the blocks that may still carry
+    /// audio captured on it.
+    pub fn set_route(&mut self, index: usize, route: SourceRoute) {
+        let Some(s) = self.sources.get_mut(index) else {
+            return;
+        };
+        let old = s.route.sources(s.role);
+        if old != SourceSet::only(s.role) {
+            s.wide = s.wide.union(old);
+            s.wide_until = s.wide_until.max(s.sync.next_out() + ROUTE_TAIL_FRAMES);
+        }
+        s.route = route;
     }
 
     /// Record a source error for statistics.
@@ -470,8 +540,9 @@ impl EngineCore {
             if let Some(m) = self.meters.get_mut(i + 1) {
                 m.add(&s.level, self.scratch.len());
             }
+            let carried = s.block_sources(self.cursor);
             if role_in_mix(s.role, include_voice) {
-                mixed.insert(s.role);
+                mixed = mixed.union(carried);
                 for (m, v) in mix.buf.iter_mut().zip(&self.scratch) {
                     *m += v;
                 }
@@ -480,6 +551,7 @@ impl EngineCore {
                 // Track indices ≥ 1 live in `rest`.
                 if let Some(track) = rest.get_mut(t - 1) {
                     track.buf.copy_from_slice(&self.scratch);
+                    track.stamp(carried);
                 }
             }
         }
@@ -491,13 +563,7 @@ impl EngineCore {
         self.mix_limiter_min_gain = self.mix_limiter_min_gain.min(mix.limiter.take_min_gain());
         // An AU emitted now can carry samples of the last few blocks (encoder delay + MDCT
         // overlap), so it is stamped with every source mixed into any of them.
-        self.mix_history = (self.mix_history << 8) | u64::from(mixed.bits());
-        self.mix_ever = self.mix_ever.union(mixed);
-        mix.encoder.set_sources(if self.mix_history_exact {
-            mix_history_sources(self.mix_history)
-        } else {
-            self.mix_ever
-        });
+        mix.stamp(mixed);
         mix.encoder.encode(&mix.buf, out)?;
         for t in rest {
             t.limiter.process(&mut t.buf);
@@ -552,6 +618,7 @@ impl EngineCore {
                     buffered_frames: s.fifo.buffered_frames(),
                     max_buffered_frames: s.fifo.max_buffered_frames,
                     errors: s.errors,
+                    route: s.route,
                 }
             })
             .collect();
@@ -805,6 +872,16 @@ impl AudioEngine {
             .collect()
     }
 
+    /// How the Game source is capturing (SEC-301): process loopback, the opt-in system-loopback
+    /// fallback, or nothing. `None` when no Game source is running.
+    pub fn game_audio_mode(&self) -> Option<GameAudioMode> {
+        lock(&self.stats)
+            .sources
+            .iter()
+            .find(|s| s.role == AudioRole::Game)
+            .map(|s| s.route.game_audio_mode())
+    }
+
     /// Stop capture, flush the encoders (remaining frames are delivered to `frames()` if
     /// there is room) and return the final statistics.
     pub fn stop(mut self) -> AudioStats {
@@ -870,6 +947,7 @@ fn engine_thread(
             }
         }
         let now = clock();
+        let mut route_changed = false;
         for (i, src) in sources.iter_mut().enumerate() {
             src.poll(&mut events);
             for ev in events.drain(..) {
@@ -879,6 +957,11 @@ fn engine_thread(
                         tracing::warn!(role = ?src.role(), error = %e, "audio source error");
                         core.note_error(i);
                         let _ = published.errors.send(e.to_recorder_error());
+                    }
+                    SourceEvent::Route(route) => {
+                        tracing::info!(role = ?src.role(), ?route, "audio source route");
+                        core.set_route(i, route);
+                        route_changed = true;
                     }
                 }
             }
@@ -894,7 +977,9 @@ fn engine_thread(
             stopping = true;
         }
         send(&mut frames, &mut sent, &mut dropped);
-        if stopping || now - last_stats >= 100_000 {
+        // A route change is published at once: the desktop warns while game audio is captured
+        // from the whole output device (SEC-301).
+        if stopping || route_changed || now - last_stats >= 100_000 {
             last_stats = now;
             let mut snapshot = core.stats();
             snapshot.frames_sent = sent;
@@ -1164,7 +1249,7 @@ mod tests {
         assert!(mix[mix.len() - 40..].iter().all(|f| f.sources == game));
         let stamped = mix.iter().filter(|f| f.sources.contains_private()).count();
         assert!(
-            stamped <= with_voice + 2 * MIX_SOURCE_HISTORY_BLOCKS as usize,
+            stamped <= with_voice + 2 * SOURCE_HISTORY_BLOCKS as usize,
             "{stamped} stamped vs {with_voice} carrying voice"
         );
 
@@ -1184,6 +1269,190 @@ mod tests {
                 .filter(|f| f.role == AudioRole::Mix)
                 .all(|f| f.sources == all)
         );
+    }
+
+    /// SEC-301: a source on system loopback (the whole output device) is labelled
+    /// `{Game, Voice}` in its own track and in the Mix, from the first block that can hold
+    /// audio captured on that route to the last one, across the encoder delay; and it is not
+    /// sticky once the source is back on process loopback.
+    #[test]
+    fn system_loopback_frames_are_stamped_as_voice_and_not_sticky() {
+        // Privacy defaults: game only, voice and microphone off, separate tracks.
+        let s = AudioSettings::default();
+        let roles = enabled_source_roles(&s);
+        assert_eq!(roles, [AudioRole::Game]);
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 1024 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let feed = |core: &mut EngineCore, from: i64, to: i64, level: f32| {
+            let mut out = Vec::new();
+            for k in from..to {
+                let pkt = SourcePacket {
+                    sample_rate: 48_000,
+                    samples: vec![level; 960],
+                    timestamp_us: k * 10_000,
+                    device_position: Some(k as u64 * 480),
+                    discontinuity: false,
+                };
+                core.push(0, &pkt, k * 10_000 + 10_000);
+                core.process(k * 10_000 + 10_000, &mut out).unwrap();
+            }
+            out
+        };
+        // Process loopback (game alone: 0.1), then the fallback (whole device: 0.5), then
+        // process loopback again.
+        let mut frames = feed(&mut core, 0, 100, 0.1);
+        core.set_route(0, SourceRoute::SystemLoopback);
+        assert_eq!(core.stats().sources[0].route, SourceRoute::SystemLoopback);
+        frames.extend(feed(&mut core, 100, 200, 0.5));
+        core.set_route(0, SourceRoute::Direct);
+        frames.extend(feed(&mut core, 200, 400, 0.1));
+        core.finish(4_000_000, &mut frames).unwrap();
+
+        let game = SourceSet::only(AudioRole::Game);
+        let loopback = SourceSet::from_iter([AudioRole::Game, AudioRole::Voice]);
+        for role in [AudioRole::Game, AudioRole::Mix] {
+            let track: Vec<&EncodedAudioFrame> = frames.iter().filter(|f| f.role == role).collect();
+            assert!(track.len() > 180, "{role:?}: {}", track.len());
+            // Truthful: every AU holding system-loopback samples says it may carry voice.
+            let mut carrying = 0;
+            for (i, f) in track.iter().enumerate() {
+                assert!(
+                    f.sources == game || f.sources == loopback,
+                    "{role:?} AU {i}"
+                );
+                if au_peak(f) > 0.15 {
+                    carrying += 1;
+                    assert_eq!(
+                        f.sources, loopback,
+                        "{role:?} AU {i} carries loopback audio"
+                    );
+                }
+            }
+            assert!(
+                carrying > 40,
+                "{role:?}: {carrying} AUs with loopback audio"
+            );
+            // Not sticky: game only before the switch and again after the tail has left.
+            assert!(track[..40].iter().all(|f| f.sources == game), "{role:?}");
+            assert!(
+                track[track.len() - 40..].iter().all(|f| f.sources == game),
+                "{role:?}"
+            );
+            let labelled = track.iter().filter(|f| f.sources == loopback).count();
+            let slack =
+                2 * SOURCE_HISTORY_BLOCKS as usize + (ROUTE_TAIL_FRAMES as usize / BLOCK) + 4;
+            assert!(
+                labelled <= carrying + slack,
+                "{role:?}: {labelled} labelled vs {carrying} carrying"
+            );
+        }
+        assert_eq!(core.stats().sources[0].route, SourceRoute::Direct);
+    }
+
+    /// A WASAPI-like fake: reports system loopback before its first packet, as
+    /// `win::capture` does when the opt-in fallback is in use.
+    struct SystemLoopbackFake {
+        tone: ToneSource,
+        reported: bool,
+    }
+
+    impl CaptureSource for SystemLoopbackFake {
+        fn role(&self) -> AudioRole {
+            self.tone.role
+        }
+        fn poll(&mut self, out: &mut Vec<SourceEvent>) {
+            if !std::mem::replace(&mut self.reported, true) {
+                out.push(SourceEvent::Route(SourceRoute::SystemLoopback));
+            }
+            self.tone.poll(out);
+        }
+    }
+
+    /// SEC-301 through the threaded engine: the Game and Mix frames of a source on system
+    /// loopback are stamped `{Game, Voice}` from the first one, and the engine reports the
+    /// mode for `RecorderStatus.game_audio_mode`.
+    #[test]
+    fn threaded_engine_labels_a_system_loopback_source_and_reports_the_mode() {
+        let base = std::time::Instant::now();
+        let clock: ClockFn = Arc::new(move || 5_000_000 + base.elapsed().as_micros() as i64);
+        let s = AudioSettings::default();
+        let source = SystemLoopbackFake {
+            tone: ToneSource {
+                role: AudioRole::Game,
+                clock: Arc::clone(&clock),
+                next_frame: 0,
+                start_us: clock(),
+                amp: 0.2,
+            },
+            reported: false,
+        };
+        let mut engine = AudioEngine::start_with(
+            &s,
+            vec![Box::new(source)],
+            Box::new(PcmTestEncoderFactory { priming: 1024 }),
+            EngineOptions {
+                frame_queue: 1 << 16,
+                ..EngineOptions::default()
+            },
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let rx = engine.take_frames();
+        let mut frames: Vec<EncodedAudioFrame> = Vec::new();
+        wait_for("system loopback reported", || {
+            (engine.game_audio_mode() == Some(GameAudioMode::SystemLoopback)).then_some(())
+        });
+        wait_for("game frames", || {
+            frames.extend(rx.try_iter());
+            (frames.iter().filter(|f| f.role == AudioRole::Game).count() >= 20).then_some(())
+        });
+        engine.stop();
+        frames.extend(rx.try_iter());
+        let loopback = SourceSet::from_iter([AudioRole::Game, AudioRole::Voice]);
+        for role in [AudioRole::Mix, AudioRole::Game] {
+            let track: Vec<&EncodedAudioFrame> = frames.iter().filter(|f| f.role == role).collect();
+            assert!(!track.is_empty(), "{role:?}");
+            assert!(
+                track.iter().all(|f| f.sources == loopback),
+                "{role:?}: {:?}",
+                track.iter().map(|f| f.sources).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A source that never reports a route captures only its own role (process loopback, an
+    /// input endpoint), and an engine without a Game source reports no game audio mode.
+    #[test]
+    fn sources_default_to_the_direct_route() {
+        let s = settings();
+        let roles = enabled_source_roles(&s);
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        assert!(
+            core.stats()
+                .sources
+                .iter()
+                .all(|s| s.route == SourceRoute::Direct)
+        );
+        let clock: ClockFn = Arc::new(|| 0);
+        let mic_only = AudioEngine::start_with(
+            &s,
+            vec![Box::new(ToneSource {
+                role: AudioRole::Microphone,
+                clock: Arc::clone(&clock),
+                next_frame: 0,
+                start_us: 0,
+                amp: 0.2,
+            })],
+            Box::new(PcmTestEncoderFactory { priming: 0 }),
+            EngineOptions::default(),
+            clock,
+        )
+        .unwrap();
+        assert_eq!(mic_only.game_audio_mode(), None);
+        mic_only.stop();
     }
 
     #[test]
@@ -1238,6 +1507,10 @@ mod tests {
         let mut e = a.clone();
         e.bitrate_kbps = 128;
         assert!(requires_restart(&a, &e));
+        // SEC-301: the Game capture route is chosen when the source starts.
+        let mut f = a.clone();
+        f.allow_system_loopback_fallback = true;
+        assert!(requires_restart(&a, &f), "fallback opt-in/out restarts");
     }
 
     #[test]
