@@ -433,3 +433,237 @@ The sqlx 0.8.6 behaviour (D18-03) was read from
    ticker.
 7. `single` mode: the existing suite is unchanged, the guard is started only in `serve`, and the
    new tables stay empty.
+
+---
+
+## Addendum (T2.70): confirmation review of the T2.69 amendment
+
+Reviewer: Agent 11. Date: 2026-12-07. ADR text read at `4a03b7a` (amendment commit `6876125`),
+together with Agent 01's T2.69 report section. Under `services/` the only change since `53922be`
+is the F-77 upload reaper (`uploads.rs:515-575`, `maintenance.rs`), which is covered in A.5. No
+edits to DECISIONS.md or code.
+
+### A.0 Verdict
+
+**Approve with required changes RE-9..RE-12.** RC-1..RC-6 are applied correctly and completely
+(A.1). RE-1..RE-8 are handled as I intended, and I accept the partial decline of RE-6 (A.2). I
+accept all five of Agent 01's own choices (A.3).
+
+The amendment adds one Medium issue, and it comes from my own RC-2. In `postgres` mode every
+revocation, quarantine, highlight insert and ingest batch now commits a `NOTIFY`. PostgreSQL fails
+such a commit when its notification queue is full. A role that has only `CONNECT` can fill that
+queue in about 4 minutes (measured, A.4). Once it is full:
+* logout, role-change and account-deletion revocations fail;
+* the refresh-reuse revocation (theft detection) fails, so the stolen family stays live;
+* quarantines fail.
+
+The fix is a fallback on one SQLSTATE, so the transaction never depends on the bus (RE-9). Three
+smaller required changes:
+* RE-10: readiness and the RE-6 `Goodbye` must not take the whole cluster out of routing.
+* RE-11: the fence must also guard the `INSERT` path of an upsert (verified).
+* RE-12: a handler's database error counts as a loss.
+
+None of these changes a wire format, and each is a few lines of ADR text.
+
+### A.1 RC-1..RC-6: applied
+
+| RC | ADR text relied on | Verdict |
+|---|---|---|
+| RC-1 | Decision 2, `rf` row: "close (`Goodbye{session_revoked}`) every listed local socket whose family is **not** returned. A missing row counts as revoked: account deletion removes the families by cascade right after revoking them (`account.rs:320,380`, `init.sql:27`), and prune deletes old ones. This is the predicate of `family_alive`." Catch-up step 1: "close every local socket whose family is **missing, revoked or expired**". The tests cover it: Agent 12 test 1 ("account deletion (`DELETE /v1/me`)"), test 5(c), Agent 08 task 7 ("a family row deleted during the gap closes the socket") and task 8 ("an `rf` for a family whose row is gone closes the socket"). | Complete. |
+| RC-2 | `rf` row, "Sent by": "**inside the revoking transaction, before `COMMIT`**, in `revoke_family`, `revoke_user_families` and the reuse branch". Also "after a revocation commits, the revoking instance also calls `hub.revoke_families` for its own sockets, as today". Task 8: "a rolled-back revocation sends nothing; the origin's own sockets close with its listener stopped". All three call sites already run in one transaction (`auth/mod.rs:342-351`, `:368-407`; `auth/refresh.rs:308-325`), so no restructuring is needed. | Complete as specified. It introduces the dependency fixed by **RE-9**. |
+| RC-3 | "**Heartbeat.** Every 5 s each instance sends `hb` … over the main pool, and expects the echo of its own message on its listener within 10 s". "**Every error is a loss.** A missing echo, a queue overflow, `Ok(None)` and **any** `Err` …". "**Supervision.**" "The listener session sets the TCP settings of Decision 4, `tcp_user_timeout` included." "**Readiness.** … 503 when the last heartbeat echo is more than 15 s old". Tests: Agent 12 test 5(b) and Agent 08 task 6 (TCP relay). | Complete. **RE-10** narrows how overflow and readiness react, because a flood or a cluster-wide fault must not look like a local listener loss. |
+| RC-4 | (a) "Two leaders of one role can overlap briefly … Engine writes are therefore fenced". (b) "one dedicated `PgConnection`, never a pool connection, and never reconnected while it holds a role. Any error or timeout on it demotes first"; the `pg_locks` predicate; "roles are released only by closing the session or by `pg_advisory_unlock_all()`"; and "the elector never retries a lock call on the same session". (c) "**Before every leader action** … less than 8 s old on the monotonic clock; otherwise it demotes". (d) "`tcp_user_timeout = 25000` … reads them back with `SHOW` and logs `warn`", and "hold only for a **direct TCP connection** … Agent 13 documents a direct session endpoint per platform". (e) Agent 12 test 4 and Agent 08 task 13: "the old leader's next fenced write writes nothing, before it demotes". A useful addition beyond my text: "A fenced snapshot or stats write that affects 0 rows demotes the leader." | Complete. **RE-11** pins the statement form. The predicate's key split is correct: `x'43534C4C'` / `x'44454E47'` are the high and low halves of `CSLLDENG` (A.4). |
+| RC-5 | (a) "**The trust boundary is `CONNECT`, which is wider than read access.** Any role that may `CONNECT` can `LISTEN` … `NOTIFY`, and hold any advisory lock, without any grant". (b) "**Phase-3 prerequisite (not only a runbook item)**", Agent 13 task 3 with the before/after query. (c) `maintenance_runs (job text PK, last_success_at, instance_id)`, Agent 13 alerts (no maintenance leader for > 2 min; last success older than 3 × interval), and the squatter check with `leader_pid`. The D18-07 metadata text was rewritten: content holds no live-round information, but "*existence and timing*" does. | Complete. Two follow-ups: "the worst a connected attacker achieves" must also name queue filling (RE-9), and the "leader present" health field must not be satisfied by a squatter (RE-16). |
+| RC-6 | The "**Revocation bound**" table (three rows) and "Revalidation keeps a socket on a database error … the F-45 timer bounds the rest". Decision 1: "In `postgres` mode `CSL_WS_REVALIDATE_S > 60` is also a startup error"; task 1 tests that `single` still accepts 3600. | Complete. RE-9 adds one condition to row 2. |
+
+### A.2 RE-1..RE-8
+
+| RE | Handling | Verdict |
+|---|---|---|
+| RE-1 | `u` dropped from `hl` and `cq`; owner from the row. | Agreed. |
+| RE-2 | `hl` horizon 5 min, `cq` 10 min, `in` server from the row, a 10 min processed set, and the leader's per-server watermark. | Agreed. One gap: the outbox lives 10 min *plus* the prune interval (default 600 s; `0` disables prune), which is longer than the processed set. So a spoofed `in` for a 10–20 min old row re-runs `publish_inner`. The engine is safe through the watermark. See RE-15. |
+| RE-3 | The `single` guard also holds `CSLLDENG`/`CSLLDMNT`, and the mode is switched at N = 1. | Agreed. Note for the failure-mode row (Info): while a `single` instance holds `CSLLDENG`, the `postgres` instances' batches reach *no* engine, because they no longer call `sink.process` and no `postgres` leader exists. So those highlights are lost until the mode is fixed. This is correctness only. |
+| RE-4 | Dedicated guard `PgConnection`, `serve` only, a 60 s check in `postgres` mode, `warn` with backoff, and the probe over the main pool. | Agreed. The `postgres`-mode check as worded gives false positives between two `postgres` instances (verified, A.4); see RE-13. |
+| RE-5 | `config_fp` + `key_check`. | Agreed (A.3 d). RE-17 is a guard on `config_fp` inputs. |
+| RE-6 | Adopted in part. | **I accept the decline.** Verified against `realtime.rs:238-317`: with the database unreachable, a socket can only `Ping` (no database) or send `HighlightAck`, which needs the database and fails. Nothing reaches it outbound, because in `postgres` mode the hub is fed only by handlers that read the database. The F-45 timer runs locally. Catch-up step 1 runs first when the database returns. One residual: a revoked socket's `HighlightAck` that lands between the database's return and catch-up acts on its own user's highlight. That is inside the bound table and is the same class as today's revalidation window. **The adopted part's condition is too weak**: "another instance's `api_instances` row was seen within the last 30 s" is also true when that instance's listener is equally dead. RE-10 fixes this. |
+| RE-7 | `cluster` health object, SEC-307 test, key-ring test. | Agreed. |
+| RE-8 | `received_at`, outbox last with `clock_timestamp()`, 60 s margin, `delivered` rows in step 3, catch-up on the FIFO task and at most once per 5 s, NTP. | Agreed (margin: A.3 e). |
+
+### A.3 Agent 01's choices beyond my text
+
+* **(a) `s` dropped from `in`: agreed.** The row's `server_id` was already authoritative under
+  RE-2, so `s` only exposed per-server timing. `o` is a global identity value, so a listener
+  learns only the aggregate ingest rate.
+* **(b) `cq` inside the quarantine transaction, no catch-up: agreed, subject to RE-9.**
+  * In-transaction is the RC-2 reasoning applied to `verifier.rs:496-579`, which already
+    commits in one transaction.
+  * A lost `cq` has no security effect, because the server state is authoritative: the object
+    is deleted, the key is in the quarantine list, and a re-upload is refused with 409
+    `quarantined`. The desktop then marks the clip permanently failed (F-41,
+    `apps/desktop/src-tauri/src/uploads.rs:1159,1489-1520`).
+  * But a quarantine that cannot commit because the queue is full leaves the mismatched object
+    in place. RE-9 covers that.
+* **(c) Separate logged `maintenance_runs`: agreed.**
+  * `api_instances` is `UNLOGGED` and is truncated by crash recovery. A logged table keeps
+    `last_success_at` across a crash, so the job-age alert reads real ages and not "no data".
+  * The write rate is a handful of rows per interval.
+  * RE-16 defines what a missing row means.
+* **(d) Two-column fingerprint, and what `key_check` is: agreed.**
+  * **Input.** `key_check = HMAC-SHA256(K, "csl-kcv|v1")[0..8]`. `K` is the raw 32-byte
+    `CSL_SECRET_KEY`: `config.rs:659-673` accepts only exactly 32 bytes (64 hex characters or
+    base64), never a passphrase. The message is a fixed, public, domain-separated label. No
+    instance id, salt or other input.
+  * **No leak.** HMAC-SHA256 is a PRF. Its truncated output says only "same key or not".
+  * **No help to brute force.** Each guess costs one HMAC against a 2^256 key space. The
+    database already holds a stronger oracle for the same key: the SecretBox ciphertexts of
+    game-server secrets. Those are XChaCha20-Poly1305 under the raw `K` (`crypto.rs:340-365`,
+    `state.rs:62`), and a tag check confirms any guess. Anyone who can read `api_instances` can
+    in practice read `game_servers` too, so `key_check` adds no new attack class.
+  * **Not a forgery vector or oracle.** No code accepts `HMAC(K, ·)` as proof of anything. The
+    only MACs an outsider sees are CSRF tokens. They are keyed with a *derived* key,
+    `SHA-256("csl-csrf-key|v1" ‖ K)` (`auth/browser.rs:128-140`), over messages prefixed
+    `csl-csrf|v1|`. So no request can make the server compute `key_check`, and `key_check`
+    gives nothing towards a CSRF token.
+  * `K` is then used both as the AEAD key and as an HMAC key. There is no known interaction.
+    Deriving the check like `csrf_key` (`SHA-256("csl-kcv|v1" ‖ K)[0..8]`) would be equally good
+    and more uniform; this is optional.
+  * A side effect: equal `key_check` values across deployments reveal a key reused between
+    environments. That is a useful signal, not a leak.
+* **(e) 60 s catch-up margin: agreed.**
+  * Revocation catch-up (step 1) has no time window: it checks every local socket. So the
+    margin affects only feed and engine completeness, never the revocation bound.
+  * Agent 01's argument holds. There is no ingest transaction timeout, and with the outbox
+    insert last the margin covers insert→commit and skew.
+  * One refinement: `created_at = clock_timestamp()` is the *database server's* clock, while
+    `t_lost` ("the time of the last echo it received") is the instance's clock. RE-14 takes
+    `t_lost` in database time.
+
+### A.4 Scratch-database checks (PostgreSQL 16.15)
+
+Scratch database `csl_a11_t270` and role `a11_t270_connect_only` (LOGIN, no grants), both dropped
+afterwards (verified: 0 rows in `pg_database` and `pg_roles`).
+
+| Check | Result |
+|---|---|
+| Key split | `x'43534C4C'::bigint::oid` = 1129532492 (`classid`). `x'44454E47'` = 1145392711 (`CSLLDENG` `objid`). `x'444D4E54'` = 1145917012 (`CSLLDMNT`). They match `pg_locks` for `pg_try_advisory_lock(x'43534C4C44454E47'::bigint)`, with `objsubid = 1`. |
+| Fence, form A: `INSERT … SELECT … WHERE <pred> ON CONFLICT … DO UPDATE` | Non-holder: 0 rows for an existing key, **0 rows for a new key**. Holder: 1 and 1. The holder's value is kept. |
+| Fence, form B: `INSERT … VALUES … ON CONFLICT … DO UPDATE … WHERE <pred>` | Non-holder: 0 rows for an existing key, but **1 row for a new key** (the non-holder's row was written). The predicate guards only the update path. → RE-11 |
+| Singleton stats row and highlight insert (`… SELECT … WHERE <pred> ON CONFLICT DO NOTHING`) | Non-holder 0 rows, holder 1 row. |
+| Re-entrancy | Lock twice, unlock once: still held (count 1). `pg_advisory_unlock_all()`: 0 held. Matches the ADR. |
+| `CSLSINGL` guard as worded for `postgres` mode (take, then release) | While instance A was between take and release, instance B's `pg_try_advisory_lock` returned **`f`**, a false "single instance live". The shared variant: B `pg_try_advisory_lock_shared` → `t`, and a `single` exclusive attempt → `f`. A read-only `pg_locks` existence check → `t` while held, with no lock taken. → RE-13 |
+| `NOTIFY` flood by the no-grant role (distinct payloads, one commit) | 100,000 notifications in 0.42 s; 1,000,000 in 3.27 s. That is about 3·10^5 per second from one connection. |
+| Queue pinning | With one `LISTEN` session sitting inside a transaction (any role can do this), queue usage grew to 1.49 % after 1.1 M notifications. `pg_notify/` held about 110 MB per 1 M notifications. Extrapolated: the 8 GB queue is full after about 74 M notifications, **about 4 min** from one connection. Without a pinning session the usage stayed at 0. → RE-9 |
+
+The commit-time failure is documented PostgreSQL behaviour (NOTIFY reference: "If this queue
+becomes full, transactions calling NOTIFY will fail at commit"; SQLSTATE `54000`, "too many
+notifications in the NOTIFY queue"; warnings naming the blocking PID from half full on). I did not
+fill 8 GB here.
+
+### A.5 New findings
+
+| ID | Severity | Finding | Change |
+|---|---|---|---|
+| D18-16 | **Medium** | **Revocation, quarantine, highlights and ingest now fail when the notification queue is full.** RC-2, Agent 01's `cq` choice and the existing `hl`/`in` design put a `NOTIFY` in each fact's transaction, and PostgreSQL aborts those commits once the queue is full. The queue fills when any listening session stops advancing: a session `LISTEN`ing inside a long transaction, or a frozen listener. A `CONNECT`-only role can do both, pinning and flooding, and fills it in about 4 min (A.4). While it is full: <br>• `revoke_family` (logout), `revoke_user_families` (role change, account deletion) and the refresh **reuse** branch fail. Revocation fails open: the family stays live, and the theft-detection revocation does not happen. <br>• Quarantine fails, so the mismatched object stays. <br>• Ingest fails (the plugin retries). <br>• The engine leader's highlight commit fails. Under "any error … demotes" the leader churns through demote, restore and re-elect. <br>• `hb` fails everywhere. <br>Before RC-2 a full queue lost only the hint. Also, `pg_notify/` takes about 8 GB of disk at the limit, so on a smaller database volume the disk fills first. Single mode is unaffected (no `NOTIFY`). | **RE-9** (required) |
+| D18-17 | Low | **Readiness and the RE-6 `Goodbye` can take the whole cluster out of routing.** <br>(a) A queue overflow "counts as a loss" and the listener reconnects. A 100 k-notification burst (0.4 s, any `CONNECT` role) overflows the 4,096-entry queue on every instance at once. If the `hb` echo waits in, or is dropped from, that queue, every instance's echo goes stale and every `/health/ready` answers 503. Fly's check (`fly.toml.example:42-47`) then withdraws every machine. The Security considerations' "worst a connected attacker achieves is extra reads and repeated messages …" does not hold. <br>(b) Non-malicious shared causes do the same: the session endpoint failing while the pooled main URL works (RC-4(d) steers the session URL to a different, direct endpoint), main-pool saturation delaying the `hb` send (it goes over the main pool), or a full queue (D18-16). In each case HTTP serving (auth, uploads, ingest) still works, yet the whole API becomes unready. <br>(c) The RE-6 `Goodbye` condition ("another instance's row seen within 30 s") holds in a cluster-wide bus fault, so every instance closes every socket into a cluster with no ready instance. That is the reconnect storm the partial decline meant to avoid. | **RE-10** (required) |
+| D18-18 | Low | **The fence predicate does not guard an upsert's insert path.** The ADR gives the predicate as a `WHERE` fragment. Written as `INSERT … VALUES … ON CONFLICT DO UPDATE … WHERE <pred>`, a stale leader still inserts rows for new keys: a snapshot for a server the leader has not yet saved, or the singleton stats row before it exists (verified, A.4). Agent 08 task 13's non-holder test with an existing key would pass anyway. | **RE-11** (required) |
+| D18-19 | Low | **A handler's database error drops the notification.** If the `rf` handler's query fails (pool timeout, a transient error), nothing marks a loss, so no catch-up runs. The socket then waits for revalidation, which also fails open on a database error (`realtime.rs:313`). The bound still holds (row 2 says "as long as the instance can query the database"), but the "≤ about 15 s" claim relies on detection. The same applies to `hl` (highlight lost on that instance) and `in`. | **RE-12** (required) |
+| D18-20 | Info | **`postgres`-mode `CSLSINGL` check false positive** (verified, A.4): two `postgres` instances checking at once log the "single instance live" `error`. | RE-13 |
+| D18-21 | Info | **Clock domains.** `t_lost` uses the instance clock, while outbox `created_at` uses the database clock. `highlights.created_at` and `clips.quarantined_at` are `bigint` milliseconds written from the instance clock (`init.sql:267`, migration `20261209100001`). So the ADR's `created_at > now() − 5 min` and `quarantined_at > now() − 10 min` are written for `timestamptz` and must be computed in ms (`$now_ms − 300000`). The lease check's monotonic clock may not advance across a VM pause (Linux `CLOCK_MONOTONIC`). That is acceptable only because the fence, not the lease, is the safety mechanism, as the ADR now says. | RE-14 (part), implementation note |
+| D18-22 | Info | **Maintenance table omits the F-77 upload reaper** (merged after the ADR; `uploads.rs:515-575`, default 3,600 s). I checked it for concurrent runs: each row is claimed `FOR UPDATE SKIP LOCKED`, and the row lock is held across the provider abort until commit, so it is **safe**. It belongs to the maintenance leader with a `last_success_at` row. Agent 08 task 15's "the three jobs" becomes four. | Text edit (with RE-16) |
+| D18-23 | Info | **`hb` over NOTIFY.** N/5 messages per second, an instance id and a counter. A listener learns the instance count and restarts, nothing else. Its cost is in the budget. Its only risk is the readiness coupling of D18-17. | none |
+
+### A.6 Required changes (conditions of approval; Agent 01 applies them)
+
+**RE-9 (D18-16): a full notification queue never aborts the fact.**
+* Decision 2, "Atomicity and ordering": add "A notification never decides whether its fact
+  commits. If a commit fails with SQLSTATE `54000` (notification queue full), the sender re-runs
+  the same transaction once without notifications, logs `error` and counts it. This applies to
+  revocation (`rf`, all three call sites including the reuse branch), quarantine (`cq`),
+  highlight insert (`hl`) and ingest (`in`). The re-run happens on the same connection. For the
+  engine leader this is not a leader-session error and does not demote. The revoking instance
+  still closes its own sockets directly; other instances fall back to revalidation."
+* Revocation bound table, row 2: add "or the notification queue is full" to the condition.
+* Failure modes, "Listener stalls" row: add "or any session (any role that can `CONNECT`) that
+  `LISTEN`s inside a long transaction. A `CONNECT`-only role can fill the queue in minutes
+  (review A.4)." Handling:
+  * Agent 13 alerts at queue usage > 1 % (not 10 %) and on any growth for 5 min.
+  * Runbook: PostgreSQL's log names the blocking PID from half full; terminate it.
+  * Size the database volume for the 8 GB `pg_notify/` worst case, or alert on disk.
+* Security considerations, "the worst a connected attacker achieves": add "filling the
+  notification queue (Decision 2 makes this non-fatal for the facts; the bus is down until the
+  pinning session is terminated)".
+* Tests (Agent 08 task 8/9/10/13, Agent 12):
+  * Simulate the full queue with a test-only deferred constraint trigger that raises
+    SQLSTATE `54000` at commit.
+  * Assert that the revocation, the reuse revocation, the quarantine, the highlight and the batch
+    are committed, and that the engine leader keeps its role.
+
+**RE-10 (D18-17): readiness and the listener-outage `Goodbye` react only to a fault local to the
+instance.**
+* Receive loop:
+  * An `hb` is recorded at decode time in the receive loop, before any queue, so a flood cannot
+    delay or drop the echo.
+  * A queue overflow sets `t_lost` and schedules catch-up, but is **not** a reconnect and not a
+    readiness event; the connection has just proved alive.
+  * Reconnect only on a missing echo, `Ok(None)` or `Err`.
+* `api_instances` gets `echo_at`, written with the 15 s upsert.
+* Readiness: 503 only when (i) this instance's own `hb` send succeeded and no echo came within
+  15 s, and (ii) another live instance's `echo_at` is less than 30 s old. Otherwise stay 200 and
+  log `error` ("cluster bus degraded"; HTTP serving is unaffected and revocation falls back to
+  revalidation). Return to 200 only after the post-reconnect catch-up has finished.
+* RE-6 `Goodbye{server_shutdown}`: use the same condition (ii) instead of "row seen within 30 s".
+* Tests (Agent 12):
+  * A 100,000-notification spoofed burst from a separate connection leaves both instances ready
+    and their listeners connected.
+  * With every listener blocked (the relay stops for all), readiness stays 200 and no
+    `Goodbye{server_shutdown}` is sent.
+  * With only B blocked, B turns 503 and its sockets get `Goodbye` after 30 s.
+
+**RE-11 (D18-18): one statement form for fenced writes.** Decision 4, Fencing: "Fenced upserts
+are written `INSERT … SELECT … WHERE <ownership predicate> ON CONFLICT … DO UPDATE …` (batches:
+`SELECT … FROM unnest(…) WHERE <predicate>`), never with the predicate only on `DO UPDATE …
+WHERE`, which leaves the insert path unfenced (review A.4)." Agent 08 task 13: the non-holder test
+uses both an existing key and a new key, for snapshots and the stats row.
+
+**RE-12 (D18-19): a handler's database error is a loss.** Decision 2, "Every error is a loss":
+add "A handler whose database read or write fails does not drop its message: it sets `t_lost`
+(to the message's receive time) and schedules catch-up, which retries when the database answers.
+For `rf` this is required." Agent 08 task 8 test: an `rf` handled while the pool is failing
+closes the socket by catch-up once the pool recovers, before the next revalidation.
+
+### A.7 Recommended changes (not conditions)
+
+* **RE-13 (D18-20):** in `postgres` mode, check `CSLSINGL` without taking it. Use
+  `EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = x'43534C53'::bigint::oid
+  AND objid = x'494E474C'::bigint::oid AND objsubid = 1 AND granted)`, or take it with
+  `pg_try_advisory_lock_shared`. Both verified.
+* **RE-14 (D18-17 b, D18-21):**
+  * Send `hb` on the leader session (it already runs a 5 s statement; `SELECT pg_notify(…),
+    clock_timestamp()` can replace `SELECT 1`). Then main-pool saturation is never a listener
+    loss, and the probe's different-connection rule still holds.
+  * Keep `t_lost` in database time: the `clock_timestamp()` of the last echoed `hb`.
+  * Compute the `bigint` ms horizons as ms.
+* **RE-15 (A.2 RE-2):** outside catch-up the `in` handler ignores outbox rows with `created_at`
+  older than 10 min. That is the same horizon pattern as `hl`/`cq`, and it holds whatever the
+  prune interval is.
+* **RE-16 (RC-5, D18-22):**
+  * "Maintenance/engine leader present" in the `cluster` health object means a live
+    `api_instances` row lists the role **and** its `leader_pid` holds the lock in `pg_locks`. A
+    lock held by a squatter does not count.
+  * A job with no `maintenance_runs` row counts as stale once a leader has held the role for
+    3 × its interval.
+  * Disabled jobs (interval `0`) are reported as disabled, not as healthy.
+  * Add the F-77 reaper to the Decision 5 table.
+* **RE-17 (A.3 d):** `config_fp` never covers a secret value. An unsalted SHA-256 over a
+  low-entropy secret, such as a database password, would be a dictionary oracle. Secrets are
+  checked only through a keyed check like `key_check`. A unit test pins the list of fingerprinted
+  settings.
+
+### A.8 Implementation-review checklist additions (to §12)
+
+8. Every `NOTIFY`-carrying transaction has the `54000` re-run without notifications. The engine
+   leader does not demote on it (RE-9).
+9. `hb` is handled in the receive loop. Overflow does not reconnect. Readiness and the RE-6
+   `Goodbye` use `echo_at` of other instances (RE-10).
+10. Every fenced upsert is `INSERT … SELECT … WHERE <pred> ON CONFLICT …` (RE-11).
+11. Handler database errors set `t_lost` (RE-12).

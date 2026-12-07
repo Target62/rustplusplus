@@ -719,3 +719,108 @@ changed only one integration test file and docs). `target/` was deleted afterwar
    did for ADR-0017.
 2. Implementation in phases 0–2 with the §12 checklist. Keep "exactly ONE machine" in the deploy
    files until phase 3.
+
+## 2026-12-07 — T2.70 ADR-0018 confirmation review (after Agent 01's T2.69 amendment)
+
+### Tasks completed
+* Confirmation review of the amended ADR-0018 (DECISIONS.md at `4a03b7a`, amendment `6876125`)
+  against my T2.68 review and Agent 01's T2.69 report section. Recorded as an addendum in
+  `docs/reviews/adr-0018-design-review-2026-12-07.md` (sections A.0–A.8).
+* **Verdict: approve with required changes RE-9..RE-12.**
+* RC-1..RC-6: each is applied correctly and completely. The ADR text I relied on is quoted in A.1.
+* RE-1..RE-8: handled as intended (A.2). I accept the partial decline of RE-6. I verified in
+  `realtime.rs:238-317` that a socket on an instance that cannot reach the database can only
+  `Ping` and receives nothing. The adopted part's condition is too weak, though (RE-10).
+* Agent 01's five choices, all accepted (A.3):
+  * `s` dropped from `in`;
+  * `cq` sent in the quarantine transaction with no catch-up (the server state and the desktop's
+    409 path are authoritative);
+  * a logged `maintenance_runs` table;
+  * the two-column fingerprint;
+  * the 60 s margin (revocation catch-up has no time window).
+* `key_check` = `HMAC-SHA256(K, "csl-kcv|v1")[0..8]`, where `K` is the raw 32-byte
+  `CSL_SECRET_KEY` (`config.rs:659-673` accepts only exactly 32 bytes):
+  * The output is a PRF value over a fixed label, so it does not leak the key.
+  * It gives no help to brute force (2^256). The SecretBox ciphertexts in `game_servers` are
+    already a stronger oracle for the same key.
+  * It is not a forgery vector: CSRF uses the derived key `SHA-256("csl-csrf-key|v1" ‖ K)`, and
+    nothing accepts `HMAC(K, ·)`.
+* New findings D18-16..D18-23 (A.5): 1 Medium, 3 Low, 4 Info.
+  * **D18-16 (Medium) → RE-9.** In `postgres` mode the facts now commit a `NOTIFY`. PostgreSQL
+    aborts such commits when the notification queue is full. A `CONNECT`-only role can fill the
+    queue by pinning it (a `LISTEN` inside a long transaction) and flooding: measured about
+    3·10^5 notifications/s, about 4 min to 8 GB. Revocation (including the reuse/theft branch),
+    quarantine, highlights and ingest would then fail, and the engine leader would churn. Fix:
+    re-run once without notifications on SQLSTATE `54000`, plus alert and runbook changes.
+  * **D18-17 (Low) → RE-10.** Queue overflow forces a reconnect, and the `hb` echo can be
+    starved, so a 100 k burst or a cluster-wide bus fault turns every instance 503. The RE-6
+    `Goodbye` condition fires cluster-wide. Fix: handle `hb` inline; overflow does not
+    reconnect; readiness and `Goodbye` only when another instance's `echo_at` is fresh;
+    hysteresis.
+  * **D18-18 (Low) → RE-11.** The fence predicate on `ON CONFLICT DO UPDATE … WHERE` leaves the
+    insert path unfenced (verified). Fix: write every fenced upsert as `INSERT … SELECT … WHERE
+    <pred> ON CONFLICT …`.
+  * **D18-19 (Low) → RE-12.** A handler's database error drops the message. Fix: it counts as a
+    loss and triggers catch-up.
+  * Info: the `postgres`-mode `CSLSINGL` false positive (verified, RE-13); clock domains and the
+    `bigint` ms horizons (RE-14); the outbox outlives the processed set (RE-15); "leader
+    present" must exclude squatters, and the F-77 reaper is missing from Decision 5 (checked: safe
+    concurrently) (RE-16); `config_fp` never covers secrets (RE-17).
+
+### Files created/modified
+* `docs/reviews/adr-0018-design-review-2026-12-07.md`: addendum A.0–A.8 appended.
+* `docs/agents/AGENT-11-security.md`: this section.
+* Not changed: DECISIONS.md, code, SECURITY.md.
+
+### Tests performed + results
+* Scratch PostgreSQL 16.15 database `csl_a11_t270` and role `a11_t270_connect_only` (no grants),
+  both dropped afterwards (`SELECT count(*)` = 0 for both):
+  * Key split: `classid` 1129532492, `CSLLDENG` `objid` 1145392711, `CSLLDMNT` `objid`
+    1145917012, `objsubid` 1. Matches `pg_locks`.
+  * Fence form `INSERT … SELECT … WHERE pred ON CONFLICT DO UPDATE`: non-holder `INSERT 0 0`
+    for an existing and for a new key; holder `INSERT 0 1` for both.
+  * Fence form `INSERT … VALUES … ON CONFLICT DO UPDATE … WHERE pred`: non-holder `INSERT 0 0`
+    for an existing key but `INSERT 0 1` for a new key.
+  * Stats singleton and highlight `ON CONFLICT DO NOTHING`: non-holder 0, holder 1.
+  * Re-entrancy: after one unlock `still_held = 1`; after `pg_advisory_unlock_all()` 0.
+  * `CSLSINGL` take-and-release: concurrent `pg_try_advisory_lock` = `f` (false positive).
+    Shared variant `t`. The `pg_locks` existence check is `t` without taking the lock.
+  * `NOTIFY` flood by the no-grant role: 100,000 in 0.42 s; 1,000,000 in 3.27 s. With a pinning
+    listener, queue usage was 0.0149 after 1.1 M, and `pg_notify/` held about 110 MB per 1 M.
+    Without a pinning listener, usage stayed at 0.
+* `cargo fmt --all --check`: clean (no output). This is a docs-only change, so clippy, tests,
+  the Windows check and pnpm are unaffected and were not run.
+
+### Commits
+* `bce4135` security: ADR-0018 confirmation review of T2.69 amendment (T2.70)
+* (this section) security: T2.70 report section
+
+### Outstanding issues
+* ADR-0018 stays Proposed. I approve it once RE-9..RE-12 are in the text. A short re-check of
+  those four edits is enough, with no full re-review.
+* No EAC relevance: server-side only.
+
+### Dependencies on other agents
+* **Agent 01:**
+  * apply RE-9..RE-12 to ADR-0018 (A.6);
+  * optionally RE-13..RE-17 (A.7);
+  * add the F-77 reaper to the Decision 5 table and change Agent 08 task 15's "three jobs" to
+    four.
+* **Lead:** decide on ADR-0018 after the RE-9..RE-12 edits.
+* **Agent 08 (at implementation):**
+  * the `54000` re-run helper for every `NOTIFY`-carrying transaction;
+  * the fenced upsert form;
+  * `bigint` ms horizons;
+  * review §12 items 8–11.
+* **Agent 12:**
+  * a test-only deferred trigger that raises `54000` at commit;
+  * the spoofed 100 k burst and the all-listeners-blocked readiness tests (RE-10).
+* **Agent 13:**
+  * queue-usage alert at > 1 % and on sustained growth;
+  * runbook step to terminate the PID that PostgreSQL logs as blocking cleanup;
+  * database volume or disk alert for the 8 GB `pg_notify/` worst case.
+
+### Recommended next steps
+1. Agent 01 applies RE-9..RE-12, and I confirm those edits in a short check.
+2. Lead approves. Phase 0 (`single` unchanged) can start in parallel, because none of the new
+   changes touches phase 0.
