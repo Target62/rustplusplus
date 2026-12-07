@@ -186,3 +186,48 @@ Modified: `.github/workflows/{ci,release}.yml`, `docs/release/{ci,release-checkl
 ### Recommended next steps
 Push and watch `desktop-check` (the guard-proof step adds one `cargo check --release` of the
 desktop crate; it fails fast at the guard) and `lint-meta`.
+
+## 2026-12-07 T2.52: alert poller and runbook on the read-only monitoring credential (ADR-0016)
+
+### Tasks completed
+* `infra/deploy/poll-admin-alerts.sh` now uses `CSL_MONITOR_TOKEN` (`csl_mon_...`) against
+  `GET /v1/monitor/storage` and `/v1/monitor/telemetry`; `CSL_ADMIN_TOKEN` and the staff
+  refresh-token workaround are gone. Token still goes through a header on stdin and is never printed.
+* Status mapping with `curl -sS -D <hdr> -o <body> -w '%{http_code}'`: 401 page (exit 2,
+  "credential rejected"), 403 page (exit 2, "wrong route"), 429 warn (exit 1; `Retry-After` is
+  stored and later polls print `SKIP:` and exit 0 until it passes), other failures exit 3.
+  `X-CSL-Credential-Expires-At` (Unix ms) under `EXPIRY_WARN_DAYS` (default 14) raises a warn.
+* Fix found on the way: `sha256_oldest_pending_at` is Unix ms in the API (`Option<i64>`), but the old
+  script fed it to `date -d`, which fails and fell back to "now", so the verifier-backlog alert never
+  fired. It now handles Unix ms (and still accepts an ISO string).
+* `--self-test`: a python http.server fake in a heredoc; 8 cases (below).
+* `docs/release/ops-alerting.md`: Credential section rewritten (create with step-up and 1-90 days,
+  max 5 active, secret store, rotation, leak response with the audit actions
+  `monitoring_credential.use` / `.rejected` (also `.create` / `.revoke`), secret-scanning pattern);
+  endpoints, poll-failure row, expiry row, examples and Fly commands updated. The F-67 section is untouched.
+  `infra/deploy/env.example` had no poller variables, so it is unchanged.
+
+### Tests performed
+```
+shellcheck infra/deploy/*.sh                              clean (no output)
+infra/deploy/poll-admin-alerts.sh --self-test
+ok   200 healthy (exit 0)             ok   200 expiring in 3 days (exit 1)
+ok   200 backlog 40 min (exit 2)      ok   401 bad credential (exit 2)
+ok   403 wrong route (exit 2)         ok   429 polling too fast (exit 1)
+ok   429 backoff skips the poll (exit 0, SKIP)   ok   503 could not poll (exit 3)
+self-test passed
+```
+The self-test also asserts that no output contains `csl_mon_`.
+
+### Outstanding issues
+* Not run against a real API (T2.46 is not merged/deployed here); the fake follows the T2.46 report
+  (401/403/429 + `Retry-After`, expiry header in Unix ms).
+* The `curl` create example uses bash process substitution for the header so the staff token stays off argv.
+
+### Dependencies on other agents
+* **Lead / 08**: `services/api/README.md` "Monitoring and alert thresholds" should still be pointed at
+  the runbook and say "monitoring credential" (earlier request stands, now satisfiable).
+* **Lead**: add the secret-scanning pattern to repo scanning config if one exists (not in `.github/` today).
+
+### Recommended next steps
+After the T2.46 deploy: create the first credential, run the poller once by hand, then retire the staff refresh token.
