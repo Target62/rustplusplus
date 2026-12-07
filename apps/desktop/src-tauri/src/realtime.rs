@@ -378,9 +378,16 @@ impl Client {
                                     self.handler.session_revoked();
                                     End::SignedOut
                                 }
+                                // T2.15: sent with close 1008 when the access token expires.
+                                // Refresh and reconnect at once, no backoff.
                                 GoodbyeReason::TokenExpired => {
                                     self.session.invalidate().await;
                                     End::Immediate
+                                }
+                                // T2.15: close 1001 on redeploy. The normal backoff (jittered)
+                                // spreads the reconnects of every client.
+                                GoodbyeReason::ServerShutdown => {
+                                    End::Retry("server shutting down".into())
                                 }
                                 other => End::Retry(format!("goodbye: {other:?}")),
                             };
@@ -701,5 +708,65 @@ mod tests {
         // A 429 is not an auth failure: the token is kept.
         assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
         rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_goodbye_reconnects_with_backoff() {
+        let times: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+        let t = Arc::clone(&times);
+        let app = axum::Router::new().route(
+            "/v1/realtime",
+            get(move |ws: WebSocketUpgrade| {
+                let t = Arc::clone(&t);
+                async move {
+                    ws.protocols(["csl.v1"])
+                        .on_upgrade(move |mut socket| async move {
+                            t.lock().unwrap().push(tokio::time::Instant::now());
+                            let send = |m: &ServerMessage| {
+                                AxMsg::Text(serde_json::to_string(m).unwrap().into())
+                            };
+                            let _ = socket
+                                .send(send(&ServerMessage::Hello {
+                                    protocol: csl_contracts::PROTOCOL_VERSION,
+                                    server_time_ms: now_ms(),
+                                }))
+                                .await;
+                            let _ = socket
+                                .send(send(&ServerMessage::Goodbye {
+                                    reason: GoodbyeReason::ServerShutdown,
+                                }))
+                                .await;
+                            let _ = socket
+                                .send(AxMsg::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1001,
+                                    reason: "server shutdown".into(),
+                                })))
+                                .await;
+                        })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tx, _) = watch::channel(true);
+        let session = Arc::new(FakeSession {
+            signed_in: tx,
+            invalidated: AtomicU32::new(0),
+        });
+        let rt = spawn(
+            realtime_url(&format!("http://{addr}")),
+            Arc::clone(&session) as Arc<dyn SessionSource>,
+            Arc::new(Handler::default()) as Arc<dyn RealtimeHandler>,
+        );
+        wait_for(|| times.lock().unwrap().len() >= 2).await;
+        rt.shutdown();
+        let times = times.lock().unwrap().clone();
+        // First backoff: 0.5-1 s (jittered), unlike the immediate reconnect of token_expired.
+        let gap = times[1] - times[0];
+        assert!(gap >= Duration::from_millis(450), "{gap:?}");
+        // The token stays valid: a shutdown is not an auth problem.
+        assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
     }
 }
