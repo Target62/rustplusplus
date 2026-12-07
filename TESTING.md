@@ -193,3 +193,5 @@ After merging T2.42/T2.43/T2.44 (review fixes), T2.46 (monitoring credential bac
 - `infra/deploy/poll-admin-alerts.sh --self-test`: 8 cases, self-test passed; `shellcheck infra/deploy/*.sh` clean.
 
 After merging T2.48 (family re-read after the token lock; no-store) and T2.53 (admin monitoring page), plus lead `no_store` on the monitoring-credential routes: `cargo test -p csl-api` 225 passed, 0 failed (PG + moto); admin typecheck OK, `Tests 306 passed (306)`.
+
+Note (F-72, T2.56): `tools/qa/e2e.sh` and `verify-all.sh` are now safe to run concurrently (separate worktrees): each run uses its own database `csl_qa_<run>_<pid>_<epoch>_<rnd>` (dropped at exit; stale ones from dead pids are pruned after 6 h) and its own free moto port; `CSL_QA_E2E_DB` / `CSL_QA_E2E_PORT` / `CSL_QA_S3_PORT` override both. Agent proof: two concurrent `e2e.sh --strict` runs both `1 passed`, `findings reproduced: 0`.
