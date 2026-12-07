@@ -1090,6 +1090,20 @@
   color: var(--warn-text);
 }
 
+/* F-35/F-41: a capacity wait is a waiting state (blue, hourglass), not a failure. */
+.upload-ind--waiting {
+  color: var(--info-text);
+}
+
+.upload-ind--warn {
+  color: var(--warn-text);
+}
+
+/* Permanent: quarantined or not a valid video. */
+.upload-ind--danger {
+  color: var(--danger-text);
+}
+
 .upload-ind--compact {
   display: grid;
   place-items: center;

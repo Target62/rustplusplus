@@ -11,6 +11,7 @@ import {
   settingsStore,
   statusStore,
   toastStore,
+  uploadDetailStore,
   uploadProgressStore,
 } from '../state/app';
 import { clearClipCache } from '../state/useClips';
@@ -24,6 +25,7 @@ export async function setupApp(
   meStore.set({ loaded: false, me: null });
   libraryVersion.set(0);
   uploadProgressStore.set({});
+  uploadDetailStore.set({});
   feedStore.set([]);
   toastStore.set([]);
   recorderHealthStore.set(null);

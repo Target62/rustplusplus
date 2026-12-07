@@ -223,6 +223,12 @@ export type ServerMessage =
   | { type: 'feed_event'; event_id: EventId; text: string; occurred_at: UnixMillis }
   | { type: 'error'; code: string; message: string }
   | { type: 'goodbye'; reason: GoodbyeReason }
+  /**
+   * F-27/F-41: one of the user's uploaded clips failed the server's sha256 check and its object
+   * was deleted. `reason` today only `sha256_mismatch`. The core marks the clip failed
+   * (reason `quarantined`) and never retries it.
+   */
+  | { type: 'clip_quarantined'; clip_id: ClipId; reason: string }
   /** Unknown `type` from a newer server: ignored. */
   | { type: 'unknown' };
 
@@ -600,11 +606,7 @@ export interface ExportResult {
  * keeps a plain string: any other value is a reason this build does not know.
  */
 export type ApiReason =
-  | 'not_mp4'
-  | 'quota_exceeded'
-  | 'daily_upload_cap'
-  | 'upload_capacity'
-  | 'quarantined';
+  'not_mp4' | 'quota_exceeded' | 'daily_upload_cap' | 'upload_capacity' | 'quarantined';
 
 /**
  * `app://upload-detail` / `get_upload_details` (desktop addition, F-35/F-41): what the upload

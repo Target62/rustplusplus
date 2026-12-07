@@ -11,6 +11,11 @@
  * `disconnected` (what the real app shows today: recorder offline, sign-in not integrated),
  * `empty` (disconnected + empty library), `crashed` (live, but the recorder is restarting after
  * a crash). `?first_run=1` shows the first-run privacy step.
+ *
+ * `?device_auth=`: how the simulated browser sign-in ends. Default `approve` (after 4 s, for
+ * manual dev use); `manual` never ends on its own (tests emit the outcome with
+ * {@link FixtureTransport.emit}); `deny_now` reports `denied` before `sign_in` even resolves (the
+ * fastest outcome the core can produce).
  */
 import {
   CommandError,
@@ -36,6 +41,7 @@ import type {
   Highlight,
   Me,
   RecorderHealth,
+  UploadDetail,
 } from '../lib/contracts';
 import { validateSettings } from '../lib/settingsValidation';
 import { applyClipQuery } from './clipQuery';
@@ -52,6 +58,7 @@ import recorderHealthJson from '../lib/__fixtures__/recorder_health.json';
 import settingsJson from '../lib/__fixtures__/app_settings.default.json';
 import statusDisconnectedJson from '../lib/__fixtures__/app_status.disconnected.json';
 import statusLiveJson from '../lib/__fixtures__/app_status.live.json';
+import uploadDetailsJson from '../lib/__fixtures__/upload_details.json';
 import sampleVideoUrl from './assets/dev-fixture-clip.webm?url';
 
 /** Fixture JSON is validated against the contracts by contracts.test.ts. */
@@ -61,6 +68,14 @@ function fixture<T>(json: unknown): T {
 }
 
 export type Scenario = 'live' | 'signed_out' | 'disconnected' | 'empty' | 'crashed';
+
+/** The fixture transport plus a way for tests to push core events. */
+export interface FixtureTransport extends Transport {
+  emit<E extends EventName>(event: E, payload: EventMap[E]): void;
+}
+
+/** Mirrors the core: these reasons are never retried (`uploads.rs`, `is_permanent_reason`). */
+const PERMANENT = /\(reason: (quarantined|not_mp4)\)$/;
 
 /** Shift fixture timestamps so "3 minutes ago" stays true whenever the dev server runs. */
 function rebaseClips(clips: ClipMetadata[], now: number): ClipMetadata[] {
@@ -86,7 +101,7 @@ function rebaseClips(clips: ClipMetadata[], now: number): ClipMetadata[] {
   }));
 }
 
-export function createFixtureTransport(params: URLSearchParams): Transport {
+export function createFixtureTransport(params: URLSearchParams): FixtureTransport {
   const raw = params.get('scenario');
   const scenario: Scenario =
     raw === 'disconnected' || raw === 'empty' || raw === 'signed_out' || raw === 'crashed'
@@ -120,6 +135,12 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
   let clips: ClipMetadata[] =
     scenario === 'empty' ? [] : rebaseClips(fixture<ClipList>(clipListJson).items, now);
   const me: Me = fixture(meJson);
+  const deviceAuth = params.get('device_auth') ?? 'approve';
+  const details = new Map<string, UploadDetail>(
+    fixture<UploadDetail[]>(uploadDetailsJson)
+      .filter((d) => clips.some((c) => c.id === d.clip_id))
+      .map((d) => [d.clip_id, d]),
+  );
   const listeners = new Map<EventName, Set<(payload: never) => void>>();
 
   const emit = <E extends EventName>(event: E, payload: EventMap[E]) => {
@@ -177,6 +198,17 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
     const t = uploadTimers.get(id);
     if (t) clearInterval(t);
     uploadTimers.delete(id);
+  };
+  const clearDetail = (id: string) => {
+    if (!details.delete(id)) return;
+    emit('app://upload-detail', {
+      clip_id: id,
+      waiting_for_capacity: false,
+      reason: null,
+      http_status: null,
+      retryable: false,
+      retry_after_at: null,
+    });
   };
 
   const handlers: { [C in CommandName]: (args: ArgsOf<C>) => ResultOf<C> } = {
@@ -268,14 +300,19 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
       return null;
     },
     upload_clip: ({ id }) => {
-      if (!status.signed_in) fail('not_signed_in', 'Sign in to upload clips.');
       const c = findClip(id);
+      if (c.upload.type === 'failed' && PERMANENT.test(c.upload.error)) {
+        fail('validation_failed', 'CSL Capture cloud will not accept this clip again.');
+      }
+      if (!status.signed_in) fail('not_signed_in', 'Sign in to upload clips.');
+      clearDetail(id);
       replaceClip({ ...c, upload: { type: 'queued' } });
       simulateUpload(c);
       return null;
     },
     cancel_upload: ({ id }) => {
       stopUpload(id);
+      clearDetail(id);
       replaceClip({ ...findClip(id), upload: { type: 'not_uploaded' } });
       emit('app://upload-progress', {
         clip_id: id,
@@ -285,6 +322,7 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
       });
       return null;
     },
+    get_upload_details: () => [...details.values()],
     pause_upload: ({ id }) => {
       stopUpload(id);
       replaceClip({ ...findClip(id), upload: { type: 'paused' } });
@@ -301,13 +339,20 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
         fail('not_integrated', 'CSL Capture sign-in is not connected in this build yet.');
       const start = fixture<DeviceAuthStart>(deviceAuthJson);
       // The core emits `pending`, then the outcome once the browser sign-in finishes.
+      if (deviceAuth === 'deny_now') {
+        emit('app://auth', { state: 'pending', user_code: start.user_code });
+        emit('app://auth', { state: 'denied' });
+        return start;
+      }
       setTimeout(() => {
         emit('app://auth', { state: 'pending', user_code: start.user_code });
       }, 0);
-      setTimeout(() => {
-        setStatus({ signed_in: true });
-        emit('app://auth', { state: 'complete' });
-      }, 4000);
+      if (deviceAuth === 'approve') {
+        setTimeout(() => {
+          setStatus({ signed_in: true });
+          emit('app://auth', { state: 'complete' });
+        }, 4000);
+      }
       return start;
     },
     sign_out: () => {
@@ -390,6 +435,7 @@ export function createFixtureTransport(params: URLSearchParams): Transport {
 
   return {
     kind: 'fixtures',
+    emit,
     invoke<C extends CommandName>(cmd: C, args: ArgsOf<C>): Promise<ResultOf<C>> {
       return new Promise((resolve, reject) => {
         // A short, realistic IPC delay so loading states are exercised.

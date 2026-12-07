@@ -12,6 +12,7 @@ import type {
   Me,
   NoticeLevel,
   RecorderHealth,
+  UploadDetail,
   UploadProgress,
 } from '../lib/contracts';
 import { describeKinds } from '../lib/format';
@@ -43,6 +44,26 @@ export interface TrackedUpload extends UploadProgress {
   receivedAt: number;
 }
 export const uploadProgressStore = createStore<Readonly<Record<ClipId, TrackedUpload>>>({});
+
+/**
+ * Upload failure reasons and capacity waits by clip (F-35/F-41, `app://upload-detail`). An
+ * entry with nothing to report is removed, so the map holds only clips worth a note.
+ */
+export const uploadDetailStore = createStore<Readonly<Record<ClipId, UploadDetail>>>({});
+
+function isIdle(d: UploadDetail): boolean {
+  return !d.waiting_for_capacity && d.reason === null && d.retry_after_at === null;
+}
+
+export function applyUploadDetail(d: UploadDetail): void {
+  uploadDetailStore.set((prev) => {
+    if (isIdle(d)) {
+      if (!(d.clip_id in prev)) return prev;
+      return Object.fromEntries(Object.entries(prev).filter(([id]) => id !== d.clip_id));
+    }
+    return { ...prev, [d.clip_id]: d };
+  });
+}
 
 /**
  * Tournament feed. ADR-0012: round/match results and the player's own highlights, which the
@@ -143,6 +164,9 @@ export async function connectApp(): Promise<Unlisten> {
       }));
       if (p.bytes_total > 0 && p.bytes_sent >= p.bytes_total) bumpLibrary();
     }),
+    listen('app://upload-detail', (d) => {
+      applyUploadDetail(d);
+    }),
     listen('app://notification', (notice) => {
       pushToast(notice);
     }),
@@ -161,14 +185,18 @@ export async function connectApp(): Promise<Unlisten> {
     }),
   ]);
 
-  const [status, settings, health] = await Promise.allSettled([
+  const [status, settings, health, details] = await Promise.allSettled([
     api.getStatus(),
     api.getSettings(),
     api.getRecorderHealth(),
+    api.getUploadDetails(),
   ]);
   if (status.status === 'fulfilled') statusStore.set(status.value);
   if (settings.status === 'fulfilled') settingsStore.set(settings.value);
   if (health.status === 'fulfilled') recorderHealthStore.set(health.value);
+  if (details.status === 'fulfilled') {
+    uploadDetailStore.set(Object.fromEntries(details.value.map((d) => [d.clip_id, d])));
+  }
   void refreshMe();
 
   return () => {

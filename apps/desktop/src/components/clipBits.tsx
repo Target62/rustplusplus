@@ -1,6 +1,17 @@
-import { AlertTriangle, Check, Cloud, CloudOff, Hand, Loader, Pause } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Cloud,
+  CloudOff,
+  Hand,
+  Hourglass,
+  Loader,
+  Pause,
+  ShieldAlert,
+} from 'lucide-react';
 import type { ClipMetadata, HighlightKind, UploadStatus } from '../lib/contracts';
 import { kindLabel, kindTone, scoreTier, uploadLabel } from '../lib/format';
+import type { UploadIssue } from '../lib/uploadIssue';
 import { Crown } from './brand/Crown';
 import { cx } from './ui';
 
@@ -41,9 +52,23 @@ export function ScoreBadge({ score, size = 'md' }: { score: number; size?: 'sm' 
   );
 }
 
-export function UploadIndicator({ status, compact }: { status: UploadStatus; compact?: boolean }) {
-  const label = uploadLabel(status);
+/**
+ * Upload state badge. With an {@link UploadIssue} it names the reason: a capacity wait shows as
+ * waiting (hourglass), not as a failure; a quarantine gets the shield in the danger colour.
+ */
+export function UploadIndicator({
+  status,
+  issue,
+  compact,
+}: {
+  status: UploadStatus;
+  issue?: UploadIssue | null;
+  compact?: boolean;
+}) {
+  const label = issue?.label ?? uploadLabel(status);
   const icon = (() => {
+    if (issue?.waiting) return <Hourglass size={13} aria-hidden />;
+    if (issue?.kind === 'quarantined') return <ShieldAlert size={13} aria-hidden />;
     switch (status.type) {
       case 'uploaded':
         return <Check size={13} aria-hidden />;
@@ -60,19 +85,45 @@ export function UploadIndicator({ status, compact }: { status: UploadStatus; com
     }
   })();
   const pct =
-    status.type === 'uploading' && status.bytes_total > 0
+    status.type === 'uploading' && status.bytes_total > 0 && !issue?.waiting
       ? Math.round((status.bytes_sent / status.bytes_total) * 100)
       : null;
+  const title = issue
+    ? `${label}: ${issue.message}`
+    : status.type === 'failed'
+      ? `${label}: ${status.error}`
+      : label;
   return (
     <span
-      className={cx('upload-ind', `upload-ind--${status.type}`, compact && 'upload-ind--compact')}
-      title={status.type === 'failed' ? `${label}: ${status.error}` : label}
+      className={cx(
+        'upload-ind',
+        `upload-ind--${status.type}`,
+        issue?.waiting && 'upload-ind--waiting',
+        issue && !issue.waiting && `upload-ind--${issue.tone}`,
+        compact && 'upload-ind--compact',
+      )}
+      title={title}
     >
       {icon}
       <span className={compact ? 'visually-hidden' : undefined}>
         {pct !== null ? `${pct}%` : label}
       </span>
     </span>
+  );
+}
+
+/** Reason-specific note under an upload row (F-35/F-41), with the raw reason in "Details". */
+export function UploadNote({ issue, className }: { issue: UploadIssue; className?: string }) {
+  return (
+    <div className={cx('upload-note', `upload-note--${issue.tone}`, className)}>
+      <p className="upload-note__msg">{issue.message}</p>
+      {issue.details && (
+        <details className="upload-note__details">
+          <summary>Details</summary>
+          <code className="upload-note__raw">{issue.details}</code>
+        </details>
+      )}
+    </div>
   );
 }
 

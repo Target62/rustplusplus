@@ -13,7 +13,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { FormatBanner } from '../components/brand/FormatBanner';
 import { Dialog } from '../components/Dialog';
-import { KindChips, ScoreBadge, UploadIndicator } from '../components/clipBits';
+import { KindChips, ScoreBadge, UploadIndicator, UploadNote } from '../components/clipBits';
 import { PLAYER_SHORTCUTS, VideoPlayer, type PlayerMarker } from '../components/VideoPlayer';
 import {
   Button,
@@ -39,12 +39,14 @@ import {
   uploadLabel,
 } from '../lib/format';
 import { forgetThumbnail } from '../lib/thumbnails';
+import { describeUpload } from '../lib/uploadIssue';
 import { back, navigate } from '../router';
 import {
   bumpLibrary,
   libraryVersion,
   pushToast,
   toastError,
+  uploadDetailStore,
   uploadProgressStore,
 } from '../state/app';
 import { useStore } from '../state/store';
@@ -212,6 +214,7 @@ export function ClipViewer({ id }: { id: string }) {
   const [busy, setBusy] = useState<string | null>(null);
   const version = useStore(libraryVersion);
   const progress = useStore(uploadProgressStore, (s) => s[id]);
+  const uploadDetail = useStore(uploadDetailStore, (s) => s[id]);
 
   useEffect(() => {
     let alive = true;
@@ -257,6 +260,7 @@ export function ClipViewer({ id }: { id: string }) {
   const ctx = clip.match_context;
   const up = clip.upload;
   const live = progress && progress.bytes_total > 0 ? progress : null;
+  const issue = describeUpload(up, uploadDetail);
 
   const run = async (key: string, fn: () => Promise<unknown>, failTitle: string) => {
     setBusy(key);
@@ -326,7 +330,12 @@ export function ClipViewer({ id }: { id: string }) {
                 variant="primary"
                 icon={CloudUpload}
                 busy={busy === 'upload'}
-                disabled={up.type === 'uploaded' || up.type === 'uploading' || up.type === 'queued'}
+                disabled={
+                  up.type === 'uploaded' ||
+                  up.type === 'uploading' ||
+                  up.type === 'queued' ||
+                  (issue !== null && !issue.canRetry)
+                }
                 onClick={() =>
                   void run(
                     'upload',
@@ -497,7 +506,7 @@ export function ClipViewer({ id }: { id: string }) {
               <p className="eyebrow">Cloud</p>
               <UploadIndicator
                 status={
-                  live
+                  live && up.type !== 'failed'
                     ? {
                         type: 'uploading',
                         bytes_sent: live.bytes_sent,
@@ -505,6 +514,7 @@ export function ClipViewer({ id }: { id: string }) {
                       }
                     : up
                 }
+                issue={issue}
               />
             </div>
             {(live || up.type === 'uploading') && (
@@ -519,7 +529,11 @@ export function ClipViewer({ id }: { id: string }) {
                 }
               />
             )}
-            {up.type === 'failed' && <p className="side-card__error">{up.error}</p>}
+            {issue ? (
+              <UploadNote issue={issue} className="side-card__note" />
+            ) : (
+              up.type === 'failed' && <p className="side-card__error">{up.error}</p>
+            )}
             {up.type === 'not_uploaded' && (
               <p className="side-card__hint">
                 Only on this PC. Upload to share it with CSL staff and your clan.

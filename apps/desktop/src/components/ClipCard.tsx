@@ -3,6 +3,7 @@ import { memo } from 'react';
 import type { ClipMetadata } from '../lib/contracts';
 import { formatDuration, formatLabel, formatRelative, isManual } from '../lib/format';
 import { useThumbnail } from '../lib/thumbnails';
+import { useUploadIssue } from '../state/useUploadIssue';
 import { KindChips, ManualBadge, ScoreBadge, UploadIndicator } from './clipBits';
 import { Mark } from './Logo';
 import { cx } from './ui';
@@ -46,6 +47,7 @@ export const ClipCard = memo(function ClipCard({
   const score = clip.highlight?.score ?? 0;
   const manual = isManual(clip);
   const ctx = clip.match_context;
+  const uploadIssue = useUploadIssue(clip.id, clip.upload);
   return (
     <article
       className={cx(
@@ -79,7 +81,7 @@ export const ClipCard = memo(function ClipCard({
         )}
         <span className="clip-card__duration tabular">{formatDuration(clip.duration_ms)}</span>
         <span className="clip-card__upload">
-          <UploadIndicator status={clip.upload} compact />
+          <UploadIndicator status={clip.upload} issue={uploadIssue} compact />
         </span>
         {clip.favorite && (
           <span className="clip-card__fav" aria-label="Favorite" role="img">
