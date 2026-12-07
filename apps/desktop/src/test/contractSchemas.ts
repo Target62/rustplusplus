@@ -411,6 +411,7 @@ export const appInfoS = obj({
   clips_dir: str,
   crash_dir: str,
   api_base_url: nullable(str),
+  total_memory_bytes: nullable(int),
 });
 
 // Desktop-local (contracts_ext.rs).

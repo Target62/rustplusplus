@@ -57,8 +57,10 @@ import {
   CAP_STEP_MB,
   CQP_REFERENCE_QP,
   SIZING_PRESETS,
+  checkAgainstRam,
   estimateReplayMemory,
   presetEstimate,
+  type RamCheck,
   type ReplayEstimate,
 } from '../lib/replayEstimate';
 import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
@@ -830,8 +832,57 @@ function formatByteRange(low: number, high: number): string {
   return au === bu ? `${av ?? a}–${b}` : `${a}–${b}`;
 }
 
+/** `get_app_info`, fetched once per mount (no polling). */
+function useAppInfo(): AppInfo | null {
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.getAppInfo().then(
+      (i) => {
+        if (live) setInfo(i);
+      },
+      () => {
+        if (live) setInfo(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return info;
+}
+
+/** T77-11: why a suggested limit is a lot for this PC, and what fits instead. */
+function RamAdvice({ ram }: { ram: RamCheck }) {
+  const total = formatBytes(ram.totalBytes, 0);
+  return (
+    <>
+      {' '}
+      {ram.exceedsRam
+        ? `That is more than this PC's ${total} of memory.`
+        : `That is more than a quarter of this PC's ${total} of memory, which the game needs too.`}{' '}
+      {ram.shorter ? (
+        <>
+          A <span className="tabular">{formatDuration(ram.shorter.seconds * 1000)}</span> buffer
+          fits in <span className="tabular">{formatBytes(ram.shorter.capMb * MIB, 1)}</span>.
+        </>
+      ) : (
+        'Even the shortest buffer needs more: lower the bitrate or resolution.'
+      )}
+    </>
+  );
+}
+
 /** P-H6: what the current settings need, and why (measured overhead vs estimated bitrate). */
-function MemoryEstimate({ est, s }: { est: ReplayEstimate; s: AppSettings }) {
+function MemoryEstimate({
+  est,
+  s,
+  ram,
+}: {
+  est: ReplayEstimate;
+  s: AppSettings;
+  ram: RamCheck | null;
+}) {
   const cap = s.replay.max_memory_mb * MIB;
   const rc = s.video.rate_control;
   const { frame } = est;
@@ -841,7 +892,7 @@ function MemoryEstimate({ est, s }: { est: ReplayEstimate; s: AppSettings }) {
       <strong className="tabular">
         {formatByteRange(est.residentBytes.low, est.residentBytes.high)}
       </strong>{' '}
-      (estimate: bitrate × length, plus the measured 1.06–1.09× buffer overhead).
+      (estimate: bitrate × length, plus 2–12 % buffer overhead from a synthetic benchmark).
       {est.bitrateIsEstimate && (
         <>
           {' '}
@@ -860,6 +911,7 @@ function MemoryEstimate({ est, s }: { est: ReplayEstimate; s: AppSettings }) {
           {' '}
           The limit is lower, so older footage is dropped sooner. Suggested limit:{' '}
           <span className="tabular">{formatBytes(est.suggestedCapMb * MIB, 1)}</span>.
+          {ram?.overBudget && <RamAdvice ram={ram} />}
         </span>
       )}
     </>
@@ -922,9 +974,16 @@ function ReplaySection({
       ? { width: status.recorder.capture_width, height: status.recorder.capture_height }
       : null;
   const est = estimateReplayMemory(s, capture);
+  const info = useAppInfo();
+  const ram = checkAgainstRam(s, capture, info?.total_memory_bytes);
   const cap = s.replay.max_memory_mb * MIB;
+  const needsMore = est.residentBytes.high > cap;
+  const shorter = needsMore ? ram?.shorter : null;
+  // Never applied on their own: each button changes one setting when the player clicks it.
   const applySuggested = () =>
     patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb: est.suggestedCapMb } }));
+  const applyShorter = (buffer_seconds: number) =>
+    patch((d) => ({ ...d, replay: { ...d.replay, buffer_seconds } }));
   return (
     <>
       <Group
@@ -968,7 +1027,7 @@ function ReplaySection({
         </Row>
         <Row
           label="Memory limit"
-          description={<MemoryEstimate est={est} s={s} />}
+          description={<MemoryEstimate est={est} s={s} ram={ram} />}
           error={errors['replay.max_memory_mb']}
           stacked
         >
@@ -987,10 +1046,23 @@ function ReplaySection({
                   patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb } }))
                 }
               />
-              {est.residentBytes.high > cap && (
-                <Button size="sm" variant="secondary" onClick={applySuggested}>
-                  Use {formatBytes(est.suggestedCapMb * MIB, 1)}
-                </Button>
+              {needsMore && (
+                <div className="memory-limit__actions">
+                  {shorter && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => applyShorter(shorter.seconds)}
+                    >
+                      Use a {formatDuration(shorter.seconds * 1000)} buffer
+                    </Button>
+                  )}
+                  {!ram?.exceedsRam && (
+                    <Button size="sm" variant="secondary" onClick={applySuggested}>
+                      Use {formatBytes(est.suggestedCapMb * MIB, 1)}
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1529,12 +1601,9 @@ const LICENSES = [
 ] as const;
 
 function AboutSection() {
-  const [info, setInfo] = useState<AppInfo | null>(null);
+  const info = useAppInfo();
   const health = useStore(recorderHealthStore);
   const status = useStore(statusStore);
-  useEffect(() => {
-    api.getAppInfo().then(setInfo, () => setInfo(null));
-  }, []);
   const open = (kind: FolderKind) =>
     api.openFolder(kind).catch((e: unknown) => toastError('Could not open folder', e));
   return (

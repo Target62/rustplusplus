@@ -9,5 +9,6 @@
   "name": "CSL Capture",
   "protocol_version": 1,
   "tauri_version": "2.13.0",
+  "total_memory_bytes": 17179869184,
   "version": "0.1.0"
 }

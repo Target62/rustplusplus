@@ -179,7 +179,9 @@ describe('Replay memory sizing (P-H6)', () => {
   it('defaults: estimate with the measured overhead, no warning, and the 1440p144 / 4K60 guide', async () => {
     render(<Settings section="replay" />);
     const slider = await screen.findByRole('slider', { name: 'Memory limit' });
-    expect(slider).toHaveAccessibleDescription(/measured 1\.06–1\.09× buffer overhead/);
+    expect(slider).toHaveAccessibleDescription(
+      /plus 2–12 % buffer overhead from a synthetic benchmark\)/,
+    );
     expect(slider).not.toHaveAccessibleDescription(/limit is lower/);
     expect(screen.queryByRole('button', { name: /^Use / })).not.toBeInTheDocument();
 
@@ -190,7 +192,7 @@ describe('Replay memory sizing (P-H6)', () => {
       if (!r) throw new Error(`${label} row missing`);
       return r;
     };
-    // Estimates (CQP 20, 150 s + 1 s keyframe, 4 × 160 kbps audio, × 1.09).
+    // Estimates (CQP 20, 150 s + 1 s keyframe, 4 × 160 kbps audio, × 1.12).
     expect(row('1440p144')).toHaveTextContent('170.7 Mbps');
     expect(row('1440p144')).toHaveTextContent('3.5 GB');
     expect(row('4K60')).toHaveTextContent('160 Mbps');
@@ -205,7 +207,7 @@ describe('Replay memory sizing (P-H6)', () => {
     render(<Settings section="replay" />);
     const slider = await screen.findByRole('slider', { name: 'Memory limit' });
     // Native resolution: the live recorder reports a 2560×1440 capture at 60 fps.
-    // 71.1 Mbps + 4 × 160 kbps over 151 s = 1.26 GiB payload; × 1.06 … × 1.09.
+    // 71.1 Mbps + 4 × 160 kbps over 151 s = 1.26 GiB payload; × 1.02 … × 1.12.
     expect(slider).toHaveAccessibleDescription(/needs about 1\.3–1\.4 GB \(estimate/);
     expect(slider).toHaveAccessibleDescription(
       /assumes about 71\.1 Mbps for 2560×1440 at 60 fps \(current capture size\) — an estimate, not a measurement/,
@@ -230,6 +232,81 @@ describe('Replay memory sizing (P-H6)', () => {
       /40 Mbps for 1920×1080 at 60 fps \(Native: 1080p assumed until the recorder reports it\)/,
     );
     expect(slider).toHaveAccessibleDescription(/A QP above 20 needs less/);
+  });
+});
+
+describe('Replay memory limit vs installed RAM (T77-11)', () => {
+  /** 4K60 at CQP 20 with a 10-minute buffer: suggests 12.75 GiB (review T77-11). */
+  const bigBuffer = () => {
+    const s = settingsStore.get();
+    if (!s) throw new Error('settings not loaded');
+    act(() =>
+      settingsStore.set({
+        ...s,
+        video: {
+          ...s.video,
+          fps: 60,
+          resolution: { type: 'fit', width: 3840, height: 2160 },
+          rate_control: { type: 'cqp', qp: 20 },
+        },
+        replay: { ...s.replay, buffer_seconds: 600 },
+      }),
+    );
+  };
+
+  it('16 GiB PC: warns, offers a shorter buffer as well as the bigger limit, applies neither', async () => {
+    teardown = await setupApp('live');
+    const user = userEvent.setup();
+    bigBuffer();
+    render(<Settings section="replay" />);
+    const memory = await screen.findByRole('slider', { name: 'Memory limit' });
+    const length = screen.getByRole('slider', { name: 'Buffer length' });
+    await waitFor(() =>
+      expect(memory).toHaveAccessibleDescription(
+        /Suggested limit: 12\.8 GB\. That is more than a quarter of this PC's 16 GB of memory, which the game needs too\. A 3:00 buffer fits in 4\.0 GB\./,
+      ),
+    );
+    // Nothing was changed on its own.
+    expect(memory).toHaveValue('1024');
+    expect(length).toHaveValue('600');
+    expect(screen.queryByRole('region', { name: 'Unsaved changes' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use 12.8 GB' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Use a 3:00 buffer' }));
+    expect(length).toHaveValue('180');
+    expect(memory).toHaveValue('1024');
+    expect(memory).not.toHaveAccessibleDescription(/of memory/);
+    // The limit still holds less than 3:00 needs; the smaller suggestion is one more click.
+    expect(memory).toHaveAccessibleDescription(/Suggested limit: 4\.0 GB\.$/);
+    expect(screen.queryByRole('button', { name: /buffer$/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Use 4.0 GB' }));
+    expect(memory).toHaveValue('4096');
+  });
+
+  it('8 GiB PC: a suggestion above all of the RAM is not offered as a limit', async () => {
+    teardown = await setupApp('live', { ram_gb: '8' });
+    bigBuffer();
+    render(<Settings section="replay" />);
+    const memory = await screen.findByRole('slider', { name: 'Memory limit' });
+    await waitFor(() =>
+      expect(memory).toHaveAccessibleDescription(
+        /That is more than this PC's 8 GB of memory\. A 1:30 buffer fits in 2\.0 GB\./,
+      ),
+    );
+    expect(screen.getByRole('button', { name: 'Use a 1:30 buffer' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Use 12.8 GB' })).not.toBeInTheDocument();
+  });
+
+  it('unknown RAM: no check, the suggested limit as before', async () => {
+    teardown = await setupApp('live', { ram_gb: 'unknown' });
+    bigBuffer();
+    render(<Settings section="replay" />);
+    const memory = await screen.findByRole('slider', { name: 'Memory limit' });
+    // Let get_app_info (40 ms fixture IPC delay) answer before checking.
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    expect(screen.getByRole('button', { name: 'Use 12.8 GB' })).toBeInTheDocument();
+    expect(memory).toHaveAccessibleDescription(/Suggested limit: 12\.8 GB\.$/);
+    expect(screen.queryByRole('button', { name: /buffer$/ })).not.toBeInTheDocument();
   });
 });
 
