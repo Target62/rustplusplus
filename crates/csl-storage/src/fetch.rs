@@ -123,6 +123,21 @@ pub async fn streaming_sha256(
     url: &str,
     max_bytes: u64,
 ) -> Result<Option<ObjectDigest>, StorageError> {
+    streaming_sha256_with(url, max_bytes, &mut |_| {}).await
+}
+
+/// Like [`streaming_sha256`], but `on_chunk` also sees every body byte, exactly once and in
+/// order, from the same single `GET` (SEC-305: the backend scans the container's first bytes
+/// without a second request). `on_chunk` receives only bytes up to `max_bytes`: the one extra
+/// sentinel byte that makes [`ObjectDigest::exceeded`] work is hashed but not passed on. It is
+/// called synchronously between network reads, so keep it cheap; the `Send` bound lets the
+/// future run on a multi-threaded runtime. A transport error mid-stream returns `Err`, after
+/// `on_chunk` has seen the bytes received so far.
+pub async fn streaming_sha256_with(
+    url: &str,
+    max_bytes: u64,
+    on_chunk: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<Option<ObjectDigest>, StorageError> {
     let http = STREAM_HTTP
         .as_ref()
         .map_err(|e| StorageError::Transport(e.clone()))?;
@@ -142,7 +157,17 @@ pub async fn streaming_sha256(
         let Some(chunk) = resp.chunk().await.map_err(transport)? else {
             break;
         };
-        if !hasher.update(&chunk) {
+        let before = hasher.bytes();
+        let more = hasher.update(&chunk);
+        // Tap only what was accepted and is within `max_bytes` (not the sentinel byte).
+        let tap = max_bytes
+            .saturating_sub(before)
+            .min(hasher.bytes() - before);
+        let tap = usize::try_from(tap).unwrap_or(chunk.len()).min(chunk.len());
+        if tap > 0 {
+            on_chunk(&chunk[..tap]);
+        }
+        if !more {
             break;
         }
     }
@@ -282,6 +307,93 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn streaming_sha256_with_taps_every_byte_once_in_order() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let b = body.clone();
+        let url = serve(move |_| response("200 OK", &b)).await;
+        let mut seen = Vec::new();
+        let d = streaming_sha256_with(&url, 1 << 20, &mut |c| seen.extend_from_slice(c))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, body);
+        assert_eq!(d.sha256_hex(), sha_hex(&body));
+    }
+
+    #[tokio::test]
+    async fn streaming_sha256_with_sees_nothing_past_max_bytes() {
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 253) as u8).collect();
+        let b = body.clone();
+        let url = serve(move |_| response("200 OK", &b)).await;
+        let mut seen = Vec::new();
+        let d = streaming_sha256_with(&url, 1000, &mut |c| seen.extend_from_slice(c))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, &body[..1000]);
+        assert!(d.exceeded(1000));
+        assert_eq!(d.sha256_hex(), sha_hex(&body[..1001]));
+        // Exactly max_bytes long: everything is tapped, not exceeded.
+        let mut seen = Vec::new();
+        let d = streaming_sha256_with(&url, 50_000, &mut |c| seen.extend_from_slice(c))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, body);
+        assert!(!d.exceeded(50_000));
+    }
+
+    #[tokio::test]
+    async fn streaming_sha256_with_404_and_error_paths_do_not_tap() {
+        let mut calls = 0u32;
+        let url = serve(|_| response("404 Not Found", b"")).await;
+        assert_eq!(
+            streaming_sha256_with(&url, 10, &mut |_| calls += 1)
+                .await
+                .unwrap(),
+            None
+        );
+        let url = serve(|_| response("403 Forbidden", b"nope")).await;
+        assert!(matches!(
+            streaming_sha256_with(&url, 10, &mut |_| calls += 1).await,
+            Err(StorageError::Backend {
+                status: Some(403),
+                ..
+            })
+        ));
+        // Connection refused: transport error.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        assert!(matches!(
+            streaming_sha256_with(&format!("http://{addr}/x"), 10, &mut |_| calls += 1).await,
+            Err(StorageError::Transport(_))
+        ));
+        // Truncated body (content-length larger than sent): tapped bytes so far, then Err.
+        let url = serve(|_| {
+            let mut r =
+                b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n".to_vec();
+            r.extend_from_slice(b"abc");
+            r
+        })
+        .await;
+        let mut seen = Vec::new();
+        let r = streaming_sha256_with(&url, 1000, &mut |c| seen.extend_from_slice(c)).await;
+        assert!(matches!(r, Err(StorageError::Transport(_))));
+        assert!(seen.len() <= 3);
+        assert_eq!(calls, 0);
+    }
+
+    /// The tapped future must be `Send` (axum/tokio tasks).
+    #[test]
+    fn streaming_sha256_with_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let mut f = |_: &[u8]| {};
+        let fut = streaming_sha256_with("http://127.0.0.1:1/", 1, &mut f);
+        assert_send(&fut);
     }
 
     #[tokio::test]

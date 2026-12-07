@@ -13,6 +13,13 @@
 //!
 //! The desktop never holds R2 credentials; it only ever sees presigned URLs.
 
+// SEC-304c: http loopback upload storage is for debug builds against a local backend only
+// (mirrors the desktop's SEC-211 guard). Release builds with the feature must not compile.
+#[cfg(all(feature = "dev-loopback", not(debug_assertions)))]
+compile_error!(
+    "the `dev-loopback` feature of csl-uploader is dev only (http loopback upload storage); never build a release with it"
+);
+
 mod backend;
 mod config;
 mod error;
