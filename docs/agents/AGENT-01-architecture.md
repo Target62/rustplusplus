@@ -105,3 +105,236 @@ All green on toolchain 1.97 (Linux, PostgreSQL 16 local):
 * `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets` — clean.
 * Golden fixtures regenerated with `UPDATE_FIXTURES=1` and reviewed (diff = the ADR-0011 wire
   changes only).
+
+## 2026-12-07 — T2.32 SEC-305 contract groundwork (shared audio names, file check) and P-H4
+
+Base `6892acf`. Branch `worktree-agent-a7b4f92140a198790`. All changes are additive and
+lead-pre-approved under ADR-0011. `PROTOCOL_VERSION` stays 1.
+
+### Tasks completed
+1. **Shared audio track name vocabulary** (`crates/csl-contracts/src/audio_names.rs`, re-exported
+   as `csl_contracts::audio_names`). It contains pure functions only:
+   * `audio_track_handler_name(role: AudioRole, sources: &[AudioRole]) -> String`. `sources` is
+     read as a set: order and duplicates are ignored, and `Mix` entries are ignored. I checked it
+     byte for byte against `csl_capture::mux::handler::audio_handler_name` for all 32
+     role × source-set combinations, using a temporary test that I did not commit. The writer
+     takes no `GameAudioMode`: it derives `Game (system loopback)` from sources = {Game, Voice},
+     so the signature has no mode parameter.
+   * `parse_audio_handler_name(&str) -> Option<AudioHandlerName { role, sources:
+     Option<Vec<AudioRole>> }>`. It accepts canonical names only. `sources` is `None` only for
+     the legacy bare `Mix`. `AudioHandlerName::may_contain` / `may_contain_private_audio` use
+     the same rule as `AudioTrackInfo`.
+   * `classify_audio_handler_name(&str) -> AudioNameClass { Clean, Private, Unrecognised }`.
+     `AudioNameClass::may_contain_private_audio()` is true for both Private and Unrecognised.
+   * `audio_handler_vocabulary()` returns the 20 names the writer can produce. The constants are
+     `LEGACY_MIX_HANDLER_NAME`, `GAME_SYSTEM_LOOPBACK_HANDLER_NAME` and
+     `MAX_AUDIO_HANDLER_NAME_LEN = 64`.
+   * **Matching decision (documented in the module):** names must match byte for byte. Matching
+     is case-sensitive, nothing is trimmed and only the canonical spelling is accepted. Readers
+     pass the name up to the first NUL. Names longer than 64 bytes are unrecognised without
+     being parsed. Every unrecognised name counts as private.
+   * **Comparison with the server's `classify_audio_name`**, using a temporary test that I did
+     not commit: the two agree on all 21 recognised names (20 vocabulary names plus bare `Mix`).
+     The contract is stricter only on non-canonical spellings the writer never produces.
+     `Game (none)`, `Game (Game)` and `Mix (Game + Game)` are Clean on the server and
+     Unrecognised (private) here. `Voice (Game)`, `Mix (Voice + Game)`, `Game (Game + Voice)`
+     and `Voice (none)` are Private on the server and Unrecognised here: still private, but
+     counted as unrecognised.
+2. **`AdminClipItem.file_audio_check: Option<FileAudioCheck>`** (`api.rs`). It has
+   `#[serde(default)]` and is omitted when `None`. `None` means not checked: the clip is not
+   uploaded, the check is pending, the object is gone, the clip predates T2.32, or the backend
+   is older.
+   * `FileAudioCheck { outcome: FileAudioCheckOutcome, contains_private_audio: Option<bool>
+     (None = could not tell), declared_understates: bool, unrecognised_tracks: u32 }`.
+   * `FileAudioCheckOutcome` is `checked | beyond_scan_limit | no_moov | truncated | malformed`,
+     plus `#[serde(other)] unknown`. These are the server scanner's `UnknownReason` values plus
+     `checked`. I left out `not_checked` on purpose: an absent field already means that, and two
+     encodings for one state would be ambiguous.
+   * Helpers: `FileAudioCheck::from_audio_track_names(declared_private, names)` classifies with
+     `audio_names`, fails closed and counts unrecognised tracks. `FileAudioCheck::unreadable(outcome)`
+     covers files that could not be read. `FileAudioCheck::effective_contains_private_audio(declared,
+     Option<&check>)` returns declared OR found.
+   * `AdminClipItem.contains_private_audio` stays the effective flag. The new field is staff-only:
+     it is not on `ClipMetadata`, `AccountClipState` or any player type.
+3. **P-H4.** `RecorderStatus.encode_latency_histogram: Option<LatencyHistogram>` has
+   `#[serde(default)]` and is omitted when `None`. `LatencyHistogram { p50_us, p95_us, p99_us,
+   max_us: u32, samples: u64 }` has every field `#[serde(default)]`, plus `is_consistent()`.
+   * **Deviation from the brief:** `encode_latency_us` already exists as a `u64` (EWMA mean). The
+     desktop, the perf tool and the fixtures all use it, so changing its type would be a breaking
+     change. The histogram is a new field beside it, and the mean is unchanged.
+   * **Window:** samples whose measurement completed in the last `ENCODE_LATENCY_WINDOW_MS` =
+     10 000 ms. Data may age out in buckets of up to 1 s, so the window is 10–11 s. Reading a
+     status does not reset it: every reader sees the same rolling view. It starts empty when
+     buffering starts.
+   * **Precision:** percentiles are nearest-rank and may be rounded up to the bucket bound, by at
+     most 1/16 or 1 µs. They are never below the true value. `max_us` is exact. Values saturate
+     at `u32::MAX`.
+4. **Fixtures.** I added sample builders to `tests/integration/src/contract_cases.rs` (the fixture
+   generator) and generated 13 new fixtures with `UPDATE_FIXTURES=1`:
+   * `api/admin_clip_item_file_audio_understated`
+   * `api/file_audio_check_{checked_understated,checked_clean,checked_unrecognised,beyond_scan_limit}`
+   * `api/file_audio_check_outcome_{checked,beyond_scan_limit,no_moov,truncated,malformed,unknown}`
+   * `recorder/latency_histogram`
+   * `recorder/status_encode_latency_histogram`
+
+   No existing fixture changed, because both new fields are omitted when `None`.
+5. **Docs.**
+   * DECISIONS.md: an ADR-0011 note listing the T2.32 additive fields, and ADR-0013
+     Amendment 3. The amendment covers: one vocabulary in csl-contracts; the server file check
+     is staff-visible; effective flag = declared OR found; unreadable keeps the declared value;
+     the server never rejects, it records and warns.
+   * API.md: an `AdminClipItem.file_audio_check` note in the admin queue row, a new
+     "Server file audio check" section, and the `encode_latency_histogram` semantics under
+     Recorder IPC.
+   * ARCHITECTURE.md §5: one bullet on the shared names.
+
+### Commits
+| Commit | Summary |
+|---|---|
+| cae7fe1 | contracts: shared MP4 audio handler-name vocabulary (SEC-305) |
+| 88e6147 | contracts: staff-only AdminClipItem.file_audio_check (SEC-305) |
+| c5ac080 | contracts: RecorderStatus.encode_latency_histogram (P-H4) |
+| 3813588 | contracts: golden fixtures for file_audio_check and encode_latency_histogram |
+| 8a61f1e | contracts: document T2.32 fields, ADR-0013 amendment 3, API file audio check |
+
+### Files
+* New: `crates/csl-contracts/src/audio_names.rs` and 13 fixture files under
+  `tests/integration/fixtures/contracts/{api,recorder}/`.
+* Modified: `crates/csl-contracts/src/{lib.rs,api.rs,recorder.rs}`,
+  `tests/integration/src/contract_cases.rs`, `DECISIONS.md`, `API.md`, `ARCHITECTURE.md`, and
+  this report.
+
+### Tests
+The new fields break three struct literals outside my paths (listed under "Dependencies"
+below), so **the branch head does not compile `csl-capture`, `csl-api` or the
+`contract_props` test on its own**. I ran the workspace verification with a temporary overlay
+that adds exactly those three one-line `None` fields (6 lines including comments), then
+reverted it. None of the overlay is committed.
+```
+cargo fmt --all --check                                  -> exit 0
+cargo clippy --workspace --all-targets -- -D warnings    -> exit 0 (Finished)
+CSL_DATABASE_URL=postgres://postgres:postgres@localhost:5432/csl_test cargo test --workspace
+                                                         -> exit 0; 61 test binaries: 660 passed, 0 failed, 11 ignored
+  csl-contracts lib:  test result: ok. 46 passed; 0 failed
+  contract_fixtures:  test result: ok. 15 passed; 0 failed
+  contract_props:     test result: ok. 20 passed; 0 failed
+  csl-api lib:        test result: ok. 54 passed; 0 failed
+  t29_backend (PG):   test result: ok. 5 passed; 0 failed
+  security_round3:    test result: ok. 16 passed; 0 failed
+cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -> Finished (with overlay)
+```
+Without the overlay, `cargo test -p csl-contracts` (46 passed) and
+`cargo test -p csl-integration-tests --test contract_fixtures` (15 passed) pass on the branch
+as committed. I did not run the TS apps, because `apps/` is not mine.
+
+### Outstanding issues
+* The branch head needs the three one-line compile fixes below before `cargo test --workspace`
+  compiles. The lead should apply them at integration, or have the owners do it.
+* No consumer uses `audio_names` yet. The recorder and the server still have their own copies,
+  which match today; see the comparison above.
+* `apps/desktop/src-tauri/fixtures/samples.rs:529` (`status_live`) is a full `RecorderStatus`
+  literal and will fail to compile once that package builds against these contracts.
+
+### Dependencies on other agents
+**Compile fixes needed at integration (exact lines; full patch in the overlay used for
+verification):**
+* `crates/csl-capture/src/engine/mod.rs`, in `status()`, after `game_audio_mode: ...`, add
+  `encode_latency_histogram: None,` (Agent 02 until P-H4 is wired).
+* `services/api/src/admin.rs`, in `item_from_row`, add `file_audio_check: None,` (Agent 08
+  until SEC-305 is persisted).
+* `tests/integration/tests/contract_props.rs`, in the `RecorderStatus` strategy, add
+  `encode_latency_histogram: None,`; in `admin_clip_item()`, add `file_audio_check: None,`
+  (Agent 12; a better follow-up is a real `opt(...)` strategy for both).
+* `apps/desktop/src-tauri/fixtures/samples.rs` `status_live()`: add
+  `encode_latency_histogram: None,` or a sample (Agent 07).
+
+**Agent 02 (csl-capture), SEC-305 switch:**
+1. In `mux/handler.rs`, delete `label`, `list`, the body of `audio_handler_name` and the body of
+   `parse_audio_handler_name`.
+2. Implement `audio_handler_name(role, sources)` as
+   `csl_contracts::audio_names::audio_track_handler_name(role, &sources.roles().collect::<Vec<_>>())`.
+3. Implement `parse_audio_handler_name(name)` as
+   `audio_names::parse_audio_handler_name(name).map(|n| (n.role, n.sources.map(SourceSet::from_iter)))`.
+4. Replace `GAME_SYSTEM_LOOPBACK` with `audio_names::GAME_SYSTEM_LOOPBACK_HANDLER_NAME`.
+5. The existing round-trip and rejection tests should pass unchanged. Every rejected name in
+   them is also rejected by the contract.
+
+**Agent 02, P-H4:**
+1. Replace nothing. Keep `latency_ewma_us`.
+2. Add a fixed ring of 10–11 one-second log-linear histograms on the capture thread. The
+   resolution must be at most 1/16 relative error, with no allocation per frame. Feed it from
+   the same `record_latency` call.
+3. In `status()`, set `encode_latency_histogram: Some(..)` when `samples > 0` within
+   `ENCODE_LATENCY_WINDOW_MS`, and clear the ring when buffering starts.
+4. `tools/perf` (Agent 10) can then report p95/p99 (BENCHMARKS H4).
+
+**Agent 08 (services/api), SEC-305:**
+1. In `mp4_tracks.rs`, replace `classify_audio_name`, `role_of` and `NamePrivacy` with
+   `csl_contracts::audio_names::classify_audio_handler_name` / `AudioNameClass`.
+2. Replace `FileAudioVerdict`, `file_verdict` and `reconcile` with
+   `FileAudioCheck::from_audio_track_names(declared, tracks.iter().filter(|t| t.is_audio()).map(|t| t.name.as_str()))`.
+   For `Layout::Unknown(r)`, use `FileAudioCheck::unreadable(..)`, mapping BeyondLimit to
+   `BeyondScanLimit`, NoMoov to `NoMoov`, Truncated to `Truncated` and Malformed to
+   `Malformed`.
+3. Use `FileAudioCheck::effective_contains_private_audio(declared, check.as_ref())` for the
+   item flag.
+4. Update `names_match_the_recorder_vocabulary`:
+   * `Voice (Game)` and `Game (Game + Voice)` now expect `Unrecognised`, not `Private`.
+   * Add `Game (none)`, `Game (Game)` and `Mix (Game + Game)` as `Unrecognised`.
+5. Persist the check. Store `outcome`, `contains_private_audio`, `declared_understates` and
+   `unrecognised_tracks` in a forward-only migration, for example a nullable JSONB
+   `file_audio_check` column. Fill it from the SHA-256 verifier's stream tap.
+6. Return it in `item_from_row`. Log at warn when `declared_understates`. Never reject.
+7. Do not add it to `AccountClipState` or any player response.
+
+**Agent 12 (tests):** add a `covered::<FileAudioCheckOutcome, _>("api/file_audio_check_outcome_", ..)`
+exhaustive match in `contract_fixtures.rs`, and `opt(..)` proptest strategies for the two new
+fields.
+
+**Agent 07 (desktop) and Agent 09 (admin), TS mirrors.** The writer always emits all four
+`FileAudioCheck` fields. The desktop's strict golden-fixture schema will see the new
+`recorder/status_encode_latency_histogram` fixture.
+```ts
+// apps/desktop/src/lib/contracts.ts
+export interface LatencyHistogram {
+  p50_us: number; p95_us: number; p99_us: number; max_us: number;
+  /** Encoded frames in the rolling 10 s window. */
+  samples: number;
+}
+export interface RecorderStatus {
+  // ...existing fields...
+  /** P-H4: omitted when no frame was encoded in the window or the recorder is older. */
+  encode_latency_histogram?: LatencyHistogram | null;
+}
+// apps/desktop/src/test/contractSchemas.ts (inside appStatus.recorder)
+encode_latency_histogram: opt(nullable(obj({
+  p50_us: int, p95_us: int, p99_us: int, max_us: int, samples: int,
+}))),
+
+// apps/admin (AdminClipItem mirror)
+export type FileAudioCheckOutcome =
+  | 'checked' | 'beyond_scan_limit' | 'no_moov' | 'truncated' | 'malformed' | 'unknown';
+export interface FileAudioCheck {
+  outcome: FileAudioCheckOutcome;
+  /** From the file; null = could not tell (outcome !== 'checked'). */
+  contains_private_audio?: boolean | null;
+  /** File may carry voice/mic but the client declared it clean: show "declared vs found". */
+  declared_understates?: boolean;
+  /** Audio tracks with names the recorder never writes (each counts as private). */
+  unrecognised_tracks?: number;
+}
+export interface AdminClipItem {
+  // ...existing fields...
+  /** SEC-305, staff-only. Omitted when the file was not checked. */
+  file_audio_check?: FileAudioCheck;
+}
+```
+
+### Recommended next steps
+1. Lead: merge, and apply the three compile one-liners in the same integration commit.
+2. Agents 02 and 08: switch to `csl_contracts::audio_names` (steps above). After that, the
+   recorder and server copies of the rules can no longer drift apart.
+3. Agent 08: persist and expose `file_audio_check`. Agent 09: show "declared vs found" and the
+   outcome in the clip detail.
+4. Agent 02: wire the P-H4 histogram. Agent 10: record encoder p95/p99 in BENCHMARKS.md once
+   it reports.
