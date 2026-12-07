@@ -384,6 +384,24 @@ export interface TelemetryEngineStats {
   max_event_age_ms: number;
   totals: HighlightEngineCounters;
   servers: ServerEngineCounters[];
+  /** Matches closed after 6 h without events. Absent on older servers. */
+  expired_matches?: number | null;
+  /** Summed engine state sizes. Absent on older servers. */
+  state?: EngineStateSummary | null;
+}
+
+/** Mirror of `EngineStateSummary` (all `u64`, serde default). */
+export interface EngineStateSummary {
+  servers: number;
+  matches: number;
+  ended_matches: number;
+  scrims: number;
+  players: number;
+  pending: number;
+  buffered: number;
+  dedupe_ids: number;
+  bound_match_ids: number;
+  floors: number;
 }
 
 export interface RegisterServerRequest {

@@ -21,6 +21,43 @@ const counters = {
   pending: 5,
 };
 
+describe('decodeTelemetryStats expired_matches/state (T2.25)', () => {
+  const stats = { max_event_age_ms: 1, totals: counters, servers: [] };
+  const state = {
+    servers: 1,
+    matches: 2,
+    ended_matches: 3,
+    scrims: 4,
+    players: 5,
+    pending: 6,
+    buffered: 7,
+    dedupe_ids: 8,
+    bound_match_ids: 9,
+    floors: 10,
+  };
+  it('decodes present fields', () => {
+    const v = decodeTelemetryStats({ ...stats, expired_matches: 2, state });
+    expect(v.expired_matches).toBe(2);
+    expect(v.state).toEqual(state);
+  });
+  it('absent fields stay absent (older servers)', () => {
+    const v = decodeTelemetryStats(stats);
+    expect(v.expired_matches).toBeUndefined();
+    expect(v.state).toBeUndefined();
+  });
+  it('missing state members read as 0', () => {
+    expect(decodeTelemetryStats({ ...stats, state: { matches: 2 } }).state?.matches).toBe(2);
+    expect(decodeTelemetryStats({ ...stats, state: {} }).state?.floors).toBe(0);
+  });
+  it('wrong types are decode errors', () => {
+    expect(() => decodeTelemetryStats({ ...stats, expired_matches: '2' })).toThrow(DecodeError);
+    expect(() => decodeTelemetryStats({ ...stats, state: 5 })).toThrow(DecodeError);
+    expect(() => decodeTelemetryStats({ ...stats, state: { ...state, players: 'x' } })).toThrow(
+      DecodeError,
+    );
+  });
+});
+
 describe('decodeTelemetryStats', () => {
   it('decodes totals and the flattened per-server counters', () => {
     const v = decodeTelemetryStats({

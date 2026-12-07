@@ -1,5 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
-import type { HighlightEngineCounters } from '../../api/contracts';
+import type { EngineStateSummary, HighlightEngineCounters } from '../../api/contracts';
 import { useServers, useTelemetryStats } from '../../api/queries';
 import { RequireAdmin } from '../../auth/RoleGate';
 import { EmptyState, ErrorState, LoadingBlock, PageHeader } from '../../components/ui';
@@ -43,6 +43,19 @@ const ALERTING: ReadonlySet<keyof HighlightEngineCounters> = new Set([
   'ignored_clock',
 ]);
 
+const STATE_FIELDS: { key: keyof EngineStateSummary; label: string }[] = [
+  { key: 'servers', label: 'Servers' },
+  { key: 'matches', label: 'Matches' },
+  { key: 'ended_matches', label: 'Ended matches' },
+  { key: 'scrims', label: 'Scrims' },
+  { key: 'players', label: 'Players' },
+  { key: 'pending', label: 'Pending highlights' },
+  { key: 'buffered', label: 'Buffered events' },
+  { key: 'dedupe_ids', label: 'Dedupe ids' },
+  { key: 'bound_match_ids', label: 'Bound match ids' },
+  { key: 'floors', label: 'Floors' },
+];
+
 const n = (v: number) => v.toLocaleString('en-US');
 
 function Cells({ c }: { c: HighlightEngineCounters }) {
@@ -64,6 +77,7 @@ function TelemetryInner() {
   const q = useTelemetryStats();
   const servers = useServers();
   const names = new Map((servers.data ?? []).map((s) => [s.server_id, s.name]));
+  const engineState = q.data?.state ?? null;
   const lost = q.data ? q.data.totals.ignored_stale + q.data.totals.ignored_clock : 0;
   return (
     <div className="page">
@@ -100,6 +114,25 @@ function TelemetryInner() {
                 match start loses that match&apos;s highlights.
               </p>
             </div>
+          ) : null}
+          {q.data.expired_matches != null ? (
+            q.data.expired_matches > 0 ? (
+              <div className="warning-box" role="status">
+                <AlertTriangle size={16} aria-hidden />
+                <p>
+                  <strong>
+                    {n(q.data.expired_matches)} expired{' '}
+                    {q.data.expired_matches === 1 ? 'match' : 'matches'}.
+                  </strong>{' '}
+                  Expired matches are closed after 6 hours without events. The game-server plugin
+                  stopped sending before the match ended.
+                </p>
+              </div>
+            ) : (
+              <p className="muted small">
+                Expired matches: 0 (matches closed after 6 hours without events).
+              </p>
+            )
           ) : null}
           <div className="table-wrap">
             <table className="data-table">
@@ -140,6 +173,20 @@ function TelemetryInner() {
               </tfoot>
             </table>
           </div>
+          {engineState ? (
+            <section aria-labelledby="engine-state-h">
+              <h2 id="engine-state-h">Engine state</h2>
+              <p className="muted small">Current in-memory sizes, summed over servers.</p>
+              <dl className="engine-state">
+                {STATE_FIELDS.map((f) => (
+                  <div key={f.key}>
+                    <dt>{f.label}</dt>
+                    <dd className="num">{n(engineState[f.key])}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          ) : null}
         </>
       )}
     </div>
