@@ -661,3 +661,89 @@ Applied the lead-approved edits from the "T2.51 follow-up" section of
 
 ### Recommended next steps
 1. Agent 08 starts the window implementation behind `CSL_REFRESH_GRACE_S=0`.
+
+## 2026-12-07 — T2.62: ADR-0018 running more than one API instance (F-08d)
+
+### Tasks completed
+* Read the code at `b8f0cb1` and listed every piece of in-process state and every periodic job
+  in `services/api/src`, with file:line. There are 16 rows; row 16 lists what is already safe
+  because it lives in the database.
+* Wrote **ADR-0018** in DECISIONS.md, status **Proposed**. It needs lead approval, and I ask
+  Agent 11 to review it first.
+* Findings beyond the brief:
+  * **Highlight engine (row 6).** It is per-server in-memory state. With N > 1, one server's
+    event stream is split across instances. Detections go wrong, and every instance restores and
+    overwrites *all* snapshots. Of all the rows, this one hurts correctness most.
+  * **`HighlightDetected` (row 3b).** It is delivered only to a socket on the instance that
+    finalized it, and nothing redelivers it. A miss is a lost auto-clip: about half of them at
+    N = 2.
+  * **`ClipQuarantined` (row 3c).** It is local to the verifier's instance.
+  * **Monitoring counters (rows 7, 10).** `maintenance_job_panics` and the SEC-307 engine stats
+    are per instance, so the alert poller reads a random instance.
+  * **Refresh counter log (row 12).** It is coupled to the prune arm, so it would stop on
+    instances that are not the leader.
+  * **Dev memory store (row 15).** It must never run with N > 1.
+* The design uses PostgreSQL only:
+  * **Mode switch.** `CSL_CLUSTER_MODE=single|postgres`; `single`, the default, is unchanged.
+    There is a mixed-mode guard lock and a startup probe that refuses a transaction pooler.
+  * **Fan-out.** `LISTEN/NOTIFY` on `csl_cluster_v1`. Payloads hold ids only and are hints:
+    every handler re-reads the database, because PostgreSQL has no per-channel ACLs. Payloads
+    are capped at 7,000 bytes. The ingest fan-out goes through a `realtime_outbox` row written
+    in the ingest transaction.
+  * **Missed notifications.** Catch-up after a `try_recv` reconnect. Readiness answers 503 after
+    10 s without a listener.
+  * **Rate limits and socket caps.** They stay per instance, with an explicit N = 2/3 table and
+    the reasons; dividing the budget by N is rejected.
+  * **Singleton roles.** `engine` and `maintenance` are elected by session
+    `pg_try_advisory_lock` on a dedicated connection with server-side TCP keepalives. Timing:
+    the old leader demotes itself within about 8 s, before the server releases the lock at about
+    25 s. The engine's writes are fenced on the lock-holding connection.
+  * **Maintenance.** A per-job concurrency verdict; the sha256 verifier stays on all instances.
+  * **Health counters.** They become cluster-wide (`api_instances`, `engine_stats_snapshots`)
+    while keeping the SEC-307 delay of at least 60 s.
+  * **ADR-0017.** The retry window stays per instance (it covers about 1/N of lost responses;
+    the default stays off). A shared key ring is rejected as contrary to RC-1.
+* The ADR also covers failure modes, security, a performance budget (targets, not claims;
+  Agent 10 measures them), a phased rollout (phases 0–3) with rollback, and small, testable
+  tasks for Agents 08, 13 and 12, including a two-instance test against one PostgreSQL.
+
+### Commits
+* `1e26ba4` docs: ADR-0018 running more than one API instance (F-08d, T2.62)
+* (this report) docs: T2.62 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0018 appended; earlier ADRs untouched),
+  `docs/agents/AGENT-01-architecture.md`.
+* Not changed: `API.md`, `ARCHITECTURE.md` and `csl-contracts`. The design has no wire or
+  contract change. API.md's "process-local (F-08d)" notes stay true until the implementation
+  lands.
+
+### Tests
+* `cargo fmt --all --check`: clean (no output). The change is docs only, with no code.
+
+### Outstanding issues
+* Before Agent 08 relies on it, confirm that `telemetry_events.match_id` always equals
+  `IngestOutcome.event_matches` (ADR-0018 Decision 2 names the fallback column).
+* Whether Caddy can run several `api` upstreams, and whether its `client_ip_hash` works, is not
+  validated (Agent 13). The ADR does not depend on it.
+* The performance numbers are targets until Agent 10 measures them.
+
+### Dependencies on other agents
+* **Lead:** approve, amend or reject ADR-0018. Then add the TASKS entries (F-08d split into
+  phases 0–3) and the PROGRESS/CHANGELOG notes.
+* **Agent 11:** review ADR-0018 before it is Accepted, focusing on: payloads that hold only ids,
+  spoofing through `NOTIFY`, advisory-lock squatting, the ADR-0017 per-instance window, and the
+  SEC-307 delay.
+* **Agent 08:** implementation tasks 1–12 in ADR-0018, after approval.
+* **Agent 13:** deploy tasks 1–4 in ADR-0018. Fly and compose stay at one instance until
+  phase 3.
+* **Agent 12:** the two-instance harness and tests 1–9 in ADR-0018.
+* **Agent 10:** measure the budget and record the method in BENCHMARKS.md.
+* **Agent 07:** confirm that repeated `feed_event` and `match_update` messages are harmless
+  (highlight ids are already deduplicated, `core.rs:794`).
+
+### Recommended next steps
+1. Agent 11 reviews, then the lead decides.
+2. Agent 08 starts with phase 0: config, guard, migration and the separate refresh-counter
+   ticker. Nothing changes in `single` mode.
+3. Agent 01 updates API.md and ARCHITECTURE.md §8 when phase 1 and phase 2 merge.

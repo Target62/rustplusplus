@@ -894,3 +894,439 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 **Agent 11:** update the SECURITY.md rows (status "planned") to the residual and threats above
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
+
+## ADR-0018 — Running more than one API instance (F-08d) · Proposed (needs lead approval; Agent 11 review requested) · 2026-12-07
+
+Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
+(`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
+service). Several pieces of state live in process memory and several jobs run on a timer in
+every process. The inventory below is complete for `services/api/src` at that commit; rows 1–15
+break or change with N > 1 instances, row 16 is already cluster-safe and listed so nobody
+re-solves it.
+
+| # | State or job | Where | What happens with N > 1 |
+|---|---|---|---|
+| 1 | Rate limiter (13 classes, sliding minute, sharded `HashMap`) | `state.rs:23,72`; `ratelimit.rs:165-239`; class table `ratelimit.rs:37-51` | Each instance counts only the requests it serves. A client whose requests are spread over all instances gets up to N × every budget. |
+| 2 | Realtime socket caps (per user 8, per IP bucket 64, SEC-021) | `hub.rs:63,82-86,142-162`; `realtime.rs:107-123` | Caps are per instance: up to N × 8 sockets per user and N × 64 per IP bucket. |
+| 3 | Realtime connection map and delivery | `hub.rs:59` (`conns`), `hub.rs:325-350` (`send_filtered`) | A message reaches only sockets on the instance that produced it: (a) the ingest fan-out `realtime::publish_ingest` (`realtime.rs:472`; `publish_inner` filters by the *local* `connected_users`/`connected_staff`, `realtime.rs:446,578-581`) reaches only players connected to the instance that received the plugin's batch; (b) `HighlightDetected` (`highlights.rs:503-516`) reaches the owner only if their socket is on the instance that finalized it, and there is no redelivery path, so a miss is a lost auto-clip (with N = 2 and random routing, about half); `status = 'delivered'` is set only on a local delivery; (c) `ClipQuarantined` (`verifier.rs:573`) reaches only sockets on the instance whose verifier ran. |
+| 4 | Pushed revocation `Goodbye{session_revoked}` (F-31) | `hub.rs:253` called from `auth/mod.rs:351` (`revoke_family`), `auth/mod.rs:407` (`revoke_user_families`), `auth/refresh.rs:325` (reuse) | Only sockets on the revoking instance close at once; the others close at their next revalidation (`realtime.rs:312`, `CSL_WS_REVALIDATE_S`, default 60 s). `Hub::revoke_user` (`hub.rs:263`) has no production caller. |
+| 5 | Graceful shutdown `Goodbye{server_shutdown}` | `lib.rs:98`, `hub.rs:272` | Local by design; already correct for N > 1 (clients reconnect elsewhere, m-5). |
+| 6 | Highlight engines, one per game server | `highlights.rs:98` (`engines`), `:397` (`process`), `:419` (`tick`), `:348` (`save_snapshots`), `:286` (`restore`, run at start `main.rs:207-213`), driver `:522` (`spawn_background`, `main.rs:215`) | Each instance runs engines for the batches it happens to receive, so one server's event stream is split across instances: multi-kills, clutches and windows are mis-detected or missed. Highlight ids are deterministic (`crates/csl-highlights/src/id.rs:25-43`), which deduplicates *identical* detections only. Every instance restores *all* snapshots at start and ticks them; snapshot rows are last-writer-wins with partial state, so a later restore loses events. |
+| 7 | Delayed engine stats ring (SEC-307) | `highlights.rs:101,180-212` | `GET /v1/admin/stats/telemetry` (`admin.rs:918`) and `GET /v1/monitor/telemetry` (`monitoring.rs:62`) answer with whichever instance's partial engine the request reached. |
+| 8 | Maintenance main loop: prune, pending deletions, retention | `maintenance.rs:355-411`; `prune` `:122-172`; deletions `:175` → `account.rs:492-501` (no claim); retention `:180` → `account.rs:574-689` | Runs N times concurrently. Correct but redundant; see the per-job table in Decision 5. |
+| 9 | sha256 verifier and file-audio recheck loop | `maintenance.rs:282-320`; claims `verifier.rs:187-250` (`FOR UPDATE SKIP LOCKED` + lease), `:718-734` | Designed to share the queue; N instances give N × `CSL_MAINT_SHA256_CONCURRENCY` parallel object reads. |
+| 10 | Maintenance job panic counter | `maintenance.rs:266` (`JOB_PANICS`, static) → `maintenance_job_panics` in `admin.rs:1039` and `monitoring.rs:49` | Per process: the alert poller sees the counter of whichever instance it reached. |
+| 11 | ADR-0017 epoch key ring and its timer | `crypto.rs:160-175`; `state.rs:28,64`; tick `maintenance.rs:370-373,392` | Per process by design (RC-1). A retry window armed on instance A is unusable on B: `key_unavailable`, i.e. reuse and family revocation (today's behaviour with the window off). |
+| 12 | ADR-0017 refresh counters | `auth/refresh.rs:90-100`; `state.rs:30`; logged in the prune arm `maintenance.rs:389` | Per process; fine as logs. Coupled to prune: if prune ran on one instance only, the others would stop logging their counters. |
+| 13 | Hub `dropped_slow` counter | `hub.rs:62,341` | Per process, logs/tests only. No change needed. |
+| 14 | Environment-derived policies (`LazyLock`) | `ratelimit.rs:379` (proxies), `quota.rs:91`, `account.rs:552` (retention), `auth/browser.rs:72`, `admin.rs:895` | Not state, but every instance must run the same environment (and the same version, outside a rolling deploy). |
+| 15 | Dev in-memory object store | `main.rs:39`, `dev_store.rs:59-71` | Objects exist in one process only. Must never run with N > 1. |
+| 16 | Already cluster-safe (database-backed) | seq guard row lock `seqguard.rs:200`; upload capacity `pg_advisory_xact_lock` `uploads.rs:69,88`; monitoring-credential create lock `monitoring.rs:30` and audit throttle `auth/monitor.rs:154,191`; Steam nonces; device flow; refresh rotation locks (ADR-0017 Decision 6); per-request token checks; socket revalidation; startup migrations (`CSL_AUTO_MIGRATE`, default on, `config.rs:240`, `main.rs:186`: sqlx's migrator takes an advisory lock) | No change. |
+
+Constraints: PostgreSQL 16 is the only shared service the project has (ADR-0008). No wire
+change (ADR-0003). With the default configuration a single instance must behave exactly as today.
+ADR-0012/0012a, ADR-0016, ADR-0017 and SEC-307 must hold unchanged.
+
+Decision:
+1. **Cluster mode is opt-in.** `CSL_CLUSTER_MODE=single` (default) keeps every code path of
+   today: direct hub calls, in-process engine, maintenance in the process. `postgres` turns on
+   Decisions 2–8. Any other value is a startup error, and so is `postgres` with the dev memory
+   store (row 15). All instances of one deployment use the same mode.
+   * `CSL_DATABASE_SESSION_URL` (optional, default `CSL_DATABASE_URL`) is used for two dedicated
+     connections per instance: the listener (2) and the leader session (4). Both need a real
+     session: `LISTEN` and session advisory locks do not work through a transaction-mode pooler
+     (PgBouncer `pool_mode=transaction`, the pooled endpoints of hosted Postgres). At startup in
+     `postgres` mode the instance runs `LISTEN`, sends itself a probe notification and fails
+     startup if it does not arrive within 5 s.
+   * Mixed-mode guard: every instance, in either mode, tries the session lock `CSLSINGL`
+     (`0x4353_4C53_494E_474C`). In `single` mode it holds it; failing to get it logs `error`
+     every 60 s ("another csl-api instance in single mode uses this database; realtime, rate
+     limits and highlights are wrong; see ADR-0018"; expected for a few seconds during a deploy).
+     In `postgres` mode it takes and releases it at once; failing means a `single` instance is
+     live and logs the same error. Warn only, never refuse to start (rolling deploys overlap).
+     The cost in `single` mode is one idle connection.
+2. **Cross-instance delivery: `LISTEN/NOTIFY`, payloads are ids only and only hints.**
+   * One channel, `csl_cluster_v1`. Every instance holds one `LISTEN` connection
+     (`sqlx::postgres::PgListener` on the session URL) for its whole life.
+   * Payload: compact JSON `{"v":1,"k":<kind>,…}`, built only from the typed enum below. The
+     encoder rejects anything over **7,000 bytes** (PostgreSQL's hard limit is 8,000 bytes per
+     payload). These payloads are internal to `services/api` (same binary on both ends, versioned
+     by `v`), not shared contracts, so they live in `services/api`, not `csl-contracts`.
+
+     | `k` | Fields | Sent by | Every listener does |
+     |---|---|---|---|
+     | `rf` | `f`: family ids, at most 150 per message (chunked) | after the commit in `revoke_family`, `revoke_user_families`, the reuse branch | If a local socket has one of these families: `SELECT id FROM token_families WHERE id = ANY($1) AND (revoked_at IS NOT NULL OR expires_at <= $now)`; close exactly those (`Goodbye{session_revoked}`). |
+     | `hl` | `h`: highlight id, `u`: owner user id (routing hint) | in the transaction that inserts the highlight (`ON CONFLICT DO NOTHING`; no notification when nothing was inserted) | If `u` has local sockets: load `body, user_id` by `h`; deliver `HighlightDetected` to the sockets of the row's `user_id` (a mismatch with `u` is dropped and logged); then `UPDATE … SET status='delivered' WHERE id=$1 AND status='detected'`. |
+     | `cq` | `c`: clip id, `u`: owner user id | after the quarantine commit (`verifier.rs:568-579`) | If `u` has local sockets: check `quarantined_at IS NOT NULL` and `owner_id` on the row, then send `ClipQuarantined` to the row's owner. |
+     | `in` | `o`: outbox row id, `s`: server id | in the ingest transaction (`telemetry::persist_batch`) | Realtime: if any local socket exists, load the outbox row and its events and run today's `publish_inner` against the local hub (ADR-0012 views computed per recipient exactly as now). Engine leader: also feed the engine (Decision 4). |
+
+   * **Outbox for anything that does not fit.** A batch can hold 500 events
+     (`MAX_BATCH_EVENTS`), and its accepted `seq`s alone can exceed 8,000 bytes, so the ingest
+     fan-out always goes through a row: `realtime_outbox (id identity, created_at,
+     server_id, secret_epoch, seqs bigint[], touched uuid[], ended jsonb)`, written in the same
+     transaction as the events. A listener reloads the accepted events by the primary key
+     `(server_id, secret_epoch, seq = ANY(seqs))` and the per-event match id from
+     `telemetry_events.match_id` (Agent 08 confirms that column always equals
+     `IngestOutcome.event_matches`; otherwise add an `event_matches uuid[]` column). Rows older
+     than 10 min are deleted by prune.
+   * **Atomicity and ordering.** A notification sent inside a transaction is delivered only at
+     commit and never after a rollback. PostgreSQL delivers notifications in commit order, so
+     two batches of one server arrive everywhere in the order they committed; within one
+     instance the listener processes them in that order (one FIFO task). Revocations go to a
+     separate priority queue so a slow ingest fan-out never delays a `Goodbye`. Each sender
+     awaits its commit before sending the next message, which keeps today's order of
+     "match update, then highlight" for one batch. PostgreSQL folds identical payloads within
+     one transaction; every payload carries a unique id, so nothing is folded by accident.
+   * **The origin delivers through the listener too.** In `postgres` mode no code path calls the
+     hub's delivery directly; there is exactly one delivery path, at the cost of one round trip.
+   * **Missed notifications.** Notifications are transient: those sent while the listener is
+     disconnected are lost. The listener uses `try_recv`, which returns `None` when the
+     connection was lost and re-established, and then runs **catch-up** with `t_lost` = time of
+     the last successful receive or heartbeat:
+     1. revocations: check the families of *all* local sockets in one query and close the
+        revoked or expired ones;
+     2. outbox: process rows with `created_at >= t_lost - 5 s` in id order, skipping ids already
+        processed (an in-memory set of the last 2 min). The 5 s cover instance clock skew (NTP
+        is required) and identity values that commit out of order;
+     3. highlights: deliver rows with `status = 'detected' AND created_at >= t_lost - 5 s` whose
+        `user_id` has a local socket. Duplicates are harmless: the desktop drops a
+        `HighlightDetected` id it has already seen (`apps/desktop/src-tauri/src/core.rs:794`);
+     4. engine leader only: Decision 4.
+     The in-process queues are bounded (4,096 entries). The receive loop never blocks on the
+     database: on overflow it drops, sets `t_lost`, and runs catch-up, so the server-side
+     notification queue is always drained (a listener that stops reading blocks queue cleanup
+     for the whole cluster and, at the 8 GB queue limit, makes every `NOTIFY`, and so every
+     ingest commit, fail).
+   * **Readiness.** In `postgres` mode `/health/ready` answers 503 when the listener has been
+     disconnected for more than 10 s, so the load balancer sends new sockets to instances that
+     receive events. The 60 s socket revalidation stays as the backstop for row 4.
+   * **Redis is not needed.** The message rate is low (Performance budget), Redis pub/sub is
+     at-most-once as well (the same catch-up would be needed), and it would add a stateful
+     service, a secret and a failure mode. Reconsider if the measured notification rate exceeds
+     the budget or N > 6.
+3. **Rate limits and socket caps stay per instance (accepted approximation).** Every class keeps
+   its configured budget per instance. A client whose requests reach all N instances can make up
+   to N × the budget; an honest client is unaffected. No class is divided by N: per-request load
+   balancing spreads one client's requests randomly, so a per-instance budget of `ceil(L/N)`
+   would refuse honest clients near small limits (`AccountExportUser`, 2/min, would become 1
+   per instance at N = 2, and a client's two exports land on the same instance half of the time).
+
+   | Class (default/min) | N = 2 | N = 3 | Why acceptable |
+   |---|---|---|---|
+   | `AuthIp` 60 | 120 | 180 | Protects the DB; 180/min from one address is negligible load. |
+   | `DeviceStartIp` 10 | 20 | 30 | Rows pruned after 1 day; botnets and IPv6 /64 rotation dominate anyway. |
+   | `CodeMissIp` 20 | 40 | 60 | 27^8 ≈ 2.8·10^11 user codes: at 60 guesses/min and 100 live codes, success chance per address per 10 min code lifetime ≈ 2·10^-7. |
+   | `DevicePollIp` 600 | 1,200 | 1,800 | Cheap indexed read. |
+   | `PresignUser` 120 | 240 | 360 | Authenticated; CPU-only signing. |
+   | `UploadCreateUser` 30 / `UploadCompleteUser` 60 | 60 / 120 | 90 / 180 | Authenticated; capacity and quotas are enforced in the DB under an advisory lock (`uploads.rs:69,88`). |
+   | `AccountExportUser` 2 / `AccountDeleteUser` 3 | 4 / 6 | 6 / 9 | Authenticated, per user; bounded work. |
+   | `TelemetryIp` 1,200 | 2,400 | 3,600 | HMAC-authenticated game servers. |
+   | `WsUpgradeIp` 120 / `WsUpgradeUser` 30 | 240 / 60 | 360 / 90 | These protect each instance's resources, so per instance is the right unit. |
+   | `MonitorCredential` 30 (ADR-0016 already says per process) | 60 | 90 | Read-only aggregate counters. |
+   | Socket caps per user 8 / per IP bucket 64 | 16 / 128 | 24 / 192 | Per-instance memory guard; ADR-0012 views do not depend on socket count. |
+
+   The table holds for N ≤ 3, the largest N this ADR supports without revisiting. A shared
+   store (a PostgreSQL `UNLOGGED` counter table behind a local pre-check, or Redis) is rejected
+   for now: it costs a write per request, including unauthenticated ones, so it turns the
+   limiter into a database load amplifier and makes every 429 depend on database health.
+   Revisit if N > 3 or abuse is observed, for the named classes only.
+4. **Singleton roles by session advisory lock, with fencing.** Two roles, each its own lock so
+   they can live on different instances: `engine` (`CSLLDENG`, `0x4353_4C4C_4445_4E47`) and
+   `maintenance` (`CSLLDMNT`, `0x4353_4C4C_444D_4E54`). They share the bigint advisory key space
+   with the existing transaction locks (`CSLUPCAP`, `CSLMONCR`, `hashtextextended` keys); the
+   constants differ.
+   * **Election.** Each instance holds one leader-session connection (session URL). On it, every
+     5 s, it tries `SELECT pg_try_advisory_lock($key)` for each role it does not hold. The
+     session sets `tcp_keepalives_idle = 10`, `tcp_keepalives_interval = 5` and
+     `tcp_keepalives_count = 3`, so the server detects a vanished leader and releases its locks
+     about **25 s** after its last packet (without these settings, OS defaults can keep a dead
+     session and its locks for hours).
+   * **Self-demotion first.** A leader runs `SELECT 1` on that connection every 5 s with a 3 s
+     timeout. On an error or a timeout it demotes at once: it stops the role's tasks, drops its
+     in-memory engines *without* flushing them, closes the connection (which releases the locks
+     if the server still sees it), reconnects and competes again. Demotion takes at most
+     about 8 s after the leader loses the database, before the server can release the lock
+     (about 25 s), so two leaders of one role never act at the same time.
+   * **Fencing.** Every write that is only correct for the current engine leader runs on the
+     leader-session connection: snapshot upserts, the engine stats row (Decision 7), and the
+     highlight `INSERT … ON CONFLICT DO NOTHING` with its `hl` notification. A demoted leader's
+     session is gone, so its late writes fail instead of overwriting the new leader's snapshot.
+     Maintenance needs no fencing: every job is idempotent (Decision 5); leadership there only
+     avoids redundant work.
+   * **Engine leader.** In `postgres` mode, ingest no longer calls `sink.process`
+     (`telemetry.rs:198,203-219`): it persists, writes the outbox row and sends `in`, and the
+     plugin's ack returns after that commit (it no longer waits for the engine; ingest never
+     failed on engine errors anyway). The engine leader feeds its engines from `in`
+     notifications (events loaded by outbox `seqs`, match ids from the rows), runs `tick` and
+     snapshots (`spawn_background`), and publishes finalized highlights through `hl`.
+     * On acquiring the role it runs today's `EngineSink::restore` (snapshots, then replay of
+       `telemetry_events` received since `taken_at - 120 s`). It already listens, so batches
+       that commit during the restore are queued and applied afterwards; the engine drops
+       duplicate event ids, as in today's restore.
+     * After a listener reconnect it replays events with `received_at >= t_lost - 120 s`
+       (`REPLAY_MARGIN_MS`, `highlights.rs:110`) into its live engines.
+     * Startup in `postgres` mode does not restore (`main.rs:207-213`); only the leader does.
+     * Graceful shutdown: flush snapshots on the session connection, then
+       `pg_advisory_unlock`, so the next leader takes over within one 5 s poll.
+     * **One engine leader for all game servers.** Engine work is in-memory and small per
+       event. Per-server sharding (`pg_try_advisory_lock` per server) is deferred until
+       BENCHMARKS.md shows the engine above half a core.
+   * **Failover cost.** Crash with a clean TCP close: a new leader within about 5 s plus the
+     restore time. Silent loss: about 25 s plus 5 s plus the restore time, target **≤ 40 s**. No
+     highlight finalizes during the gap. They finalize late, after the restore. A highlight whose
+     window has left the player's replay buffer by then (default 150 s,
+     `DEFAULT_REPLAY_BUFFER_SECONDS`) is lost, as with today's restarts and deploys.
+5. **Maintenance: per-job verdict.**
+
+   | Job | Concurrent runs today | Decision (`postgres` mode) |
+   |---|---|---|
+   | prune: expired access tokens, steam nonces, device requests, families, monitoring credentials | Idempotent `DELETE`s; concurrent runs block on the same rows and the loser deletes nothing. Two large concurrent deletes can deadlock (40P01), which aborts that run until the next interval. | Maintenance leader only. Also prunes `realtime_outbox` (> 10 min) and `api_instances` (unseen > 10 min). |
+   | prune: ADR-0017 nonce erasure (`maintenance.rs:134-144`) | `FOR UPDATE SKIP LOCKED`: safe. | Leader only, like the rest of prune. |
+   | prune: `seqguard::prune` (`seqguard.rs:211`) | Idempotent `DELETE … USING`: safe. | Leader only. |
+   | prune: `abort_stale_reservations` (`uploads.rs:478-492`) | `UPDATE … RETURNING` re-checks `state = 'creating'`, and each run resets only the clips it returned: safe. | Leader only. |
+   | pending deletions (`account.rs:492-501`) | No claim: every instance selects the same keys and calls the store's `DELETE` for each (idempotent, `NotFound` handled); failures count `attempts` N times. Safe but N × object-store calls. | Leader only (no claim needed then). |
+   | retention (`account.rs:574-689`) | `DELETE … IN (SELECT … LIMIT)` batches overlap: wasted work, no harm. The clip `HEAD` loop runs N times over the same clips (N × class-B object-store requests); inserts and deletes are idempotent. | Leader only. |
+   | sha256 verifier and recheck (`verifier.rs`) | Built for sharing (`SKIP LOCKED` + lease). | **All instances**, unchanged. Operators size `CSL_MAINT_SHA256_CONCURRENCY` knowing N × it reads run at once. |
+   | ADR-0017 key-ring tick (`maintenance.rs:392`) | Per process by design. | All instances, own ticker. |
+   | Refresh counter log (`maintenance.rs:389`) | Coupled to the prune arm. | All instances: moves to its own ticker (same interval), so non-leaders keep logging. |
+   | Highlight tick and snapshots (`highlights.rs:522`) | Unsafe (row 6). | Engine leader only (Decision 4). |
+6. **ADR-0017: the retry window stays per instance.** The key ring is never shared.
+   * A rotation armed on instance A can be replayed only on A. A replay that reaches another
+     instance, or straddles a restart or deploy, is reuse with reason `key_unavailable`: the
+     family is revoked, which is exactly today's outcome with the window off. With per-request
+     balancing a retry returns to A with probability about 1/N, so the window covers about 1/N
+     of lost responses. The default stays `CSL_REFRESH_GRACE_S=0`.
+   * Recommendation for multi-instance deployments: keep `0` unless the proxy routes by client
+     IP. Caddy's `lb_policy client_ip_hash` would do; Agent 13 validates it before documenting
+     it. The `key_unavailable` counter (per instance, logged) measures the effect.
+   * **Shared key ring: rejected.** Storing epoch keys in PostgreSQL puts them in WAL, PITR,
+     replicas and dumps, which RC-1 and D17-01 forbid. Sending them over `NOTIFY` is no better:
+     the queue is kept on disk in `pg_notify/`, and any session that can connect may `LISTEN`.
+     A key-distribution service is new infrastructure.
+   * **Considered and deferred:** storing the arming instance's id on the token row and
+     answering a misrouted replay with Fly's `fly-replay` header. It is platform-specific, and
+     hosting is undecided.
+7. **Health counters become cluster-wide; SEC-307 is preserved.**
+   * `api_instances (id uuid PK, started_at, last_seen_at, version, roles text[], job_panics
+     bigint)`, `UNLOGGED`: each instance upserts its row every 15 s. In `postgres` mode
+     `maintenance_job_panics` (admin and monitor storage views) is the sum over rows seen within
+     60 s, which for one instance equals today's value. In `single` mode it is the local counter
+     as today.
+   * The engine leader writes `delayed_stats()` (already at least 60 s old) every snapshot tick
+     (5 s) into `engine_stats_snapshots (id smallint PK CHECK (id = 1), stats jsonb,
+     written_at)`. On every instance in `postgres` mode, `sink.stats()` serves that row, so both
+     telemetry-stats routes give the same answer everywhere.
+   * The served data stays at least 60 s old (SEC-307); the upper bound grows from 60–75 s to
+     60–80 s for a steady poller, within the ADR-0012a addendum's "thresholds tolerate the lag".
+     Before the first row exists the answer is the empty result, as before the first snapshot
+     today.
+   * Refresh counters and `dropped_slow` stay per-instance log lines (they carry the instance
+     id).
+8. **Deploys.** Run `csl-api migrate` as the release step with `CSL_AUTO_MIGRATE=false`
+   (concurrent auto-migration is serialized by sqlx's lock, but a release step fails earlier and
+   once). Migrations must be expand/contract across one version, because old and new instances
+   overlap during a rolling deploy. A `v` or `k` this build does not know is ignored and counted.
+   The backstops (revalidation, catch-up) cover messages from a newer sender.
+
+Failure modes:
+
+| Failure | Effect | Handling |
+|---|---|---|
+| Listener connection lost | Notifications during the gap are lost on that instance | `try_recv` reconnect triggers catch-up (2); readiness 503 after 10 s; revalidation (60 s) backstop. |
+| Listener stalls (process frozen, connection alive) | The server-side queue cannot be cleaned up; at 8 GB every `NOTIFY` fails, so ingest commits fail and the plugin retries | Receive loop never blocks (overflow causes catch-up); Agent 13 alerts on `pg_notification_queue_usage() > 0.1`. |
+| Payload over 7,000 bytes | The encoder refuses | Revocations are chunked; ingest always uses the outbox; a test covers the largest cases. Never truncated. |
+| Engine leader crashes | No highlights until the takeover | Lock released on close or after about 25 s; new leader restores (≤ 40 s target); late highlights may miss the replay buffer (as on a restart). |
+| Engine leader partitioned from PostgreSQL | It cannot write | Demotes within about 8 s; fenced writes fail; the server releases the lock after about 25 s. |
+| Maintenance leader dies mid-run | The run stops | Jobs are idempotent and bounded; the next leader runs them at its next interval. |
+| PostgreSQL down | Everything down (as today) | Re-election and catch-up when it returns. |
+| Transaction pooler in the session URL | `LISTEN` and session locks silently broken | Startup probe fails startup (1). |
+| A `single`-mode instance next to others | Today's broken behaviour | Guard lock logs `error` every 60 s (1). |
+| Mixed versions during a deploy | Unknown kinds ignored | Counter, backstops, expand/contract migrations (8). |
+| Duplicate delivery after catch-up | Repeated `HighlightDetected`, `ClipQuarantined`, `MatchUpdate`, feed events | Desktop drops seen highlight ids; the others are state updates or idempotent in the UI (Agent 07 confirms for `feed_event`). |
+| Instance clock skew | Catch-up windows off by the skew | NTP required; 5 s margin; the window uses the writer's `created_at`. |
+
+Security considerations:
+* **No secrets or token material in payloads, ever.** Payloads carry only UUIDs (families,
+  users, highlights, clips, servers) and an outbox row id. They never carry tokens, token hashes,
+  nonces, MACs, epoch keys or epoch ids, IP addresses, telemetry content or round state.
+  * Reason: PostgreSQL has no per-channel privileges. Any session of any role that may connect
+    to the database can `LISTEN` on and `NOTIFY` to any channel. Payloads also pass through the
+    on-disk `pg_notify/` queue and can appear in server logs (`log_statement`), so they are
+    visible to database operators.
+  * The encoder accepts only the typed enum (no free text), and a test asserts that every
+    encoded payload consists of `v`, `k` and ids.
+* **Channel authorization is database CONNECT authorization.** Payloads are therefore hints, and
+  every handler re-reads the deciding facts from the tables. Concretely:
+  * A spoofed `rf` cannot close a live session (the family must be revoked or expired in
+    `token_families`).
+  * A spoofed `hl` or `cq` can only re-send a real highlight or quarantine notice to its rightful
+    owner (owner from the row, never the payload).
+  * A spoofed `in` can only repeat an existing batch's ADR-0012 views.
+
+  The worst a database-connected attacker achieves is extra reads and repeated messages, or
+  holding an advisory lock forever (no engine leader). That is denial of service inside a trust
+  boundary that already allows reading the whole database. The runbook gives the API its own
+  database role and revokes `CONNECT` from `PUBLIC` (Agent 13).
+* **ADR-0012/0012a unchanged:** recipient views are computed by the delivering instance from the
+  database, as today; no payload holds live-round information.
+* **ADR-0017 unchanged:** key material never leaves the process (6).
+* **SEC-307 unchanged:** stats served are at least 60 s old (7).
+* **ADR-0016 unchanged:** monitoring routes, credential and audit are unchanged. Only the limit
+  multiplies (3), as ADR-0016 already states.
+* **Outbox rows** reference events already stored in `telemetry_events` (same retention) and
+  live 10 min.
+* **No new credentials.** The session URL uses the same role and secret store as
+  `CSL_DATABASE_URL`.
+
+Performance budget (targets; Agent 10 measures them and records the method in BENCHMARKS.md
+before multi-instance is documented as supported; nothing here is a measured claim):
+* Notifications: at most 100/s sustained (expected peak: 16 servers × 1 batch/s plus a few
+  highlights/min); payloads typically under 200 bytes. Commits that `NOTIFY` are serialized by
+  PostgreSQL, so measure ingest throughput at 2× the expected peak.
+* Ingest: one extra `INSERT` (outbox) and one `pg_notify` per batch; p99 ack latency grows at
+  most 10 % over `single` mode.
+* Fan-out: per batch and instance *with local sockets*: one outbox read plus one primary-key
+  event read, plus today's `publish_inner` queries. Instances without sockets read nothing.
+* Latency: cross-instance `Goodbye{session_revoked}` p99 ≤ 1 s (the F-31 bound);
+  `HighlightDetected` adds at most 300 ms p99 over `single` mode (two notification hops);
+  engine failover ≤ 40 s.
+* Connections: N × (`CSL_DB_MAX_CONNECTIONS` (20) + 2), which must fit PostgreSQL's
+  `max_connections` with reserve (N = 3: 66 of the default 100).
+
+Migration and rollout:
+* **Phase 0, `single` unchanged.**
+  * One forward-only migration adds `realtime_outbox`, `api_instances` and
+    `engine_stats_snapshots`; `single` mode never writes them.
+  * Add `CSL_CLUSTER_MODE` and `CSL_DATABASE_SESSION_URL`, the guard lock, and the separate
+    refresh-counter ticker.
+* **Phase 1, transport.** Bus, listener and catch-up behind `postgres` mode, for `rf`, `hl`,
+  `cq` and `in`.
+* **Phase 2, singleton roles.** Leader election, engine leader, maintenance leader and the
+  cluster-wide counters.
+* **Phase 3, supported.**
+  * The two-instance test suite is green in CI.
+  * Agent 10 has measured the budget and Agent 11 has reviewed.
+  * Then the deploy docs allow N = 2 (Fly two machines; compose two `api` replicas only after
+    Agent 13 validates Caddy with several upstreams). N = 3 is allowed after a load test at N = 3.
+* **Rollback:** scale to one instance and set `single`. The new tables are ignored; no data
+  migration is needed.
+* **Until phase 3:** the deploy files keep "exactly ONE machine".
+
+Alternatives:
+* **Redis pub/sub and a Redis limiter:** rejected for now (2, 3).
+* **Shared PostgreSQL rate-limit table:** rejected for now (3).
+* **Polling the outbox instead of `NOTIFY`:** rejected. Every instance would poll several times
+  per second even when idle, and latency would equal the poll interval. Polling stays as
+  catch-up only.
+* **Sticky routing per user instead of fan-out:** does not work. Events originate on whichever
+  instance received the game server's batch or ran the job, not on the user's instance.
+* **Per-instance engines with telemetry routed by server:** rejected. It needs load-balancer
+  routing on a request header, which neither Caddy's current config nor the Fly example has. The
+  engine leader needs none.
+* **Logical decoding (`wal2json`) as the bus:** rejected. It needs replication slots and
+  privileges, and a stalled slot retains WAL.
+* **Shared ADR-0017 key ring:** rejected (6).
+
+Consequences:
+* No wire change, no contract change, `PROTOCOL_VERSION` unchanged. The default `single` mode
+  keeps today's behaviour; its only addition is one idle connection for the guard lock.
+* In `postgres` mode:
+  * Revocations, highlights, quarantine notices and the match fan-out reach every instance.
+  * Exactly one engine and one maintenance loop run.
+  * Monitoring counters are cluster-wide.
+* Rate limits and socket caps are N × per client; the table in 3 is the accepted bound for
+  N ≤ 3.
+* The ADR-0017 window covers about 1/N of lost responses.
+* Highlights arrive later during an engine failover.
+* Each instance holds two more database connections.
+* F-08d is resolved by this design once phases 0–3 are done.
+* API.md (Agent 01) is updated with the implementation: the "process-local (F-08d)" notes on
+  realtime limits, revocation push and telemetry stats.
+
+**Implementation tasks.** Each task is one small change with its own tests.
+
+*Agent 08 (backend):*
+1. Config and guard (1): `CSL_CLUSTER_MODE`, `CSL_DATABASE_SESSION_URL`, startup errors
+   (unknown mode; `postgres` with the memory store), the `LISTEN` self-probe and the `CSLSINGL`
+   guard. Tests: parsing; probe failure stops startup; guard logs when two `single` states
+   share a database.
+2. Migration `…_adr0018_cluster.sql` with the three tables (2, 7). Test: `single` mode leaves
+   them empty after the existing suite.
+3. `cluster::bus`: the typed message enum, encoder and decoder (7,000-byte cap, `v` check,
+   unknown kinds ignored and counted), `rf` chunking, and a `LocalBus`/`PgBus` split so `single`
+   mode keeps the direct hub calls. Tests: cap; 1,000 families chunk into notifications of
+   ≤ 150; every payload contains only `v`, `k` and ids.
+4. `cluster::listener`: `PgListener` on the session URL; the `try_recv` loop; bounded queues
+   (priority revocations, FIFO for the rest); overflow and reconnect run catch-up (2); readiness
+   503 after 10 s disconnected. Test: `pg_terminate_backend` on the listener's pid triggers
+   catch-up.
+5. Revocation via `rf` (row 4 call sites) with the database re-check. Test: a raw `NOTIFY` for a
+   live family closes nothing.
+6. `hl` from `store_and_push` (insert and notify in one transaction, on the leader session
+   connection) and `cq` from the verifier, with handlers. Test: a mismatched `u` is not
+   delivered.
+7. Ingest outbox (`persist_batch` transaction) and `in` handler running `publish_inner` on the
+   local hub. Test: a golden sequence of messages per socket is identical in `single` and
+   `postgres` mode for a scripted match.
+8. `cluster::leader`: session connection with keepalive settings, 5 s `pg_try_advisory_lock`
+   for `CSLLDENG` and `CSLLDMNT`, a 5 s/3 s heartbeat, demotion, unlock on shutdown, and a
+   `watch` of roles. Tests: two electors give one leader per role; killing the leader's session
+   moves the role within 35 s; a demoted leader's fenced write fails.
+9. Engine leader (4): ingest stops calling `sink.process` in `postgres` mode; the leader feeds
+   from `in`, restores on acquisition, replays after a reconnect, and writes the stats row; on
+   non-leaders `sink.stats()` reads the row.
+10. Maintenance split (5): the three jobs run only under `CSLLDMNT`; the verifier runs
+    everywhere; the key tick and the refresh-counter log get their own tickers; prune covers the
+    outbox and `api_instances`.
+11. `api_instances` heartbeat and the summed `maintenance_job_panics` (7).
+12. Update the module docs in `hub.rs`, `ratelimit.rs`, `realtime.rs` and `highlights.rs`, and
+    README "Operations notes". Send API.md wording requests to Agent 01.
+
+*Agent 13 (deploy):*
+1. `env.example` and `check-env-reference.sh`: the two new variables.
+2. A `infra/deploy/README.md` section "Running more than one instance":
+   * every instance in `postgres` mode;
+   * a session URL that is direct or a session-mode pooler, never transaction mode;
+   * `max_connections` sizing;
+   * `csl-api migrate` as the release step with `CSL_AUTO_MIGRATE=false`, and expand/contract
+     migrations;
+   * NTP;
+   * a dedicated database role and `REVOKE CONNECT … FROM PUBLIC`;
+   * ADR-0017 guidance (6);
+   * rollback.
+3. Fly and compose, after phase 3 only:
+   * `fly.toml.example`: two machines and `kill_timeout` ≥ 30 s for the snapshot flush and
+     unlock.
+   * Compose: validate Caddy with several `api` upstreams (and `client_ip_hash` if offered for
+     6) before documenting it.
+4. Alerting: a check for `pg_notification_queue_usage() > 0.1` and for engine-stats staleness
+   (`written_at` older than 2 min means no engine leader).
+   * The poller has only the HTTP monitor routes today. Either run the SQL check from the backup
+     container's `psql`, or ask Agent 01 for an additive, optional field in
+     `MonitoringStorageHealth`.
+
+*Agent 12 (QA):* a two-instance harness: two `AppState`s served on two ports in one test process
+(or two `csl-api` processes), `postgres` mode, **one PostgreSQL database** (TESTING.md URL), and a
+helper to open a socket on a chosen instance. Tests:
+1. Revocation: a socket on B; logout, refresh reuse and a role change on A each produce
+   `Goodbye{session_revoked}` on B within 1 s.
+2. Highlight: telemetry posted to A for a player connected to B. B delivers `HighlightDetected`
+   once; the row is `delivered`; exactly one highlight row exists, also after a forced engine
+   failover and replay.
+3. ADR-0012: a match whose batches alternate between A and B. Sockets on both instances receive
+   the same sequence: no mid-round feed, and each round's dump before its `RoundEnded`.
+4. Leadership: exactly one engine leader and one maintenance leader. Terminating the leader's
+   session moves the roles within 40 s, and the demoted leader's snapshot write fails.
+5. Missed notifications: terminate B's listener; commit a revocation and a highlight during the
+   gap; after reconnect the socket is closed and the highlight is delivered.
+6. Spoofing: a raw `NOTIFY` from a separate connection (`rf` for a live family; `hl` with a
+   wrong `u`) changes nothing.
+7. Size: 1,000-family revocations and a 500-event batch pass (chunking, outbox).
+8. `single` mode regression: the existing suite passes unchanged with the default config.
+9. Rate limits pin the documented semantics: the 61st `AuthIp` request in a minute is 429 on A
+   and 200 on B.
+
+*Others:* Agent 10 measures the budget (BENCHMARKS.md). Agent 11 reviews this ADR before it is
+Accepted, and the implementation PRs. Agent 07 confirms that the desktop handles repeated
+`feed_event` and `match_update` idempotently (highlight ids are already deduplicated). Agent 01
+updates API.md and ARCHITECTURE.md §8 with the implementation.
