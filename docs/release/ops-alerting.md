@@ -151,6 +151,13 @@ queue; players see no change; the check is staff-only and never rejects a clip.
 Optional alerting: page on new `clip.quarantine` rows with `detected_by = file_audio_recheck` and
 on `clip.file_audio_recheck_failed`; count `clip.file_audio_understated` as info.
 
+## Refresh retry window counters (ADR-0017)
+
+The `refresh counters` log line (not a monitor endpoint) and the gate for `CSL_REFRESH_GRACE_S`
+are described in `infra/deploy/README.md`, section "Refresh retry window (ADR-0017)". Alert on
+sustained `access_used`, `successor_used` or `derivation_mismatch` reuse; a rise in `ip_mismatch`
+means turn the window off.
+
 ## Out of scope
 
 No Prometheus, Grafana or alert manager. If one is introduced later, the same fields should be

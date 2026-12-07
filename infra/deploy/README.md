@@ -152,6 +152,66 @@ contains a migration (`backup-postgres.sh` one-shot).
 6. Take a backup, run `--verify`.
 7. Register the first game server (`POST /v1/admin/servers`) and note the one-time secret.
 8. Uptime monitor on `/health/ready` (UptimeRobot/BetterStack free tier), alert to the team channel.
+9. Keep `CSL_REFRESH_GRACE_S=0` until the gate in "Refresh retry window (ADR-0017)" passed.
+
+## Refresh retry window (ADR-0017)
+
+`CSL_REFRESH_GRACE_S` ships as `0` (off): a replayed refresh token revokes its family, as before.
+The window treats two refresh requests from the same client IP as the same client, so it is
+meaningful only when the API resolves the real client IP. **Gate, once per deployment and again
+after any proxy or edge change** (new CDN, new proxy, new hosting, changed ranges):
+
+1. **Client IP resolution.** Behind Caddy or Fly set `CSL_TRUST_PROXY=1`. Behind Cloudflare or any
+   additional edge set `CSL_TRUSTED_PROXIES` to the edge ranges and `CSL_CLIENT_IP_HEADER`
+   (`cf-connecting-ip`), and lock the origin to the edge. With `CSL_TRUST_PROXY=1` behind an extra
+   public CDN hop every client resolves to the CDN's address: keep the window off.
+2. **Origin reachable only through the proxy (review I-06).** The API port must not be reachable
+   by anything else, otherwise a caller can forge `X-Forwarded-For` and pick its own "client IP".
+   * Caddy compose (`docker-compose.prod.yml`): the `api` service has no `ports:` (only `caddy`
+     publishes 80/443). Check on the host:
+     `docker compose -f docker-compose.prod.yml config | grep -n -A4 'api:' | grep ports` must print
+     nothing, `docker compose -f docker-compose.prod.yml ps` must show no `0.0.0.0:8080->` for
+     `api`, and from another machine `curl -m 5 http://<host-ip>:8080/health` must fail (connection
+     refused or timeout). Do not add `ports:` to `api` and do not run it with `network_mode: host`.
+   * Fly (`fly.toml.example`): only `[http_service]` (the Fly proxy) exposes the app; there is no
+     `[[services]]` with a public TCP port. Check `fly config show | grep -n -i -E 'services|ports'`
+     (only `http_service`/`internal_port = 8080`), and `curl -m 5 http://<app>.fly.dev:8080/health`
+     must fail (only 80/443 answer). Do not add a dedicated IPv4 with a raw TCP `[[services]]` for
+     8080, and do not use `fly proxy`/`fly wireguard` peers as clients of the production API.
+   * Behind Cloudflare (or any extra edge): additionally allow only the edge ranges at the host or
+     provider firewall (and keep them equal to `CSL_TRUSTED_PROXIES`).
+3. **Read the address the API sees.** Sign in from a known network, then read the `ip` of the
+   newest `auth.*` audit row: it must be your real public address, not the proxy's or a private
+   one. Either call `GET /v1/me/export` and read the newest `audit` entry (own actions carry their
+   IP), or on the database host
+   `psql -c "SELECT at, action, ip FROM audit_log WHERE action LIKE 'auth.%' ORDER BY at DESC LIMIT 5"`.
+4. **Pruning must stay enabled (review I-05).** The prune job erases the retry nonces of used
+   tokens after G. Keep `CSL_MAINT_PRUNE_INTERVAL_S` at its default (`600`) or another value above
+   `0`; never set it to `0` while G is on (nonce material would stay in the database).
+5. **Turn it on.** Set `CSL_REFRESH_GRACE_S=60`, restart, and watch the logs.
+
+**Watching it.** The API logs one `refresh counters` line at INFO on each prune tick (default every
+10 minutes, only when a counter is non-zero), with `rotations_armed`, `unarmed_grace_off`,
+`unarmed_address_not_vouched`, `unarmed_token_format`, `replays`, `invalid` and `reuse=<reason>=<n>,...`:
+
+```bash
+docker compose -f docker-compose.prod.yml logs --since 1h api | grep 'refresh counters'
+fly logs --no-tail | grep 'refresh counters'
+```
+
+Read it as follows. Many `replays` with `ip_mismatch` near 0 suggests misresolved addresses (every
+client looks like the same address): turn the window off again. A high `unarmed_address_not_vouched`
+means client addresses resolve to private or proxy addresses: the gate in step 2 or 3 is not met.
+`key_unavailable` spikes right after a deploy or restart are expected (the derivation key is memory
+only; a retry across a restart is a reuse, as with the window off). Sustained `access_used`,
+`successor_used` or `derivation_mismatch` reuse is worth an alert to the team: it is the signal
+that a refresh token was presented twice by different parties.
+
+**Turning it off again.** Set `CSL_REFRESH_GRACE_S=0` (or remove the line) and restart. No
+migration or cleanup is needed; tokens in flight just behave as before (a replay revokes the
+family). Do this first when the counters look wrong, and after any proxy/edge change until the
+gate has been repeated. Never set `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` in production (it arms private
+and loopback addresses; tests and LAN only, and the API logs a warning at startup).
 
 ## Proposed changes for other owners
 

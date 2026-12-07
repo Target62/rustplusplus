@@ -231,3 +231,47 @@ The self-test also asserts that no output contains `csl_mon_`.
 
 ### Recommended next steps
 After the T2.46 deploy: create the first credential, run the poller once by hand, then retire the staff refresh token.
+
+## 2026-12-07 — T2.59 (F-75): ADR-0017 refresh retry window runbook
+
+### Tasks completed
+* `infra/deploy/env.example`: added `CSL_REFRESH_GRACE_S=0` (active, default off) and commented
+  `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP=false` ("NEVER in production"), plus commented
+  `CSL_TRUSTED_PROXIES` and `CSL_CLIENT_IP_HEADER` (the gate needs them; they were undocumented).
+* Runbook "Refresh retry window (ADR-0017)" in `infra/deploy/README.md` (Agent 08's gate text, with
+  I-06 origin lock and concrete check commands for Caddy compose and Fly, I-05 prune must stay
+  enabled, how to read the `refresh counters` log line, how to turn it off). G=0 stays the shipped
+  default; the gate is per deployment and after any proxy/edge change. First-deployment checklist
+  item 9 added. Linked from `docs/release/ops-alerting.md` (new short section).
+* Checked `docker-compose.prod.yml` and `fly.toml.example`: neither publishes the API port (compose:
+  `api` has no `ports:`, only `caddy` publishes 80/443, `api` sits on `backend` (internal) and
+  `edge`; Fly: only `[http_service]`, no `[[services]]`). No fix needed.
+
+### Files
+Modified: `infra/deploy/env.example`, `infra/deploy/README.md`, `docs/release/ops-alerting.md`, this report.
+
+### Tests performed + results
+* `bash infra/deploy/check-env-reference.sh`: the four new/related names (`CSL_REFRESH_GRACE_S`,
+  `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP`, `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER`) are no longer
+  reported. The script was already failing before this task with 27 other missing names; 23 remain
+  (below). It does scan `services/api/src` for quoted `"CSL_*"` names, so the new ones are covered.
+* Compose/Fly checks are by reading the files; no Docker daemon or Fly here, commands in the runbook
+  are unrun.
+
+### Outstanding issues
+* Pre-existing env.example gaps (script exit 1): `CSL_ADMIN_DIR, CSL_AUTO_MIGRATE, CSL_CLIP_OBJECT_LIFETIME_DAYS,
+  CSL_DAILY_UPLOAD_PLAYER_BYTES, CSL_DAILY_UPLOAD_ROSTERED_BYTES, CSL_GIT_SHA, CSL_HIGHLIGHT_SNAPSHOT_S,
+  CSL_HIGHLIGHT_TICK_MS, CSL_MAX_PENDING_DEVICE_REQUESTS, CSL_QUOTA_PLAYER_BYTES, CSL_QUOTA_ROSTERED_BYTES,
+  CSL_R2_PATH_STYLE, CSL_R2_REGION, CSL_RETENTION_AUDIT_AUTH_DAYS, CSL_RETENTION_AUDIT_DAYS,
+  CSL_RETENTION_HIGHLIGHT_DAYS, CSL_RETENTION_TELEMETRY_DAYS, CSL_RL_MONITOR_PER_MIN,
+  CSL_RL_UPLOAD_COMPLETE_PER_MIN, CSL_RL_UPLOAD_CREATE_PER_MIN, CSL_SECRET_ROTATION_GRACE_S,
+  CSL_STAFF_REAUTH_WINDOW_S, CSL_STAFF_REFRESH_IDLE_S, CSL_STAFF_SESSION_MAX_S`. Suggest a follow-up
+  task (needs the defaults from `services/api/README.md`).
+* The Fly origin check relies on Fly's network model (no public path to the machine except the
+  proxy); verify once on the real app.
+
+### Dependencies on other agents
+* None required. Lead: close F-75; optionally schedule the env.example gap follow-up above.
+
+### Recommended next steps
+Run the gate on the first real deployment before setting `CSL_REFRESH_GRACE_S=60`.
