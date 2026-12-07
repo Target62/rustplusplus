@@ -1,5 +1,5 @@
 /// <reference types="vitest/config" />
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
@@ -70,6 +70,22 @@ export function readBrandArt(from: string, srcDir = BRAND_SOURCE_DIR): Buffer {
   return bytes;
 }
 
+/**
+ * SEC-310: write `bytes` to `dest` without following a link already there. Anything that is not a
+ * regular file (symlink, directory, ...) is removed first; `wx` then refuses to follow a link
+ * created in the meantime.
+ */
+export function writeBrandArt(dest: string, bytes: Uint8Array): void {
+  let existing;
+  try {
+    existing = lstatSync(dest);
+  } catch {
+    existing = undefined; // nothing there yet
+  }
+  if (existing) rmSync(dest, { recursive: true, force: true });
+  writeFileSync(dest, bytes, { flag: 'wx' });
+}
+
 function cslBrandAssets(): Plugin {
   const out = join(here, 'public', 'brand');
   return {
@@ -79,7 +95,7 @@ function cslBrandAssets(): Plugin {
       for (const [name, from] of Object.entries(BRAND_ASSETS)) {
         const bytes = readBrandArt(from); // throws (fails the build) on any violation
         mkdirSync(dirname(join(out, name)), { recursive: true });
-        writeFileSync(join(out, name), bytes);
+        writeBrandArt(join(out, name), bytes);
       }
     },
   };

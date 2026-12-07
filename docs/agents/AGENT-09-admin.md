@@ -561,3 +561,25 @@ None. Agent 01 could add a golden fixture for `TelemetryEngineStats` for drift p
 
 ### Recommended next steps
 Per-server state breakdown if the backend adds it.
+
+## 2026-12-07 — T2.31 (SEC-310): brand-art destination symlink, telemetry fixture fields
+
+### Tasks completed
+1. SEC-310: new exported `writeBrandArt(dest, bytes)` in `apps/admin/vite.config.ts`. It `lstat`s the destination; anything that exists (symlink, dangling link, directory, file) is removed with `rmSync`, then the bytes are written with flag `wx` (exclusive create, so a link planted in between is refused rather than followed). The plugin now uses it instead of `writeFileSync`.
+2. Tests (`brandCopy.test.ts`, new describe "brand copy destination (SEC-310)"): a symlink destination is replaced and the link target stays untouched; dangling symlink and directory destinations are replaced; a regular file is overwritten.
+3. Dev fixture `buildTelemetryStats` now emits `expired_matches` and `state`, so fixture mode no longer looks like an older server. It lives in `src/fixtures/data.ts` only; `check-no-fixtures` passes.
+
+### Files
+Modified: `apps/admin/vite.config.ts`, `apps/admin/src/fixtures/data.ts`, `apps/admin/src/components/brand/__tests__/brandCopy.test.ts`, `docs/agents/AGENT-09-admin.md`.
+
+### Tests
+typecheck, lint (eslint + prettier) clean; `Test Files 23 passed (23), Tests 244 passed (244)`; build ok, `check-no-fixtures: dist/ is clean (9 markers checked)`; a11y 0 violations on all 15 routes. node_modules and dist removed.
+
+### Outstanding issues
+None. Closes T2.25 outstanding issue (fixture lacked the new fields).
+
+### Dependencies on other agents
+Agent 07: `apps/desktop/vite.config.ts:91` has the same SEC-310 pattern and needs the same fix.
+
+### Recommended next steps
+Mark SEC-310 fixed for admin in the next review pass.
