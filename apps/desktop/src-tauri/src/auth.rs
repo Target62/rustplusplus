@@ -6,6 +6,23 @@
 //! holds one async lock while refreshing so concurrent callers (uploader, realtime, commands)
 //! trigger a single `POST /v1/auth/refresh` and all receive the rotated token.
 //!
+//! Every pair the server issues replaces the in-memory pair unconditionally (D17-09, T2.49).
+//! Refresh tokens are single use: once `POST /v1/auth/refresh` has answered, the token that was
+//! sent is spent, and presenting it again is reuse, which revokes the whole session family. So
+//! a failed credential-store write never keeps the old refresh token: the new pair is used, the
+//! failure is logged (never with token values) and reported through
+//! [`Auth::subscribe_unsaved`] (the core shows a warning toast), the spent token is removed
+//! from the store, and the write is retried on a later token request ([`PERSIST_RETRY`]).
+//!
+//! Transient refresh failures (transport error, 408, 425, 429, 5xx) do not sign out and are
+//! **not** retried automatically with the same token: a 408 (the server's request timeout) or
+//! a lost response can follow a rotation that committed, and under today's server rules a
+//! second refresh with the same token is then reuse. The error is shared by every caller
+//! waiting on the single flight, no new refresh is sent for [`REFRESH_BACKOFF`], and a still
+//! valid access token keeps being handed out meanwhile; whether to refresh again is decided by
+//! the next token request after that. ADR-0017's retry window will make a same-token retry
+//! safe; until it ships this is the least harmful choice.
+//!
 //! A device sign-in while a session exists (the SEC-204 re-login after `reauth_required`)
 //! replaces it: the new pair is stored first, then [`Auth::revoke_replaced`] revokes the old
 //! refresh family on the server (`POST /v1/auth/logout` with the old access token). Each sign-in
@@ -26,11 +43,24 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
 /// Refresh when the access token has less than this left.
 const REFRESH_MARGIN_MS: i64 = 60_000;
+
+/// After a failed credential-store write, the next attempt is made on a token request at
+/// least this much later.
+pub const PERSIST_RETRY: Duration = Duration::from_secs(30);
+
+/// After a transient refresh failure, no new `POST /v1/auth/refresh` for this long (every
+/// caller gets the same error, or the still valid access token).
+pub const REFRESH_BACKOFF: Duration = Duration::from_secs(5);
+
+/// HTTP statuses of a refresh that may succeed later (the uploader's retry set).
+fn transient_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AuthError {
@@ -48,8 +78,17 @@ pub enum AuthError {
     },
     #[error("unexpected answer from CSL Capture cloud: {0}")]
     Decode(String),
-    #[error("{0}")]
-    Store(String),
+}
+
+impl AuthError {
+    /// A failure that may go away on its own (network, 408, 425, 429, 5xx): not a sign-out.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Api { status, .. } => transient_status(*status),
+            _ => false,
+        }
+    }
 }
 
 impl From<AuthError> for CommandError {
@@ -62,7 +101,6 @@ impl From<AuthError> for CommandError {
                 }
                 c
             }
-            AuthError::Store(m) => CommandError::internal(m),
             // Sensitive actions may ask for a fresh sign-in (T2.2b; generic 403 for now).
             AuthError::Api {
                 status: 403,
@@ -86,6 +124,12 @@ impl From<AuthError> for CommandError {
 struct Session {
     access: Option<(String, UnixMillis)>,
     refresh: Option<String>,
+    /// `refresh` is not in the credential store (its write failed); retried later.
+    unsaved: bool,
+    /// Last credential-store write attempt.
+    saved_at: Option<Instant>,
+    /// After a transient refresh failure: no new refresh before this; callers get the error.
+    backoff: Option<(Instant, AuthError)>,
 }
 
 pub struct Auth {
@@ -94,6 +138,8 @@ pub struct Auth {
     store: Box<dyn TokenStore>,
     session: Mutex<Session>,
     signed_in: watch::Sender<bool>,
+    /// `true` while the current refresh token could not be saved to the credential store.
+    unsaved: watch::Sender<bool>,
     /// Running device-code poll (cancelled by a new `sign_in` or `sign_out`).
     poll: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// SEC-211: client for presigned storage URLs; never follows redirects.
@@ -132,15 +178,17 @@ impl Auth {
             None
         });
         let (signed_in, _) = watch::channel(refresh.is_some());
+        let (unsaved, _) = watch::channel(false);
         Arc::new(Self {
             http,
             base: base.trim_end_matches('/').to_owned(),
             store,
             session: Mutex::new(Session {
-                access: None,
                 refresh,
+                ..Session::default()
             }),
             signed_in,
+            unsaved,
             poll: std::sync::Mutex::new(None),
             storage: tokio::sync::OnceCell::new(),
             generation: AtomicU64::new(0),
@@ -166,25 +214,79 @@ impl Auth {
         self.signed_in.subscribe()
     }
 
+    /// Changes of "the sign-in could not be saved to the credential store" (`true`: the
+    /// session works but may not survive a restart). The core shows a warning on `true`.
+    pub fn subscribe_unsaved(&self) -> watch::Receiver<bool> {
+        self.unsaved.subscribe()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    async fn set_tokens(&self, s: &mut Session, t: TokenPair) -> Result<(), AuthError> {
-        self.store
-            .save(&t.refresh_token)
-            .map_err(|e| AuthError::Store(format!("Could not store the session: {e}")))?;
+    /// Adopt a pair the server has just issued. The refresh token that was sent is spent, so
+    /// the new pair replaces the in-memory one unconditionally, whatever the credential store
+    /// does (D17-09): keeping the old refresh token would make the next refresh a reuse.
+    fn set_tokens(&self, s: &mut Session, t: TokenPair) {
         s.refresh = Some(t.refresh_token);
         s.access = Some((t.access_token, t.access_expires_at));
-        Ok(())
+        s.backoff = None;
+        self.persist(s);
+    }
+
+    /// Write the in-memory refresh token to the credential store. On failure the session goes
+    /// on in memory: the failure is logged (store error only, never a token), the stored token
+    /// (spent by now) is removed so a restart cannot present it, and `unsaved` is set.
+    fn persist(&self, s: &mut Session) {
+        let Some(refresh) = s.refresh.as_deref() else {
+            return;
+        };
+        s.saved_at = Some(Instant::now());
+        match self.store.save(refresh) {
+            Ok(()) => {
+                if s.unsaved {
+                    tracing::info!(
+                        "sign-in saved to the credential store after an earlier failure"
+                    );
+                }
+                s.unsaved = false;
+                self.unsaved
+                    .send_if_modified(|v| std::mem::replace(v, false));
+            }
+            Err(e) => {
+                if s.unsaved {
+                    tracing::debug!(error = %e, "credential store still failing; retrying later");
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        "could not save the sign-in to the credential store; \
+                         keeping it in memory and retrying later"
+                    );
+                }
+                if let Err(e) = self.store.clear() {
+                    tracing::debug!(error = %e, "could not remove the outdated stored sign-in");
+                }
+                s.unsaved = true;
+                self.unsaved
+                    .send_if_modified(|v| !std::mem::replace(v, true));
+            }
+        }
+    }
+
+    /// Retry a failed credential-store write, at most every [`PERSIST_RETRY`].
+    fn retry_persist(&self, s: &mut Session) {
+        if s.unsaved && s.saved_at.is_none_or(|t| t.elapsed() >= PERSIST_RETRY) {
+            self.persist(s);
+        }
     }
 
     async fn drop_session(&self, s: &mut Session) {
-        s.access = None;
-        s.refresh = None;
+        *s = Session::default();
         if let Err(e) = self.store.clear() {
             tracing::warn!(error = %e, "could not clear the stored session");
         }
+        self.unsaved
+            .send_if_modified(|v| std::mem::replace(v, false));
         self.signed_in.send_replace(false);
     }
 
@@ -202,7 +304,10 @@ impl Auth {
         Ok((token, self.generation.load(Ordering::SeqCst)))
     }
 
+    /// Single flight: the caller holds the session lock for the whole refresh, so concurrent
+    /// callers wait and then see its outcome (the new pair, or the shared backoff error).
     async fn access_token_locked(&self, s: &mut Session) -> Result<String, AuthError> {
+        self.retry_persist(s);
         if let Some((tok, exp)) = &s.access
             && exp - now_ms() > REFRESH_MARGIN_MS
         {
@@ -211,6 +316,26 @@ impl Auth {
         let Some(refresh) = s.refresh.clone() else {
             return Err(AuthError::NotSignedIn);
         };
+        if let Some((until, failure)) = &s.backoff
+            && Instant::now() < *until
+        {
+            let failure = failure.clone();
+            return still_valid_access(s).ok_or(failure);
+        }
+        let failure = match self.refresh_once(s, refresh).await {
+            Err(e) if e.is_transient() => e,
+            done => return done,
+        };
+        // No automatic retry with the same token (module docs: a 408 or a lost response may
+        // follow a committed rotation). The next token request after the backoff decides;
+        // until then a still valid access token is used.
+        tracing::warn!(error = %failure, "session refresh failed; trying again later");
+        s.backoff = Some((Instant::now() + REFRESH_BACKOFF, failure.clone()));
+        still_valid_access(s).ok_or(failure)
+    }
+
+    /// One `POST /v1/auth/refresh` with `refresh`.
+    async fn refresh_once(&self, s: &mut Session, refresh: String) -> Result<String, AuthError> {
         let resp = self
             .http
             .post(self.url("/v1/auth/refresh"))
@@ -232,7 +357,7 @@ impl Auth {
                     .await
                     .map_err(|e| AuthError::Decode(e.to_string()))?;
                 let tok = pair.access_token.clone();
-                self.set_tokens(s, pair).await?;
+                self.set_tokens(s, pair);
                 Ok(tok)
             }
             st => Err(api_error(st, resp).await),
@@ -242,6 +367,16 @@ impl Auth {
     /// Forget the cached access token (after a 401 or `Goodbye{token_expired}`).
     pub async fn invalidate_access(&self) {
         self.session.lock().await.access = None;
+    }
+
+    /// Forget the cached access token only if it is still `rejected`: a caller whose request
+    /// was refused does not discard a token another caller has refreshed meanwhile (one
+    /// refresh for concurrent 401s).
+    async fn invalidate_access_if(&self, rejected: &str) {
+        let mut s = self.session.lock().await;
+        if s.access.as_ref().is_some_and(|(t, _)| t == rejected) {
+            s.access = None;
+        }
     }
 
     /// Authenticated request; on 401 refresh once and retry.
@@ -256,13 +391,13 @@ impl Auth {
             let mut req = self
                 .http
                 .request(method.clone(), self.url(path))
-                .bearer_auth(token);
+                .bearer_auth(&token);
             if let Some(b) = &body {
                 req = req.json(b);
             }
             let resp = req.send().await.map_err(transport)?;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.invalidate_access().await;
+                self.invalidate_access_if(&token).await;
                 continue;
             }
             if resp.status() == StatusCode::UNAUTHORIZED {
@@ -377,24 +512,20 @@ impl Auth {
                     let previous = Session {
                         access: s.access.clone(),
                         refresh: s.refresh.clone(),
+                        ..Session::default()
                     };
-                    return match self.set_tokens(&mut s, tokens).await {
-                        Ok(()) => {
-                            self.generation.fetch_add(1, Ordering::SeqCst);
-                            drop(s);
-                            if previous.refresh.is_some() {
-                                // Revoked on the server by `revoke_replaced`, once the
-                                // completion has been reported.
-                                *self.replaced.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(previous);
-                            }
-                            self.signed_in.send_replace(true);
-                            AuthEvent::Complete
-                        }
-                        Err(e) => AuthEvent::Failed {
-                            message: e.to_string(),
-                        },
-                    };
+                    // The device code is spent: the pair is used even if the credential
+                    // store fails (a warning follows through `subscribe_unsaved`).
+                    self.set_tokens(&mut s, tokens);
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    drop(s);
+                    if previous.refresh.is_some() {
+                        // Revoked on the server by `revoke_replaced`, once the completion
+                        // has been reported.
+                        *self.replaced.lock().unwrap_or_else(|p| p.into_inner()) = Some(previous);
+                    }
+                    self.signed_in.send_replace(true);
+                    return AuthEvent::Complete;
                 }
                 Err(e) => {
                     return AuthEvent::Failed {
@@ -590,6 +721,14 @@ impl Auth {
     }
 }
 
+/// The access token if it has not expired yet (it may be inside the refresh margin).
+fn still_valid_access(s: &Session) -> Option<String> {
+    s.access
+        .as_ref()
+        .filter(|(_, exp)| *exp > now_ms())
+        .map(|(t, _)| t.clone())
+}
+
 fn transport(e: reqwest::Error) -> AuthError {
     AuthError::Transport(e.without_url().to_string())
 }
@@ -599,6 +738,20 @@ async fn api_error(status: StatusCode, resp: reqwest::Response) -> AuthError {
     AuthError::Api {
         status: status.as_u16(),
         error,
+    }
+}
+
+/// A token failure as the upload queue sees it: a transient refresh failure stays retryable
+/// (never "sign in again"), a rejected session is `Unauthorized`.
+fn uploader_error(e: AuthError) -> csl_uploader::BackendError {
+    use csl_uploader::BackendError;
+    match e {
+        AuthError::Transport(m) => BackendError::Transport(m),
+        AuthError::Api { status, error } if transient_status(status) => {
+            BackendError::api(status, error)
+        }
+        AuthError::SessionExpired => BackendError::Unauthorized,
+        other => BackendError::Auth(other.to_string()),
     }
 }
 
@@ -620,11 +773,7 @@ pub struct UploaderTokens {
 #[async_trait::async_trait]
 impl csl_uploader::TokenProvider for UploaderTokens {
     async fn access_token(&self) -> Result<String, csl_uploader::BackendError> {
-        let (token, generation) = self.auth.session_token().await.map_err(|e| match e {
-            AuthError::Transport(m) => csl_uploader::BackendError::Transport(m),
-            AuthError::SessionExpired => csl_uploader::BackendError::Unauthorized,
-            other => csl_uploader::BackendError::Auth(other.to_string()),
-        })?;
+        let (token, generation) = self.auth.session_token().await.map_err(uploader_error)?;
         let confirmed = *self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
         if confirmed != Some(generation) {
             return Err(csl_uploader::BackendError::Auth(
@@ -665,6 +814,16 @@ pub(crate) mod tests {
         pub refresh_tokens: std::sync::Mutex<Vec<String>>,
         /// SEC-211 test: presign a storage URL that redirects to `/r2/thumb.jpg`.
         pub thumb_redirect: std::sync::atomic::AtomicBool,
+        /// D17-09 tests: like the server, a refresh token presented twice is reuse (401).
+        pub detect_reuse: std::sync::atomic::AtomicBool,
+        pub used_refresh: std::sync::Mutex<std::collections::HashSet<String>>,
+        pub reuse_detected: AtomicU32,
+        /// Answer refreshes with this status (0: normal). With `commit_then_fail` the rotation
+        /// commits first (the token is spent), as when the server times out after the commit.
+        pub refresh_status: std::sync::atomic::AtomicU16,
+        pub commit_then_fail: std::sync::atomic::AtomicBool,
+        /// Bearer token of each `GET /v1/me`.
+        pub me_bearers: std::sync::Mutex<Vec<String>>,
     }
 
     fn pair(n: u32, ttl_ms: i64) -> TokenPair {
@@ -709,25 +868,44 @@ pub(crate) mod tests {
                 "/v1/auth/refresh",
                 post(
                     |State(api): State<Arc<FakeApi>>, Json(r): Json<RefreshRequest>| async move {
-                        api.refresh_tokens.lock().unwrap().push(r.refresh_token);
+                        let token = r.refresh_token;
+                        api.refresh_tokens.lock().unwrap().push(token.clone());
                         // Slow enough that concurrent callers overlap.
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         if api.reject_refresh.load(Ordering::SeqCst) {
                             return Err(StatusCode::UNAUTHORIZED);
                         }
+                        let status = match api.refresh_status.load(Ordering::SeqCst) {
+                            0 => None,
+                            s => Some(StatusCode::from_u16(s).unwrap()),
+                        };
+                        let commit = api.commit_then_fail.load(Ordering::SeqCst);
+                        if let Some(st) = status.filter(|_| !commit) {
+                            return Err(st);
+                        }
+                        if api.detect_reuse.load(Ordering::SeqCst)
+                            && !api.used_refresh.lock().unwrap().insert(token)
+                        {
+                            api.reuse_detected.fetch_add(1, Ordering::SeqCst);
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
                         let n = api.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(st) = status {
+                            return Err(st); // committed, but the answer is lost
+                        }
                         Ok(Json(pair(n, 900_000)))
                     },
                 ),
             )
             .route(
                 "/v1/me",
-                get(|headers: HeaderMap| async move {
+                get(|State(api): State<Arc<FakeApi>>, headers: HeaderMap| async move {
                     let auth = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or_default()
                         .to_owned();
+                    api.me_bearers.lock().unwrap().push(auth.clone());
                     if !auth.starts_with("Bearer access-") {
                         return Err(StatusCode::UNAUTHORIZED);
                     }
@@ -1018,5 +1196,255 @@ pub(crate) mod tests {
         assert!(matches!(err, AuthError::Api { status: 307, .. }), "{err:?}");
         assert!(api.thumb_put.lock().await.is_none());
         assert_eq!(api.thumb_completed.load(Ordering::SeqCst), 0);
+    }
+    /// Captures this thread's log output (all levels) while the guard lives.
+    fn capture_logs() -> (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        #[derive(Clone)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Buf(Arc::clone(&buf));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn signed_in_with(store: crate::token_store::FlakyStore, base: &str) -> Arc<Auth> {
+        Auth::new(http_client().unwrap(), base, Box::new(store))
+    }
+
+    /// D17-09 / T2.49: a failed credential-store write after a rotation keeps the NEW pair in
+    /// memory. The next request uses the new access token, the next refresh the new refresh
+    /// token (never the spent one, which the server would treat as reuse). The failure is
+    /// reported once, the spent stored token is removed, the write is retried later, and no
+    /// token value reaches the logs.
+    #[tokio::test]
+    async fn store_failure_after_rotation_keeps_the_new_tokens() {
+        let (logs, _guard) = capture_logs();
+        let api = Arc::new(FakeApi::default());
+        api.detect_reuse.store(true, Ordering::SeqCst);
+        let base = serve(api.clone()).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        store.set_failing(true);
+        let auth = signed_in_with(store.clone(), &base);
+        let mut unsaved = auth.subscribe_unsaved();
+        assert!(!*unsaved.borrow_and_update());
+
+        // Rotation 1: R0 -> R1; the store write fails.
+        assert_eq!(auth.access_token().await.unwrap(), "access-1");
+        assert!(unsaved.has_changed().unwrap());
+        assert!(*unsaved.borrow_and_update());
+        assert_eq!(store.stored(), None, "the spent stored token is removed");
+        assert!(auth.is_signed_in());
+
+        // The next request carries the new access token.
+        auth.me().await.unwrap();
+        assert_eq!(*api.me_bearers.lock().unwrap(), vec!["Bearer access-1"]);
+
+        // The next refresh presents R1, not the spent R0.
+        auth.invalidate_access().await;
+        assert_eq!(auth.access_token().await.unwrap(), "access-2");
+        assert_eq!(
+            *api.refresh_tokens.lock().unwrap(),
+            vec!["family-0", "refresh-1"]
+        );
+        assert_eq!(api.reuse_detected.load(Ordering::SeqCst), 0);
+        assert!(auth.is_signed_in());
+        // Still failing: not reported again.
+        assert!(!unsaved.has_changed().unwrap());
+
+        // Retries are throttled: a token request right away does not touch the store.
+        let attempts = store.attempts();
+        assert_eq!(auth.access_token().await.unwrap(), "access-2");
+        assert_eq!(store.attempts(), attempts);
+
+        // The store works again: the next token request after PERSIST_RETRY saves R2.
+        store.set_failing(false);
+        auth.session.lock().await.saved_at = Some(Instant::now() - PERSIST_RETRY);
+        assert_eq!(auth.access_token().await.unwrap(), "access-2");
+        assert_eq!(store.stored().as_deref(), Some("refresh-2"));
+        assert!(unsaved.has_changed().unwrap());
+        assert!(!*unsaved.borrow_and_update());
+        assert_eq!(
+            api.refresh_tokens.lock().unwrap().len(),
+            2,
+            "no extra refresh"
+        );
+
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("could not save the sign-in to the credential store"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("access denied"),
+            "the store error is logged: {logs}"
+        );
+        for secret in ["family-0", "refresh-1", "refresh-2", "access-1", "access-2"] {
+            assert!(
+                !logs.contains(secret),
+                "{secret} leaked into the logs: {logs}"
+            );
+        }
+    }
+
+    /// The device-code sign-in is single use too: a store failure still completes it.
+    #[tokio::test]
+    async fn device_sign_in_completes_when_the_store_fails() {
+        let api = Arc::new(FakeApi::default());
+        let base = serve(api.clone()).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.set_failing(true);
+        let auth = signed_in_with(store.clone(), &base);
+        let unsaved = auth.subscribe_unsaved();
+        let start = auth.start_device().await.unwrap();
+        assert_eq!(auth.poll_device(&start).await, AuthEvent::Complete);
+        assert!(auth.is_signed_in());
+        assert!(*unsaved.borrow());
+        assert_eq!(auth.access_token().await.unwrap(), "access-1");
+        assert_eq!(*api.refresh_tokens.lock().unwrap(), vec!["refresh-0"]);
+
+        // Signing out clears the warning state.
+        auth.sign_out().await;
+        assert!(!*unsaved.borrow());
+    }
+
+    /// 408 from the refresh endpoint is transient: no sign-out, no automatic retry with the
+    /// same token, one request for all concurrent callers, and a still valid access token is
+    /// used meanwhile. After the backoff the next token request refreshes again.
+    #[tokio::test]
+    async fn refresh_408_is_transient_and_not_retried_with_the_same_token() {
+        let api = Arc::new(FakeApi::default());
+        api.refresh_status.store(408, Ordering::SeqCst);
+        let base = serve(api.clone()).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        let auth = signed_in_with(store.clone(), &base);
+
+        // Eight concurrent callers, one request, all get the same transient error.
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let a = auth.clone();
+                tokio::spawn(async move { a.access_token().await })
+            })
+            .collect();
+        for c in calls {
+            let err = c.await.unwrap().unwrap_err();
+            assert!(matches!(err, AuthError::Api { status: 408, .. }), "{err:?}");
+            assert!(err.is_transient());
+        }
+        assert_eq!(*api.refresh_tokens.lock().unwrap(), vec!["family-0"]);
+        assert!(auth.is_signed_in());
+        assert_eq!(store.stored().as_deref(), Some("family-0"));
+
+        // Within the backoff: no request at all.
+        assert!(auth.access_token().await.unwrap_err().is_transient());
+        assert_eq!(api.refresh_tokens.lock().unwrap().len(), 1);
+
+        // The upload queue retries it later instead of asking for a new sign-in.
+        let backend = uploader_error(AuthError::Api {
+            status: 408,
+            error: None,
+        });
+        assert!(backend.is_retryable() && !backend.is_auth(), "{backend:?}");
+        assert!(uploader_error(AuthError::SessionExpired).is_auth());
+        assert!(
+            CommandError::from(AuthError::Api {
+                status: 408,
+                error: None
+            })
+            .code
+                == ErrorCode::Network
+        );
+
+        // A still valid access token (inside the refresh margin) is handed out meanwhile.
+        auth.session.lock().await.access = Some(("access-old".into(), now_ms() + 30_000));
+        assert_eq!(auth.access_token().await.unwrap(), "access-old");
+        assert_eq!(api.refresh_tokens.lock().unwrap().len(), 1);
+
+        // After the backoff the next token request refreshes (the rotation had not
+        // committed here, so the same token is still valid).
+        api.refresh_status.store(0, Ordering::SeqCst);
+        auth.session.lock().await.backoff = None;
+        assert_eq!(auth.access_token().await.unwrap(), "access-1");
+        assert_eq!(
+            *api.refresh_tokens.lock().unwrap(),
+            vec!["family-0", "family-0"]
+        );
+        assert_eq!(store.stored().as_deref(), Some("refresh-1"));
+    }
+
+    /// Documents today's limit (ADR-0017 will change it): when the rotation committed before
+    /// the 408, the next refresh after the backoff presents the spent token and the server
+    /// treats it as reuse. The client never sends it twice within one failure, though.
+    #[tokio::test]
+    async fn refresh_408_after_a_committed_rotation_is_reuse_on_the_next_refresh() {
+        let api = Arc::new(FakeApi::default());
+        api.detect_reuse.store(true, Ordering::SeqCst);
+        api.refresh_status.store(408, Ordering::SeqCst);
+        api.commit_then_fail.store(true, Ordering::SeqCst);
+        let base = serve(api.clone()).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        let auth = signed_in_with(store, &base);
+        assert!(auth.access_token().await.unwrap_err().is_transient());
+        assert!(auth.access_token().await.unwrap_err().is_transient());
+        assert_eq!(api.reuse_detected.load(Ordering::SeqCst), 0);
+
+        auth.session.lock().await.backoff = None;
+        assert_eq!(auth.access_token().await, Err(AuthError::SessionExpired));
+        assert_eq!(api.reuse_detected.load(Ordering::SeqCst), 1);
+        assert!(!auth.is_signed_in());
+    }
+
+    /// Single flight also holds for failures (5xx, transport): callers queued behind a failed
+    /// refresh get its error instead of sending their own refresh with the same token.
+    #[tokio::test]
+    async fn concurrent_callers_share_a_failed_refresh() {
+        let api = Arc::new(FakeApi::default());
+        api.refresh_status.store(503, Ordering::SeqCst);
+        let base = serve(api.clone()).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        let auth = signed_in_with(store, &base);
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let a = auth.clone();
+                tokio::spawn(async move { a.session_token().await })
+            })
+            .collect();
+        for c in calls {
+            assert!(c.await.unwrap().unwrap_err().is_transient());
+        }
+        assert_eq!(api.refresh_tokens.lock().unwrap().len(), 1);
+
+        // Transport failure (nothing listening): transient as well, shared the same way.
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let auth = signed_in_with(store, &dead);
+        let err = auth.access_token().await.unwrap_err();
+        assert!(matches!(err, AuthError::Transport(_)), "{err:?}");
+        let again = auth.access_token().await.unwrap_err();
+        assert_eq!(again, err, "served from the backoff");
+        assert!(auth.is_signed_in());
     }
 }

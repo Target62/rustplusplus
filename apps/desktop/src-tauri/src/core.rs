@@ -149,6 +149,17 @@ pub const WHOLE_PC_GAME_AUDIO: &str = "Game audio is being recorded from your wh
 
 /// Whether `mode` means the Game track may carry every app's sound. A mode from a newer
 /// recorder (`Unknown`) is treated the same way (fail closed).
+/// D17-09: the rotated sign-in could not be written to the OS credential store. The session
+/// goes on from memory; it is saved again on a later token request.
+pub fn sign_in_not_saved_notice() -> Notice {
+    notice(
+        NoticeLevel::Warning,
+        "Couldn't save your sign-in",
+        "You're still signed in, but Windows couldn't store your sign-in. CSL Capture keeps \
+         trying; if it can't, you may need to sign in again after restarting.",
+    )
+}
+
 fn game_audio_is_whole_pc(mode: GameAudioMode) -> bool {
     matches!(mode, GameAudioMode::SystemLoopback | GameAudioMode::Unknown)
 }
@@ -373,6 +384,18 @@ impl Core {
                     if rx.changed().await.is_err() {
                         return;
                     }
+                }
+            });
+            // D17-09: the sign-in works from memory but is not in the credential store.
+            let weak = Arc::downgrade(&core);
+            let mut rx = auth.subscribe_unsaved();
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    if !*rx.borrow_and_update() {
+                        continue;
+                    }
+                    let Some(core) = weak.upgrade() else { return };
+                    core.offer(Deferred::Notice(sign_in_not_saved_notice()));
                 }
             });
         }
@@ -1964,6 +1987,50 @@ mod tests {
             matches!(&evs[..], [Ev::Notice(n)] if n.title == "Logged out" && n.body.contains("Login with Steam")),
             "{evs:?}"
         );
+        core.shutdown().await;
+    }
+    /// D17-09: a rotated sign-in that the credential store refused is reported once as a
+    /// warning toast; the session itself goes on.
+    #[tokio::test]
+    async fn unsaved_sign_in_is_reported_as_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(crate::auth::tests::FakeApi::default());
+        let base = crate::auth::tests::serve(Arc::clone(&api)).await;
+        let store = crate::token_store::FlakyStore::default();
+        store.save("family-0").unwrap();
+        store.set_failing(true);
+        let sink = Arc::new(RecordingSink::default());
+        let core = Core::start(CoreConfig {
+            paths: paths(dir.path()),
+            sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+            media: Arc::new(NativeMedia),
+            launcher: Err("no recorder in this test".into()),
+            recorder_backoff: Backoff::default(),
+            api: Some(ApiConfig {
+                base_url: base,
+                token_store: Box::new(store.clone()),
+            }),
+        })
+        .await
+        .unwrap();
+        let auth = Arc::clone(core.auth().unwrap());
+        assert!(auth.access_token().await.is_ok());
+        assert!(auth.is_signed_in());
+
+        let mut warnings = Vec::new();
+        for _ in 0..100 {
+            warnings.extend(sink.take().into_iter().filter_map(|e| match e {
+                Ev::Notice(n) if n.title == "Couldn't save your sign-in" => Some(n),
+                _ => None,
+            }));
+            if !warnings.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(warnings, vec![sign_in_not_saved_notice()]);
+        assert_eq!(warnings[0].level, NoticeLevel::Warning);
+        assert!(warnings[0].body.contains("sign in again after restarting"));
         core.shutdown().await;
     }
 }
