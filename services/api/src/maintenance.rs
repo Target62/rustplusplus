@@ -15,6 +15,11 @@
 //! its own task (a run can take minutes on multi-GB clips and must not delay the other jobs);
 //! it claims work with `FOR UPDATE SKIP LOCKED` + a lease, so instances share the queue.
 //!
+//! The ADR-0017 key-ring tick and the refresh-counter log each have their own ticker task, so a
+//! long job never delays them and (ADR-0018, phase 2) they keep running on an instance that is
+//! not the maintenance leader. The tables the prune job also cleans, `realtime_outbox` and
+//! `api_instances` (ADR-0018), are only ever written in `postgres` mode.
+//!
 //! Supervision (T2.15, m-4): every run is wrapped in [`supervised`], so a panicking job is
 //! logged at `error`, counted ([`job_panics`]) and retried at its next interval instead of
 //! silently stopping until a restart. On shutdown, [`Maintenance::shutdown`] stops new runs and
@@ -176,6 +181,22 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?
         .rows_affected();
+    // ADR-0018 (phase 0): stale cluster rows, in both modes. `single` never writes these
+    // tables, but a rollback from `postgres` leaves rows behind. Database time, like the
+    // columns (`clock_timestamp()`, RE-14): outbox rows live 10 minutes, instance rows are
+    // dropped when unseen for 10 minutes.
+    n += sqlx::query(
+        "DELETE FROM realtime_outbox WHERE created_at < clock_timestamp() - interval '10 minutes'",
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    n += sqlx::query(
+        "DELETE FROM api_instances WHERE last_seen_at < clock_timestamp() - interval '10 minutes'",
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
     // Sequence numbers that fell out of the replay window can never be accepted again.
     n += crate::seqguard::prune(&state.db).await?;
     // M-1: upload reservations orphaned between reserve and provider call.
@@ -213,7 +234,7 @@ pub async fn run_upload_reaper(
 }
 
 /// ADR-0017 Decision 7: log the refresh outcome counters (cumulative since start), once per
-/// maintenance prune tick and only after the first refresh activity. Counts only, no secrets.
+/// prune interval (own ticker, ADR-0018) and only after the first refresh activity. Counts only, no secrets.
 fn log_refresh_stats(state: &AppState) {
     let s = state.refresh_stats.snapshot();
     if s.is_zero() {
@@ -392,8 +413,29 @@ fn spawn_key_ticker(
     })
 }
 
-/// Start the maintenance tasks: the main job loop and the sha256 verifier loop. Each run is
-/// supervised ([`supervised`]): a panic is logged and counted, and the loop goes on.
+/// The ADR-0017 refresh-counter log loop (ADR-0018 Decision 5): every instance logs its own
+/// counters on the prune interval, independent of the job loop. It used to be the tail of the
+/// prune arm, which a maintenance leader election would have switched off on every other
+/// instance (and a long prune run delays).
+fn spawn_refresh_counter_ticker(
+    state: AppState,
+    every: Duration,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut t = ticker(Some(every));
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop) => return,
+                () = tick(&mut t) => log_refresh_stats(&state),
+            }
+        }
+    })
+}
+
+/// Start the maintenance tasks: the main job loop, the sha256 verifier loop and the two small
+/// tickers (key ring, refresh counters). Each run is supervised ([`supervised`]): a panic is logged and counted, and the loop goes on.
 pub fn spawn(state: AppState) -> Maintenance {
     let (stop_tx, stop) = watch::channel(false);
     let mut tasks: Vec<_> = spawn_verifier(state.clone(), stop.clone())
@@ -405,6 +447,15 @@ pub fn spawn(state: AppState) -> Maintenance {
         tasks.push(spawn_key_ticker(
             state.clone(),
             crate::crypto::tick_every(state.cfg.refresh_grace_s),
+            stop.clone(),
+        ));
+    }
+    // ADR-0018 Decision 5: the refresh counters log on their own ticker, at the prune interval
+    // (a disabled prune interval, `0`, still means no counter log, as before).
+    if let Some(every) = state.cfg.maintenance.prune_every {
+        tasks.push(spawn_refresh_counter_ticker(
+            state.clone(),
+            every,
             stop.clone(),
         ));
     }
@@ -435,7 +486,6 @@ pub fn spawn(state: AppState) -> Maintenance {
                         Some(Ok(_)) | None => {}
                         Some(Err(e)) => tracing::warn!(error = %e, "prune failed"),
                     }
-                    log_refresh_stats(&state);
                 }
                 () = tick(&mut del_t) => match supervised("pending_deletions", run_pending_deletions(&state)).await {
                     Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),

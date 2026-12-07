@@ -1530,3 +1530,54 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 * Test `a_stale_object_does_not_pin_an_upload_forever` (memory store: wrong-size object reaped; matching object skipped; past the hard bound reaped, object kept, audit flag set). The moto test (matching size, skipped) still passes; moto has no Last-Modified in `ObjectHead`, so no moto timestamp test.
 * Results: fmt clean, clippy clean, `cargo test -p csl-api` (PG16 + moto 5187, CSL_REQUIRE_S3=1): 278 passed, 0 failed, 1 ignored.
 * Request for Agent 06/storage owner (optional): expose `last_modified` in `ObjectHead` to allow the `created_at - 5 min` check.
+
+## 2026-12-07 - T2.86 (F-82 part 1): ADR-0018 phase 0, `single` unchanged
+
+### Tasks completed (phase-0 ADR item -> code -> tests)
+* **Migration** (Migration and rollout, Phase 0; Agent 08 task 3): `services/api/migrations/20261219100001_adr0018_cluster.sql`: `realtime_outbox` (+ `realtime_outbox_created_idx (created_at)`, `realtime_outbox_server_id_idx (server_id, id)`), `api_instances` UNLOGGED (all Decision 7 columns incl. `echo_at`, `maintenance_since`, `leader_pid`), `engine_stats_snapshots` (`id smallint CHECK (id = 1)`), `maintenance_runs (job PK, last_success_at, instance_id)`, partial index `highlights_push_created_idx (created_at) WHERE status IN ('detected','delivered')`. Tests (`tests/adr0018_phase0.rs`): `migration_adds_the_cluster_tables_and_indexes` (persistence, exact column lists, singleton check, index definitions), `catch_up_queries_can_use_the_new_indexes` (EXPLAIN with seqscan off for catch-up steps 2 and 3 and the RE-22 per-server feed), `single_mode_flow_never_writes_the_cluster_tables_and_takes_no_lock` (logins, server, match batch, clip, health, two states, prune: all four tables empty).
+* **Prune of stale rows, both modes** (Decision 5): `maintenance::prune` deletes `realtime_outbox` rows older than 10 min and `api_instances` rows unseen for 10 min, in database time. Test `prune_deletes_stale_outbox_and_instance_rows_only`.
+* **Config** (Decision 1; task 1): `ClusterMode {Single, Postgres}` (`CSL_CLUSTER_MODE`, exact lowercase, unknown = error), `Config::database_session_url` / `Config::session_url()` (`CSL_DATABASE_SESSION_URL`, default `CSL_DATABASE_URL`). Startup errors: unknown mode; session URL set but not a postgres URL (either mode); postgres mode without a usable session URL; `CSL_WS_REVALIDATE_S > 60` in postgres mode (single keeps 1..=3600). Messages never echo a URL. Memory-store error and the phase-0 refusal are in `cluster::check_startup`, called from `serve_api` before any connection. Tests: `config::tests::adr0018_cluster_settings`, `cluster::tests::*`, `tests/cli.rs::serve_validates_the_cluster_mode_and_refuses_postgres_in_phase_0` (real binary; fails before the unreachable database is touched).
+* **`postgres` mode is refused in phase 0**: `check_startup` returns "CSL_CLUSTER_MODE=postgres is not implemented yet (ADR-0018 phases 1 and 2 ...)". The ADR does not say otherwise. Remove that branch with phase 2.
+* **Guard and role locks** (Decision 1, RE-3, RE-13; task 2): `services/api/src/cluster.rs`: `Guard::spawn` (one dedicated `PgConnection` on the session URL, `application_name = csl-api-guard`), started only from `main.rs::serve_api`, closed at graceful shutdown. `single`: holds `CSLSINGL`, tries `CSLLDENG`/`CSLLDMNT` every 60 s and keeps what it gets; not getting `CSLSINGL` logs `error` (ADR text) every interval and keeps serving. `postgres` mode (reachable only from tests in phase 0): `single_instance_live` = the ADR's `pg_locks` existence check, never takes the lock. Any error or timeout ends the session (never a retry on the same session), then reconnect with 1 s..60 s backoff and a `warn`. Tests: `single_guard_holds_the_locks_and_releases_them_on_shutdown`, `a_second_single_guard_reports_the_conflict_and_gets_no_lock` (two AppStates; `build_state` takes no lock; takeover after the first shuts down), `postgres_mode_check_only_reads_pg_locks` (no lock taken, 50 simultaneous checks never a false positive, exact when held), `a_single_instance_on_another_database_is_not_a_conflict`, `a_dropped_guard_connection_does_not_affect_serving` (`pg_terminate_backend`), `an_unreachable_guard_database_is_retried_quietly`.
+* **Tickers** (Decision 5; task 15 part): key-ring tick confirmed its own task since T2.80 (`maintenance::spawn_key_ticker`, test `t280_backend`). New `spawn_refresh_counter_ticker`: the `refresh counters` log leaves the prune arm and ticks at `CSL_MAINT_PRUNE_INTERVAL_S` (prune disabled = no counter log, as before). Test `the_refresh_counter_ticker_is_independent_of_prune` (prune blocked on a table lock, counters still logged).
+* **README**: rows for `CSL_CLUSTER_MODE` and `CSL_DATABASE_SESSION_URL`, the `CSL_WS_REVALIDATE_S` cap, and an Operations note (extra connection, guard error, phase 0).
+
+### ADR ambiguities resolved and defects found
+1. **The ADR's `pg_locks` query has no `database` condition.** `pg_locks` lists advisory locks of every database of the server, so a `single` instance on another database (a second deployment, a test) would be reported as live. `single_instance_live` adds `database = (SELECT oid FROM pg_database WHERE datname = current_database())` (found by a flaky test). **ADR text should be amended**: the same applies to the squatter check query of Decision 4 (phase 2); the ownership predicate is safe because it filters `pid = pg_backend_pid()`.
+2. **Catch-up step 2 cutoff must be a bound parameter or stable expression.** An inline `clock_timestamp()` (volatile) in `WHERE created_at >= clock_timestamp() - ...` cannot use `realtime_outbox_created_idx` (EXPLAIN shows a seq scan); the ADR reads `S` in database time first, which is the fix: bind it.
+3. **The guard needs a liveness statement every tick.** When it already holds all three locks the ADR's description sends nothing, so a dropped connection would never be noticed. Each tick runs `SELECT pg_backend_pid()` and compares it with the session's pid (also detects a transaction-mode pooler swapping the backend).
+4. "Usable session URL" (not defined): a `postgres://` or `postgresql://` URL that sqlx parses (sqlx itself accepts any scheme). No pooler heuristics; the phase-1 startup probe covers that. A set `CSL_DATABASE_SESSION_URL` is validated in `single` mode too, because the single-mode guard connects with it.
+5. Guard connects on the session URL in both modes (the ADR names it only for listener and leader session); with the default it is the main URL, so no new setting is needed for existing deployments.
+6. `realtime_outbox` column types: `created_at timestamptz DEFAULT clock_timestamp()`, `ended jsonb` = array of `[match id, winner|null]` (`IngestOutcome.ended`), `touched uuid[]`. The `event_matches` question is left to phase 1 (add a column in a later expand-only migration if `telemetry_events.match_id` differs). `api_instances`/`maintenance_runs` carry no foreign keys (UNLOGGED, pruned).
+7. The guard does not set the Decision 4 TCP keepalive/`tcp_user_timeout` options (those are specified for the leader session); lock release after a silent loss on the guard therefore follows the server's defaults. Phase 2 moves the roles to the leader session.
+
+### Files
+* Created: `services/api/migrations/20261219100001_adr0018_cluster.sql`, `services/api/src/cluster.rs`, `services/api/tests/adr0018_phase0.rs`.
+* Modified: `services/api/src/config.rs`, `lib.rs`, `main.rs`, `maintenance.rs`, `services/api/tests/cli.rs`, `services/api/README.md`.
+
+### Tests
+* `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `CSL_REQUIRE_S3=1 cargo test -p csl-api` (PG16, own moto on 37655): 294 passed, 0 failed, 1 ignored (doc test). New: 11 integration tests (`adr0018_phase0`), 1 CLI test, 2 config/cluster unit tests (72 lib unit tests total).
+* `CSL_QA_E2E_DB=csl_qa_t286 CSL_QA_E2E_PORT=18786 tools/qa/e2e.sh --strict`: ok, findings reproduced: 0.
+
+### Outstanding issues
+* The two-AppState test for `single` conflict uses guards built from each state's config; the binary's own wiring (`serve_api` starts and closes the guard) is covered by the e2e run only indirectly (it starts, serves, stops).
+* `CSL_CLUSTER_MODE=postgres` cannot start until phases 1 and 2.
+
+### Dependencies on other agents
+* **Lead / Agent 13 (infra, not edited here): `infra/deploy/env.example` must gain these lines** (CI `check-env-reference.sh` fails until they exist; put them next to `CSL_AUTO_MIGRATE` / `CSL_WS_REVALIDATE_S`):
+  ```
+  # ADR-0018 (F-08d): single = exactly one API instance (default); postgres is not implemented yet
+  # and refuses to start. Never change it with more than one instance running.
+  #CSL_CLUSTER_MODE=single
+  # PostgreSQL URL for the dedicated session connections (guard lock; later LISTEN and the leader
+  # session). Default CSL_DATABASE_URL. Direct connection or session-mode pooler, never
+  # transaction mode.
+  #CSL_DATABASE_SESSION_URL=
+  ```
+  and extend the `CSL_WS_REVALIDATE_S` comment with "at most 60 with CSL_CLUSTER_MODE=postgres". Only the two `#NAME=` lines are needed by the script.
+* Agent 13: the API now holds one extra idle connection per instance (`max_connections` sizing); the guard error text is greppable for an alert.
+* Agent 01: ADR-0018 text amendment for items 1 to 3 above.
+
+### Recommended next steps
+* Phase 1 (bus, listener, `hb`) and phase 2 (leader session, election, fencing). Reuse `cluster::LOCK_*`, `single_instance_live` (run it on the leader session) and the `application_name` convention.

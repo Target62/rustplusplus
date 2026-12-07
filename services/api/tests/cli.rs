@@ -24,6 +24,9 @@ fn bin() -> Command {
         "CSL_QUOTA_PLAYER_BYTES",
         "CSL_RETENTION_AUDIT_DAYS",
         "CSL_MAINT_RETENTION_INTERVAL_S",
+        "CSL_CLUSTER_MODE",
+        "CSL_DATABASE_SESSION_URL",
+        "CSL_WS_REVALIDATE_S",
     ] {
         c.env_remove(k);
     }
@@ -182,6 +185,39 @@ fn serve_fails_fast_on_invalid_policy_environment() {
         );
         assert!(!t.contains("database connection failed"), "{k}: {t}");
     }
+}
+
+/// ADR-0018 phase 0: the cluster settings are validated at startup, and `postgres` mode is
+/// refused (the bus and the singleton roles do not exist yet) before any connection is opened.
+#[test]
+fn serve_validates_the_cluster_mode_and_refuses_postgres_in_phase_0() {
+    let unreachable = "postgres://postgres:postgres@127.0.0.1:1/none";
+    let run = |env: &[(&str, &str)]| {
+        let mut c = bin();
+        serve_env(&mut c, unreachable);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let o = c.output().unwrap();
+        assert!(!o.status.success(), "{env:?}");
+        text(&o)
+    };
+    let t = run(&[("CSL_CLUSTER_MODE", "postgres")]);
+    assert!(
+        t.contains("CSL_CLUSTER_MODE=postgres is not implemented"),
+        "{t}"
+    );
+    assert!(!t.contains("database connection failed"), "{t}");
+    let t = run(&[("CSL_CLUSTER_MODE", "cluster")]);
+    assert!(t.contains("CSL_CLUSTER_MODE must be"), "{t}");
+    let t = run(&[
+        ("CSL_CLUSTER_MODE", "postgres"),
+        ("CSL_WS_REVALIDATE_S", "600"),
+    ]);
+    assert!(t.contains("CSL_WS_REVALIDATE_S must be at most 60"), "{t}");
+    let t = run(&[("CSL_DATABASE_SESSION_URL", "nonsense")]);
+    assert!(t.contains("CSL_DATABASE_SESSION_URL"), "{t}");
+    assert!(!t.contains("database connection failed"), "{t}");
 }
 
 /// F-67: `recheck-file-audio [LIMIT]` needs only the database, validates LIMIT, and is
