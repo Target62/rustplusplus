@@ -1154,3 +1154,77 @@ cutoff), task 11 (database filter, reuse `cluster::single_instance_live`, TCP op
 ### Recommended next steps
 1. Agent 08 phase 1 (bus, listener, `hb`, catch-up) against the amended ADR.
 2. Agent 08 small follow-up for the prune cutoff (item 2), with an `EXPLAIN` test.
+
+## 2026-12-07 — T2.96: ADR-0018 amended with the phase-1 findings (T2.89, T2.93, T2.94)
+
+### Tasks completed
+A dated "Amendment (2026-12-07, from T2.89/T2.93/T2.94; Agent 01, T2.96)" paragraph after the
+lead decision on T2.87, items 1–17, plus in-place fixes marked "(T2.96)". Where Agent 11 gave a
+position (T2.94 §4, R94-xx) the text takes it and says so.
+* Agent 08 T2.89 items 1–12 and the T2.93 list: probe = `hb` `n = 0` (item 1); `Bus::transact`
+  / `Bus::transact_owned` + owned `BusTx` as the commit helper API (2); R94-06 encode errors
+  never abort the fact (3); refresh early returns commit an empty transaction, accepted (4);
+  echo registered before `COMMIT`, first `hb` after `LISTEN`, R94-10 (6); second loss after
+  `LISTEN`, catch-up not gated, R94-04 failed reconnects are losses (7); `event_matches uuid[]`
+  (migration `20261220100001`), handlers never read `telemetry_events.match_id`, engine feed
+  too from phase 2 (9); minimal `api_instances` row in phase 1 (10); readiness: lazy
+  evaluation, 503 body "cluster bus unavailable", R94-02/R94-03/R94-14 (11); `pg_settings`
+  read-back and the listener's private pool (12); outage rule polled at 1 s, once per outage,
+  keeps serving (13); `run_highlights`/`hl` producer unchanged until phase 2, and the `serve`
+  refusal lifted only with tasks 13–14; `cq` has no local delivery and no catch-up in
+  `postgres` mode — consequence stated, **accepted, no catch-up path** (the server state is
+  authoritative, the desktop learns it via 409 `quarantined` on the next upload attempt, as
+  today for an offline owner); test hooks (14).
+* R94-01 (handler error captures `t_lost` at receipt) written into Decision 2 as a clarification
+  of RE-21 (item 8). R94-09 decoder `c ≥ 1` (item 5).
+* R94-07 connection budget: pool + 2 in `postgres` mode, guard not started there, `CSLSINGL`
+  check on the leader session — explicit line and test in task 11, Performance budget (item 16).
+* Open point "flagged `hb` delayed > 55 s" (item 15, new task 19): Agent 11's proposal adopted
+  with one change. `c` carries the age of the oldest un-announced fact in whole seconds (1..600),
+  **measured in database time** (anchor = the last successful lease statement before the flag
+  was raised; `T_L` = the lease statement before the flagged `hb`), not on the monotonic clock,
+  because a VM pause is one of the delays to cover and `CLOCK_MONOTONIC` may not advance across
+  it (Decision 4). Receivers capture `t_lost − c` (no database call in the receive loop). Bound
+  argued in the text; spoofing cost (one index range over ≤ 10 min of outbox ids per 5 s,
+  duplicate highlights the desktop drops) added to Security considerations; a Failure-modes
+  row added.
+* Item 17: bus payloads are internal to `services/api`, not covered by `PROTOCOL_VERSION` or
+  ADR-0003; compatibility is `v` plus Decision 8.
+* API.md `/health/ready` row: documents the existing "database unavailable" 503 body and the
+  additive `postgres`-only "cluster bus unavailable" 503.
+
+### Files modified
+* `DECISIONS.md` (ADR-0018 only), `API.md` (`/health/ready` row), this report.
+* Checked, not changed: `ARCHITECTURE.md` restates none of this (its only multi-instance line
+  is the ADR-0017 note). No code, no `csl-contracts`.
+
+### Tests
+* `cargo fmt --all --check`: clean (FMT_OK). Docs-only change; clippy, tests, the Windows check
+  and pnpm are unaffected and were not run.
+* Added prose lines in DECISIONS.md are ≤ 100 columns (script over the diff; table rows and the
+  pre-existing heading/review-status lines excepted).
+
+### Outstanding issues
+* None in the docs. The code fixes R94-01..R94-05 (before phase 2 lifts the `serve` refusal),
+  R94-08..R94-14 (by phase 3) remain Agent 08's, as TASKS.md says; the ADR text now states the
+  required behaviour for R94-01, -02, -03, -04, -06, -09, -10 and -14.
+
+### Dependencies on other agents
+* **Agent 08:** phase 1 follow-ups per the amended Decision 2 (items 5–8, 11; R94 fixes); phase
+  2 tasks 11 (no guard in `postgres` mode), 14 (match ids from `event_matches`), 16 (extend the
+  phase-1 upsert) and the new task 19 (`c` as a database-time age; R94-09 must land first).
+* **Agent 11:** check task 19 in the phase-2 implementation review instead of accepting the
+  backstops for `hl`/`in`; confirm the database-time change to the proposal.
+* **Agent 13:** connection budget is `CSL_DB_MAX_CONNECTIONS` + 2 in `postgres` mode (not the
+  T2.89 report's "+2 plus the guard"); Caddy `health_uri` `/health/ready` for N > 1 (phase 3).
+
+### Decisions needed from the lead
+1. Accept amendment item 15 (task 19) with the database-time anchor instead of the monotonic
+   clock of Agent 11's proposal.
+2. Accept item 14's `cq` consequence (no push of a lost quarantine notice in `postgres` mode, no
+   catch-up path) and item 4 (refresh early returns now `COMMIT`).
+
+### Recommended next steps
+1. Agent 08: R94-01..R94-05 and R94-09, then phase 2 against the amended text.
+2. Agent 01 with phase 2: the optional `cluster` health object in `csl-contracts`, and API.md /
+   ARCHITECTURE.md §8 with the implementation.
