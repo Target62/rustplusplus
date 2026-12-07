@@ -102,6 +102,11 @@ fn tracks() -> Vec<AudioTrackInfo> {
         sample_rate: 48_000,
         channels: if role == AudioRole::Microphone { 1 } else { 2 },
         bitrate_kbps: 160,
+        sources: Some(vec![if role == AudioRole::Mix {
+            AudioRole::Game
+        } else {
+            role
+        }]),
     })
     .collect()
 }

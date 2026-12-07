@@ -825,6 +825,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 160,
+            sources: Some(vec![role]),
         }
     }
 
