@@ -1,9 +1,10 @@
 //! # csl-audio — the CSL Capture audio engine
 //!
 //! Captures game audio (WASAPI process loopback of `RustClient.exe`), voice chat (process
-//! loopback of the root Discord process) and the microphone, aligns every source to the QPC
-//! capture clock with drift correction, mixes them, and encodes AAC-LC tracks for the replay
-//! buffer / MP4 muxer owned by `csl-capture`.
+//! loopback of the root process of every running voice app, e.g. Discord and TeamSpeak, up to
+//! [`procgroup::VOICE_SOURCE_CAP`], summed into one Voice track) and the microphone, aligns
+//! every source to the QPC capture clock with drift correction, mixes them, and encodes AAC-LC
+//! tracks for the replay buffer / MP4 muxer owned by `csl-capture`.
 //!
 //! Pipeline (all platform-independent except the capture sources and the MF encoder):
 //!
@@ -39,8 +40,8 @@ pub mod win;
 pub use aac::{AacEncoder, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame};
 pub use engine::{
     AudioEngine, AudioStats, CaptureSource, ClockFn, CoreConfig, EngineCore, EngineOptions,
-    NextBlock, SourceEvent, SourceStats, SourceWaker, enabled_source_roles, requires_restart,
-    role_in_mix,
+    InputStats, NextBlock, SourceEvent, SourceStats, SourceWaker, enabled_source_roles,
+    requires_restart, role_in_mix,
 };
 pub use error::{AudioError, Result};
 pub use route::SourceRoute;
