@@ -210,3 +210,5 @@ After merging T2.59/T2.60 (runbook gate, env.example): `infra/deploy/check-env-r
 After merging T2.63 (admin F-09d), T2.65 (crash folder), T2.66 (e2e placeholders removed) and the lead's F-80 (`forbid(unsafe_code)` in five crates): admin typecheck/lint OK, `Tests 315 passed (315)`, build OK (agent: a11y 0 violations); `cargo test` for contracts/highlights/telemetry/storage/uploader 248 passed, 0 failed; csl-integration-tests clippy clean; `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `1 passed; 0 failed` (57.74 s).
 
 After merging T2.64 (F-77 upload reaper, 7 new tests in `services/api/tests/f77_upload_reaper.rs`): fmt/clippy clean; `cargo test -p csl-api` (moto 5121) **271 passed, 0 failed, 1 ignored**; `check-env-reference.sh` → `in sync (74 variables)`.
+
+After merging T2.67 (desktop F-81 crash folder, P-H6 replay estimate): desktop typecheck/lint OK, `Test Files 23 passed (23)`, `Tests 405 passed (405)`, no dev fixture data in the bundle, no serious/critical axe violations (15 pages); desktop core fmt/clippy clean, `97 passed` + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` ok; updater config OK; security_round2 8 passed.
