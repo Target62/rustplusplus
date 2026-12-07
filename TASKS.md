@@ -98,7 +98,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.13c) F-47 Desktop: delete-dialog wording incl. kept match records (SEC-207), re-sign-in flow on `reauth_required` (SEC-204), WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
 - ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
 - ✅ (T2.15) F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
-- ▶ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
+- ✅ (docs/reviews/security-2026-12-round3.md: 14/19 round-2 fixed; new SEC-301 Medium blocker, SEC-302/303 Low, SEC-304..313 Info) T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
 - ✅ (T2.15, numbers in AGENT-08a 2026-12-07; Agent 10 to copy into BENCHMARKS.md) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
@@ -137,3 +137,9 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
 - ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
 - ▶ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
+- ▶ (T2.23) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
+- ▶ (T2.20) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
+- ▶ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
+- ▶ (T2.20 SEC-304/312; T2.23 SEC-313) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
+- ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
+- ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
