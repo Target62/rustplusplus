@@ -6,7 +6,7 @@
 //!   threshold −1 dBFS, **zero latency** (no look-ahead, so timestamps are untouched). The
 //!   output never exceeds the threshold; signals below it pass bit-exactly once the envelope
 //!   has released.
-//! * [`Meter`] — peak and RMS per block for the UI VU display.
+//! * [`Level`] / [`MeterWindow`] — peak and RMS per block / per window for the UI VU display.
 
 /// Linear gain smoother.
 #[derive(Debug, Clone)]
@@ -80,6 +80,8 @@ pub struct Limiter {
     env: f32,
     /// Lowest gain applied since the last [`Limiter::take_min_gain`].
     min_gain: f32,
+    /// Frames turned down since creation.
+    limited_frames: u64,
 }
 
 /// −1 dBFS.
@@ -92,6 +94,7 @@ impl Limiter {
             release_coef: (-1.0 / (release_secs * sample_rate as f32)).exp(),
             env: 0.0,
             min_gain: 1.0,
+            limited_frames: 0,
         }
     }
 
@@ -104,8 +107,15 @@ impl Limiter {
                 f[0] *= g;
                 f[1] *= g;
                 self.min_gain = self.min_gain.min(g);
+                self.limited_frames += 1;
             }
         }
+    }
+
+    /// Frames turned down (gain < 1) since creation: how often a sum of sources went above
+    /// the threshold. Nothing is clipped; these frames were made quieter.
+    pub fn limited_frames(&self) -> u64 {
+        self.limited_frames
     }
 
     /// Lowest gain applied since the previous call (1.0 = no limiting), for diagnostics.
@@ -257,6 +267,8 @@ mod tests {
         let peak = loud.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak <= LIMITER_THRESHOLD + 1e-6, "peak {peak}");
         assert!(lim.take_min_gain() < 0.5);
+        // Every frame whose envelope went over the threshold is counted (most of the sine).
+        assert!(lim.limited_frames() > 24_000, "{}", lim.limited_frames());
         // Sustained gain reduction settles near threshold/2.0 (no pumping to silence).
         let tail = Level::measure(&loud[24_000..]);
         assert!(tail.peak > 0.85, "{tail:?}");
@@ -267,6 +279,7 @@ mod tests {
         lim.process(&mut q);
         assert_eq!(q, quiet);
         assert_eq!(lim.take_min_gain(), 1.0);
+        assert_eq!(lim.limited_frames(), 0);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::resampler::ResamplerQuality;
 use crate::sync::{SourcePacket, SyncConfig};
 use csl_contracts::clip::AudioRole;
 use csl_contracts::settings::AudioSettings;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// xorshift64* — deterministic, dependency-free.
@@ -79,6 +79,24 @@ pub(crate) struct SimSourceCfg {
     pub outages: Vec<Outage>,
     pub marker_interval_s: f64,
     pub seed: u64,
+    /// Channel the markers are written to (`None`: both). Sources sharing a track (several
+    /// voice apps, F-03d) use different channels so their markers never mix.
+    pub marker_channel: Option<usize>,
+    /// (at_s, dur_s) periods in which the source's app is not running (F-03d): no packets,
+    /// and the engine is told [`crate::SourceEvent::Detached`] for them.
+    pub absent: Vec<(f64, f64)>,
+}
+
+impl SimSourceCfg {
+    /// Seconds of the run in which the source's app is running.
+    fn present_s(&self, duration_s: f64) -> f64 {
+        duration_s
+            - self
+                .absent
+                .iter()
+                .map(|(at, d)| (at + d).min(duration_s) - at.min(duration_s))
+                .sum::<f64>()
+    }
 }
 
 pub(crate) struct SimSource {
@@ -142,12 +160,24 @@ impl SimSource {
     }
 
     fn outage_at(&self, t_us: f64) -> Option<OutageKind> {
+        if self.absent_at(t_us) {
+            return Some(OutageKind::Stall);
+        }
         let rel = (t_us - self.epoch_us) / 1e6;
         self.cfg
             .outages
             .iter()
             .find(|o| rel >= o.at_s && rel < o.at_s + o.dur_s)
             .map(|o| o.kind)
+    }
+
+    /// The source's app is not running at capture time `t_us`.
+    fn absent_at(&self, t_us: f64) -> bool {
+        let rel = (t_us - self.epoch_us) / 1e6;
+        self.cfg
+            .absent
+            .iter()
+            .any(|(at, d)| rel >= *at && rel < at + d)
     }
 
     /// Produce all packets whose last frame was captured before `now_us`.
@@ -176,8 +206,13 @@ impl SimSource {
                     let n = m as i64 + off;
                     if n >= n0 as i64 && n < n1 as i64 {
                         let i = (n - n0 as i64) as usize;
-                        samples[2 * i] = v;
-                        samples[2 * i + 1] = v;
+                        match self.cfg.marker_channel {
+                            None => {
+                                samples[2 * i] = v;
+                                samples[2 * i + 1] = v;
+                            }
+                            Some(c) => samples[2 * i + c.min(1)] = v,
+                        }
                     }
                 }
                 if m >= n0 && m < n1 {
@@ -200,10 +235,11 @@ impl SimSource {
     }
 }
 
-/// Locates markers in one decoded track.
+/// Locates the markers of one source in one channel of its role's decoded track.
 struct MarkerAnalyzer {
     rate: u32,
     epoch_us: i64,
+    channel: usize,
     /// Expected marker positions (fractional timeline index) not yet measured.
     pending: VecDeque<f64>,
     buf: VecDeque<f32>,
@@ -216,7 +252,7 @@ struct MarkerAnalyzer {
 }
 
 impl MarkerAnalyzer {
-    fn new(rate: u32, epoch_us: i64, mut markers_us: Vec<f64>) -> Self {
+    fn new(rate: u32, epoch_us: i64, channel: usize, mut markers_us: Vec<f64>) -> Self {
         markers_us.sort_by(f64::total_cmp);
         let pending = markers_us
             .into_iter()
@@ -225,6 +261,7 @@ impl MarkerAnalyzer {
         Self {
             rate,
             epoch_us,
+            channel: channel.min(1),
             pending,
             buf: VecDeque::new(),
             buf_start: 0,
@@ -249,7 +286,8 @@ impl MarkerAnalyzer {
         if self.buf.is_empty() {
             self.buf_start = first;
         }
-        self.buf.extend(pcm.chunks_exact(2).map(|s| s[0]));
+        self.buf
+            .extend(pcm.chunks_exact(2).map(|s| s[self.channel]));
         let end = self.buf_start + self.buf.len() as i64;
         while let Some(&expected) = self.pending.front() {
             let center = expected.round() as i64;
@@ -356,9 +394,13 @@ impl TimerModel {
 
 pub(crate) struct SourceResult {
     pub role: AudioRole,
+    /// Which input of its role this source is (`AudioStats` → `SourceStats::inputs`).
+    pub input: usize,
     pub skew_ppm: f64,
     pub errors: Vec<(f64, f64)>,
     pub missing: usize,
+    /// Markers the source emits in the seconds its app runs (after the 30 s settling).
+    pub expected_markers: f64,
 }
 
 pub(crate) struct SimParams {
@@ -377,8 +419,11 @@ pub(crate) struct SimParams {
 struct SimEngine {
     core: EngineCore,
     sources: Vec<SimSource>,
-    analyzers: HashMap<AudioRole, MarkerAnalyzer>,
-    seen_markers: HashMap<AudioRole, usize>,
+    /// One per source.
+    analyzers: Vec<MarkerAnalyzer>,
+    seen_markers: Vec<usize>,
+    /// What the engine was last told about each source (`Attached` / `Detached`).
+    attached: Vec<bool>,
     packets: Vec<SourcePacket>,
     frames: Vec<EncodedAudioFrame>,
     epoch_us: i64,
@@ -393,26 +438,37 @@ impl SimEngine {
     fn step(&mut self, now: f64) -> Option<i64> {
         let now_i = now as i64;
         for (i, src) in self.sources.iter_mut().enumerate() {
+            // F-03d: the capture slot says `Attached` before the first packet of a stream
+            // and `Detached` after its last one.
+            let absent = src.absent_at(now);
+            if !absent && !self.attached[i] {
+                self.core.set_attached(i, true);
+                self.attached[i] = true;
+            }
             src.generate(now, &mut self.packets);
             for pkt in self.packets.drain(..) {
                 self.core.push(i, &pkt, now_i);
             }
+            if absent && self.attached[i] {
+                self.core.set_attached(i, false);
+                self.attached[i] = false;
+            }
             // Register newly delivered markers with the analyzer.
-            let role = src.cfg.role;
-            let seen = self.seen_markers.get_mut(&role).expect("role registered");
-            let an = self.analyzers.get_mut(&role).expect("role registered");
-            for t in &src.delivered_markers[*seen..] {
+            let an = &mut self.analyzers[i];
+            for t in &src.delivered_markers[self.seen_markers[i]..] {
                 an.pending
                     .push_back((t - self.epoch_us as f64) * self.out_rate as f64 / 1e6);
             }
-            *seen = src.delivered_markers.len();
+            self.seen_markers[i] = src.delivered_markers.len();
         }
         let nb = self.core.next_block();
         let overdue = (nb.missing != 0 && now_i >= nb.overdue_us).then(|| now_i - nb.overdue_us);
         self.core.process(now_i, &mut self.frames).expect("process");
         for f in self.frames.drain(..) {
-            if let Some(an) = self.analyzers.get_mut(&f.role) {
-                an.feed(&f, self.priming);
+            for (src, an) in self.sources.iter().zip(&mut self.analyzers) {
+                if src.cfg.role == f.role {
+                    an.feed(&f, self.priming);
+                }
             }
         }
         overdue
@@ -479,20 +535,24 @@ pub(crate) fn run(p: &SimParams) -> SimResult {
 
     // First pass is streaming: markers are generated as we go, so analyzers receive the
     // expected marker list lazily. Collect frames per role and analyse incrementally.
-    let mut analyzers: HashMap<AudioRole, MarkerAnalyzer> = HashMap::new();
-    let mut seen_markers: HashMap<AudioRole, usize> = HashMap::new();
-    for s in &p.sources {
-        analyzers.insert(
-            s.role,
-            MarkerAnalyzer::new(p.out_rate, epoch_us, Vec::new()),
-        );
-        seen_markers.insert(s.role, 0);
-    }
+    let analyzers = p
+        .sources
+        .iter()
+        .map(|s| {
+            MarkerAnalyzer::new(
+                p.out_rate,
+                epoch_us,
+                s.marker_channel.unwrap_or(0),
+                Vec::new(),
+            )
+        })
+        .collect();
     let mut engine = SimEngine {
         core,
         sources,
         analyzers,
-        seen_markers,
+        seen_markers: vec![0; p.sources.len()],
+        attached: vec![true; p.sources.len()],
         packets: Vec::new(),
         frames: Vec::new(),
         epoch_us,
@@ -557,14 +617,15 @@ pub(crate) fn run(p: &SimParams) -> SimResult {
     let per_source = p
         .sources
         .iter()
-        .map(|s| {
-            let an = engine.analyzers.remove(&s.role).expect("role registered");
-            SourceResult {
-                role: s.role,
-                skew_ppm: s.skew_ppm,
-                errors: an.errors,
-                missing: an.missing,
-            }
+        .zip(engine.analyzers)
+        .enumerate()
+        .map(|(i, (s, an))| SourceResult {
+            role: s.role,
+            input: p.sources[..i].iter().filter(|x| x.role == s.role).count(),
+            skew_ppm: s.skew_ppm,
+            errors: an.errors,
+            missing: an.missing,
+            expected_markers: (s.present_s(p.duration_s) - 30.0) / s.marker_interval_s,
         })
         .collect();
     SimResult {
@@ -618,6 +679,8 @@ pub(crate) fn scenario(rate_scale: f64, duration_s: f64) -> Vec<SimSourceCfg> {
             outages: game_outages,
             marker_interval_s: 4.0,
             seed: 1,
+            marker_channel: None,
+            absent: Vec::new(),
         },
         SimSourceCfg {
             role: AudioRole::Voice,
@@ -632,6 +695,8 @@ pub(crate) fn scenario(rate_scale: f64, duration_s: f64) -> Vec<SimSourceCfg> {
             outages: voice_outages,
             marker_interval_s: 4.0,
             seed: 2,
+            marker_channel: None,
+            absent: Vec::new(),
         },
         SimSourceCfg {
             role: AudioRole::Microphone,
@@ -646,14 +711,68 @@ pub(crate) fn scenario(rate_scale: f64, duration_s: f64) -> Vec<SimSourceCfg> {
             outages: mic_outages,
             marker_interval_s: 4.0,
             seed: 3,
+            marker_channel: None,
+            absent: Vec::new(),
         },
+    ]
+}
+
+/// F-03d: the drift scenario with a second voice app (TeamSpeak-like) on the Voice track, with
+/// its own clock (+200 ppm, 48 kHz, no device positions) and its markers on the right channel
+/// (the first voice app's on the left). `absent`: when it is not running (see
+/// [`two_voice_apps_absences`]).
+pub(crate) fn two_voice_apps_scenario(
+    rate_scale: f64,
+    duration_s: f64,
+    absent: Vec<(f64, f64)>,
+) -> Vec<SimSourceCfg> {
+    let r = |hz: f64| (hz * rate_scale).round() as u32;
+    let mut sources = scenario(rate_scale, duration_s);
+    sources[1].marker_channel = Some(0);
+    sources.insert(
+        2,
+        SimSourceCfg {
+            role: AudioRole::Voice,
+            nominal_rate: r(48_000.0),
+            skew_ppm: 200.0,
+            packet_frames: (r(48_000.0) / 100) as usize,
+            jitter_us: 1_000.0,
+            spike_prob: 0.005,
+            spike_us: 8_000.0,
+            use_positions: false,
+            start_us: 0.0,
+            outages: vec![Outage {
+                at_s: duration_s * 0.55,
+                dur_s: 0.1,
+                kind: OutageKind::Stall,
+            }],
+            marker_interval_s: 4.0,
+            seed: 4,
+            marker_channel: Some(1),
+            absent,
+        },
+    );
+    sources
+}
+
+/// The second voice app is not running when the recording starts, quits and restarts twice
+/// (10 % of the run, then 37 s) and restarts once within 0.2 s (a gap shorter than the
+/// re-anchor threshold: bridged with silence on the same anchor).
+pub(crate) fn two_voice_apps_absences(duration_s: f64) -> Vec<(f64, f64)> {
+    vec![
+        (0.0, duration_s * 0.1),
+        (duration_s * 0.3, duration_s * 0.1),
+        (duration_s * 0.7, 37.0),
+        (duration_s * 0.9, 0.2),
     ]
 }
 
 /// Per-source figures of merit.
 pub(crate) struct Figures {
     pub role: AudioRole,
+    pub input: usize,
     pub count: usize,
+    pub expected: f64,
     pub max_abs_us: f64,
     pub final_max_us: f64,
     pub rms_us: f64,
@@ -688,7 +807,8 @@ pub(crate) fn check(res: &SimResult, duration_s: f64, out_rate: u32) -> String {
             .sources
             .iter()
             .find(|x| x.role == s.role)
-            .expect("stats for role");
+            .and_then(|x| x.inputs.get(s.input))
+            .expect("stats for the input");
         let worst = s
             .errors
             .iter()
@@ -697,8 +817,9 @@ pub(crate) fn check(res: &SimResult, duration_s: f64, out_rate: u32) -> String {
             .copied()
             .unwrap_or_default();
         summary.push_str(&format!(
-            "{:?}: skew {:+.0} ppm est {:+.1} ppm | markers {} missing {} | err mean {:+.1} rms {:.1} max {:.1} µs (at {:.0} s) final {:.1} µs | buffered max {:.1} ms late {} overflow {} | silence {} dropped {} disc {} anchors {} underruns {}\n",
+            "{:?}#{}: skew {:+.0} ppm est {:+.1} ppm | markers {} missing {} | err mean {:+.1} rms {:.1} max {:.1} µs (at {:.0} s) final {:.1} µs | buffered max {:.1} ms late {} overflow {} | silence {} dropped {} disc {} anchors {} underruns {}\n",
             s.role,
+            s.input,
             s.skew_ppm,
             st.drift_ppm,
             settled.len(),
@@ -719,7 +840,9 @@ pub(crate) fn check(res: &SimResult, duration_s: f64, out_rate: u32) -> String {
         ));
         figs.push(Figures {
             role: s.role,
+            input: s.input,
             count: settled.len(),
+            expected: s.expected_markers,
             max_abs_us: max_abs,
             final_max_us: final_max,
             rms_us: rms,
@@ -730,18 +853,18 @@ pub(crate) fn check(res: &SimResult, duration_s: f64, out_rate: u32) -> String {
     }
     eprintln!("{summary}");
     for f in &figs {
-        let role = f.role;
+        let role = format!("{:?}#{}", f.role, f.input);
         assert!(
-            f.count as f64 > (duration_s - 30.0) / 4.0 * 0.8,
-            "{role:?}: too few markers measured"
+            f.count as f64 > f.expected * 0.8,
+            "{role}: too few markers measured"
         );
-        assert!(f.max_abs_us < 2_000.0, "{role:?}: max A/V error");
-        assert!(f.final_max_us < 1_000.0, "{role:?}: final error");
-        assert!(f.rms_us < 500.0, "{role:?}: rms error");
-        assert!(f.drift_err_ppm.abs() < 25.0, "{role:?}: drift estimate");
+        assert!(f.max_abs_us < 2_000.0, "{role}: max A/V error");
+        assert!(f.final_max_us < 1_000.0, "{role}: final error");
+        assert!(f.rms_us < 500.0, "{role}: rms error");
+        assert!(f.drift_err_ppm.abs() < 25.0, "{role}: drift estimate");
         // Bounded buffering: deadline (150 ms) + worst engine stall (300 ms) + margin.
-        assert!(f.max_buffered_s < 0.75, "{role:?}: buffering");
-        assert_eq!(f.overflow, 0, "{role:?}: overflow");
+        assert!(f.max_buffered_s < 0.75, "{role}: buffering");
+        assert_eq!(f.overflow, 0, "{role}: overflow");
     }
     summary
 }
@@ -957,5 +1080,84 @@ mod tests {
         let res = run(&p);
         let summary = check(&res, duration_s, p.out_rate);
         eprintln!("{summary}");
+    }
+
+    /// F-03d checks on a two-voice-app run: both apps measured on the one Voice track, the
+    /// second app never underruns while it is not running, and complete blocks are not held
+    /// back by the absent app.
+    fn check_two_voice_apps(res: &SimResult, long_absences: u64) {
+        let voice = res
+            .stats
+            .sources
+            .iter()
+            .find(|s| s.role == AudioRole::Voice)
+            .expect("voice stats");
+        assert_eq!(voice.inputs.len(), 2);
+        assert_eq!(
+            res.per_source
+                .iter()
+                .filter(|s| s.role == AudioRole::Voice)
+                .count(),
+            2
+        );
+        // The first start and each restart after a long absence are anchored on the new
+        // stream.
+        assert!(voice.inputs[1].reanchors > long_absences, "{voice:?}");
+        assert_eq!(voice.inputs[1].overflow_frames, 0);
+        assert_eq!(voice.track_limited_frames, 0, "markers do not add up");
+    }
+
+    /// F-03d over 4 simulated hours (1/24-scaled rate, linear kernel), event-driven engine on
+    /// the Windows timer model: two voice apps with opposite clock skews summed into the one
+    /// Voice track, the second starting mid-recording, quitting and restarting. Every source
+    /// meets the same A/V bounds as the single-app runs (no drift over hours, including the
+    /// app whose stream restarted), and blocks still go out on the data notifications.
+    #[test]
+    fn four_hours_two_voice_apps_appear_and_disappear_scaled_rate() {
+        let duration_s = 4.0 * 3600.0;
+        let p = SimParams {
+            out_rate: 2_000,
+            quality: ResamplerQuality::Linear,
+            duration_s,
+            tick_us: 10_000.0,
+            engine_hiccups: vec![(1000.0, 0.12), (7000.0, 0.14), (12_000.0, 0.3)],
+            priming: 1024,
+            sources: two_voice_apps_scenario(
+                1.0 / 24.0,
+                duration_s,
+                two_voice_apps_absences(duration_s),
+            ),
+            wake: WakeModel::EventDriven(TimerModel::WINDOWS_DEFAULT),
+        };
+        let res = run(&p);
+        check(&res, duration_s, p.out_rate);
+        check_two_voice_apps(&res, 2);
+        eprintln!("{}", wake_summary("two voice apps", &res));
+        assert!(res.stats.ready_blocks > 9 * res.stats.blocks_emitted / 10);
+    }
+
+    /// F-03d on the production chain (48 kHz, sinc) over a shorter span (runs in debug). The
+    /// second app starts at 15 s, quits for 10 s at 60 s and restarts within 0.2 s at 120 s,
+    /// leaving it enough time after its last re-anchor for the drift estimate check.
+    #[test]
+    fn three_minutes_two_voice_apps_full_rate_sinc() {
+        let duration_s = 180.0;
+        let p = SimParams {
+            out_rate: 48_000,
+            quality: ResamplerQuality::Sinc,
+            duration_s,
+            tick_us: 10_000.0,
+            engine_hiccups: vec![(100.0, 0.13)],
+            priming: 1024,
+            sources: two_voice_apps_scenario(
+                1.0,
+                duration_s,
+                vec![(0.0, 15.0), (60.0, 10.0), (120.0, 0.2)],
+            ),
+            wake: WakeModel::EventDriven(TimerModel::Exact),
+        };
+        let res = run(&p);
+        check(&res, duration_s, p.out_rate);
+        check_two_voice_apps(&res, 1);
     }
 }

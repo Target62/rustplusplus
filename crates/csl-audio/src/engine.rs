@@ -15,10 +15,21 @@
 //! The mixer emits 1024-frame blocks of the timeline in order. A block is emitted as soon as
 //! every source has buffered it, or once it is older than `deadline_us` (default 150 ms); a
 //! source that has not delivered by then contributes silence for that block (counted as an
-//! underrun if the source was active) and its late data is discarded. Encoded frames therefore
+//! underrun if the source was active) and its late data is discarded. A source that reported
+//! [`SourceEvent::Detached`] (a voice-app slot with no app running, F-03d) is not waited
+//! for at all: it contributes silence until it reports [`SourceEvent::Attached`]. Encoded frames therefore
 //! reach the recorder at most ≈ `deadline_us` + one block + encoder delay after their capture
 //! time. Track layout: Mix (always track 0), then Game, Voice, Microphone (each only when
 //! `separate_tracks` is set and the source is enabled).
+//!
+//! ## Several sources of one role (F-03d)
+//! Voice is captured by one source per running voice app (`procgroup`, at most
+//! [`crate::procgroup::VOICE_SOURCE_CAP`]). Each source of a role is an *input* with its own
+//! clock alignment, drift correction, resampler and FIFO; a block of the role is the sum of its
+//! inputs, then the role's gain. The role keeps one track, one meter and one
+//! [`SourceStats`] entry (per-input figures in [`SourceStats::inputs`]). A sum above full
+//! scale is not clipped: the track and mix limiters (−1 dBFS, zero latency) turn it down and
+//! count the frames ([`SourceStats::track_limited_frames`], [`AudioStats::mix_limited_frames`]).
 //!
 //! ## Wake-up timing and timer granularity (m-19, T2.84)
 //! When the event-driven engine thread wakes up never changes *what* is emitted or its
@@ -127,11 +138,21 @@ pub enum SourceEvent {
     /// packet captured on a new route. A source that never sends one is
     /// [`SourceRoute::Direct`] (it carries only its own role).
     Route(SourceRoute),
+    /// The source has a stream again (F-03d: a voice app started in its slot). Sent before
+    /// the first packet of that stream.
+    Attached,
+    /// The source has nothing to capture (its voice app quit, or no voice app for its slot).
+    /// Sent after the last packet of the ended stream. Until [`SourceEvent::Attached`] the
+    /// engine does not wait for it (it holds up no block and counts no underruns) and mixes
+    /// silence for it, so its track stays continuous. Sources start attached; a source that
+    /// never sends this behaves as before (blocks wait for it up to the deadline).
+    Detached,
 }
 
 /// A producer of timestamped audio packets. Implementations must not block in `poll`.
 /// A source that may capture more than its own role (system loopback) must say so with
-/// [`SourceEvent::Route`].
+/// [`SourceEvent::Route`]. Several sources may share a role (F-03d: one per voice app): the
+/// engine aligns each on its own and sums them into the role's track.
 pub trait CaptureSource: Send {
     fn role(&self) -> AudioRole;
     /// Drain everything captured since the previous call.
@@ -398,11 +419,40 @@ fn target_gain(s: &AudioSourceSettings) -> f32 {
     }
 }
 
-/// Per-source statistics for the UI and diagnostics.
+/// Statistics of one capture source (input) of a role, e.g. one voice app (F-03d).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputStats {
+    /// Has a stream to capture ([`SourceEvent::Attached`] / [`SourceEvent::Detached`]).
+    pub attached: bool,
+    /// Delivered a packet within the last second.
+    pub active: bool,
+    /// Pre-gain peak of the last block (dBFS).
+    pub peak_dbfs: f32,
+    pub drift_ppm: f64,
+    pub adjust_ppm: f64,
+    pub phase_error_us: f64,
+    pub underruns: u64,
+    pub late_frames: u64,
+    pub overflow_frames: u64,
+    pub silence_inserted_frames: u64,
+    pub dropped_input_frames: u64,
+    pub discontinuities: u64,
+    pub reanchors: u64,
+    pub packets: u64,
+    pub buffered_frames: usize,
+    pub max_buffered_frames: usize,
+    pub errors: u64,
+    pub route: SourceRoute,
+}
+
+/// Per-role statistics for the UI and diagnostics. A role captured by several inputs (voice
+/// apps, F-03d) reports sums of their counters, the largest buffer figures, the clock figures
+/// (`drift_ppm`, `adjust_ppm`, `phase_error_us`) of its first active input, the widest route,
+/// and every input in [`SourceStats::inputs`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceStats {
     pub role: AudioRole,
-    /// Delivered a packet within the last second.
+    /// Delivered a packet within the last second (any input).
     pub active: bool,
     /// Post-gain peak / RMS of the last block (dBFS, −120 = silence) for VU meters.
     pub peak_dbfs: f32,
@@ -425,6 +475,11 @@ pub struct SourceStats {
     pub errors: u64,
     /// How the source is capturing (last [`SourceEvent::Route`]).
     pub route: SourceRoute,
+    /// Frames of the role's own track (`separate_tracks`) the limiter turned down since
+    /// start: the summed inputs times the gain went above −1 dBFS. 0 without an own track.
+    pub track_limited_frames: u64,
+    /// The role's inputs in push order (one per capture source).
+    pub inputs: Vec<InputStats>,
 }
 
 /// Engine statistics snapshot.
@@ -435,6 +490,9 @@ pub struct AudioStats {
     pub mix_rms_dbfs: f32,
     /// Lowest limiter gain on the mix since the previous snapshot (1.0 = not limiting).
     pub mix_limiter_min_gain: f32,
+    /// Frames of the Mix track the limiter turned down since start (the summed sources went
+    /// above −1 dBFS; nothing is clipped, but this many frames were made quieter).
+    pub mix_limited_frames: u64,
     pub blocks_emitted: u64,
     pub frames_sent: u64,
     /// Encoded frames dropped because the consumer did not keep up (no room in the frame
@@ -459,12 +517,12 @@ pub struct AudioStats {
     pub emit_lateness_max_us: i64,
 }
 
-struct SourceSlot {
-    role: AudioRole,
+/// One capture source of a role: its own clock alignment (drift correction, resampling) and
+/// timeline FIFO.
+struct InputSlot {
     sync: SourceSync,
     fifo: TimelineFifo,
-    gain: GainRamp,
-    track: Option<usize>,
+    /// Pre-gain level of the last block.
     level: Level,
     underruns: u64,
     errors: u64,
@@ -473,17 +531,79 @@ struct SourceSlot {
     /// Sources captured on an earlier, wider route, still buffered before `wide_until`.
     wide: SourceSet,
     wide_until: i64,
+    /// Has a stream ([`SourceEvent::Detached`]): only an attached input holds up emission.
+    attached: bool,
 }
 
-impl SourceSlot {
-    /// Sources the block starting at timeline index `cursor` may carry from this source.
-    fn block_sources(&self, cursor: i64) -> SourceSet {
-        let current = self.route.sources(self.role);
+impl InputSlot {
+    /// Sources the block starting at timeline index `cursor` may carry from this input.
+    fn block_sources(&self, role: AudioRole, cursor: i64) -> SourceSet {
+        let current = self.route.sources(role);
         if cursor < self.wide_until {
             current.union(self.wide)
         } else {
             current
         }
+    }
+
+    /// The block at `cursor` must wait for this input (up to the deadline).
+    fn holds_up(&self, cursor: i64) -> bool {
+        self.attached && !self.fifo.covers(cursor, BLOCK)
+    }
+
+    fn active(&self, now_us: i64) -> bool {
+        self.last_packet_wall_us
+            .is_some_and(|t| now_us - t < ACTIVE_WINDOW_US)
+    }
+
+    fn stats(&self, now_us: i64) -> InputStats {
+        let st = self.sync.stats();
+        InputStats {
+            attached: self.attached,
+            active: self.active(now_us),
+            peak_dbfs: self.level.peak_dbfs(),
+            drift_ppm: st.drift_ppm,
+            adjust_ppm: st.adjust_ppm,
+            phase_error_us: st.phase_error_us,
+            underruns: self.underruns,
+            late_frames: self.fifo.late_frames,
+            overflow_frames: self.fifo.overflow_frames,
+            silence_inserted_frames: st.silence_inserted_frames,
+            dropped_input_frames: st.dropped_input_frames,
+            discontinuities: st.discontinuities,
+            reanchors: st.reanchors,
+            packets: st.packets,
+            buffered_frames: self.fifo.buffered_frames(),
+            max_buffered_frames: self.fifo.max_buffered_frames,
+            errors: self.errors,
+            route: self.route,
+        }
+    }
+}
+
+/// One source role: its inputs are summed, then the role's gain is applied; the result goes
+/// to the role's own track and/or the mix.
+struct SourceSlot {
+    role: AudioRole,
+    /// At least one.
+    inputs: Vec<InputSlot>,
+    gain: GainRamp,
+    track: Option<usize>,
+    /// Post-gain level of the last block.
+    level: Level,
+}
+
+/// The route a role reports for several inputs: the widest one (labels fail closed).
+fn widest_route(inputs: &[InputStats]) -> SourceRoute {
+    if inputs
+        .iter()
+        .any(|i| i.route == SourceRoute::SystemLoopback)
+    {
+        SourceRoute::SystemLoopback
+    } else if !inputs.is_empty() && inputs.iter().all(|i| i.route == SourceRoute::Unavailable) {
+        SourceRoute::Unavailable
+    } else {
+        SourceRoute::Direct
     }
 }
 
@@ -520,7 +640,10 @@ pub struct EngineCore {
     epoch_us: i64,
     cursor: i64,
     deadline_frames: i64,
+    /// One per role, in order of first appearance in `roles`.
     sources: Vec<SourceSlot>,
+    /// Capture source index (order of `roles`) → (role slot, input of that slot).
+    input_map: Vec<(usize, usize)>,
     /// Track 0 is the mix.
     tracks: Vec<Track>,
     mix_level: Level,
@@ -537,12 +660,16 @@ pub struct EngineCore {
     ready_lateness_sum_us: i64,
     ready_lateness_max_us: i64,
     scratch: Vec<f32>,
+    /// Second block buffer for summing the inputs of a role.
+    input_scratch: Vec<f32>,
     last_now_us: i64,
 }
 
 impl EngineCore {
     /// Build the pipeline. `roles` lists the sources in the order packets will be pushed with
-    /// [`EngineCore::push`]; normally [`enabled_source_roles`].
+    /// [`EngineCore::push`]; normally [`enabled_source_roles`]. A role may be listed several
+    /// times (F-03d: one capture source per voice app): its sources are aligned one by one and
+    /// summed into one track.
     pub fn new(
         cfg: CoreConfig,
         settings: &AudioSettings,
@@ -583,24 +710,17 @@ impl EngineCore {
         make_track(AudioRole::Mix)?;
         let ramp = (GAIN_RAMP_SECS * rate as f64) as u32;
         let fifo_max = (cfg.fifo_max_us * rate as i64 / 1_000_000) as usize;
-        let mut sources = Vec::new();
+        let mut sources: Vec<SourceSlot> = Vec::new();
+        let mut input_map = Vec::with_capacity(roles.len());
         for role in roles {
             let Some(s) = source_settings(settings, *role) else {
                 return Err(AudioError::InvalidConfig(
                     "Mix is not a capture source".into(),
                 ));
             };
-            let track = if cfg.separate_tracks {
-                Some(make_track(*role)?)
-            } else {
-                None
-            };
-            sources.push(SourceSlot {
-                role: *role,
+            let input = InputSlot {
                 sync: SourceSync::new(cfg.sync.clone(), epoch_us),
                 fifo: TimelineFifo::new(0, fifo_max),
-                gain: GainRamp::new(target_gain(s), ramp),
-                track,
                 level: Level::default(),
                 underruns: 0,
                 errors: 0,
@@ -608,6 +728,25 @@ impl EngineCore {
                 route: SourceRoute::Direct,
                 wide: SourceSet::EMPTY,
                 wide_until: i64::MIN,
+                attached: true,
+            };
+            if let Some(slot) = sources.iter().position(|x| x.role == *role) {
+                input_map.push((slot, sources[slot].inputs.len()));
+                sources[slot].inputs.push(input);
+                continue;
+            }
+            let track = if cfg.separate_tracks {
+                Some(make_track(*role)?)
+            } else {
+                None
+            };
+            input_map.push((sources.len(), 0));
+            sources.push(SourceSlot {
+                role: *role,
+                inputs: vec![input],
+                gain: GainRamp::new(target_gain(s), ramp),
+                track,
+                level: Level::default(),
             });
         }
         let deadline_frames = cfg.deadline_us * rate as i64 / 1_000_000;
@@ -618,6 +757,7 @@ impl EngineCore {
             cursor: 0,
             deadline_frames,
             sources,
+            input_map,
             tracks,
             mix_level: Level::default(),
             include_voice_in_mix: settings.include_voice_in_mix,
@@ -628,6 +768,7 @@ impl EngineCore {
             ready_lateness_sum_us: 0,
             ready_lateness_max_us: 0,
             scratch: vec![0.0; BLOCK * 2],
+            input_scratch: vec![0.0; BLOCK * 2],
             last_now_us: epoch_us,
         })
     }
@@ -665,30 +806,46 @@ impl EngineCore {
     /// Feed one packet of source `index` (order of `roles` given to [`EngineCore::new`]).
     /// `wall_us` is the capture-clock time at which the packet was received (activity tracking).
     pub fn push(&mut self, index: usize, pkt: &SourcePacket, wall_us: i64) {
-        if let Some(s) = self.sources.get_mut(index) {
+        if let Some((_, s)) = self.input_mut(index) {
             s.sync.push(pkt, &mut s.fifo);
             s.last_packet_wall_us = Some(wall_us);
         }
+    }
+
+    /// Role and input state of capture source `index`.
+    fn input_mut(&mut self, index: usize) -> Option<(AudioRole, &mut InputSlot)> {
+        let &(slot, input) = self.input_map.get(index)?;
+        let s = self.sources.get_mut(slot)?;
+        Some((s.role, s.inputs.get_mut(input)?))
     }
 
     /// Source `index` now captures on `route` (SEC-301; call before pushing packets captured
     /// on it). Leaving a wider route keeps the wide label on the blocks that may still carry
     /// audio captured on it.
     pub fn set_route(&mut self, index: usize, route: SourceRoute) {
-        let Some(s) = self.sources.get_mut(index) else {
+        let Some((role, s)) = self.input_mut(index) else {
             return;
         };
-        let old = s.route.sources(s.role);
-        if old != SourceSet::only(s.role) {
+        let old = s.route.sources(role);
+        if old != SourceSet::only(role) {
             s.wide = s.wide.union(old);
             s.wide_until = s.wide_until.max(s.sync.next_out() + ROUTE_TAIL_FRAMES);
         }
         s.route = route;
     }
 
+    /// Source `index` has a stream (`true`, [`SourceEvent::Attached`]) or nothing to capture
+    /// (`false`, [`SourceEvent::Detached`]): a detached source holds up no block and counts no
+    /// underruns; what it buffered before is still mixed.
+    pub fn set_attached(&mut self, index: usize, attached: bool) {
+        if let Some((_, s)) = self.input_mut(index) {
+            s.attached = attached;
+        }
+    }
+
     /// Record a source error for statistics.
     pub fn note_error(&mut self, index: usize) {
-        if let Some(s) = self.sources.get_mut(index) {
+        if let Some((_, s)) = self.input_mut(index) {
             s.errors += 1;
         }
     }
@@ -709,7 +866,8 @@ impl EngineCore {
             let ready = self
                 .sources
                 .iter()
-                .all(|s| s.fifo.covers(self.cursor, BLOCK));
+                .flat_map(|s| &s.inputs)
+                .all(|i| !i.holds_up(self.cursor));
             let overdue = now_idx - end >= self.deadline_frames;
             if !ready && !overdue {
                 break;
@@ -731,10 +889,10 @@ impl EngineCore {
     pub fn next_block(&self) -> NextBlock {
         let end = self.cursor + BLOCK as i64;
         let missing = self
-            .sources
+            .input_map
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.fifo.covers(self.cursor, BLOCK))
+            .filter(|(_, (s, k))| self.sources[*s].inputs[*k].holds_up(self.cursor))
             .fold(0u64, |m, (i, _)| m | source_bit(i));
         NextBlock {
             end_us: self.index_time_ceil(end),
@@ -772,22 +930,45 @@ impl EngineCore {
         mix.buf.fill(0.0);
         let include_voice = self.include_voice_in_mix;
         let mut mixed = SourceSet::EMPTY;
+        let cursor = self.cursor;
         for (i, s) in self.sources.iter_mut().enumerate() {
-            let present = s.fifo.read(self.cursor, &mut self.scratch);
-            // Underrun: the source is streaming but its data for this block has not arrived
-            // by the deadline (its production frontier is still before the block end).
-            let delivering = s
-                .last_packet_wall_us
-                .is_some_and(|t| now_us - t < UNDERRUN_WINDOW_US);
-            if present < BLOCK && delivering && s.sync.next_out() < self.cursor + BLOCK as i64 {
-                s.underruns += 1;
+            // Sum the role's inputs (F-03d: several voice apps). The sum may exceed full
+            // scale; the track and mix limiters below bring it back under −1 dBFS (counted in
+            // the stats), there is no hard clipping.
+            let mut carried = SourceSet::EMPTY;
+            for (k, input) in s.inputs.iter_mut().enumerate() {
+                let buf = if k == 0 {
+                    &mut self.scratch
+                } else {
+                    &mut self.input_scratch
+                };
+                let present = input.fifo.read(cursor, buf);
+                // Underrun: the input is streaming but its data for this block has not
+                // arrived by the deadline (its production frontier is still before the block
+                // end).
+                let delivering = input
+                    .last_packet_wall_us
+                    .is_some_and(|t| now_us - t < UNDERRUN_WINDOW_US);
+                if present < BLOCK
+                    && input.attached
+                    && delivering
+                    && input.sync.next_out() < cursor + BLOCK as i64
+                {
+                    input.underruns += 1;
+                }
+                input.level = Level::measure(buf);
+                if k > 0 {
+                    for (a, b) in self.scratch.iter_mut().zip(&self.input_scratch) {
+                        *a += *b;
+                    }
+                }
+                carried = carried.union(input.block_sources(s.role, cursor));
             }
             s.gain.apply(&mut self.scratch);
             s.level = Level::measure(&self.scratch);
             if let Some(m) = self.meters.get_mut(i + 1) {
                 m.add(&s.level, self.scratch.len());
             }
-            let carried = s.block_sources(self.cursor);
             if role_in_mix(s.role, include_voice) {
                 mixed = mixed.union(carried);
                 for (m, v) in mix.buf.iter_mut().zip(&self.scratch) {
@@ -842,30 +1023,41 @@ impl EngineCore {
             .sources
             .iter()
             .map(|s| {
-                let st = s.sync.stats();
+                let inputs: Vec<InputStats> = s.inputs.iter().map(|i| i.stats(now)).collect();
+                let sum = |f: fn(&InputStats) -> u64| inputs.iter().map(f).sum::<u64>();
+                let max = |f: fn(&InputStats) -> usize| inputs.iter().map(f).max().unwrap_or(0);
+                // Clock figures: the first input delivering audio (else the first attached).
+                let clock = inputs
+                    .iter()
+                    .find(|i| i.active)
+                    .or_else(|| inputs.iter().find(|i| i.attached))
+                    .or(inputs.first());
                 SourceStats {
                     role: s.role,
-                    active: s
-                        .last_packet_wall_us
-                        .is_some_and(|t| now - t < ACTIVE_WINDOW_US),
+                    active: inputs.iter().any(|i| i.active),
                     peak_dbfs: s.level.peak_dbfs(),
                     rms_dbfs: s.level.rms_dbfs(),
                     gain: s.gain.current(),
-                    drift_ppm: st.drift_ppm,
-                    adjust_ppm: st.adjust_ppm,
-                    phase_error_us: st.phase_error_us,
-                    underruns: s.underruns,
-                    late_frames: s.fifo.late_frames,
-                    overflow_frames: s.fifo.overflow_frames,
-                    silence_inserted_frames: st.silence_inserted_frames,
-                    dropped_input_frames: st.dropped_input_frames,
-                    discontinuities: st.discontinuities,
-                    reanchors: st.reanchors,
-                    packets: st.packets,
-                    buffered_frames: s.fifo.buffered_frames(),
-                    max_buffered_frames: s.fifo.max_buffered_frames,
-                    errors: s.errors,
-                    route: s.route,
+                    drift_ppm: clock.map_or(0.0, |i| i.drift_ppm),
+                    adjust_ppm: clock.map_or(0.0, |i| i.adjust_ppm),
+                    phase_error_us: clock.map_or(0.0, |i| i.phase_error_us),
+                    underruns: sum(|i| i.underruns),
+                    late_frames: sum(|i| i.late_frames),
+                    overflow_frames: sum(|i| i.overflow_frames),
+                    silence_inserted_frames: sum(|i| i.silence_inserted_frames),
+                    dropped_input_frames: sum(|i| i.dropped_input_frames),
+                    discontinuities: sum(|i| i.discontinuities),
+                    reanchors: sum(|i| i.reanchors),
+                    packets: sum(|i| i.packets),
+                    buffered_frames: max(|i| i.buffered_frames),
+                    max_buffered_frames: max(|i| i.max_buffered_frames),
+                    errors: sum(|i| i.errors),
+                    route: widest_route(&inputs),
+                    track_limited_frames: s
+                        .track
+                        .and_then(|t| self.tracks.get(t))
+                        .map_or(0, |t| t.limiter.limited_frames()),
+                    inputs,
                 }
             })
             .collect();
@@ -876,6 +1068,10 @@ impl EngineCore {
             mix_peak_dbfs: self.mix_level.peak_dbfs(),
             mix_rms_dbfs: self.mix_level.rms_dbfs(),
             mix_limiter_min_gain: std::mem::replace(&mut self.mix_limiter_min_gain, 1.0),
+            mix_limited_frames: self
+                .tracks
+                .first()
+                .map_or(0, |t| t.limiter.limited_frames()),
             blocks_emitted: self.blocks_emitted,
             frames_sent: 0,
             frames_dropped: 0,
@@ -1302,6 +1498,14 @@ fn engine_thread(
                         tracing::info!(role = ?src.role(), ?route, "audio source route");
                         core.set_route(i, route);
                         route_changed = true;
+                    }
+                    SourceEvent::Attached => {
+                        tracing::debug!(role = ?src.role(), source = i, "audio source attached");
+                        core.set_attached(i, true);
+                    }
+                    SourceEvent::Detached => {
+                        tracing::debug!(role = ?src.role(), source = i, "audio source detached");
+                        core.set_attached(i, false);
                     }
                 }
             }
@@ -2499,5 +2703,272 @@ mod tests {
         assert_prompt_stop(t.elapsed());
         assert_eq!(fin.engine_wakeups, 2);
         assert!(fin.blocks_emitted > 0);
+    }
+
+    /// Push one 10 ms DC packet (packet `k`, 48 kHz) of capture source `index`.
+    fn push_dc(core: &mut EngineCore, index: usize, level: f32, k: i64) {
+        let pkt = SourcePacket {
+            sample_rate: 48_000,
+            samples: vec![level; 960],
+            timestamp_us: k * 10_000,
+            device_position: Some(k as u64 * 480),
+            discontinuity: false,
+        };
+        core.push(index, &pkt, k * 10_000 + 10_000);
+    }
+
+    /// Left channel of `role`'s track, decoded and concatenated in pts order (priming 0, so
+    /// sample `n` is timeline index `n`). Asserts the track is gap-free.
+    fn track_pcm(frames: &[EncodedAudioFrame], role: AudioRole) -> Vec<f32> {
+        let mut au: Vec<&EncodedAudioFrame> = frames.iter().filter(|f| f.role == role).collect();
+        au.sort_by_key(|f| f.pts_us);
+        for w in au.windows(2) {
+            assert_eq!(w[0].pts_us + w[0].duration_us, w[1].pts_us, "{role:?} gap");
+        }
+        au.iter()
+            .flat_map(|f| PcmTestEncoder::decode(&f.data))
+            .step_by(2)
+            .collect()
+    }
+
+    /// Every sample of `pcm[from..to]` is `v` (± 1e-3).
+    fn assert_level(pcm: &[f32], from: usize, to: usize, v: f32, what: &str) {
+        let seg = &pcm[from..to];
+        assert!(
+            seg.iter().all(|x| (x - v).abs() < 1e-3),
+            "{what}: expected {v}, got {:?}..{:?}",
+            seg.first(),
+            seg.last()
+        );
+    }
+
+    /// F-03d: two voice apps are two capture sources of the Voice role, each aligned on its
+    /// own and summed into the one Voice track (and the mix). A sum above full scale is
+    /// brought under −1 dBFS by the track and mix limiters, never clipped, and counted.
+    #[test]
+    fn voice_inputs_are_summed_into_one_track_and_limited_not_clipped() {
+        let s = settings();
+        let roles = [AudioRole::Game, AudioRole::Voice, AudioRole::Voice];
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let tracks: Vec<AudioRole> = core.track_configs().iter().map(|t| t.role).collect();
+        assert_eq!(tracks, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+        assert_eq!(
+            core.meter_roles(),
+            [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]
+        );
+        let mut frames = Vec::new();
+        for k in 0..100 {
+            push_dc(&mut core, 0, 0.1, k);
+            push_dc(&mut core, 1, 0.2, k);
+            push_dc(&mut core, 2, 0.3, k);
+            core.process(k * 10_000 + 10_000, &mut frames).unwrap();
+        }
+        assert!((steady(&frames, AudioRole::Voice) - 0.5).abs() < 1e-3);
+        assert!((steady(&frames, AudioRole::Mix) - 0.6).abs() < 1e-3);
+        let st = core.stats();
+        assert_eq!(st.sources.len(), 2);
+        let voice = &st.sources[1];
+        assert_eq!(voice.role, AudioRole::Voice);
+        assert_eq!(voice.inputs.len(), 2);
+        assert_eq!(voice.packets, 200);
+        assert!(voice.inputs.iter().all(|i| i.attached && i.packets == 100));
+        assert!((voice.inputs[1].peak_dbfs - 20.0 * 0.3f32.log10()).abs() < 0.5);
+        assert_eq!(voice.track_limited_frames, 0);
+        assert_eq!(st.mix_limited_frames, 0);
+        assert_eq!(st.sources[0].inputs.len(), 1);
+
+        // Both apps loud at once: 0.6 + 0.6 = 1.2 > full scale.
+        let mut frames = Vec::new();
+        for k in 100..200 {
+            push_dc(&mut core, 0, 0.1, k);
+            push_dc(&mut core, 1, 0.6, k);
+            push_dc(&mut core, 2, 0.6, k);
+            core.process(k * 10_000 + 10_000, &mut frames).unwrap();
+        }
+        let voice = steady(&frames, AudioRole::Voice);
+        assert!((voice - LIMITER_THRESHOLD).abs() < 1e-3, "voice {voice}");
+        assert!((steady(&frames, AudioRole::Mix) - LIMITER_THRESHOLD).abs() < 1e-3);
+        let peak = frames.iter().map(au_peak).fold(0.0f32, f32::max);
+        assert!(peak <= LIMITER_THRESHOLD + 1e-6, "peak {peak}");
+        let st = core.stats();
+        assert!(
+            st.sources[1].track_limited_frames > 40_000,
+            "{:?}",
+            st.sources[1]
+        );
+        assert!(st.mix_limited_frames > 40_000);
+        assert_eq!(st.sources[0].track_limited_frames, 0);
+    }
+
+    /// F-03d appear / disappear: a voice app without a stream (detached) does not hold up
+    /// emission; one that starts mid-recording joins the sum, one that quits leaves it, and
+    /// the Voice track stays gap-free throughout with no underruns counted for the absent app.
+    #[test]
+    fn voice_input_appears_and_disappears_without_a_gap() {
+        let s = settings();
+        let roles = [AudioRole::Game, AudioRole::Voice, AudioRole::Voice];
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let mut frames = Vec::new();
+        let step = |core: &mut EngineCore, frames: &mut Vec<_>, k: i64, b: bool| {
+            push_dc(core, 0, 0.1, k);
+            push_dc(core, 1, 0.2, k);
+            if b {
+                push_dc(core, 2, 0.3, k);
+            }
+            core.process(k * 10_000 + 10_000, frames).unwrap();
+        };
+        // Phase 1 (0–0.5 s): the second app's source is attached but delivers nothing, so
+        // blocks wait for it until their deadline (the behaviour without Detached).
+        for k in 0..50 {
+            step(&mut core, &mut frames, k, false);
+        }
+        assert_eq!(core.next_block().missing, source_bit(2));
+        let held = core.stats();
+        assert!(held.latency_us >= 150_000, "{held:?}");
+        assert_eq!(held.ready_blocks, 0);
+        // It reports that it has nothing to capture: everything game + voice 1 covers goes
+        // out at once.
+        core.set_attached(2, false);
+        assert_eq!(core.next_block().missing, 0);
+        core.process(500_000, &mut frames).unwrap();
+        assert!(core.stats().latency_us < 25_000);
+        // Phase 2 (0.5–1.5 s): detached.
+        for k in 50..150 {
+            step(&mut core, &mut frames, k, false);
+        }
+        let st = core.stats();
+        assert!(st.ready_blocks > 40, "{st:?}");
+        assert!(st.latency_us < 25_000, "{st:?}");
+        // Phase 3 (1.5–2.5 s): the app starts (attached before its first packet).
+        core.set_attached(2, true);
+        for k in 150..250 {
+            step(&mut core, &mut frames, k, true);
+        }
+        // Phase 4 (2.5–3.5 s): it quits (detached after its last packet).
+        core.set_attached(2, false);
+        for k in 250..350 {
+            step(&mut core, &mut frames, k, false);
+        }
+        core.finish(3_500_000, &mut frames).unwrap();
+        let st = core.stats();
+        let voice = &st.sources[1];
+        assert_eq!(voice.inputs[1].underruns, 0, "{voice:?}");
+        assert_eq!(voice.inputs[1].late_frames, 0, "{voice:?}");
+        assert_eq!(voice.inputs[1].packets, 100);
+        assert!(!voice.inputs[1].attached && voice.inputs[0].attached);
+        assert_eq!(voice.underruns, 0);
+        let pcm = track_pcm(&frames, AudioRole::Voice);
+        let mix = track_pcm(&frames, AudioRole::Mix);
+        assert_eq!(pcm.len() as u64, st.blocks_emitted * BLOCK as u64);
+        assert_eq!(pcm.len(), mix.len());
+        assert!(pcm.len() >= 3_400 * 48);
+        let ms = |t: usize| t * 48;
+        assert_level(&pcm, ms(100), ms(1_490), 0.2, "voice 1 only");
+        assert_level(&pcm, ms(1_510), ms(2_490), 0.5, "both apps");
+        assert_level(&pcm, ms(2_510), ms(3_400), 0.2, "voice 1 only again");
+        assert_level(&mix, ms(1_510), ms(2_490), 0.6, "mix with both apps");
+    }
+
+    /// A source that has nothing to capture: reports `Detached` once and never delivers.
+    struct AbsentSource;
+
+    impl CaptureSource for AbsentSource {
+        fn role(&self) -> AudioRole {
+            AudioRole::Voice
+        }
+        fn poll(&mut self, _out: &mut Vec<SourceEvent>) {}
+        fn set_waker(&mut self, _waker: SourceWaker) -> bool {
+            true
+        }
+    }
+
+    /// A source that reports `Detached` on its first poll (and wakes the engine for it).
+    struct DetachingSource {
+        sent: bool,
+    }
+
+    impl CaptureSource for DetachingSource {
+        fn role(&self) -> AudioRole {
+            AudioRole::Voice
+        }
+        fn poll(&mut self, out: &mut Vec<SourceEvent>) {
+            if !std::mem::replace(&mut self.sent, true) {
+                out.push(SourceEvent::Detached);
+            }
+        }
+        fn set_waker(&mut self, waker: SourceWaker) -> bool {
+            waker.event();
+            true
+        }
+    }
+
+    /// F-03d on the threaded, event-driven engine: an empty voice slot that reports
+    /// `Detached` lets complete blocks go out on the data notifications, while one that stays
+    /// silent without saying so holds every block until its deadline. The UI still sees one
+    /// Voice meter.
+    #[test]
+    fn threaded_engine_does_not_wait_for_a_detached_voice_slot() {
+        let run = |detaching: bool| {
+            let base = Instant::now();
+            let clock: ClockFn = Arc::new(move || 5_000_000 + base.elapsed().as_micros() as i64);
+            let mut s = settings();
+            s.microphone.enabled = false;
+            let start = clock();
+            let empty: Box<dyn CaptureSource> = if detaching {
+                Box::new(DetachingSource { sent: false })
+            } else {
+                Box::new(AbsentSource)
+            };
+            let engine = AudioEngine::start_with(
+                &s,
+                vec![
+                    Box::new(PushSource::spawn(
+                        AudioRole::Game,
+                        Arc::clone(&clock),
+                        start,
+                    )),
+                    Box::new(PushSource::spawn(
+                        AudioRole::Voice,
+                        Arc::clone(&clock),
+                        start,
+                    )),
+                    empty,
+                ],
+                Box::new(PcmTestEncoderFactory { priming: 0 }),
+                EngineOptions {
+                    frame_queue: 1 << 16,
+                    poll_interval: Duration::from_secs(3_600),
+                    ..EngineOptions::default()
+                },
+                Arc::clone(&clock),
+            )
+            .unwrap();
+            wait_for("30 blocks", || {
+                let st = engine.stats();
+                (st.blocks_emitted >= 30).then_some(())
+            });
+            let status = engine.source_status();
+            let fin = engine.stop();
+            (fin, status)
+        };
+        let (fin, status) = run(true);
+        let roles: Vec<AudioRole> = status.iter().map(|s| s.role).collect();
+        assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
+        let voice = &fin.sources[1];
+        assert_eq!(voice.inputs.len(), 2);
+        assert!(!voice.inputs[1].attached && voice.inputs[1].underruns == 0);
+        assert!(
+            fin.ready_blocks * 10 >= fin.blocks_emitted * 8,
+            "detached slot held up emission: {fin:?}"
+        );
+        let (held, _) = run(false);
+        assert!(
+            held.ready_blocks * 10 <= held.blocks_emitted,
+            "a silent attached slot should hold blocks to their deadline: {held:?}"
+        );
     }
 }
