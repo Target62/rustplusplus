@@ -667,3 +667,284 @@ closes the socket by catch-up once the pool recovers, before the next revalidati
    `Goodbye` use `echo_at` of other instances (RE-10).
 10. Every fenced upsert is `INSERT … SELECT … WHERE <pred> ON CONFLICT …` (RE-11).
 11. Handler database errors set `t_lost` (RE-12).
+
+## Addendum B (T2.73): re-check of the T2.72 amendment
+
+Reviewer: Agent 11. Date: 2026-12-07. ADR text read at `2c5f9bd` (amendment commit `60c75db`),
+together with Agent 01's T2.72 report section. Code consulted:
+* the engine's dedupe, frontier and tick (`crates/csl-highlights/src/engine.rs:404-488`,
+  `config.rs:114-176`);
+* the replay in `services/api/src/highlights.rs:286-345`;
+* the refresh verdict in `services/api/src/auth/refresh.rs:206-330,434-530`.
+
+No edits to DECISIONS.md or code.
+
+### B.0 Verdict
+
+**Approve with required changes RE-18..RE-20.** RE-9..RE-12 are applied correctly (B.1).
+RE-13..RE-17 are applied as recommended (B.3).
+
+Of Agent 01's extra choices, I accept four as they stand: the failed-`hb`-send catch-up, the
+`t_lost` advance, the engine replay on every catch-up and the ppm unit. I also accept
+`maintenance_since` (B.2). The two-statement heartbeat is right about `54000`. But it puts a
+durable commit with a 3 s demote-on-timeout on the leader session, and that needs RE-19.
+
+The three required changes are all Low and each is a few lines of ADR text:
+* **RE-18.** The new "≤ about 15 s under a full queue" bound has a gap at the moment the queue
+  drains. Agent 12 test 11, as written, cannot pass: its trigger never fails an `hb`.
+* **RE-19.** The `hb` `NOTIFY` is a durable commit. A WAL or standby stall of more than 3 s would
+  demote every leader in the cluster at once.
+* **RE-20.** With a full queue, the startup probe fails, so no instance can start or restart.
+
+None of these changes a wire format. RE-18 adds one optional field to the internal `hb` payload.
+
+### B.1 RE-9..RE-12: applied
+
+| RE | ADR text relied on | Verdict |
+|---|---|---|
+| RE-9 | Decision 2, "A notification never decides whether its fact commits (RE-9)": on `54000` the sender "re-runs the same transaction once, on the same connection, without notifications, logs `error` and counts it". It "applies to every `NOTIFY`-carrying transaction: revocation (`rf`, all three call sites, including the refresh-reuse branch), quarantine (`cq`), the highlight insert (`hl`) and ingest (`in`)". It adds: "For the engine leader a `54000` on the highlight transaction is not a leader-session error and does not demote". The Fencing section repeats this ("not a fencing failure … the leader keeps its role"). Also applied: bound row 2 "or the notification queue is full"; the "Listener stalls" failure row with the 1 % and growth alerts, the runbook PID step and the 8 GB volume; Security considerations "filling the notification queue"; tests in Agent 08 tasks 4, 8, 9, 10, 13 and Agent 12 test 11, with the deferred-trigger simulation described once. | Complete. I verified the simulation (B.4). One gap in the new bound claim and in test 11: RE-18. |
+| RE-10 | `hb` "Handled **inline in the receive loop**, at decode time and before any queue". Overflow "is not a reconnect and not a readiness event". "These three are the only reasons to reconnect." `echo_at` in `api_instances`. Readiness conditions 1 and 2; "Otherwise it stays 200 and logs `error` ("cluster bus degraded")"; hysteresis; "If condition 2 cannot be evaluated … it counts as false". The RE-6 `Goodbye` uses condition 2. Agent 12 test 12 has the three cases. | Complete. Condition 1 also requires the instance's own `hb` send to have succeeded. So an instance whose only fault is its leader-session path stays ready and polls by catch-up every 5 s. That keeps the revocation bound, so I accept it. |
+| RE-11 | Decision 4, "**Statement form (RE-11)**": `INSERT … SELECT … WHERE <ownership predicate> ON CONFLICT …`, batches over `unnest`, "Never put the predicate only on `DO UPDATE … WHERE`". Task 13 tests "an **existing key and … a new key** (the stats row before it first exists)". | Complete. Re-verified with the ADR's exact predicate, an `unnest` batch and the singleton row (B.4). |
+| RE-12 | "A handler whose database read or write fails does not drop its message: it sets `t_lost` and schedules catch-up, which retries when the database answers. For `rf` this is required". A failure-mode row. Task 8 test: "an `rf` handled while the pool is failing closes the socket by catch-up once the pool recovers, before the next revalidation". | Applied. My wording "(to the message's receive time)" became the general `t_lost` rule. For `rf` the two are equivalent, because step 1 has no window. For `hl` and `in` the outcome depends on how a pending loss keeps its `t_lost`; RE-21 (recommended) pins that. |
+
+### B.2 Agent 01's choices beyond my text
+
+**(a) Two heartbeat statements on the leader session: agreed for `54000`, but RE-19 is
+needed.**
+* Splitting `SELECT clock_timestamp()` (the lease) from `SELECT pg_notify(…)` (the bus) is
+  right. A combined statement would demote every leader when the queue fills.
+* But the rule "an error or a timeout of either statement → demote" (Decision 4, Heartbeat) still
+  covers the `pg_notify`. A `NOTIFY` assigns a transaction id and writes a commit record. I
+  measured 40 bytes of WAL for an autocommit `SELECT pg_notify(…)` and 0 for
+  `SELECT clock_timestamp()` (B.4).
+* With `synchronous_commit = on`, the statement therefore waits for the local WAL flush. With
+  synchronous standbys, which are common in HA managed PostgreSQL, it also waits for the
+  standby.
+* So a flush or standby stall of more than 3 s times out every instance's `hb` at the same
+  moment:
+  * every engine and maintenance leader demotes and drops its engines unflushed;
+  * every non-leader closes and reopens its session.
+* That turns a cluster-wide fault into cluster-wide churn, the coupling RE-10 removed for
+  readiness. Before T2.72 the leader session ran only `SELECT 1`, which writes no WAL.
+* An attacker cannot practically force this through the notify commit lock. Measured lock holds
+  were 0.27–0.41 s for 2–10 M notifications per transaction. The worst `hb` wait under 12
+  concurrent 2 M floods was 0.34 s (B.4). → RE-19.
+
+**(b) A failed `hb` send runs catch-up without changing readiness: agreed, with RE-18.** This is
+what makes bound row 2 hold under a full queue, and readiness is unaffected, as RE-10 requires.
+
+Database load at N = 3 while every `hb` send fails. This is an estimate, except where marked
+"measured". Assumptions:
+* 16 servers × 1 batch/s, the budget;
+* about 20 events/s per server ("tens of events per second", `config.rs:121`);
+* 8v8, so 256 players, about 300 sockets, about 100 per instance; stress case 3,000 sockets.
+
+| Per instance, every 5 s | Statements | Rows | Note |
+|---|---|---|---|
+| Lease `SELECT clock_timestamp()` | 1 | 0 | Same as when healthy. |
+| `hb` `pg_notify` failing with `54000` | 1 | 0 | Takes the notify lock briefly. The error comes before the commit record. |
+| Step 1 (families) | 1 | ~100 PK probes (stress 1,000) | Under 1 ms (stress: a few ms). |
+| Step 2 (outbox) | 1 | ~1,040 rows (65 s × 16/s), ~80 of them new | The new rows cost what the lost `in`s would have cost. The extra is re-reading ~960 processed rows. No `created_at` index is specified, so this is a sequential scan of 10–20 min of rows (9,600–19,200). |
+| Step 3 (highlights) | 1 | Measured: 40 ms and 4,869 buffers on 1.2 M rows (300 users × 4,000) with today's indexes. 0.5 ms and 300 buffers with a partial index (B.4). | The planner scans `highlights_player_idx` on its second column. 300 users × 4,000 is about 90 days of retention for active players. |
+| Step 4 (engine leader only) | 16 (one per server) | ~40,000 events (125 s × 320/s) | All of them are rejected as duplicate or late (d). |
+
+Cluster total:
+* About 12 statements plus 16 replay queries per 5 s, about 6 statements/s. Ingest alone runs
+  about 16 transactions/s of at least 5 statements each, so the polling adds under 10 % of
+  statements.
+* Row reads:
+  * step 2: about 600 rows/s;
+  * step 3: about 2,900 buffers/s (23 MB/s) at that table size, growing with retention;
+  * step 4: about 8,000 rows/s, 25 times the event insert rate.
+
+Verdict: acceptable for N ≤ 3. RE-22 and RE-23 (recommended) remove the two large terms. A full
+queue also doubles every fact transaction, because the first attempt is rolled back after all
+its writes. RE-24 (optional) avoids that.
+
+**(c) `t_lost` advanced to the start of the last completed catch-up: agreed. It cannot skip a
+revocation.**
+* Step 1 has no time window. It reads the current state of every local socket's family.
+* A revocation committed after step 1's snapshot reaches the instance in one of two ways: live,
+  if the bus works, or through the next catch-up, which the next failed `hb` send schedules.
+* The one exception is the moment the queue drains, when no further send fails. That is a
+  scheduling gap, not a `t_lost` gap (RE-18).
+
+For the windowed steps 2 and 3, the advance is safe under three conditions:
+1. The recorded start `S_k` is read in database time before step 1 and before any windowed read.
+2. `t_lost` advances only after every step of run k has succeeded.
+3. A fact committed during run k satisfies `created_at ≥ S_k − (insert→commit gap)`. With the
+   outbox insert last, the 60 s margin covers that gap, so the fact falls into run k+1's window
+   `[S_k − 60 s, …)`.
+
+Conditions 1 and 2 go on the checklist (B.8). A related gap is pending losses: a handler error
+during a long database outage while echoes keep arriving. RE-21 (recommended) covers it.
+
+**(d) Engine replay on every catch-up: idempotent, confirmed, but it recovers little.**
+* **Idempotent.** A replayed event is rejected in one of two ways (`engine.rs:424-441`):
+  * it is still in the per-server dedupe ring. The ring holds 4,096 ids, which covers the 2 s
+    reorder window below 2,048 events/s per server;
+  * it is at or behind the frontier, and is rejected as `Late` whether or not the ring still
+    holds it.
+
+  A re-detection would produce the same deterministic id. The fenced insert is
+  `ON CONFLICT DO NOTHING`, and `hl` is sent only on an insert, so there is no second row and no
+  second `HighlightDetected`. Replay uses the stored `received_at`, as `restore` does.
+* **It cannot pass the frontier.** When a server is idle, `tick` moves the frontier to the wall
+  clock minus 7 s: reorder 2 s plus grace 5 s (`engine.rs:473-487`, `config.rs:169,175`).
+  Every newer live event moves it too.
+  * Catch-up runs every 5 s and the plugin flushes every 2 s. So most events missed in a total
+    bus outage are already 7 s old when they are replayed, and are dropped as `Late`.
+  * After a single lost `in` (overflow, handler error), the next live batch has already moved
+    the frontier past the lost events.
+  * So replay recovers only events that are still ahead of the frontier. That loses highlights:
+    a correctness issue, not a security one.
+* **It inflates the counters.**
+  * Every replay counts `received` again.
+  * An event rejected for its clock never enters the ring, so `ignored_clock` and
+    `ignored_stale` count it again on every replay: up to 25 times during an outage.
+  * These counters feed the SEC-307 stats and `infra/deploy/poll-admin-alerts.sh:171-226`. The
+    stale ratio stays roughly the same, and a correct server raises no new page, but the
+    absolute values mislead. → RE-22 (recommended).
+
+**(e) Queue usage in parts per million: agreed.**
+* 1 ppm of the 8 GB queue is about 8.6 KB, roughly one SLRU page. That is the right resolution
+  for a growth alert, and an integer keeps `Eq`.
+* The value is above 0 only while some session lags. At page resolution it reveals at most the
+  cluster's aggregate notification count since the lag began.
+* It is served only to monitoring-credential holders, within their rate limit (ADR-0016). No
+  ADR-0012a concern.
+
+**(f) `maintenance_since` (RE-16): agreed.**
+* It is a column of the `UNLOGGED` `api_instances` row. After crash recovery truncates that
+  table, the leader writes the value again from memory with its next upsert.
+* A squatter has no row, so the no-maintenance-leader alert covers it.
+
+### B.3 RE-13..RE-17
+
+| RE | Verdict |
+|---|---|
+| RE-13 | Applied. Constants are right: `CSLSINGL` = `0x4353_4C53_494E_474C` gives `classid` `x'43534C53'` and `objid` `x'494E474C'`. Read-only on the leader session. Tests in task 11 and test 10. |
+| RE-14 | Applied (plus RE-19). `t_lost` is in database time, taken from the lease timestamp read before the `NOTIFY`, which is conservative. The `bigint` ms horizons are `$now_ms − 300000` / `− 600000`. Step 3 uses `max(t_lost_ms − 60000, $now_ms − 300000)`. The monotonic-clock note is present. |
+| RE-15 | Applied: outside catch-up an `in` row older than 10 min is ignored. Tested in task 10 and test 6. |
+| RE-16 | Applied. "Leader present" requires the row's `leader_pid` to hold the lock. A job without a row ages from `maintenance_since`. Disabled jobs are reported. The F-77 reaper is in Decision 5 and in task 15. |
+| RE-17 | Applied, with a unit test that pins the list of fingerprinted settings (task 16). |
+
+### B.4 Scratch-database checks (PostgreSQL 16.15)
+
+Scratch database `csl_a11_t273`, dropped afterwards (verified: 0 rows in `pg_database`).
+
+| Check | Result |
+|---|---|
+| WAL written by the heartbeat statements | Autocommit `SELECT pg_notify(…)`: **40 bytes**, a commit record, so a durable commit. `SELECT clock_timestamp()`: 0 bytes. → RE-19 |
+| `hb` as `BEGIN; SET LOCAL synchronous_commit = off; SET LOCAL lock_timeout = '1s'; SELECT pg_notify(…); COMMIT` | Delivered to a listener on another session. |
+| Notify commit lock | Committing one transaction with 2 M notifications: 272 ms. With 10 M: 409 ms, after 10.3 s to queue them, using 826 MB of backend memory. 12 concurrent 2 M sessions (4 cores) against a timed `hb` loop: worst `hb` 336 ms. An attacker cannot practically hold the lock for 3 s. |
+| Test-only deferred `54000` trigger | `COMMIT` fails with "too many notifications in the NOTIFY queue". The listener received nothing from that transaction. The fact is rolled back (`revoked = false`). The re-run on the same connection without the notification commits (`revoked = true`). |
+| RE-11 with the ADR's exact predicate | An `unnest` batch (key 1 existing, key 2 new) and the singleton stats row (`CHECK (id = 1)`), run before and after the row existed. Non-holder: 0 and 0, both times. Holder: 2 and 1. The final rows are the holder's. |
+| Step 3 plan | 300 users × 4,000 highlights, 2 % `detected`, 65 s window, 170 local users. With today's indexes (partial `user_id`; `player_steam_id, created_at`) the planner scans `hl_player_idx` on `created_at`: 40 ms, 4,869 buffers read. With `(created_at) WHERE status IN ('detected','delivered')`: 0.48 ms, 300 buffers. |
+
+### B.5 New findings
+
+| ID | Severity | Finding | Change |
+|---|---|---|---|
+| D18-24 | Low | **The full-queue bound has a gap when the queue drains, and test 11 cannot pass as written.** An instance learns of an un-notified fact only through its own failed `hb` sends. Suppose a revocation's first attempt fails with `54000` after instance B's last catch-up started, and the queue drains before B's next `hb`. That send succeeds, so B runs no further catch-up. The socket waits for revalidation: within row 2's "in any case ≤ 60 s", but not its "≤ about 15 s". `hl` and `in` facts in that window are never delivered on B. Agent 12 test 11 arms the deferred trigger only "in transactions that carry a notification". The `hb` is a single autocommit statement that writes no row, so a constraint trigger can never fire on it. B's sends therefore succeed, B never catches up, and the assertion "closes by catch-up within 15 s" fails. | **RE-18** (required) |
+| D18-25 | Low | **A WAL or standby stall of more than 3 s demotes every leader at once.** The `hb` `NOTIFY` is a durable commit (B.4) on the leader session, under "an error or a timeout of either statement → demote". Two further problems: <br>• The Leader-session bullet ("Any error or timeout on it demotes first") omits the two `54000` exceptions stated elsewhere, so the text contradicts itself. <br>• A client-side timeout during a commit leaves the connection unusable. So the exception must be bounded on the server, not only declared in the text. | **RE-19** (required) |
+| D18-26 | Low | **With a full queue no instance can start.** The startup probe is a `NOTIFY` over the main pool. Its commit fails with `54000`, and the ADR says startup "fails … if it does not arrive within 5 s". During a pinned-queue incident every restart, crash recovery or deploy then fails, so "non-fatal for the facts" becomes a capacity outage. | **RE-20** (required) |
+| D18-27 | Info | **How a pending loss keeps its `t_lost` is not pinned.** If `t_lost` is implemented as one variable that every echo advances, a problem arises when a handler fails during a database outage of more than 60 s while the bus stays healthy. Later echoes move `t_lost` past the lost message, and the retry's window misses the `hl` or `in` row. `rf` is unaffected, because step 1 has no window. The text's "merged … with the earliest `t_lost`" suggests the correct reading. | RE-21 |
+| D18-28 | Info | **Engine replay is idempotent but recovers only events ahead of the frontier, and it inflates `EngineStats`** (B.2 d). | RE-22 |
+| D18-29 | Info | **Catch-up has no matching indexes.** Step 3 scans an index covering the whole retention period (measured, B.4). Step 2 has no `created_at` index and re-reads processed rows in full. | RE-23 |
+| D18-30 | Info | **A full queue doubles every fact transaction.** The first attempt does all its writes (events, WAL) before the commit fails. | RE-24 (optional) |
+
+### B.6 Required changes (conditions of approval; Agent 01 applies them)
+
+**RE-18 (D18-24): un-notified facts are announced on `hb`.**
+* Decision 2, in the RE-9 block, add: "After a `54000` re-run commits, the instance sets a flag.
+  Its `hb` carries the flag as `c: 1` until an `hb` with the flag has been sent successfully.
+  Every instance that decodes an `hb` with `c`, its own included, schedules catch-up (the 5 s
+  limit applies). Without this, a fact that commits without its notification just before the
+  queue drains is found only by revalidation (`rf`) or not at all (`hl`, `in`), because
+  instances whose own `hb` sends succeed run no catch-up."
+* `hb` row: fields `i`, `n` and an optional `c`. The task 4 payload test allows `c`.
+* Security considerations: a spoofed `hb` with `c` is equivalent to a spoofed overflow, at most
+  one catch-up per 5 s per instance.
+* Agent 12 test 11 runs in two variants:
+  * (a) The trigger is armed only on A's fact transactions. B's socket closes by catch-up within
+    15 s, through A's flagged `hb`.
+  * (b) The trigger is also armed on every `hb` transaction, which becomes possible once RE-19
+    makes the `hb` an explicit transaction. The socket closes through B's failed sends.
+* With this change, bound row 2 can stay as written.
+* Acceptable alternative: state in row 2 that a revocation committed as the queue drains can wait
+  for revalidation (≤ 60 s), and arm the trigger on `hb` in test 11. I prefer the flag, because
+  it also covers `hl` and `in`, and RE-24 builds on it.
+
+**RE-19 (D18-25): only the lease statement decides leadership.**
+* Decision 4, Heartbeat: "The `hb` is sent in its own short transaction on the leader session:
+  `BEGIN; SET LOCAL synchronous_commit = off; SET LOCAL lock_timeout = '1s';
+  SELECT pg_notify(…); COMMIT`. Any SQL error of that transaction is a failed `hb` send
+  (`54000`, `55P03`, or any other error that leaves the session usable): no demotion and no
+  close, and catch-up is scheduled. Only a connection failure, or the client-side 3 s timeout,
+  demotes. With these settings that timeout fires only when the session itself is stuck." This
+  replaces the current `54000`-only exception.
+* Why `synchronous_commit = off`: the `hb` needs no durability. The commit then waits neither for
+  the WAL flush nor for standbys, and the notification is still delivered after the commit
+  (B.4).
+* Leader-session bullet: after "Any error or timeout on it demotes first", add "(except a failed
+  `hb` send and a `54000` at the commit of a highlight transaction; Heartbeat, Decision 2)".
+* Agent 08 task 12 tests:
+  * a `55P03` and a `54000` in the `hb` transaction keep the roles and the session;
+  * `SHOW synchronous_commit` inside the `hb` transaction reads `off`.
+
+**RE-20 (D18-26): a full queue does not stop startup.**
+* Decision 1, probe: "A `54000` on the probe is not a probe failure. The instance logs `error`
+  ('notification queue full; startup probe skipped') and starts. It then repeats the probe in
+  the background every 60 s until it passes, logging `error` on each failure. A probe that is
+  sent but does not arrive still fails startup."
+* Agent 08 task 5 test: with the trigger armed on the probe, startup succeeds and logs the error;
+  the background probe passes once the trigger is disarmed.
+* Agent 13 task 2, runbook: during a full-queue incident, new instances start without the
+  probe.
+
+### B.7 Recommended changes (not conditions)
+
+* **RE-21 (D18-27):** add to the catch-up text:
+  * "A loss captures the current `t_lost` when it is detected. Merged losses keep the earliest
+    captured value. A failed catch-up keeps that value for its retry, and an echo never moves a
+    captured value."
+  * "Each run reads its start time `S` in database time before step 1. `t_lost` advances to `S`
+    only after every step has succeeded."
+* **RE-22 (D18-28):** the engine leader feeds gap-free from the outbox, per server.
+  * On an `in` for server S with id X, load S's rows with `watermark_S < id ≤ X`, ordered by id.
+    One server's ids are in commit order, and every lower id of S has committed or rolled back
+    by the time X commits (Decision 2).
+  * In catch-up, load every row of S above `watermark_S`.
+  * A lost `in` is then fed, in order, with the server's next batch, about 1–2 s later and well
+    before the 7 s frontier. While `hb` sends fail, the leader polls this feed every 1 s (one
+    indexed query).
+  * Keep the `telemetry_events` replay for the restore on acquisition only.
+  * Neither replay nor restore counts into `EngineStats`, or they count into separate fields.
+  * Needs `realtime_outbox (server_id, id)`.
+* **RE-23 (D18-29):**
+  * Agent 08's migration adds `highlights (created_at) WHERE status IN
+    ('detected','delivered')` for step 3 (measured 40 ms → 0.5 ms) and
+    `realtime_outbox (created_at)` for step 2.
+  * Step 2 first selects only the ids in the window, drops the processed ones, and loads only the
+    new rows.
+* **RE-24 (D18-30, optional; needs RE-18):** after a `54000`, the instance commits its fact
+  transactions without notifications until its next successful `hb` send, and the `c` flag
+  announces them. This halves ingest work and WAL while the queue is full.
+
+### B.8 Implementation-review checklist additions (to §12 and A.8)
+
+12. The `hb` is its own transaction with `synchronous_commit = off` and `lock_timeout`. Only
+    lease-statement errors, a connection failure or the client timeout demote (RE-19).
+13. The `c` flag is set after a `54000` re-run and cleared only by a successful flagged send. It
+    is decoded inline (RE-18).
+14. The catch-up start is read before step 1, and `t_lost` advances only after all steps
+    succeed. A loss keeps its captured `t_lost` across failed runs (RE-21).
+15. The `54000` re-run re-executes the whole transaction from `BEGIN`, not a replay of recorded
+    statements.
+    * This includes the refresh verdict (`evaluate_replay`, `auth/refresh.rs:434-530`). After
+      the rollback it reaches `Reuse` again: the database state is unchanged, the key ring is
+      only read (`refresh_keys.get`) and only loses keys, and time only moves forward.
+    * In-memory side effects (counters, `hub.revoke_families`) run once, after the final commit,
+      as they do today.
+16. A `54000` on the startup probe does not fail startup (RE-20).
