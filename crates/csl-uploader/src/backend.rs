@@ -16,7 +16,7 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::{ApiReason, BackendError};
+use crate::error::{ApiReason, BackendError, QuotaDetail};
 
 /// Result of `POST /v1/clips`.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,8 +235,8 @@ fn api_error(status: StatusCode, body: &[u8], retry_after: Option<Duration>) -> 
         error: serde_json::from_slice::<ApiError>(body).ok(),
         reason,
         retry_after,
-        limit_bytes,
-        tier,
+        quota: (limit_bytes.is_some() || tier.is_some())
+            .then(|| Box::new(QuotaDetail { limit_bytes, tier })),
     }
 }
 

@@ -85,6 +85,13 @@ impl std::fmt::Display for ApiReason {
     }
 }
 
+/// `limit_bytes` and `tier` the server attaches to `quota_exceeded` / `daily_upload_cap`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuotaDetail {
+    pub limit_bytes: Option<u64>,
+    pub tier: Option<String>,
+}
+
 /// Failure of a call to the CSL Capture backend.
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
@@ -108,10 +115,9 @@ pub enum BackendError {
         reason: Option<ApiReason>,
         /// `Retry-After` of a 429/503 response, when present and parseable.
         retry_after: Option<Duration>,
-        /// `limit_bytes` of a `quota_exceeded` / `daily_upload_cap` body (bytes).
-        limit_bytes: Option<u64>,
-        /// `tier` of a `quota_exceeded` / `daily_upload_cap` body (e.g. `player`).
-        tier: Option<String>,
+        /// `limit_bytes` / `tier` of a `quota_exceeded` / `daily_upload_cap` body (boxed to keep
+        /// the error small).
+        quota: Option<Box<QuotaDetail>>,
     },
     /// 2xx response whose body could not be decoded.
     #[error("invalid backend response: {0}")]
@@ -126,8 +132,7 @@ impl BackendError {
             error,
             reason: None,
             retry_after: None,
-            limit_bytes: None,
-            tier: None,
+            quota: None,
         }
     }
 
@@ -162,7 +167,7 @@ impl BackendError {
     /// `limit_bytes` the server reported for a quota / daily-cap refusal.
     pub fn limit_bytes(&self) -> Option<u64> {
         match self {
-            Self::Api { limit_bytes, .. } => *limit_bytes,
+            Self::Api { quota, .. } => quota.as_ref().and_then(|q| q.limit_bytes),
             _ => None,
         }
     }
@@ -170,7 +175,7 @@ impl BackendError {
     /// `tier` the server reported for a quota / daily-cap refusal.
     pub fn tier(&self) -> Option<&str> {
         match self {
-            Self::Api { tier, .. } => tier.as_deref(),
+            Self::Api { quota, .. } => quota.as_ref().and_then(|q| q.tier.as_deref()),
             _ => None,
         }
     }
