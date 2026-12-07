@@ -1,9 +1,11 @@
 //! Windows backend (ADR-0004): Windows.Graphics.Capture → D3D11 video processor (BGRA →
 //! NV12 BT.709) → Media Foundation hardware encoder, all on the GPU.
 //!
-//! Only public OS capture/encode APIs are used. Nothing here opens the game process beyond
-//! `PROCESS_QUERY_LIMITED_INFORMATION` (to read its executable name), reads its memory,
-//! injects or hooks anything.
+//! Only public OS capture/encode APIs are used. Nothing here opens a handle to the game
+//! process (SEC-019: its PID and executable name come from a Toolhelp snapshot and its window
+//! from `EnumWindows`), reads its memory, injects or hooks anything. The only process handle
+//! the recorder opens is `PROCESS_QUERY_LIMITED_INFORMATION` on its own pipe client (the
+//! desktop app, SEC-205; see `pipe`).
 //!
 //! Compiled and type-checked for `x86_64-pc-windows-msvc`; hardware behaviour must be
 //! validated on real machines (see the report's hardware validation checklist).

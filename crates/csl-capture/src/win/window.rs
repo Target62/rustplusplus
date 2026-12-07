@@ -1,21 +1,20 @@
 //! Locating the capture target: the game's main window by executable name, or a monitor.
 //!
-//! Only public window-manager APIs are used (EnumWindows, process image name queries with
-//! `PROCESS_QUERY_LIMITED_INFORMATION`); the game process is never opened for reading or
-//! modified.
+//! Only public window-manager APIs are used (EnumWindows plus a Toolhelp process snapshot
+//! to map PIDs to executable names). SEC-019: no handle to the game process is ever opened,
+//! not even `PROCESS_QUERY_LIMITED_INFORMATION`; Windows.Graphics.Capture then works from the
+//! `HWND` alone.
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use std::collections::HashSet;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect, GetWindow, GetWindowLongW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::BOOL;
 
 /// A candidate top-level window.
 #[derive(Debug, Clone, Copy)]
@@ -26,37 +25,31 @@ pub struct FoundWindow {
     pub height: u32,
 }
 
-/// Executable file name (e.g. `RustClient.exe`) of a process, if it can be queried.
-pub fn process_exe_name(pid: u32) -> Option<String> {
-    // SAFETY: OpenProcess with the least privileged query right; the handle is closed below.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    // SAFETY: `buf` is writable for `len` u16s; `len` is updated to the written length.
-    let r = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    // SAFETY: `handle` was returned by OpenProcess above and is closed exactly once.
-    let _ = unsafe { CloseHandle(handle) };
-    r.ok()?;
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    path.rsplit(['\\', '/']).next().map(str::to_owned)
+/// PIDs of running processes whose executable file name (e.g. `RustClient.exe`) equals
+/// `exe_name` (case-insensitive), from one Toolhelp snapshot (no process handles, SEC-019).
+pub fn pids_named(exe_name: &str) -> HashSet<u32> {
+    match csl_audio::win::process::snapshot() {
+        Ok(list) => list
+            .into_iter()
+            .filter(|p| p.exe_name.eq_ignore_ascii_case(exe_name))
+            .map(|p| p.pid)
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "process snapshot failed");
+            HashSet::new()
+        }
+    }
 }
 
-struct EnumState<'a> {
-    exe_name: &'a str,
+struct EnumState {
+    pids: HashSet<u32>,
     best: Option<FoundWindow>,
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` is the address of the `EnumState` owned by `find_game_window`, which
     // outlives the synchronous EnumWindows call.
-    let state = unsafe { &mut *(lparam.0 as *mut EnumState<'_>) };
+    let state = unsafe { &mut *(lparam.0 as *mut EnumState) };
     // SAFETY: plain window queries on a handle provided by EnumWindows.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -71,7 +64,7 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || !state.pids.contains(&pid) {
             return BOOL(1);
         }
         let mut rect = RECT::default();
@@ -92,14 +85,12 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         {
             return BOOL(1);
         }
-        if process_exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(state.exe_name)) {
-            state.best = Some(FoundWindow {
-                hwnd,
-                pid,
-                width: w,
-                height: h,
-            });
-        }
+        state.best = Some(FoundWindow {
+            hwnd,
+            pid,
+            width: w,
+            height: h,
+        });
     }
     BOOL(1)
 }
@@ -107,10 +98,11 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// The largest visible, unowned, non-minimised top-level window of a process named
 /// `exe_name` (case-insensitive).
 pub fn find_game_window(exe_name: &str) -> Option<FoundWindow> {
-    let mut state = EnumState {
-        exe_name,
-        best: None,
-    };
+    let pids = pids_named(exe_name);
+    if pids.is_empty() {
+        return None;
+    }
+    let mut state = EnumState { pids, best: None };
     // SAFETY: `enum_proc` matches WNDENUMPROC and only dereferences `lparam` as the
     // `EnumState` passed here, which lives until EnumWindows returns.
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut _ as isize)) };
