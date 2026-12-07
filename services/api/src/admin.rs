@@ -875,6 +875,20 @@ fn rotation_grace_until(now: i64) -> Option<i64> {
     (grace > 0).then(|| now.saturating_add(i64::try_from(grace.min(86_400)).unwrap_or(900) * 1000))
 }
 
+/// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health counters,
+/// notably `ignored_stale` / `ignored_clock`. Process-local (F-08d). 404 when this build runs
+/// without a highlight engine.
+pub async fn telemetry_stats(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> ApiResult<Json<csl_contracts::api::TelemetryEngineStats>> {
+    state
+        .sink
+        .stats()
+        .map(Json)
+        .ok_or_else(|| ApiErr::not_found("no highlight engine attached"))
+}
+
 /// `GET /v1/admin/storage`
 pub async fn storage(
     State(state): State<AppState>,

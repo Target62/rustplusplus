@@ -135,25 +135,18 @@ fn ingest_error(server: Option<Uuid>, e: &IngestError) -> ApiErr {
 }
 
 /// Rules the backend needs on top of `csl_telemetry::batch::validate_batch`: a match cannot be
-/// created without its key or without a roster, and a reported map name (F-19) must be a
-/// short printable string (`csl_contracts::telemetry::is_valid_map_name`).
+/// created without its key or without a roster. The map name (F-19) is validated by the library
+/// (`BatchError::InvalidMapName`, i.e. `csl_contracts::telemetry::is_valid_map_name`) before
+/// this runs; the duplicate check here was removed in T2.15 (F-34, review m-11) once
+/// `tests::library_rejects_every_invalid_map_name` pinned the equivalence.
 fn backend_checks(batch: &TelemetryBatch) -> Result<(), String> {
     for ev in &batch.events {
-        if let TelemetryEventKind::MatchStarted { teams, map, .. } = &ev.kind {
+        if let TelemetryEventKind::MatchStarted { teams, .. } = &ev.kind {
             if ev.match_key.is_none() {
                 return Err("match_started requires match_key".into());
             }
             if teams.is_empty() {
                 return Err("match_started needs at least one team".into());
-            }
-            if map
-                .as_deref()
-                .is_some_and(|m| !csl_contracts::telemetry::is_valid_map_name(m))
-            {
-                return Err(format!(
-                    "match_started map must be 1..={} printable characters",
-                    csl_contracts::telemetry::MAX_MAP_NAME_CHARS
-                ));
             }
         }
     }
@@ -526,4 +519,89 @@ pub fn enum_name<T: serde::Serialize>(v: &T) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "other".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use csl_contracts::ids::{EventId, ServerId, SteamId};
+    use csl_contracts::telemetry::{
+        MAX_MAP_NAME_CHARS, Region, TeamFormat, TeamRoster, TelemetryBatch, TelemetryEvent,
+        TelemetryEventKind, is_valid_map_name,
+    };
+    use csl_telemetry::batch::{BatchError, BatchLimits, validate_batch};
+
+    fn start_with_map(server: ServerId, map: &str, now: i64) -> TelemetryBatch {
+        TelemetryBatch {
+            protocol: csl_contracts::PROTOCOL_VERSION,
+            server_id: server,
+            plugin_version: "t".into(),
+            events: vec![TelemetryEvent {
+                event_id: EventId::new(),
+                seq: 1,
+                occurred_at: now,
+                match_key: Some("m".into()),
+                round: None,
+                kind: TelemetryEventKind::MatchStarted {
+                    format: TeamFormat::TwoVTwo,
+                    region: Region::Eu,
+                    teams: vec![TeamRoster {
+                        team_key: "a".into(),
+                        name: "A".into(),
+                        players: vec![SteamId(76_561_198_000_000_001)],
+                    }],
+                    external_ref: None,
+                    tournament_name: None,
+                    map: Some(map.to_owned()),
+                },
+            }],
+        }
+    }
+
+    /// F-34 / m-11: the ingest path (`verify_request_with` → `validate_batch` with
+    /// `BatchLimits::default()`) rejects exactly the map names `is_valid_map_name` rejects, so
+    /// the API needs no map check of its own.
+    #[test]
+    fn library_rejects_every_invalid_map_name() {
+        let server = ServerId::new();
+        let now = 1_800_000_000_000;
+        let long_ok = "M".repeat(MAX_MAP_NAME_CHARS);
+        let too_long = "M".repeat(MAX_MAP_NAME_CHARS + 1);
+        let wide_ok = "\u{00e9}".repeat(MAX_MAP_NAME_CHARS);
+        let corpus: Vec<&str> = vec![
+            "",
+            " ",
+            "   ",
+            "\t",
+            "line\nbreak",
+            "nul\0byte",
+            "\u{202E}gnirts",
+            "zero\u{200B}width",
+            "\u{7f}del",
+            &too_long,
+            "Procedural Map",
+            "Barren 4000",
+            "Hapis Island",
+            "custom_map-v2.1 (CSL)",
+            "Карта",
+            &long_ok,
+            &wide_ok,
+            " padded ",
+        ];
+        for map in corpus {
+            let res = validate_batch(
+                &start_with_map(server, map, now),
+                server,
+                now,
+                &BatchLimits::default(),
+            );
+            if is_valid_map_name(map) {
+                assert_eq!(res, Ok(()), "{map:?} is valid");
+            } else {
+                assert!(
+                    matches!(res, Err(BatchError::InvalidMapName { index: 0 })),
+                    "{map:?}: {res:?}"
+                );
+            }
+        }
+    }
 }

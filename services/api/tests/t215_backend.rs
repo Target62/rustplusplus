@@ -4,7 +4,10 @@
 mod common;
 
 use common::*;
+use csl_api::highlights::{EngineSink, HighlightSink};
+use csl_contracts::api::{HighlightEngineCounters, Role, TelemetryEngineStats};
 use csl_contracts::realtime::{GoodbyeReason, ServerMessage};
+use csl_contracts::telemetry::TelemetryEvent;
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::connect_async;
@@ -12,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const P1: u64 = 76561198000000001;
+const P2: u64 = 76561198000000002;
 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -114,3 +118,165 @@ async fn socket_closes_with_token_expired_when_its_access_token_expires() {
     }
 }
 
+// ------------------------------------------------------------------ F-34
+
+const ADMIN: u64 = 76561198000000099;
+
+async fn engine_app(max_age_ms: i64) -> (TestApp, std::sync::Arc<EngineSink>) {
+    let cell: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<EngineSink>>>> =
+        Default::default();
+    let c2 = cell.clone();
+    let app = TestApp::spawn_full(
+        |c| c.highlight_max_event_age_ms = max_age_ms,
+        None,
+        Some(Box::new(move |db| {
+            let mut cfg = csl_highlights::EngineConfig::default();
+            cfg.ingest.max_event_age_ms = max_age_ms;
+            let sink = std::sync::Arc::new(EngineSink::new(db.clone(), cfg).unwrap());
+            *c2.lock().unwrap() = Some(sink.clone());
+            sink
+        })),
+    )
+    .await;
+    let sink = cell.lock().unwrap().clone().unwrap();
+    (app, sink)
+}
+
+fn aged(mut e: TelemetryEvent, age_ms: i64) -> TelemetryEvent {
+    e.occurred_at = now_ms() - age_ms;
+    e
+}
+
+async fn telemetry_stats(app: &TestApp, s: &Session) -> TelemetryEngineStats {
+    let r = app.get(s, "/v1/admin/stats/telemetry").await;
+    assert_eq!(r.status(), 200);
+    r.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn engine_stale_and_clock_drops_are_exposed_to_admins() {
+    let (app, _sink) = engine_app(60_000).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let editor = app.login_as(ADMIN - 1, &[Role::Editor]).await;
+    let player = app.login(P1).await;
+    let (sid, secret) = app.register_server(&admin, "s1").await;
+
+    // Before any telemetry: no engine yet, zero totals, the configured age.
+    let s = telemetry_stats(&app, &admin).await;
+    assert_eq!(s.max_event_age_ms, 60_000);
+    assert_eq!(s.totals, HighlightEngineCounters::default());
+    assert!(s.servers.is_empty());
+
+    // A start 2 minutes old (accepted and stored by ingest, which allows 72 h) is stale for an
+    // engine with a 1-minute window; a fresh kill is fine.
+    let events = vec![
+        aged(
+            match_started(1, "m1", &[("a", "A", &[P1]), ("b", "B", &[P2])]),
+            120_000,
+        ),
+        kill(2, Some("m1"), P1, P2),
+    ];
+    let r = app.send_batch(sid, &secret, &batch(sid, events)).await;
+    assert_eq!(r.status(), 200);
+
+    let s = telemetry_stats(&app, &admin).await;
+    assert_eq!(s.servers.len(), 1);
+    assert_eq!(s.servers[0].server_id, sid);
+    assert_eq!(s.servers[0].counters.received, 2);
+    assert_eq!(s.totals.ignored_stale, 1);
+    assert_eq!(s.totals.ignored_clock, 1, "stale is a subset of clock");
+    assert_eq!(s.totals, s.servers[0].counters);
+
+    // Staff-only, admin role: editors and players are refused.
+    assert_eq!(
+        app.get(&editor, "/v1/admin/stats/telemetry").await.status(),
+        403
+    );
+    assert_eq!(
+        app.get(&player, "/v1/admin/stats/telemetry").await.status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn stats_endpoint_is_404_without_an_engine() {
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    assert_eq!(
+        app.get(&admin, "/v1/admin/stats/telemetry").await.status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn restored_engine_uses_the_configured_max_event_age() {
+    // Engine A (default 10 min) persists a snapshot; engine B restored from it with a 1-minute
+    // window must apply the new window, not the one stored in the snapshot.
+    let (app, sink_a) = engine_app(600_000).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let (sid, secret) = app.register_server(&admin, "s1").await;
+    let events = vec![match_started(
+        1,
+        "m1",
+        &[("a", "A", &[P1]), ("b", "B", &[P2])],
+    )];
+    assert_eq!(
+        app.send_batch(sid, &secret, &batch(sid, events))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(sink_a.save_snapshots().await.unwrap(), 1);
+
+    let mut cfg = csl_highlights::EngineConfig::default();
+    cfg.ingest.max_event_age_ms = 60_000;
+    let sink_b = EngineSink::new(app.db.clone(), cfg).unwrap();
+    sink_b.restore().await.unwrap();
+    let old = aged(kill(2, Some("m1"), P1, P2), 120_000);
+    let ids = std::collections::HashMap::new();
+    sink_b
+        .process(csl_api::highlights::SinkBatch {
+            server_id: sid,
+            events: std::slice::from_ref(&old),
+            match_ids: &ids,
+            now_ms: now_ms(),
+        })
+        .await;
+    let s = sink_b.stats().unwrap();
+    assert_eq!(s.max_event_age_ms, 60_000);
+    assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
+}
+
+#[test]
+fn max_event_age_env_is_validated() {
+    let base = |extra: &[(&str, &str)]| {
+        let mut m: std::collections::HashMap<String, String> = [
+            ("CSL_DATABASE_URL", "postgres://x/y"),
+            ("CSL_PUBLIC_BASE_URL", "http://localhost:8080"),
+            (
+                "CSL_SECRET_KEY",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        for (k, v) in extra {
+            m.insert((*k).to_owned(), (*v).to_owned());
+        }
+        csl_api::config::Config::from_lookup(move |k| m.get(k).cloned())
+    };
+    assert_eq!(base(&[]).unwrap().highlight_max_event_age_ms, 600_000);
+    let c = base(&[("CSL_HIGHLIGHT_MAX_EVENT_AGE_MS", "3600000")]).unwrap();
+    assert_eq!(c.highlight_max_event_age_ms, 3_600_000);
+    assert_eq!(
+        c.highlight_engine_config().ingest.max_event_age_ms,
+        3_600_000
+    );
+    for bad in ["0", "59999", "259200001", "-5", "ten minutes"] {
+        assert!(
+            base(&[("CSL_HIGHLIGHT_MAX_EVENT_AGE_MS", bad)]).is_err(),
+            "{bad}"
+        );
+    }
+}

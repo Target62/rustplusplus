@@ -108,7 +108,7 @@ async fn serve_api() -> anyhow::Result<()> {
     }
 
     let sink = Arc::new(
-        EngineSink::new(pool.clone(), csl_highlights::EngineConfig::default())
+        EngineSink::new(pool.clone(), cfg.highlight_engine_config())
             .context("invalid highlight engine configuration")?,
     );
     let bind = cfg.bind_addr;

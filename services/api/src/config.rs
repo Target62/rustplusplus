@@ -13,6 +13,10 @@ pub const MIN_PART_SIZE: u64 = 5 * MIB;
 pub const MAX_PARTS: u64 = 10_000;
 /// Presigned part URLs live at most this long (SECURITY.md).
 pub const MAX_PRESIGN_TTL_S: u64 = 900;
+/// Bounds of `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (F-34): at least a minute (the engine also needs
+/// more than its reorder window + clock grace), at most the 72 h ingest age limit.
+const MIN_EVENT_AGE_MS: i64 = 60_000;
+const MAX_EVENT_AGE_MS: i64 = 72 * 3_600_000;
 
 /// Object-storage settings (`CSL_R2_*`). Maps 1:1 onto `csl_storage::R2Config`.
 #[derive(Clone)]
@@ -83,6 +87,11 @@ pub struct Config {
     pub highlight_tick: Duration,
     /// How often dirty highlight-engine snapshots are persisted (`CSL_HIGHLIGHT_SNAPSHOT_S`).
     pub highlight_snapshot_every: Duration,
+    /// F-34: the highlight engine ignores events older than this at receive time
+    /// (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`, default 600000 = 10 min, 60000..=259200000; the upper
+    /// bound is the 72 h age limit of telemetry ingest itself). Counted in
+    /// `ignored_stale` (`GET /v1/admin/stats/telemetry`).
+    pub highlight_max_event_age_ms: i64,
     /// Trust the last `X-Forwarded-For` entry as the client IP (only behind a proxy you control).
     pub trust_proxy: bool,
     /// TLS is terminated by a proxy/edge in front of the API (`CSL_TLS_TERMINATED_UPSTREAM`,
@@ -176,6 +185,9 @@ impl Config {
             auto_migrate: true,
             highlight_tick: Duration::from_millis(500),
             highlight_snapshot_every: Duration::from_secs(5),
+            highlight_max_event_age_ms: csl_highlights::EngineConfig::default()
+                .ingest
+                .max_event_age_ms,
             trust_proxy: false,
             tls_terminated_upstream: false,
             maintenance: crate::maintenance::MaintenanceConfig::default(),
@@ -205,6 +217,14 @@ impl Config {
             rl_ws_upgrade_ip_per_min: 120,
             rl_ws_upgrade_user_per_min: 30,
         }
+    }
+
+    /// The highlight engine configuration: library defaults plus the `CSL_HIGHLIGHT_*`
+    /// overrides (F-34).
+    pub fn highlight_engine_config(&self) -> csl_highlights::EngineConfig {
+        let mut e = csl_highlights::EngineConfig::default();
+        e.ingest.max_event_age_ms = self.highlight_max_event_age_ms;
+        e
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
@@ -294,6 +314,11 @@ impl Config {
             opt("CSL_HIGHLIGHT_SNAPSHOT_S"),
             5,
         )?);
+        c.highlight_max_event_age_ms = num(
+            "CSL_HIGHLIGHT_MAX_EVENT_AGE_MS",
+            opt("CSL_HIGHLIGHT_MAX_EVENT_AGE_MS"),
+            c.highlight_max_event_age_ms,
+        )?;
         c.trust_proxy = matches!(opt("CSL_TRUST_PROXY").as_deref(), Some("1" | "true"));
         if let Some(v) = opt("CSL_TLS_TERMINATED_UPSTREAM") {
             c.tls_terminated_upstream = parse_bool("CSL_TLS_TERMINATED_UPSTREAM", &v)?;
@@ -429,6 +454,15 @@ impl Config {
                  browsers ignore HSTS on plain http"
             );
         }
+        if !(MIN_EVENT_AGE_MS..=MAX_EVENT_AGE_MS).contains(&self.highlight_max_event_age_ms) {
+            bail!(
+                "CSL_HIGHLIGHT_MAX_EVENT_AGE_MS must be {MIN_EVENT_AGE_MS}..={MAX_EVENT_AGE_MS} \
+                 (1 min .. 72 h)"
+            );
+        }
+        self.highlight_engine_config()
+            .validate()
+            .map_err(|e| anyhow::anyhow!("invalid highlight engine configuration: {e}"))?;
         if self.access_ttl_s == 0 || self.refresh_ttl_s <= self.access_ttl_s {
             bail!("token TTLs invalid: refresh must outlive access");
         }

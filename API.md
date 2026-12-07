@@ -101,6 +101,7 @@ Admin (`editor` or `admin` role):
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
 | `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
+| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local (F-08d); 404 when no engine is attached |
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
@@ -118,7 +119,10 @@ header's secret is used, so a forged header fails with 401). Replay semantics (A
 events are deduplicated by `event_id` and by `(server_id, secret epoch, seq)`; a batch that is
 partly or fully replayed is **200** with those events counted in `duplicates`; unseen lower
 `seq` values are accepted (reordering/retries), bounded guards use `REPLAY_WINDOW` (1024).
-Unknown event kinds are not stored and are counted in `ignored`. Match identity is
+Unknown event kinds are not stored and are counted in `ignored`. The highlight engine additionally ignores
+(but ingest still stores) events older than `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (default 10 min) at
+receive time, e.g. a plugin replaying spilled telemetry after a long outage; see
+`GET /v1/admin/stats/telemetry` (F-34). Match identity is
 `(server_id, match_key)`; plugins should use globally unique keys (UUIDs recommended).
 
 ## 3. Realtime WebSocket
