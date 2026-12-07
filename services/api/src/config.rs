@@ -60,6 +60,47 @@ pub const MAX_PRESIGN_TTL_S: u64 = 900;
 const MIN_EVENT_AGE_MS: i64 = 60_000;
 const MAX_EVENT_AGE_MS: i64 = 72 * 3_600_000;
 
+/// `CSL_CLUSTER_MODE` (ADR-0018, Decision 1): how this process behaves next to other API
+/// instances on the same database. All instances of one deployment use the same mode, and the
+/// mode is only switched at N = 1 (see the ADR's rollout rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterMode {
+    /// Today's behaviour: direct hub calls, in-process engine, maintenance in the process.
+    /// Exactly one instance per database.
+    #[default]
+    Single,
+    /// Cross-instance delivery over `LISTEN/NOTIFY`, singleton roles by advisory lock
+    /// (ADR-0018 phases 1 and 2; refused at startup until they are implemented, see
+    /// [`crate::cluster::check_startup`]).
+    Postgres,
+}
+
+impl ClusterMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+impl std::str::FromStr for ClusterMode {
+    type Err = ConfigError;
+
+    /// Exact lowercase names only: a typo must never fall back to `single` silently.
+    fn from_str(s: &str) -> ConfigResult<Self> {
+        match s {
+            "single" => Ok(Self::Single),
+            "postgres" => Ok(Self::Postgres),
+            other => bail!("CSL_CLUSTER_MODE must be \"single\" or \"postgres\", got {other:?}"),
+        }
+    }
+}
+
+/// Largest `CSL_WS_REVALIDATE_S` in `postgres` mode: it is the revocation backstop there
+/// (ADR-0018 Decision 2, "Revocation bound"). `single` keeps `1..=3600`.
+pub const MAX_WS_REVALIDATE_S_POSTGRES: u64 = 60;
+
 /// Object-storage settings (`CSL_R2_*`). Maps 1:1 onto `csl_storage::R2Config`.
 #[derive(Clone)]
 pub struct R2Config {
@@ -106,6 +147,14 @@ impl R2Config {
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub database_url: String,
+    /// ADR-0018: `CSL_CLUSTER_MODE` (default `single`).
+    pub cluster_mode: ClusterMode,
+    /// ADR-0018: `CSL_DATABASE_SESSION_URL`, the explicit value only; use
+    /// [`Config::session_url`], which falls back to `database_url`. For the connections that
+    /// need a real session (the guard lock now; the listener and the leader session in phases
+    /// 1 and 2): `LISTEN` and session advisory locks do not work through a transaction-mode
+    /// pooler.
+    pub database_session_url: Option<String>,
     pub db_max_connections: u32,
     /// Externally visible base URL (no trailing slash), e.g. `https://api.example.com`.
     pub public_base_url: String,
@@ -232,6 +281,8 @@ impl Config {
         Self {
             bind_addr: SocketAddr::from(([0, 0, 0, 0], 8080)),
             database_url: database_url.into(),
+            cluster_mode: ClusterMode::Single,
+            database_session_url: None,
             db_max_connections: 20,
             public_base_url: public_base_url.into().trim_end_matches('/').to_owned(),
             secret_key,
@@ -292,6 +343,14 @@ impl Config {
         e
     }
 
+    /// The URL of the dedicated session connections (ADR-0018 Decision 1):
+    /// `CSL_DATABASE_SESSION_URL`, else `CSL_DATABASE_URL`.
+    pub fn session_url(&self) -> &str {
+        self.database_session_url
+            .as_deref()
+            .unwrap_or(&self.database_url)
+    }
+
     pub fn from_env() -> ConfigResult<Self> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
@@ -325,6 +384,10 @@ impl Config {
         if let Some(v) = opt("CSL_BIND_ADDR") {
             c.bind_addr = v.parse().with_context(|| "invalid CSL_BIND_ADDR")?;
         }
+        if let Some(v) = opt("CSL_CLUSTER_MODE") {
+            c.cluster_mode = v.parse()?;
+        }
+        c.database_session_url = opt("CSL_DATABASE_SESSION_URL");
         c.db_max_connections = num(
             "CSL_DB_MAX_CONNECTIONS",
             opt("CSL_DB_MAX_CONNECTIONS"),
@@ -575,11 +638,54 @@ impl Config {
                 self.refresh_grace_s
             );
         }
+        self.validate_cluster()?;
         let steam = url::Url::parse(&self.steam_openid_endpoint)
             .with_context(|| "CSL_STEAM_OPENID_ENDPOINT is not a valid URL")?;
         if steam.scheme() != "https" && !matches!(steam.host_str(), Some("127.0.0.1" | "localhost"))
         {
             bail!("CSL_STEAM_OPENID_ENDPOINT must be https");
+        }
+        Ok(())
+    }
+}
+
+/// A `postgres://` or `postgresql://` URL that sqlx can connect with (sqlx itself accepts any
+/// scheme, which would only fail later at connect time).
+fn is_pg_url(u: &str) -> bool {
+    use std::str::FromStr;
+    url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "postgres" | "postgresql"))
+        && sqlx::postgres::PgConnectOptions::from_str(u).is_ok()
+}
+
+impl Config {
+    /// ADR-0018 Decision 1: the settings that depend on `CSL_CLUSTER_MODE`. Messages name the
+    /// variable and never echo a URL (it carries the database password).
+    fn validate_cluster(&self) -> ConfigResult<()> {
+        // A session URL that is set must parse in either mode (`single` mode's guard lock
+        // connects with it); `postgres` mode also needs the effective URL to be usable.
+        if let Some(u) = &self.database_session_url
+            && !is_pg_url(u)
+        {
+            bail!(
+                "CSL_DATABASE_SESSION_URL is not a valid PostgreSQL connection URL \
+                 (postgres://user:password@host:port/database)"
+            );
+        }
+        if self.cluster_mode == ClusterMode::Postgres {
+            if !is_pg_url(self.session_url()) {
+                bail!(
+                    "CSL_CLUSTER_MODE=postgres needs a usable session URL: set \
+                     CSL_DATABASE_SESSION_URL (or a valid CSL_DATABASE_URL) to a direct \
+                     PostgreSQL connection, not a transaction-mode pooler"
+                );
+            }
+            let s = self.ws_revalidate.as_secs();
+            if s > MAX_WS_REVALIDATE_S_POSTGRES {
+                bail!(
+                    "CSL_WS_REVALIDATE_S must be at most {MAX_WS_REVALIDATE_S_POSTGRES} with \
+                     CSL_CLUSTER_MODE=postgres (it is the revocation backstop), got {s}"
+                );
+            }
         }
         Ok(())
     }
@@ -963,6 +1069,119 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// ADR-0018 phase 0, Decision 1: `CSL_CLUSTER_MODE`, `CSL_DATABASE_SESSION_URL` and the
+    /// startup errors that depend on them.
+    #[test]
+    fn adr0018_cluster_settings() {
+        let base = [
+            (
+                "CSL_DATABASE_URL",
+                "postgres://u:secretpw@db.internal:5432/csl",
+            ),
+            ("CSL_PUBLIC_BASE_URL", "https://api.example.com"),
+            ("CSL_SECRET_KEY", KEY),
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v))
+        };
+        // Defaults: single mode, the session URL is the database URL.
+        let c = with(&[]).unwrap();
+        assert_eq!(c.cluster_mode, ClusterMode::Single);
+        assert_eq!(c.database_session_url, None);
+        assert_eq!(c.session_url(), c.database_url);
+        // Explicit values, surrounding blanks tolerated like every other variable.
+        let c = with(&[
+            ("CSL_CLUSTER_MODE", " postgres "),
+            (
+                "CSL_DATABASE_SESSION_URL",
+                "postgres://u:pw@db.direct:5432/csl",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(c.cluster_mode, ClusterMode::Postgres);
+        assert_eq!(c.session_url(), "postgres://u:pw@db.direct:5432/csl");
+        assert_eq!(
+            with(&[("CSL_CLUSTER_MODE", "single")])
+                .unwrap()
+                .cluster_mode,
+            ClusterMode::Single
+        );
+        // An empty value is unset, as for every variable.
+        assert_eq!(
+            with(&[("CSL_CLUSTER_MODE", "  ")]).unwrap().cluster_mode,
+            ClusterMode::Single
+        );
+
+        // Unknown modes (also other casings: no silent fallback to `single`).
+        for bad in ["cluster", "Postgres", "SINGLE", "redis", "1"] {
+            let e = with(&[("CSL_CLUSTER_MODE", bad)]).unwrap_err().to_string();
+            assert!(e.contains("CSL_CLUSTER_MODE"), "{bad}: {e}");
+        }
+
+        // postgres mode: revalidation is the revocation backstop, at most 60 s.
+        for ok in ["1", "60"] {
+            with(&[
+                ("CSL_CLUSTER_MODE", "postgres"),
+                ("CSL_WS_REVALIDATE_S", ok),
+            ])
+            .unwrap();
+        }
+        for bad in ["61", "3600"] {
+            let e = with(&[
+                ("CSL_CLUSTER_MODE", "postgres"),
+                ("CSL_WS_REVALIDATE_S", bad),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("CSL_WS_REVALIDATE_S") && e.contains("60"), "{e}");
+        }
+        // ... while single keeps today's 1..=3600.
+        assert_eq!(
+            with(&[("CSL_WS_REVALIDATE_S", "3600")])
+                .unwrap()
+                .ws_revalidate,
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            with(&[
+                ("CSL_CLUSTER_MODE", "single"),
+                ("CSL_WS_REVALIDATE_S", "600")
+            ])
+            .unwrap()
+            .ws_revalidate,
+            Duration::from_secs(600)
+        );
+
+        // A session URL that does not parse is an error in both modes, and the message never
+        // echoes the value (it carries a password).
+        for mode in ["single", "postgres"] {
+            let e = with(&[
+                ("CSL_CLUSTER_MODE", mode),
+                ("CSL_DATABASE_SESSION_URL", "not a url, password=hunter2"),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("CSL_DATABASE_SESSION_URL"), "{e}");
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+        // postgres mode without a usable session URL: neither the explicit one nor a valid
+        // database URL to fall back to.
+        let mut v = base.to_vec();
+        v[0] = ("CSL_DATABASE_URL", "mysql://u:secretpw@db/csl");
+        v.push(("CSL_CLUSTER_MODE", "postgres"));
+        let e = Config::from_lookup(env(&v)).unwrap_err().to_string();
+        assert!(e.contains("CSL_DATABASE_SESSION_URL"), "{e}");
+        assert!(!e.contains("secretpw"), "{e}");
+        // ... which an explicit session URL fixes.
+        v.push((
+            "CSL_DATABASE_SESSION_URL",
+            "postgres://u:pw@db.direct:5432/csl",
+        ));
+        Config::from_lookup(env(&v)).unwrap();
     }
 
     #[test]

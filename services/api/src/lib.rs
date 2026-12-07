@@ -20,6 +20,7 @@ pub mod app;
 pub mod audit;
 pub mod auth;
 pub mod clips;
+pub mod cluster;
 pub mod config;
 pub mod crypto;
 pub mod db;

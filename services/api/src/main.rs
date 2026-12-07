@@ -48,6 +48,12 @@ fn build_store(cfg: &Config) -> anyhow::Result<DynStore> {
     csl_api::store::build_r2_store(r2).context("cannot initialise object storage")
 }
 
+/// Whether the dev in-memory object store was asked for (`dev-memory-store` builds only).
+fn dev_memory_store_requested() -> bool {
+    cfg!(feature = "dev-memory-store")
+        && std::env::var("CSL_DEV_MEMORY_STORE").as_deref() == Ok("1")
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -166,6 +172,10 @@ async fn serve_api() -> anyhow::Result<()> {
     // F-25: fail fast on invalid CSL_TRUSTED_PROXIES / CSL_CLIENT_IP_HEADER, quota and
     // retention variables instead of silently using defaults.
     csl_api::validate_policy_env().context("invalid configuration")?;
+    // ADR-0018 phase 0: postgres mode is validated by Config but refused here until phases 1
+    // and 2 exist; it must fail before any connection is opened.
+    csl_api::cluster::check_startup(&cfg, dev_memory_store_requested())
+        .context("invalid configuration")?;
     // ADR-0017: the refresh retry window (default off).
     if cfg.refresh_grace_s > 0 {
         tracing::info!(
@@ -197,6 +207,11 @@ async fn serve_api() -> anyhow::Result<()> {
         }
     }
 
+    // ADR-0018 Decision 1: the mixed-mode guard (one dedicated idle connection holding the
+    //`single`-mode locks). Started only here, never by `build_state`; a failure to connect
+    // logs a warning and never affects serving.
+    let guard = csl_api::cluster::Guard::spawn(csl_api::cluster::GuardConfig::from_config(&cfg));
+
     let sink = Arc::new(
         EngineSink::new(pool.clone(), cfg.highlight_engine_config())
             .context("invalid highlight engine configuration")?,
@@ -223,6 +238,8 @@ async fn serve_api() -> anyhow::Result<()> {
         .shutdown(std::time::Duration::from_secs(10))
         .await;
     sink.flush().await;
+    // Closing the guard's session releases its locks at once, so a successor starts cleanly.
+    guard.shutdown(std::time::Duration::from_secs(5)).await;
     tracing::info!("csl-api stopped");
     Ok(())
 }
