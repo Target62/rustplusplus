@@ -122,6 +122,8 @@ pub struct Core {
     uploads: Arc<UploadService>,
     recorder: OnceLock<RecorderHandle>,
     recorder_unavailable: Option<String>,
+    /// Kept to update `--clips-root` (SEC-206) before a recorder restart.
+    launcher: Option<Arc<dyn Launcher>>,
     realtime: OnceLock<RealtimeHandle>,
     pending: Mutex<HashMap<ClipId, Requested>>,
     gate: Mutex<RoundGate>,
@@ -302,6 +304,7 @@ impl Core {
             uploads,
             recorder: OnceLock::new(),
             recorder_unavailable,
+            launcher: launcher.clone(),
             realtime: OnceLock::new(),
             pending: Mutex::new(HashMap::new()),
             gate: Mutex::new(RoundGate::default()),
@@ -315,6 +318,8 @@ impl Core {
         // Recorder.
         match launcher {
             Some(l) => {
+                // SEC-206: the recorder may only write inside the clips folder.
+                l.set_clips_root(core.paths.clips_dir(&current));
                 let handle = crate::recorder::spawn(
                     l,
                     Arc::clone(&core) as Arc<dyn RecorderObserver>,
@@ -477,6 +482,16 @@ impl Core {
         let Some(rec) = self.recorder.get().cloned() else {
             return;
         };
+        // SEC-206: `--clips-root` is a launch argument, so a new clips folder needs a restart
+        // (which also applies every other setting through the start-up `Configure`).
+        let (old_dir, new_dir) = (self.paths.clips_dir(prev), self.paths.clips_dir(next));
+        if old_dir != new_dir
+            && let Some(l) = &self.launcher
+        {
+            l.set_clips_root(new_dir);
+            rec.restart();
+            return;
+        }
         let reconfigure =
             prev.video != next.video || prev.audio != next.audio || prev.replay != next.replay;
         let toggle = prev.replay.enabled != next.replay.enabled;
@@ -1522,6 +1537,7 @@ mod tests {
             ],
             transport: Transport::Stdio,
             log_level: None,
+            clips_root: std::sync::Mutex::new(None),
         };
         let core = Core::start(CoreConfig {
             paths: paths(dir.path()),

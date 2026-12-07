@@ -56,16 +56,45 @@ fn is_exe_name(name: &str) -> bool {
         && !trimmed.contains(['/', '\\', ':'])
 }
 
-/// Absolute path on the host, or a Windows absolute path (drive or UNC) when validated
-/// elsewhere (tests run on Linux).
-fn is_absolute_path(p: &str) -> bool {
-    let b = p.as_bytes();
-    Path::new(p).is_absolute()
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
-        || p.starts_with("\\\\")
+/// SEC-206 / SEC-210: why `dir` cannot be the clips folder, if it cannot. The folder must be a
+/// full local path (`X:\…`; no UNC, `\\?\`, `\\.\` device or relative paths — the shared
+/// `csl_contracts::paths` rules the recorder applies too), on a local drive, and neither a
+/// whole drive nor the user profile folder itself (the WebView may read the clips folder,
+/// SEC-210). Dev hosts also accept a Windows path so settings files and tests are portable.
+pub fn clips_dir_problem(dir: &str) -> Option<String> {
+    use csl_contracts::paths::{PathFlavor, check_local_dir};
+    let host = check_local_dir(dir, PathFlavor::host());
+    let portable = cfg!(not(windows)) && check_local_dir(dir, PathFlavor::Windows).is_ok();
+    if let Err(why) = host
+        && !portable
+    {
+        return Some(format!("The clips folder {why}."));
+    }
+    let is_sep = |c: char| c == '\\' || c == '/';
+    let below_drive = match dir.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &dir[2..],
+        _ => dir,
+    };
+    if below_drive.chars().all(is_sep) {
+        return Some("Choose a folder, not a whole drive.".into());
+    }
+    let trimmed = dir.trim_end_matches(is_sep);
+    if std::env::home_dir().is_some_and(|home| {
+        let home = home.display().to_string();
+        let home = home.trim_end_matches(is_sep);
+        if cfg!(windows) {
+            home.eq_ignore_ascii_case(trimmed)
+        } else {
+            home == trimmed
+        }
+    }) {
+        return Some("Choose a folder inside your user folder, not the user folder itself.".into());
+    }
+    #[cfg(windows)]
+    if !csl_capture::win::fs::is_local_drive(Path::new(dir)) {
+        return Some("The clips folder must be on a local drive (not a network drive).".into());
+    }
+    None
 }
 
 /// Validate settings. Returns every problem at once so the UI can mark all fields.
@@ -214,10 +243,12 @@ pub fn validate(s: &AppSettings) -> Result<(), Vec<FieldError>> {
             "Cannot be longer than the replay buffer.",
         );
     }
-    if let Some(dir) = &s.clips.output_dir
-        && (dir.trim().is_empty() || !is_absolute_path(dir))
-    {
-        v.push("clips.output_dir", "Choose an absolute folder path.");
+    if let Some(dir) = &s.clips.output_dir {
+        if dir.trim().is_empty() {
+            v.push("clips.output_dir", "Choose an absolute folder path.");
+        } else if let Some(why) = clips_dir_problem(dir) {
+            v.push("clips.output_dir", &why);
+        }
     }
 
     // Uploads
@@ -436,6 +467,50 @@ mod tests {
         s.clips.output_dir = Some("D:\\Clips".into());
         s.hotkeys.save_clip = "Ctrl+Shift+S".into();
         assert_eq!(validate_all(&s), Ok(()));
+    }
+
+    /// SEC-206 / SEC-210: UNC, device, relative and drive-root clips folders are refused.
+    #[test]
+    fn sec_206_clips_folder_must_be_a_local_folder() {
+        for bad in [
+            r"\\nas\share\clips",
+            "//nas/share/clips",
+            r"\\?\C:\clips",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\clips",
+            r"\\?\UNC\nas\share",
+            r"clips",
+            r"C:clips",
+            r"\clips",
+            r"C:\clips\..\Windows",
+            r"C:\",
+            "C:/",
+            r"D:\CON",
+        ] {
+            assert!(clips_dir_problem(bad).is_some(), "{bad}");
+            let mut s = AppSettings::default();
+            s.clips.output_dir = Some(bad.into());
+            assert!(
+                fields(&s).contains(&"clips.output_dir".to_string()),
+                "{bad}"
+            );
+        }
+        for ok in [
+            r"D:\Clips",
+            r"C:\Users\p\Videos\CSL Capture",
+            "E:/Recordings/CSL",
+        ] {
+            assert_eq!(clips_dir_problem(ok), None, "{ok}");
+        }
+        if cfg!(unix) {
+            assert!(clips_dir_problem("/").is_some());
+            assert_eq!(clips_dir_problem("/home/p/Videos/CSL Capture"), None);
+        }
+        if let Some(home) = std::env::home_dir() {
+            let home = home.display().to_string();
+            assert!(clips_dir_problem(&home).is_some(), "{home}");
+            assert!(clips_dir_problem(&format!("{home}/")).is_some(), "{home}/");
+        }
     }
 
     #[test]
