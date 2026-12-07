@@ -726,39 +726,59 @@ fn sec3_301_desktop_shows_the_fallback_toggle_and_warning() {
     assert!(warning, "no warning while game audio is on system loopback");
 }
 
-/// SEC-304(b): `*.r2.cloudflarestorage.com` accepts any Cloudflare account's bucket. Pin the
-/// account host at build time instead of the wildcard, in both URL policies.
+/// SEC-304(b) (fixed in T2.28/T2.29): an explicit upload host list replaces the
+/// `*.r2.cloudflarestorage.com` default, so another Cloudflare account's bucket is refused. With
+/// an empty list the default stays (dev/tests) and `uses_r2_wildcard()` says so. The desktop's
+/// thumbnail check goes through the same csl-uploader policy (no second R2 rule).
 #[test]
-#[ignore = "SEC-304(b) open: R2 wildcard host still accepted (needs a pinned account host)"]
 fn sec3_304_storage_urls_are_pinned_to_our_r2_account() {
-    for rel in [
-        "crates/csl-uploader/src/url_policy.rs",
-        "apps/desktop/src-tauri/src/url_policy.rs",
-    ] {
-        assert!(
-            !read(rel).contains("host.ends_with(R2_SUFFIX)"),
-            "{rel}: any *.r2.cloudflarestorage.com host is accepted"
-        );
-    }
+    use csl_uploader::{UrlPolicy, parse_host_list};
+    let api = "https://api.csl.example";
+    let pinned = UrlPolicy::for_api(api, parse_host_list("acc123.r2.cloudflarestorage.com"));
+    assert!(!pinned.uses_r2_wildcard());
+    assert!(
+        pinned
+            .check("https://acc123.r2.cloudflarestorage.com/csl-clips/u/c.mp4?partNumber=1")
+            .is_ok()
+    );
+    assert!(
+        pinned
+            .check("https://attacker9.r2.cloudflarestorage.com/b/c.mp4?partNumber=1")
+            .is_err(),
+        "an explicit host list must refuse another account's R2 bucket"
+    );
+    let default = UrlPolicy::for_api(api, parse_host_list(""));
+    assert!(default.uses_r2_wildcard());
+
+    let desktop = read("apps/desktop/src-tauri/src/url_policy.rs");
+    assert!(
+        desktop.contains("UrlPolicy::for_api") && !desktop.contains("ends_with(R2_SUFFIX)"),
+        "desktop thumbnail URLs must use the csl-uploader policy, not their own R2 rule"
+    );
 }
 
-/// SEC-310: the brand-art copy writes `public/brand/<name>` with `writeFileSync`, which follows
-/// a symlink already at the destination. Remove or `lstat` the destination first.
+/// SEC-310 (fixed in T2.28/T2.31): the brand-art copy never writes through a link at the
+/// destination: it `lstat`s and removes what is there, then creates the file exclusively
+/// (`flag: 'wx'`), which fails rather than follow a link planted in between.
 #[test]
-#[ignore = "SEC-310 open: brand-art destination may be a symlink (both vite configs)"]
 fn sec3_310_brand_copy_never_writes_through_a_destination_link() {
     for rel in ["apps/desktop/vite.config.ts", "apps/admin/vite.config.ts"] {
         let text = read(rel);
-        let start = text
-            .find("function cslBrandAssets")
-            .unwrap_or_else(|| panic!("{rel}: cslBrandAssets not found"));
-        let body = &text[start..];
-        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
         assert!(
-            ["rmSync(", "unlinkSync(", "lstatSync("]
-                .iter()
-                .any(|f| body.contains(f)),
-            "{rel}: destination is written without removing or checking an existing link"
+            text.contains("lstatSync("),
+            "{rel}: destination is not checked with lstat"
         );
+        let writes: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("writeFileSync("))
+            .collect();
+        assert!(!writes.is_empty(), "{rel}: brand-art write not found");
+        for w in writes {
+            assert!(
+                w.contains("flag: 'wx'") || w.contains("flag: \"wx\""),
+                "{rel}: `{}` may follow a destination link (needs flag 'wx')",
+                w.trim()
+            );
+        }
     }
 }

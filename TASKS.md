@@ -147,10 +147,11 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.25; SEC-306 badge rule lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
 - ✅ (T2.27) SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
 - ✅ (T2.26: docs/release/dev-loopback.md, CI check-release-features.sh + assert-release-guard.sh) R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
-- ▶ (T2.28 desktop, T2.29 uploader) F-63 SEC-304 residual: drop the `*.r2.cloudflarestorage.com` wildcard when `CSL_UPLOAD_HOSTS` is set at build time (desktop url_policy + csl-uploader) (Agents 07/06)
-- ☐ F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
+- ✅ (T2.28 desktop, T2.29 uploader; pinned by sec3_304) F-63 SEC-304 residual: drop the `*.r2.cloudflarestorage.com` wildcard when `CSL_UPLOAD_HOSTS` is set at build time (desktop url_policy + csl-uploader) (Agents 07/06)
+- ☐ (design proposed in AGENT-08a T2.30; needs ADR) F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
 - ☐ (human) Set repository variable `CSL_UPLOAD_HOSTS` before the first release
 - ✅ (T2.24) SEC-314 System-loopback refusal message blamed "Voice in the mix"; desktop gate test with a `Game (system loopback)` file
-- ▶ (T2.28) SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)
-- ▶ (T2.28 desktop, T2.31 admin) SEC-310 Brand-art copy: remove destination or `lstat` before `writeFileSync` (both vite configs) (Agents 07/09)
-- ▶ (T2.30) SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)
+- ✅ (T2.28) SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)
+- ✅ (T2.28 desktop, T2.31 admin) SEC-310 Brand-art copy: remove destination or `lstat` before `writeFileSync` (both vite configs) (Agents 07/09)
+- ▶ (T2.30: SEC-307 ✅ delayed stats, SEC-308 ✅ 503 after shutdown; SEC-305 parser only → F-65) SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)
+- ☐ F-65 SEC-305 wiring: chunk callback on csl-storage `streaming_sha256` (Agent 06), verifier runs `mp4_tracks::Mp4Scanner`, migration `clips.file_private_audio` + reason, admin item "declared vs found" (Agents 08/09); move handler-name vocabulary into csl-contracts (Agent 01)

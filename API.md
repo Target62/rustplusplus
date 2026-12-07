@@ -208,6 +208,7 @@ Invoke names (snake_case) and payloads — types in `csl_contracts::desktop` / `
 | `set_clip_thumbnail` | `{thumbnail: ClipThumbnail}` (640×360 JPEG ≤ 512 KiB, base64) | — (stored locally; uploaded via backend `ThumbnailUploadRequest`) |
 | `get_recorder_health` | — | `RecorderHealth` (connected, restarts, last exit class) |
 | `pause_upload` | `{id}` | — |
+| `adopt_upload` | `{id: ClipId, user_id: UserId}` | — (SEC-315: give an upload queued before accounts were tracked to the signed-in account after the player confirms; refused if `user_id` is not the signed-in account, the upload has another owner, or it is not queued) |
 | `export_account_data` | — | `ExportResult` (path of JSON written to Downloads; backend `GET /v1/me/export`) |
 | `delete_account` | — | — (backend `DELETE /v1/me`; UI confirm dialog required) |
 | `get_first_run` / `complete_first_run` | — | `FirstRunState` (ADR-0013 privacy choices) |

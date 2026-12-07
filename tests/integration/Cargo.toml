@@ -32,6 +32,8 @@ csl-highlights.workspace = true
 # provider, Postgres assertions and S3 object checks. Feature sets mirror services/api so the
 # workspace build shares one compiled copy.
 csl-storage.workspace = true
+# Security round 3 (SEC-304(b)): behavioural check of the upload URL policy.
+csl-uploader.workspace = true
 axum = { version = "0.8", features = ["ws", "macros"] }
 futures-util = "0.3"
 hex = "0.4"

@@ -5,7 +5,8 @@ The desktop app only sends clip parts and thumbnails to hosts on an allow-list
 presigned part URL). The list is:
 
 * the API host (from the compiled-in API URL),
-* `*.r2.cloudflarestorage.com` (Cloudflare R2 S3 endpoint, the backend default), and
+* `*.r2.cloudflarestorage.com` (Cloudflare R2 S3 endpoint, the backend default), **only while
+  `CSL_UPLOAD_HOSTS` is empty**; a release build then logs a start-up warning, and
 * every entry of the **build-time** environment variable `CSL_UPLOAD_HOSTS`, read with
   `option_env!("CSL_UPLOAD_HOSTS")`. Comma-separated; an entry starting with `.` (for example
   `.media.example.com`) also allows its sub-domains.

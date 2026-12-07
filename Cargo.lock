@@ -623,6 +623,7 @@ dependencies = [
  "csl-highlights",
  "csl-storage",
  "csl-telemetry",
+ "csl-uploader",
  "futures-util",
  "hex",
  "proptest",
