@@ -499,24 +499,64 @@ impl HighlightEngine {
         }
     }
 
-    /// Restores an engine from a snapshot.
+    /// Restores an engine from a snapshot, running it with the configuration stored in the
+    /// snapshot. Same as `restore_with_config(snapshot, snapshot.config().clone())`.
     pub fn from_snapshot(snapshot: EngineSnapshot) -> Result<Self, SnapshotError> {
+        let config = snapshot.config.clone();
+        Self::restore_with_config(snapshot, config)
+    }
+
+    /// Restores the state of `snapshot` but runs it with `config`; the configuration stored
+    /// in the snapshot is ignored. Use this when the deployment's configuration must win over
+    /// the one the snapshot was taken with (e.g. an environment override of
+    /// `ingest.max_event_age_ms`). To change only some fields, start from
+    /// [`EngineSnapshot::config`]:
+    ///
+    /// ```
+    /// # use csl_highlights::{EngineConfig, HighlightEngine};
+    /// # let snapshot = HighlightEngine::new(EngineConfig::default()).unwrap().snapshot();
+    /// let mut config = snapshot.config().clone();
+    /// config.ingest.max_event_age_ms = 30 * 60 * 1_000;
+    /// let engine = HighlightEngine::restore_with_config(snapshot, config).unwrap();
+    /// assert_eq!(engine.config().ingest.max_event_age_ms, 1_800_000);
+    /// ```
+    ///
+    /// `config` is validated like in [`Self::new`]. Snapshots of every earlier layout with
+    /// `version == SNAPSHOT_VERSION` restore (fields added since default). Restored state is
+    /// read under the new configuration from the next event on: ingest settings apply to new
+    /// events only (`dedupe_capacity` trims the ring to the newest ids); window, detection
+    /// and scoring settings also shape highlights that were open at snapshot time. Change
+    /// those only between matches if open highlights must be built exactly as before.
+    pub fn restore_with_config(
+        snapshot: EngineSnapshot,
+        config: EngineConfig,
+    ) -> Result<Self, SnapshotError> {
         if snapshot.version != SNAPSHOT_VERSION {
             return Err(SnapshotError::Version {
                 found: snapshot.version,
                 expected: SNAPSHOT_VERSION,
             });
         }
-        snapshot.config.validate()?;
+        config.validate()?;
         let mut servers = snapshot.servers;
         for s in servers.values_mut() {
+            while s.seen_order.len() > config.ingest.dedupe_capacity {
+                s.seen_order.pop_front();
+            }
             s.seen = s.seen_order.iter().copied().collect();
         }
         Ok(Self {
-            cfg: snapshot.config,
+            cfg: config,
             servers,
             stats: snapshot.stats,
         })
+    }
+}
+
+impl EngineSnapshot {
+    /// Configuration the engine had when the snapshot was taken.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
     }
 }
 

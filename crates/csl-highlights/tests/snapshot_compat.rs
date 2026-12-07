@@ -13,8 +13,8 @@ use csl_contracts::ids::{MatchId, ServerId};
 use csl_contracts::telemetry::{TeamFormat, TelemetryEvent};
 use csl_highlights::sim::{Script, Shot, server};
 use csl_highlights::{
-    DetectedHighlight, EngineConfig, EngineOutput, EngineSnapshot, HighlightEngine, IngestMeta,
-    ScrimPolicy,
+    DetectedHighlight, EngineConfig, EngineOutput, EngineSnapshot, EngineStateCounts,
+    HighlightEngine, IngestMeta, ScrimPolicy, SnapshotError,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -234,4 +234,91 @@ fn old_snapshot_matches_an_uninterrupted_run_of_the_current_engine() {
     prefix(&mut fresh, &tls);
     let (_, expected) = load();
     assert_eq!(continuation(&mut fresh, &tls), expected);
+}
+
+#[test]
+fn old_snapshot_restores_with_an_overriding_config() {
+    let (snap, expected) = load();
+    // What csl-api does: keep the stored config except an environment override.
+    let mut cfg = snap.config().clone();
+    cfg.ingest.max_event_age_ms = 30 * 60_000;
+    let mut e = HighlightEngine::restore_with_config(snap, cfg.clone()).unwrap();
+    assert_eq!(e.config(), &cfg);
+    assert_eq!(continuation(&mut e, &timelines()), expected);
+}
+
+#[test]
+fn restored_config_applies_to_new_events() {
+    let stale_event = |e: &mut HighlightEngine| {
+        let mut s = Script::new(77, T0 + 60_000);
+        s.match_key = Some("m1".to_owned());
+        s.kill(Some(P + 2), P + 15);
+        let ev = s.events.pop().unwrap();
+        // Received 20 min after it happened.
+        let before = e.stats().ignored_stale;
+        e.ingest(
+            server(1),
+            &ev,
+            IngestMeta::verified(ev.occurred_at + 20 * 60_000),
+        );
+        e.stats().ignored_stale - before
+    };
+    let (snap, _) = load();
+    assert_eq!(snap.config().ingest.max_event_age_ms, 10 * 60_000);
+    let mut kept = HighlightEngine::from_snapshot(snap.clone()).unwrap();
+    assert_eq!(stale_event(&mut kept), 1);
+    let mut cfg = snap.config().clone();
+    cfg.ingest.max_event_age_ms = 60 * 60_000;
+    let mut widened = HighlightEngine::restore_with_config(snap, cfg).unwrap();
+    assert_eq!(stale_event(&mut widened), 0);
+}
+
+#[test]
+fn restore_with_config_validates_and_trims() {
+    let (snap, _) = load();
+    let mut bad = snap.config().clone();
+    bad.ingest.max_event_age_ms = 0;
+    assert!(matches!(
+        HighlightEngine::restore_with_config(snap.clone(), bad),
+        Err(SnapshotError::Config(_))
+    ));
+    let before = HighlightEngine::from_snapshot(snap.clone())
+        .unwrap()
+        .state_counts();
+    assert!(before.dedupe_ids > 6, "{before:?}");
+    let mut small = snap.config().clone();
+    small.ingest.dedupe_capacity = 2;
+    let e = HighlightEngine::restore_with_config(snap, small).unwrap();
+    let after = e.state_counts();
+    assert_eq!(after.dedupe_ids, 6, "{after:?}");
+    assert_eq!(after.pending, before.pending);
+}
+
+#[test]
+fn old_snapshot_state_is_pruned_after_restore() {
+    let (snap, _) = load();
+    let mut e = HighlightEngine::from_snapshot(snap).unwrap();
+    let c = e.state_counts();
+    assert_eq!((c.servers, c.matches, c.scrims), (3, 1, 1), "{c:?}");
+    let _ = continuation(&mut e, &timelines());
+    // The match ended and server 3 is idle: only the scrim (and its server's ring) remain.
+    let c = e.state_counts();
+    assert_eq!(
+        (c.matches, c.scrims, c.pending, c.buffered),
+        (0, 1, 0, 0),
+        "{c:?}"
+    );
+    // Snapshots written before P-H5 carry no activity time: the idle clock starts on the
+    // first frontier advance after restore, so the scrim expires 6 h after that.
+    let timeout = e.config().ingest.match_idle_timeout_ms;
+    e.tick(T0 + 600_000 + timeout + 3_600_000);
+    let c = e.state_counts();
+    assert_eq!(
+        c,
+        EngineStateCounts {
+            servers: 3,
+            ..EngineStateCounts::default()
+        }
+    );
+    assert_eq!(e.stats().expired_matches, 1);
 }

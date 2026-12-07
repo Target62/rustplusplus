@@ -78,7 +78,16 @@
 //!   what rejects replays of everything already processed, so it must not be forgotten.
 //!
 //! Detection is unchanged by all of this except for matches and scrim players idle past the
-//! timeout (`tests/state_bounds.rs`).
+//! timeout (`tests/state_bounds.rs`, `tests/snapshot_compat.rs`).
+//!
+//! ## Snapshots
+//!
+//! [`HighlightEngine::snapshot`] serializes the whole state, configuration included.
+//! [`HighlightEngine::from_snapshot`] restores it with the stored configuration;
+//! [`HighlightEngine::restore_with_config`] restores it under a configuration supplied by
+//! the caller (e.g. the deployment's), starting from [`EngineSnapshot::config`] to change
+//! single fields. Layout changes stay additive (new fields default), so every snapshot with
+//! `version == SNAPSHOT_VERSION` restores; `tests/fixtures/` pins one written before P-H5.
 
 pub mod config;
 mod engine;
