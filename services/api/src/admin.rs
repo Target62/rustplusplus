@@ -92,6 +92,11 @@ fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
     let clip = clip_from_row(row)?;
     let steam: i64 = row.try_get("owner_steam")?;
     Ok(AdminClipItem {
+        // F-53: derived from the stored metadata (JSONB), so it covers clips registered
+        // before this field existed; an absent `sources` fails closed (ADR-0013 amendment).
+        contains_private_audio: csl_contracts::clip::tracks_may_contain_private_audio(
+            &clip.audio_tracks,
+        ),
         thumbnail_url: thumbnail_url(state, row)?,
         assigned_editor_name: row.try_get("assigned_editor_name")?,
         verified: row.try_get("verified")?,
@@ -149,6 +154,9 @@ pub struct QueueQuery {
     min_score: Option<f32>,
     status: Option<String>,
     verified: Option<bool>,
+    /// F-51: `pending`, `verified`, `mismatch` or `error` (the `Sha256Verification` serde
+    /// names; `unknown` is a decoding fallback, never stored, and is rejected).
+    sha256_verification: Option<String>,
     assigned_to: Option<Uuid>,
     /// Clip registration time, Unix ms, inclusive lower bound.
     created_from: Option<i64>,
@@ -225,6 +233,18 @@ pub async fn queue(
     }
     if let Some(v) = q.verified {
         qb.push(" AND c.verified = ").push_bind(v);
+    }
+    if let Some(v) = q.sha256_verification.as_deref() {
+        let state = match crate::wire::from_wire::<Sha256Verification>(v) {
+            Some(s) if s != Sha256Verification::Unknown => crate::wire::as_wire(&s),
+            _ => {
+                return Err(ApiErr::validation(
+                    "sha256_verification must be pending, verified, mismatch or error",
+                )
+                .with_extra("field", json!("sha256_verification")));
+            }
+        };
+        qb.push(" AND c.sha256_verified = ").push_bind(state);
     }
     if let Some(a) = q.assigned_to {
         qb.push(" AND c.assigned_editor = ").push_bind(a);
@@ -963,6 +983,7 @@ pub async fn storage(
             .collect::<ApiResult<_>>()?,
         sha256_pending: u(totals.try_get("sha_pending")?),
         sha256_oldest_pending_at: totals.try_get("sha_oldest")?,
+        maintenance_job_panics: crate::maintenance::job_panics(),
     }))
 }
 

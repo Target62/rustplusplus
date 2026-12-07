@@ -215,6 +215,16 @@ pub async fn register(
     let highlight_ref = req.effective_highlight_id();
     let mut clip = req.into_clip_metadata(user.user_id);
     validate(&state, &mut clip)?;
+    // F-53 (ADR-0013 amendment): defence in depth. The desktop strips private tracks unless the
+    // user opted in, which the server cannot see, so a registration that carries them is not
+    // an error: it is logged and flagged to staff on the admin item.
+    if csl_contracts::clip::tracks_may_contain_private_audio(&clip.audio_tracks) {
+        tracing::warn!(
+            clip_id = %clip.id,
+            user_id = %user.user_id,
+            "clip registered with audio tracks that may contain voice or microphone audio"
+        );
+    }
     let owner = user.user_id.0;
     let clip_id = clip.id.0;
 
