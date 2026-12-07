@@ -46,8 +46,8 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `GET /auth/steam/callback?user_code=&state=&openid.*` | public (browser) + `__Host-csl_login` cookie | 400 without the confirming browser's cookie; verifies the assertion (`check_authentication`), approves device; HTML; clears the cookie |
 | `POST /v1/auth/device/token` | public | `DeviceTokenRequest` → `DeviceTokenResponse` (`pending` / `slow_down{interval_s}` / `approved` / `denied` / `expired`; **200** for all, ADR-0011). `Cache-Control: no-store` (being added, T2.48, ADR-0017 D17-11) |
 | `POST /v1/auth/refresh` | public, IP-limited | `RefreshRequest` → `TokenPair` (rotates; reuse → 401 + family revoked; that family's open sockets get `Goodbye{session_revoked}` at once, F-31). Responses (200 and 401) carry `Cache-Control: no-store` (being added, T2.48). **Planned (ADR-0017, amends ADR-0010; not implemented, off by default: `CSL_REFRESH_GRACE_S=0` until the deployment's client-IP resolution is verified, then 30..=120, recommended 60):** within G seconds of a token's use, the same token presented again from the same IP bucket (window armed only for a global unicast, non-proxy client address), while its successor is unused, the successor's access token has never been used, and the window was not used on the previous rotation, gets the **identical** `TokenPair` again instead of a revocation (idempotent retry after a lost response). Anything else for a used token revokes as today. A retry that straddles a server restart or reaches another instance is reuse (today's behaviour). No wire change. Clients retry a failed refresh (transport error, timeout, **408** from the server's 30 s request timeout, 5xx, 429) with the same token, 10 s per attempt, for at most 30 s, then report offline (not signed out); 401 is never retried |
-| `GET /v1/monitor/storage` | **planned (ADR-0016)**: monitoring credential or admin | → `MonitoringStorageHealth` [monitoring]: aggregate subset of `StorageAnalytics` (no `top_users`, no `by_day`; same field names) |
-| `GET /v1/monitor/telemetry` | **planned (ADR-0016)**: monitoring credential or admin | → `TelemetryEngineStats` (the same ≥ 60 s delayed snapshot as `GET /v1/admin/stats/telemetry`; 404 without an engine) |
+| `GET /v1/monitor/storage` | monitoring credential or admin (ADR-0016) | → `MonitoringStorageHealth` [monitoring]: aggregate subset of `StorageAnalytics` (no `top_users`, no `by_day`; same field names) |
+| `GET /v1/monitor/telemetry` | monitoring credential or admin (ADR-0016) | → `TelemetryEngineStats` (the same ≥ 60 s delayed snapshot as `GET /v1/admin/stats/telemetry`; 404 without an engine) |
 | `POST /v1/auth/logout` | user | 204, revokes the refresh family (its open sockets get `Goodbye{session_revoked}` at once, F-31) |
 | `GET /v1/me` | user | → `Me` |
 | `GET /v1/me/export` | user, 2/min | → `AccountExport` (`format_version` 2; profile, clips, sessions, highlights; SEC-208, additive: `clip_states` (review status/note/time, `has_thumbnail`, `sha256_verification`, `quarantined_at` per clip), `audit` (own actions with their IP; actions others took on the account, `by_me: false`, without actor or IP; ≤ 10 000), `matches` (rosters naming the caller's SteamID: own team, teams and scores, round winners; ≤ 5 000), `telemetry_events_count`; `Content-Disposition: attachment`) |
@@ -112,11 +112,16 @@ checked before T2.32, or an older backend). `AdminClipItem.contains_private_audi
 effective flag: declared OR found (`FileAudioCheck::effective_contains_private_audio`). Nothing
 is rejected on this.
 
-**Monitoring credentials (planned, ADR-0016, F-64; not implemented).** These are read-only,
+**Monitoring credentials (ADR-0016, F-64; backend T2.46, admin UI pending).** These are read-only,
 admin-issued bearer secrets for alert pollers. Types are in `csl_contracts::monitoring`; golden
 fixtures are `api/monitoring_*`.
 * **Token:** `csl_mon_<id: 32 lowercase hex>.<secret: 43 base64url>`, 84 characters, shown once.
   The server stores SHA-256 of the secret only. Send it as `Authorization: Bearer <token>`.
+* **Limits:** 30 requests per credential per minute on `/v1/monitor/*`
+  (`CSL_RL_MONITOR_PER_MIN`; 429 with `Retry-After`). Failed credential authentications count
+  against the per-IP auth limit (429 once over it); a `monitoring_credential.rejected` audit row
+  (at most once per credential per hour) carries `details.reason`. Responses to a credential carry
+  `X-CSL-Credential-Expires-At`.
 * **Where it works:** it is accepted only by `GET /v1/monitor/storage` and
   `GET /v1/monitor/telemetry` (above). Every other bearer route and the realtime upgrade answer
   `403 forbidden` before any lookup.
@@ -149,9 +154,9 @@ Admin (`editor` or `admin` role):
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
-| `GET /v1/admin/monitoring-credentials` | admin; **planned (ADR-0016)** | → `[MonitoringCredentialSummary]` newest first (`status` `active`/`expired`/`revoked`, unknown → `unknown`; `created_by` `null` after account deletion; `last_used_at`/`last_used_ip` updated at most once a minute; never the secret or its hash) |
-| `POST /v1/admin/monitoring-credentials` | admin, recent login (else 403 `reauth_required`); **planned (ADR-0016)** | `MonitoringCredentialCreateRequest {name 1..=64, expires_in_days? 1..=90}` → 201 `MonitoringCredentialCreated {credential, token}` (token shown once, `Cache-Control: no-store`); 400 `validation_failed`; 409 `conflict` with 5 active credentials |
-| `DELETE /v1/admin/monitoring-credentials/{id}` | admin (no step-up); **planned (ADR-0016)** | 204, idempotent (already revoked → 204); takes effect on the next request; 404 unknown |
+| `GET /v1/admin/monitoring-credentials` | admin | → `[MonitoringCredentialSummary]` newest first (`status` `active`/`expired`/`revoked`, unknown → `unknown`; `created_by` `null` after account deletion; `last_used_at`/`last_used_ip` updated at most once a minute; never the secret or its hash) |
+| `POST /v1/admin/monitoring-credentials` | admin, recent login (else 403 `reauth_required`) | `MonitoringCredentialCreateRequest {name 1..=64, expires_in_days? 1..=90}` → 201 `MonitoringCredentialCreated {credential, token}` (token shown once, `Cache-Control: no-store`); 400 `validation_failed` (with `field`: `name` or `expires_in_days`); 409 `conflict` with 5 active credentials |
+| `DELETE /v1/admin/monitoring-credentials/{id}` | admin (no step-up) | 204, idempotent (already revoked → 204); takes effect on the next request; 404 unknown |
 | `GET /v1/admin/users?query=&cursor=&limit=` | admin | → `Page<AdminUser>` |
 | `GET /v1/admin/users/{id}/roles` | admin | → `AdminUser` |
 | `POST /v1/admin/users/{id}/roles` | admin, recent login (≤ 10 min, else 403 `reauth_required`) | `SetRolesRequest` → `AdminUser` (replaces the set; cannot drop own admin; a change revokes the target's sessions, whose open sockets get `Goodbye{session_revoked}` at once) |
