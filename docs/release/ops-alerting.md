@@ -90,15 +90,28 @@ queue; players see no change; the check is staff-only and never rejects a clip.
 2. Run `csl-api recheck-file-audio 500` with the production `CSL_DATABASE_URL` from any host that
    can reach the database (start smaller, e.g. 50, the first time). It prints
    `marked N clip(s); A marked clip(s) awaiting the verifier; R eligible clip(s) not yet marked`.
+   Eligible: clips verified before the file audio check existed, and clips whose stored check was
+   unreadable (for example `beyond_scan_limit` from an older build). The operator is recorded in
+   the audit log.
 3. The running verifier re-reads each marked object once from R2, within the same per-run byte
    budget (`CSL_MAINT_SHA256_MAX_BYTES`), so a large backlog takes several minutes per batch.
    Watch the log lines `file audio recheck run` (`checked`, `retried`, `failed`).
-4. Run the command again (it marks the next batch) until it prints `0 eligible clip(s) not yet
-   marked` and `0 ... awaiting`. Re-running is harmless (idempotent).
+4. Run the command again (it marks the next batch) until it prints `done: no clip is left to mark
+   or waiting for the verifier`. Re-running is harmless (idempotent). A recheck that still cannot
+   read a file's layout is final, and a clip a recheck gave up on is skipped (counted on a separate
+   `skipped` line), so this always ends.
 5. Check failures: `SELECT at, target_id, details FROM audit_log WHERE action =
-   'clip.file_audio_recheck_failed' ORDER BY at DESC;` (object missing, or bytes no longer match
-   the recorded sha256: investigate; such clips are not changed and are retried last by the next
-   run). Requests are audited as `clips.file_audio_recheck_requested`.
+   'clip.file_audio_recheck_failed' ORDER BY at DESC;`. A missing object or a storage failure
+   leaves the clip verified and uploaded: investigate. If the stored bytes no longer match the
+   recorded sha256, the clip is **quarantined** like any sha256 mismatch (`clip.quarantine` audit
+   row with `detected_by = file_audio_recheck`): treat it as an integrity incident. To retry the
+   skipped clips once after fixing the cause, run `csl-api recheck-file-audio 500
+   --include-failed` (a single pass; do not loop it). Requests are audited as
+   `clips.file_audio_recheck_requested` (operator, clip range). Clips whose declaration understated
+   the file leave `clip.file_audio_understated` rows (target = clip).
+
+Optional alerting: page on new `clip.quarantine` rows with `detected_by = file_audio_recheck` and
+on `clip.file_audio_recheck_failed`; count `clip.file_audio_understated` as info.
 
 ## Out of scope
 

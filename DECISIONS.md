@@ -243,6 +243,18 @@ declared value. When the file says more than the declaration (`declared_understa
 backend logs a warning and staff see "declared vs found". It **never rejects** a clip on this:
 the voice-upload opt-in is client-side and invisible to the server.
 
+Amendment 3 note (lead, review 2026-12-07 R-01/R-02/R-03, T2.42/T2.43): **limits of the file
+check.** The check reads the track *labels* the client wrote into the file (`hdlr` names); it
+cannot prove what audio a track contains. A modified file can carry wrong labels (for example a
+voice track relabelled `Game` with a lossless remux), so the check is a mistake detector and a
+staff signal, not a privacy guarantee; the admin UI says "Track labels in file". To narrow the
+easy evasions the scanner fails closed on odd layouts: every non-`vide` track is classified as
+audio-bearing; zero tracks, no video track, a `trak` without `hdlr`, more than one `hdlr` per
+`mdia`, or a second top-level `moov` are `malformed`; staff see "Labels unreadable" on clips
+declared clean whose labels could not be read. A file audio **recheck** (F-67) that finds the
+stored bytes no longer match the verified SHA-256 quarantines the clip exactly like the primary
+verifier (F-27), audited with `detected_by = file_audio_recheck`.
+
 ## ADR-0014 — Verified highlights are server-authored · Accepted · 2026-12-06
 Context: SEC-002 — clients could cite real events while supplying forged kinds/score.
 Decision: highlights are created and stored only by the backend highlight engine. A clip
