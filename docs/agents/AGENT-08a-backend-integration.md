@@ -1010,3 +1010,150 @@ mp4_tracks unit tests 20 (14 before); t235_file_audio 10; t239_recheck 5 (was 3)
 
 * Lead / Agent 01: ADR-0013 amendment 3 note that a file audio recheck can quarantine (R-03), and the threat-model limits sentence (R-02). Apply the runbook text above to `docs/release/ops-alerting.md`; its alert poller could count `clip.file_audio_recheck_failed` and `clip.quarantine` rows with `detected_by = file_audio_recheck` (page-level), and `clip.file_audio_understated` (info).
 * Agent 09 (admin): a quarantined clip from a recheck shows as `mismatch`/quarantined with no file audio check; nothing else changes in the contract.
+
+## 2026-12-07 T2.46: ADR-0016 read-only monitoring credential (F-64), phase 1 (API only)
+
+Commits (worktree `/home/user/rustplusplus/.claude/worktrees/agent-a478e344a56fdb9c0`):
+`58f4a20` migration, `Limit::MonitorCredential`, `CSL_RL_MONITOR_PER_MIN`, README row;
+`59c07c5` extractor, routes, handlers, prune, route table; `61a592c` tests.
+`crates/csl-localdb` is unchanged (nothing in this task touches it).
+
+### Tasks completed (ADR-0016 Agent 08 checklist)
+
+1. Migration `services/api/migrations/20261215100001_adr0016_monitoring_credentials.sql`, exactly the
+   checklist SQL (forward-only).
+2. `auth::authenticate_token` refuses any `csl_mon_` bearer with `403 forbidden` before the query,
+   logging `warn!` with the credential id when the token parses (never the token). `AuthUser`,
+   `RequireEditor`, `RequireAdmin` and the realtime upgrade (`Authorization` and
+   `Sec-WebSocket-Protocol`) all go through it, so a new route is closed by default.
+3. `auth::monitor::RequireMonitor` (`Credential { id, expires_at } | Admin(AuthUser)`): strict
+   `MonitoringToken::parse`, one indexed lookup by id, constant-time compare (`subtle::ct_eq`) of
+   `hash_token(secret)` against the stored hash (a zero hash is compared when the id is unknown so
+   both paths do the same work), then revoked/expired. Every failure is one `401 unauthorized` body
+   and counts against `Limit::AuthIp` (over budget: 429). An accepted credential counts against
+   `Limit::MonitorCredential` (`mon:<id>`, `CSL_RL_MONITOR_PER_MIN`, default 30, 429 + `Retry-After`).
+   `last_used_at/ip` is written at most once a minute by one `WITH old AS (... FOR UPDATE) UPDATE`,
+   which also yields the previous value, so the `.use` audit row (first request of a UTC day) is
+   decided atomically. Responses to a credential carry `X-CSL-Credential-Expires-At`. Any other
+   bearer is resolved as a user and must be admin (else 403). Admin tokens are not subject to the
+   per-credential limit.
+4. Routes `GET /v1/monitor/storage` (`MonitoringStorageHealth`; aggregate SQL only: the totals and
+   uploads queries were factored out of `admin::storage` into `admin::storage_counters`, so the
+   monitor route never runs the `top_users` or `by_day` queries) and `GET /v1/monitor/telemetry`
+   (`state.sink.stats()`, 404 without an engine). No other handler takes `RequireMonitor`.
+5. Admin: `GET /v1/admin/monitoring-credentials` (newest first, `status` from
+   `MonitoringCredentialStatus::at`, `created_by_name` by join, LIMIT 500), `POST` (admin +
+   `require_recent_login`, `validate()` -> 400 `validation_failed` with `field` `name` or
+   `expires_in_days`, 5 active -> 409 `conflict` under `pg_advisory_xact_lock`, secret from
+   `crypto::random_token()`, token from `MonitoringToken::format`, 201 with `Cache-Control: no-store`),
+   `DELETE /{id}` (admin, no step-up, 204 idempotent, 404 unknown, immediate).
+6. Audit (`target_type = monitoring_credential`): `.create` (actor admin, details name/expires_at),
+   `.revoke` (only on the first revoke), `.use`, `.rejected` (details `reason`: `bad_secret`,
+   `revoked` or `expired`; ip). No row contains the token, the secret or the hash. Maintenance
+   `prune` deletes rows whose `revoked_at` or `expires_at` is older than 90 days.
+7. `CSL_RL_MONITOR_PER_MIN` (default 30, must be > 0) in `config.rs`, row in `services/api/README.md`.
+8. Tests: `services/api/tests/t246_monitoring.rs` (15 tests), see below.
+   `app::ROUTES` / `RouteAccess` / `RouteSpec` are exported from `app.rs`.
+
+### Notes and small deviations (no security design change)
+
+* **Rejected-audit throttle** (at most once per credential per hour) is enforced in the database
+  (`INSERT ... WHERE NOT EXISTS` over `audit_log`, under a per-credential advisory lock), not in
+  memory, so it also holds across API instances. Unknown ids and malformed tokens write no row.
+* **`warn!` path.** `authenticate_token` has no request path, so the log line carries the id and the
+  `http` tracing span (`method`, `path`) of the request it is emitted in.
+* **Route sweep and public routes.** The sweep sends the token (valid, never-issued and malformed:
+  all three are 403, which also proves the refusal happens before any lookup) to every
+  `(method, path)` of `app::ROUTES` and every other method on each path. Bearer routes and HEAD on
+  GET bearer routes: exactly 403 `forbidden`. The two monitor routes: 200 with the valid token, 401
+  otherwise. Unrouted methods and the server-secret route (`/v1/telemetry/batch`): never 2xx. Routes
+  that read no credential at all (`/health*`, `/v1/time`, device flow, `/v1/auth/refresh` (token in
+  body), `/auth/steam/*`) are marked `Open` and are exempt from the "no 2xx" rule on their routed
+  methods, because `/health` returning 200 is correct. `route_table_matches_the_router_source`
+  fails when `app.rs` gains a path or a `get/post/put/patch/delete` handler that `ROUTES` does not
+  list (compares against `include_str!("../src/app.rs")`; I checked it fails when a route is added).
+* A trailing space after the token in the `Authorization` header is stripped by HTTP and
+  `bearer_from_headers` and is the same valid token; upper-case, `=` padding and truncated tokens are
+  the same 401.
+* Revoking an already-expired credential still sets `revoked_at` (status reads `revoked`).
+* `crates/csl-contracts/src/monitoring.rs` still says "Planned" in its module doc (Agent 01 / lead).
+
+### Tests performed
+
+```
+cargo fmt --all --check                                  ok
+cargo clippy --workspace --all-targets -- -D warnings    Finished, no warnings
+CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5177 cargo test --workspace
+                                                         717 passed; 0 failed; 12 ignored (summed over all "test result" lines)
+cargo test -p csl-api --test t246_monitoring             15 passed; 0 failed
+CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict   findings reproduced: 0; ok (1 passed)
+```
+`t246_monitoring` covers: route table vs router source; the sweep (HTTP, HEAD, realtime by header and
+by subprotocol); monitor routes (token 200 + expiry header, admin 200 without it, editor/player 403,
+none 401, storage keys equal the allow-list, no user id or display name, values equal
+`/v1/admin/storage`, telemetry equals the admin snapshot, 404 without an engine); the same 401 body
+for revoked, expired, wrong secret, unknown id and malformed tokens; failures counting against
+`AuthIp` (3 allowed, then 429); the 31st request 429 with `Retry-After`, other credentials and admins
+unaffected; create needs admin, a recent login (`reauth_required`), valid input; 6th active 409,
+revoked/expired free a slot, 9 concurrent creates give exactly 5 x 201; revoke immediate, idempotent,
+404, editor 403, no step-up, audited; list order/status/creator (and `created_by` null after the
+creator is deleted); the hash stored is SHA-256(secret) and neither token, secret nor hash appears in
+the audit log or the list; `last_used` and `.use`/`.rejected` throttling; prune at 90 days.
+
+### Outstanding issues
+
+* Per-process rate limits (as for every limit, F-08d). `.use`, `.rejected` and `last_used` are
+  database-backed and instance-safe.
+* Phase 2 (admin UI) is Agent 09; the runbook below is Agent 13.
+
+### Dependencies on other agents / requests
+
+* **Lead, API.md** (planned -> implemented):
+  * Lines 49-50: replace `**planned (ADR-0016)**: monitoring credential or admin` by
+    `monitoring credential or admin (ADR-0016)` in both `/v1/monitor/*` rows.
+  * Lines 152-154: remove `; **planned (ADR-0016)**` from the three `monitoring-credentials` rows.
+    Add to the POST row: 400 `validation_failed` carries `field` (`name` or `expires_in_days`).
+  * Line 115: change the heading to `**Monitoring credentials (ADR-0016, F-64).**` and drop
+    `; not implemented`.
+  * Rate-limit paragraph (near line 186): add `monitoring credential on /v1/monitor/*
+    (CSL_RL_MONITOR_PER_MIN, 30 per credential per minute)`.
+  * Add to the credential bullets: failed credential authentications count against the per-IP auth
+    limit (429 once over it); the `.rejected` audit row has `details.reason`.
+* **Lead / Agent 01:** drop "Planned" from the `csl_contracts::monitoring` module doc.
+* **Agent 13, `docs/release/ops-alerting.md` "Credential" section** (replace the two bullets and the
+  "Never commit tokens" paragraph):
+  1. Create the credential: in the admin UI, or with `curl` and a staff access token whose login is
+     under 10 minutes old: `POST /v1/admin/monitoring-credentials {"name":"alerts poller (cron on
+     ops-1)","expires_in_days":90}`. The `token` in the 201 is shown once; put it in the scheduler's
+     secret store as `CSL_MONITOR_TOKEN`. It can read only `GET /v1/monitor/storage` and
+     `GET /v1/monitor/telemetry` (aggregate counters, no personal data); every other route and the
+     realtime socket answer 403. Up to 5 can be active, so several pollers are fine.
+  2. Replace the poll-failure row's "token expired or admin role revoked" by: 401 = credential
+     revoked, expired or mistyped (page), 403 = the script calls the wrong route, 429 = polling faster
+     than 30 per minute per credential.
+  3. Rotation (at most every 90 days, and when an admin leaves): create a new credential, store it,
+     verify one poll, then `DELETE /v1/admin/monitoring-credentials/{id}`. Overlap is allowed.
+  4. Leak response: revoke (immediate, no re-login needed), create a replacement, then query
+     `audit_log` for `monitoring_credential.use` / `.rejected` rows of that credential id (the `ip`
+     column shows the source; `.use` is once per UTC day, `.rejected` once per hour).
+  5. Add the secret-scanning pattern `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`.
+  6. Remove the staff refresh-token workaround, the "run a single poller" advice, the
+     `CSL_ACCESS_TTL_S` option and every mention of `CSL_ADMIN_TOKEN`. Fly: `fly secrets set
+     CSL_MONITOR_TOKEN=<token>`.
+* **Agent 13, `infra/deploy/poll-admin-alerts.sh`:** require `CSL_MONITOR_TOKEN` instead of
+  `CSL_ADMIN_TOKEN` (keep passing it through a header on stdin); `get /v1/monitor/storage` and
+  `get /v1/monitor/telemetry` (jq paths unchanged: `maintenance_job_panics`, `sha256_pending`,
+  `sha256_oldest_pending_at`, `.totals.*`). `curl -f` hides the status, so use
+  `curl -sS -D <headers file> -o <body file> -w '%{http_code}'`: on 401 print `PAGE: monitoring
+  credential rejected (revoked, expired or wrong)`, 403 `PAGE: wrong route (old script?)`, 429
+  `WARN: polling too fast`, other failures keep exit 3. Read `X-CSL-Credential-Expires-At` (Unix ms)
+  from the headers of the storage response and `raise 1 "monitoring credential expires in N days"`
+  when it is under 14 days. Update the header comment (`CSL_MONITOR_TOKEN`, no refresh needed).
+* **Agent 09:** phase 2 UI per the ADR (DTOs in `csl_contracts::monitoring`).
+
+### Recommended next steps
+
+1. Lead applies the API.md edits above; Agent 09 builds the admin page; Agent 13 updates the runbook
+   and poller once this is deployed (the migration is the only schema change).
+2. After deploy: create the first credential by `curl`, run the poller against the two new routes,
+   then retire the staff refresh token.
