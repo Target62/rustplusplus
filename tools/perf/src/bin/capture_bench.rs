@@ -13,7 +13,7 @@
 //! Every packet is a separate heap allocation, like the output of a real encoder.
 
 use bytes::Bytes;
-use csl_audio::AudioTrackConfig;
+use csl_audio::{AudioTrackConfig, SourceSet};
 use csl_capture::buffer::{BufferLimits, EncodedPacket, ReplayBuffer};
 use csl_capture::mux::{
     MuxAudioTrack, MuxOptions, MuxVideoTrack, VideoCodecConfig, aac, remux_without_roles,
@@ -134,6 +134,7 @@ impl Source {
             duration_us: self.frame_us,
             keyframe: key,
             data: au(key, size as usize),
+            sources: SourceSet::EMPTY,
         };
         for t in 0..4 {
             while BASE_US + self.next_audio[t] * AAC_FRAME_US <= pts {
@@ -145,6 +146,7 @@ impl Source {
                     duration_us: AAC_FRAME_US,
                     keyframe: true,
                     data: Bytes::from(vec![0x21u8; 426]),
+                    sources: SourceSet::EMPTY,
                 });
                 self.next_audio[t] += 1;
             }
