@@ -159,7 +159,7 @@ fn install_hook(bus: &Bus, arm: &Arc<Arm>) {
         match m {
             Message::Hb { n: 0, .. } => arm.probe.load(Ordering::SeqCst).then(|| FAIL_54000.to_owned()),
             Message::Hb { catch_up, .. } => {
-                if *catch_up {
+                if *catch_up >= 1 {
                     arm.flagged_started.store(true, Ordering::SeqCst);
                 }
                 match arm.hb_fail.load(Ordering::SeqCst) {

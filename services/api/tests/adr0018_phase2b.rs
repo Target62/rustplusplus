@@ -10,25 +10,19 @@ mod common;
 use common::*;
 use csl_api::cluster::bus::CHANNEL;
 use csl_api::cluster::handlers::{Handlers, StateHandlers};
-use csl_api::cluster::leader::{self, HighlightRow, LeaderError, Role, Roles, SnapshotRow};
-use csl_api::cluster::{
-    Bus, Cluster, ClusterConfig, ClusterStatus, Guard, GuardConfig, LOCK_ENGINE, LOCK_MAINTENANCE,
-    Message, SINGLE_CONFLICT_MESSAGE,
-};
+use csl_api::cluster::leader::{HighlightRow, Role};
+use csl_api::cluster::{Cluster, ClusterConfig, ClusterStatus, LOCK_ENGINE, Message};
 use csl_api::config::ClusterMode;
 use csl_api::state::AppState;
-use csl_contracts::realtime::GoodbyeReason;
-use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgListener};
-use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
+use sqlx::{ConnectOptions, PgConnection, PgPool};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const P1: u64 = 76561198000000001;
-const PG_ADMIN: &str = "postgres://postgres:postgres@127.0.0.1:5432";
 
 // ------------------------------------------------------------------ harness
 
@@ -131,38 +125,6 @@ async fn arm_schema(db: &PgPool) {
 }
 
 const FAIL_54000: &str = "INSERT INTO test_notify_arm VALUES (1)";
-const FAIL_55P03: &str = "INSERT INTO test_arm_55p03 VALUES (1)";
-
-/// What the bus's test hook does to which messages.
-#[derive(Default)]
-struct Arm {
-    /// `hl` messages carry a `54000` at commit.
-    hl: AtomicBool,
-    /// `hb` transactions fail at commit: 0 none, 1 = `54000`, 2 = `55P03`.
-    hb_fail: AtomicU32,
-    /// Each `hb` transaction sleeps this long before its notify.
-    hb_sleep_ms: AtomicU64,
-}
-
-fn install_hook(bus: &Bus, arm: &Arc<Arm>) {
-    let arm = arm.clone();
-    bus.pg()
-        .unwrap()
-        .set_test_hook(Some(Arc::new(move |m: &Message| match m {
-            Message::Hb { n: 0, .. } => None,
-            Message::Hb { .. } => {
-                match arm.hb_fail.load(Ordering::SeqCst) {
-                    1 => return Some(FAIL_54000.to_owned()),
-                    2 => return Some(FAIL_55P03.to_owned()),
-                    _ => {}
-                }
-                let ms = arm.hb_sleep_ms.load(Ordering::SeqCst);
-                (ms > 0).then(|| format!("SELECT pg_sleep({})", ms as f64 / 1000.0))
-            }
-            Message::Hl { .. } => arm.hl.load(Ordering::SeqCst).then(|| FAIL_54000.to_owned()),
-            _ => None,
-        })));
-}
 
 /// A `tracing` writer that collects the log lines of the current thread's test.
 #[derive(Clone, Default)]
@@ -220,49 +182,8 @@ async fn backend_pid(c: &mut PgConnection) -> i32 {
         .unwrap()
 }
 
-/// `(role objid, pid)` of the role locks held in this database.
-async fn role_locks(db: &PgPool) -> Vec<(i64, i32)> {
-    sqlx::query_as(
-        "SELECT objid::bigint, pid FROM pg_locks
-          WHERE locktype = 'advisory' AND granted
-            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-            AND classid = x'43534C4C'::bigint::oid ORDER BY objid, pid",
-    )
-    .fetch_all(db)
-    .await
-    .unwrap()
-}
-
 async fn count(db: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(db).await.unwrap()
-}
-
-fn snap(server: Uuid, v: i64, taken: i64) -> SnapshotRow {
-    SnapshotRow {
-        server_id: server,
-        snapshot: json!({ "v": v }),
-        taken_at: taken,
-    }
-}
-
-fn hl_row(id: Uuid) -> HighlightRow {
-    HighlightRow {
-        id,
-        user_id: None,
-        player_steam_id: 76561198000000001,
-        match_id: None,
-        round: Some(2),
-        score: 71.5,
-        kinds: vec!["kill".to_owned()],
-        title: "Test highlight".to_owned(),
-        window_start: 1_000,
-        window_end: 9_000,
-        peak_ms: 5_000,
-        event_ids: vec![Uuid::new_v4()],
-        body: json!({ "id": id }),
-        created_at: 1_700_000_000_000,
-        server_id: Uuid::new_v4(),
-    }
 }
 
 // ------------------------------------------------------------------ 2b harness
@@ -1382,5 +1303,175 @@ async fn a_spoofed_c_is_clamped_and_a_small_c_widens_by_its_value() {
     // A flag-only sender (c = 1) widens by one second.
     let (before, window) = spoof(1).await;
     assert!(before - window <= 1_001_000, "{}", before - window);
+    a.stop().await;
+}
+
+// ================================================================== task 21: delivered-here set
+
+/// A statement-level trigger that logs every `UPDATE highlights` statement, rows or not, so a
+/// no-op `UPDATE` is counted too.
+async fn log_highlight_updates(db: &PgPool) {
+    for sql in [
+        "CREATE TABLE hl_update_log (at timestamptz DEFAULT clock_timestamp())",
+        "CREATE FUNCTION hl_update_logger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             INSERT INTO hl_update_log DEFAULT VALUES; RETURN NULL; END $$",
+        "CREATE TRIGGER hl_update_trg AFTER UPDATE ON highlights
+             FOR EACH STATEMENT EXECUTE FUNCTION hl_update_logger()",
+    ] {
+        sqlx::query(sql).execute(db).await.unwrap();
+    }
+}
+
+async fn force_catch_up_runs(s: &Arc<ClusterStatus>, runs: u64) {
+    for _ in 0..runs {
+        let done = s.catch_up_completed();
+        s.report_loss();
+        wait_for("a catch-up run", async || s.catch_up_completed() > done).await;
+    }
+}
+
+fn highlights_in(msgs: &[csl_contracts::realtime::ServerMessage], id: Uuid) -> usize {
+    msgs.iter()
+        .filter(|m| {
+            matches!(m, csl_contracts::realtime::ServerMessage::HighlightDetected { highlight }
+                if highlight.id.0 == id)
+        })
+        .count()
+}
+
+fn drain_now(sub: &mut csl_api::hub::Subscription) -> Vec<csl_contracts::realtime::ServerMessage> {
+    let mut v = Vec::new();
+    while let Ok(m) = sub.rx.try_recv() {
+        v.push(m);
+    }
+    v
+}
+
+/// During a listener-only outage (a catch-up run every interval) a highlight committed at its
+/// start reaches the owner's socket exactly once and the `delivered` update runs once; a second
+/// socket that connects later gets it once from the next run; a spoofed `hl` and a spoofed `hb`
+/// with `c = 600` send nothing to a connection that has it.
+#[tokio::test]
+async fn a_highlight_reaches_each_connection_once_across_many_catch_up_runs() {
+    let app = pg_app().await;
+    log_highlight_updates(&app.db).await;
+    let owner = app.login(P1).await;
+    let mut s1 = app.state.hub.subscribe(owner.user_id);
+    let h = Arc::new(StateHandlers::new(app.state.clone()));
+    let a = Node::start(&app.state, fast(&app), h.clone()).await;
+    a.wait_listening().await;
+    let st = a.status.clone();
+
+    // The highlight is committed without a notification (a re-run, a lost `hl`).
+    let ev = kill(2, Some("m"), P1, 76561198000000009);
+    let hl = highlight_for(P1, &[&ev], None);
+    store_server_highlight(&app, &hl).await;
+    let id = hl.id.0;
+
+    // About twelve catch-up runs.
+    force_catch_up_runs(&st, 12).await;
+    let got = drain_now(&mut s1);
+    assert_eq!(highlights_in(&got, id), 1, "exactly once: {got:?}");
+    assert_eq!(
+        count(&app.db, "SELECT count(*) FROM hl_update_log").await,
+        1,
+        "the delivered update ran once"
+    );
+    assert_eq!(
+        count(
+            &app.db,
+            &format!("SELECT count(*) FROM highlights WHERE id = '{id}' AND status = 'delivered'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(h.delivered_len(), 1);
+
+    // A second socket of the user, connected after the delivery, gets it once.
+    let mut s2 = app.state.hub.subscribe(owner.user_id);
+    force_catch_up_runs(&st, 3).await;
+    let (g1, g2) = (drain_now(&mut s1), drain_now(&mut s2));
+    assert_eq!(
+        highlights_in(&g1, id),
+        0,
+        "the first socket is not served again"
+    );
+    assert_eq!(
+        highlights_in(&g2, id),
+        1,
+        "the new socket gets it once: {g2:?}"
+    );
+    assert_eq!(h.delivered_len(), 2);
+    assert_eq!(
+        count(&app.db, "SELECT count(*) FROM hl_update_log").await,
+        2
+    );
+
+    // A spoofed `hl` for the same highlight: nothing, and no update.
+    let bus = app.state.bus.pg().unwrap().clone();
+    bus.send_standalone(&app.db, Message::Hl { highlight: id })
+        .await
+        .unwrap();
+    // A spoofed `hb` with `c = 600`: one run over the whole window, nothing re-sent.
+    let done = st.catch_up_completed();
+    bus.send_standalone(
+        &app.db,
+        Message::Hb {
+            instance: Uuid::new_v4(),
+            n: 1,
+            catch_up: 600,
+        },
+    )
+    .await
+    .unwrap();
+    wait_for("the spoofed run", async || st.catch_up_completed() > done).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(drain_now(&mut s1).is_empty());
+    assert!(drain_now(&mut s2).is_empty());
+    assert_eq!(
+        count(&app.db, "SELECT count(*) FROM hl_update_log").await,
+        2
+    );
+    a.stop().await;
+}
+
+/// The `hl` handler records its pairs too: a highlight delivered by `hl` is not re-sent by the
+/// catch-up runs that follow, and an entry goes with its connection and after its lifetime.
+#[tokio::test]
+async fn pairs_are_recorded_by_hl_and_dropped_with_the_connection_and_after_the_lifetime() {
+    let app = pg_app().await;
+    let owner = app.login(P1).await;
+    let mut s1 = app.state.hub.subscribe(owner.user_id);
+    let s2 = app.state.hub.subscribe(owner.user_id);
+    let h = Arc::new(StateHandlers::new(app.state.clone()));
+    let a = Node::start(&app.state, fast(&app), h.clone()).await;
+    a.wait_listening().await;
+    let ev = kill(2, Some("m"), P1, 76561198000000009);
+    let hl = highlight_for(P1, &[&ev], None);
+    store_server_highlight(&app, &hl).await;
+    let id = hl.id.0;
+    app.state
+        .bus
+        .pg()
+        .unwrap()
+        .send_standalone(&app.db, Message::Hl { highlight: id })
+        .await
+        .unwrap();
+    let st = a.status.clone();
+    wait_for("the hl handler recorded both connections", async || {
+        h.delivered_len() == 2
+    })
+    .await;
+    assert_eq!(highlights_in(&drain_now(&mut s1), id), 1);
+    force_catch_up_runs(&st, 3).await;
+    assert!(drain_now(&mut s1).is_empty(), "catch-up does not repeat it");
+
+    // Closing a connection drops its entry.
+    app.state.hub.unsubscribe(owner.user_id, s2.id);
+    assert_eq!(h.delivered_len(), 1);
+    // An entry older than the lifetime is dropped (injected clock), so it can never cause a
+    // re-send: both delivery paths ignore rows older than 5 min.
+    h.prune_delivered_at(Instant::now() + Duration::from_secs(6 * 60 + 1));
+    assert_eq!(h.delivered_len(), 0);
     a.stop().await;
 }

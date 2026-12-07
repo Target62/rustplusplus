@@ -354,18 +354,45 @@ impl Hub {
     }
 
     fn send_filtered(&self, user: UserId, msg: &ServerMessage, staff_only: bool) -> usize {
+        self.send_where(user, msg, |c| !staff_only || c.staff).len()
+    }
+
+    /// Deliver to the connections of `user` for which `skip(connection id)` is false, and
+    /// return the ids of those that accepted the message (ADR-0018 task 21: the delivered-here
+    /// set only records pairs the hub accepted). Full queues are removed as in [`Self::send`].
+    pub fn send_unseen(
+        &self,
+        user: UserId,
+        msg: &ServerMessage,
+        skip: &dyn Fn(u64) -> bool,
+    ) -> Vec<u64> {
+        self.send_where(user, msg, |c| !skip(c.id))
+    }
+
+    /// Ids of every open local connection (ADR-0018 task 21 drops the delivered-here entries
+    /// of connections that are gone).
+    pub fn connection_ids(&self) -> std::collections::HashSet<u64> {
+        self.lock().values().flatten().map(|c| c.id).collect()
+    }
+
+    fn send_where(
+        &self,
+        user: UserId,
+        msg: &ServerMessage,
+        wanted: impl Fn(&Conn) -> bool,
+    ) -> Vec<u64> {
         let mut map = self.lock();
         let Some(conns) = map.get_mut(&user) else {
-            return 0;
+            return Vec::new();
         };
-        let mut delivered = 0;
+        let mut accepted = Vec::new();
         conns.retain(|c| {
-            if staff_only && !c.staff {
+            if !wanted(c) {
                 return true;
             }
             match c.tx.try_send(msg.clone()) {
                 Ok(()) => {
-                    delivered += 1;
+                    accepted.push(c.id);
                     true
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -379,7 +406,7 @@ impl Hub {
         if conns.is_empty() {
             map.remove(&user);
         }
-        delivered
+        accepted
     }
 }
 
