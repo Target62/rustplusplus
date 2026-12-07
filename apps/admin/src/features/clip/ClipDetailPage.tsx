@@ -36,7 +36,9 @@ import {
   ScoreBadge,
   StatusBadge,
   VerifiedBadge,
+  VoiceBadge,
 } from '../../components/ui';
+import { describeSources, mayContainVoice } from '../../lib/audio';
 import {
   formatBytes,
   formatDuration,
@@ -371,6 +373,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
                     <th scope="col">Role</th>
                     <th scope="col">Codec</th>
                     <th scope="col">Format</th>
+                    <th scope="col">Sources</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -382,6 +385,12 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
                       <td>
                         {t.sample_rate / 1000} kHz · {t.channels === 1 ? 'mono' : 'stereo'} ·{' '}
                         {t.bitrate_kbps} kbps
+                      </td>
+                      <td>
+                        <span className="track-sources">
+                          {describeSources(t) ?? <span className="muted">not recorded</span>}
+                        </span>
+                        {mayContainVoice(t) ? <VoiceBadge /> : null}
                       </td>
                     </tr>
                   ))}
