@@ -27,7 +27,7 @@ use csl_contracts::telemetry::{HEADER_SERVER, TelemetryBatch, TelemetryEvent, Te
 use csl_telemetry::batch::BatchLimits;
 use csl_telemetry::ingest::{Headers, IngestError, verify_request_with};
 use csl_telemetry::replay::{SeqGuardError, SeqOutcome};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::Row;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -194,7 +194,12 @@ pub async fn ingest(
 
     if !outcome.accepted.is_empty() {
         // Realtime and highlight handling must never fail the ingest: events are already durable.
-        realtime::publish_ingest(&state, &outcome).await;
+        // ADR-0018 task 10: in `postgres` mode the fan-out runs from the listener (the outbox
+        // row and `in` written by `persist_batch`), on every instance including this one:
+        // exactly one delivery path. `single` keeps the direct call.
+        if !state.bus.is_cluster() {
+            realtime::publish_ingest(&state, &outcome).await;
+        }
         run_highlights(&state, ServerId(server_id), &outcome).await;
     }
     Ok(Json(ack))
@@ -236,7 +241,7 @@ pub async fn persist_batch(
 ) -> Result<IngestOutcome, sqlx::Error> {
     let mut events: Vec<&TelemetryEvent> = batch.events.iter().collect();
     events.sort_by_key(|e| e.seq);
-    let mut out = IngestOutcome::default();
+    let mut ignored_kinds = 0u32;
     let received = now_ms();
 
     // Unknown kinds (newer plugin) are not stored and do not touch the replay guard (C-4).
@@ -245,23 +250,66 @@ pub async fn persist_batch(
         .filter(|ev| {
             let k = ev.kind.is_known();
             if !k {
-                out.ignored += 1;
+                ignored_kinds += 1;
             }
             k
         })
         .collect();
     if known.is_empty() {
-        return Ok(out);
+        return Ok(IngestOutcome {
+            ignored: ignored_kinds,
+            ..IngestOutcome::default()
+        });
     }
 
-    let mut tx = state.db.begin().await?;
+    // ADR-0018 task 10: the transaction runs through the commit helper. In `single` mode the
+    // body runs once and nothing is sent or written beyond today's statements; in `postgres`
+    // mode its last statement is the outbox row plus the `in` notification, and a `54000` at
+    // commit re-runs the whole body (outbox row included) without the notification.
+    let known = &known;
+    let cluster = state.bus.is_cluster();
+    state
+        .bus
+        .transact_owned(&state.db, |mut tx| async move {
+            let r = persist_in(
+                &mut tx,
+                server_id,
+                epoch,
+                known,
+                ignored_kinds,
+                received,
+                cluster,
+            )
+            .await;
+            (tx, r)
+        })
+        .await
+}
+
+/// The transaction body of [`persist_batch`] (it may run twice, see there; the commit belongs
+/// to the helper). `known` are the batch's known-kind events, ascending `seq`; `ignored_kinds`
+/// the unknown ones already counted.
+async fn persist_in(
+    btx: &mut crate::cluster::BusTx,
+    server_id: Uuid,
+    epoch: i32,
+    known: &[&TelemetryEvent],
+    ignored_kinds: u32,
+    received: i64,
+    cluster: bool,
+) -> Result<IngestOutcome, sqlx::Error> {
+    let mut out = IngestOutcome {
+        ignored: ignored_kinds,
+        ..IngestOutcome::default()
+    };
+    let tx: &mut sqlx::PgConnection = btx.conn();
     let seqs: Vec<u64> = known.iter().map(|e| e.seq).collect();
     let outcomes =
-        crate::seqguard::check_and_record_batch(&mut tx, ServerId(server_id), epoch, &seqs)
+        crate::seqguard::check_and_record_batch(&mut *tx, ServerId(server_id), epoch, &seqs)
             .await
             .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     let mut fresh: Vec<&TelemetryEvent> = Vec::with_capacity(known.len());
-    for (ev, outcome) in known.into_iter().zip(outcomes) {
+    for (ev, outcome) in known.iter().copied().zip(outcomes) {
         match outcome {
             Ok(SeqOutcome::Fresh) => fresh.push(ev),
             Ok(SeqOutcome::Duplicate) => out.duplicates += 1,
@@ -271,7 +319,6 @@ pub async fn persist_batch(
         }
     }
     if fresh.is_empty() {
-        tx.commit().await?;
         return Ok(out);
     }
 
@@ -396,8 +443,8 @@ pub async fn persist_batch(
                 match_id
             }
             _ => {
-                alive.flush(&mut tx).await?;
-                apply_state(&mut tx, server_id, ev, match_id, &mut out).await?
+                alive.flush(&mut *tx).await?;
+                apply_state(&mut *tx, server_id, ev, match_id, &mut out).await?
             }
         };
         if let (Some(key), Some(id)) = (&ev.match_key, resolved) {
@@ -406,7 +453,7 @@ pub async fn persist_batch(
         out.event_matches.push(resolved);
         out.accepted.push(ev.clone());
     }
-    alive.flush(&mut tx).await?;
+    alive.flush(&mut *tx).await?;
     if !fixups.0.is_empty() {
         sqlx::query(
             "UPDATE telemetry_events t SET match_id = u.match_id
@@ -420,7 +467,38 @@ pub async fn persist_batch(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
+    // ADR-0018 task 10, Decision 2: the outbox row is the LAST statement of the transaction,
+    // after the seq-guard row lock (held since `check_and_record_batch`), so one server's
+    // outbox ids are in commit order; `created_at` is `clock_timestamp()` (table default), so
+    // it is close to the commit. Written in `postgres` mode only, also in the re-run after a
+    // `54000` (catch-up finds the row); `single` mode never writes the cluster tables.
+    if cluster && !out.accepted.is_empty() {
+        let outbox_seqs: Vec<i64> = out
+            .accepted
+            .iter()
+            .map(|e| i64::try_from(e.seq).unwrap_or(i64::MAX))
+            .collect();
+        let touched: Vec<Uuid> = out.touched.iter().copied().collect();
+        let ended = serde_json::Value::Array(
+            out.ended
+                .iter()
+                .map(|(id, winner)| serde_json::json!([id.to_string(), winner]))
+                .collect(),
+        );
+        let outbox: i64 = sqlx::query_scalar(
+            "INSERT INTO realtime_outbox (server_id, secret_epoch, seqs, touched, ended, event_matches)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        )
+        .bind(server_id)
+        .bind(epoch)
+        .bind(&outbox_seqs)
+        .bind(&touched)
+        .bind(&ended)
+        .bind(&out.event_matches)
+        .fetch_one(&mut *tx)
+        .await?;
+        btx.send(crate::cluster::Message::In { outbox }).await?;
+    }
     Ok(out)
 }
 
@@ -455,7 +533,7 @@ impl AliveUpdates {
         }
     }
 
-    async fn flush(&mut self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    async fn flush(&mut self, tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
         if self.alive.is_empty() {
             return Ok(());
         }
@@ -467,7 +545,7 @@ impl AliveUpdates {
         .bind(&self.matches)
         .bind(&self.players)
         .bind(&self.alive)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
         *self = Self::default();
         Ok(())
@@ -475,7 +553,7 @@ impl AliveUpdates {
 }
 
 async fn apply_state(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut sqlx::PgConnection,
     server_id: Uuid,
     ev: &TelemetryEvent,
     match_id: Option<Uuid>,
@@ -506,7 +584,7 @@ async fn apply_state(
                     .bind(Uuid::now_v7())
                     .bind(name.trim())
                     .bind(now)
-                    .fetch_one(&mut **tx)
+                    .fetch_one(&mut *tx)
                     .await?,
                 ),
                 _ => None,
@@ -533,7 +611,7 @@ async fn apply_state(
             .bind(enum_name(region))
             .bind(ev.occurred_at)
             .bind(map.as_deref())
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await?;
             resolved = Some(id);
             for t in teams {
@@ -544,7 +622,7 @@ async fn apply_state(
                 .bind(id)
                 .bind(&t.team_key)
                 .bind(&t.name)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
                 for p in &t.players {
                     sqlx::query(
@@ -554,7 +632,7 @@ async fn apply_state(
                     .bind(id)
                     .bind(i64::try_from(p.0).unwrap_or(0))
                     .bind(&t.team_key)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 }
             }
@@ -573,7 +651,7 @@ async fn apply_state(
                 .bind(ev.occurred_at)
                 .bind(winner_team_key)
                 .bind(reason)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
                 out.ended.push((id, winner_team_key.clone()));
             }
@@ -588,20 +666,20 @@ async fn apply_state(
                 .bind(id)
                 .bind(r)
                 .bind(ev.occurred_at)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
                 sqlx::query("UPDATE matches SET current_round = $2 WHERE id = $1")
                     .bind(id)
                     .bind(r)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 sqlx::query("UPDATE match_players SET alive = true WHERE match_id = $1")
                     .bind(id)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 sqlx::query("UPDATE match_teams SET eliminated = false WHERE match_id = $1")
                     .bind(id)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 out.touched.insert(id);
             }
@@ -621,13 +699,13 @@ async fn apply_state(
                 .bind(r)
                 .bind(ev.occurred_at)
                 .bind(winner_team_key)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
                 if let Some(w) = winner_team_key {
                     sqlx::query("UPDATE match_teams SET score = score + 1 WHERE match_id = $1 AND team_key = $2")
                         .bind(id)
                         .bind(w)
-                        .execute(&mut **tx)
+                        .execute(&mut *tx)
                         .await?;
                 }
                 out.touched.insert(id);
@@ -638,7 +716,7 @@ async fn apply_state(
                 sqlx::query("UPDATE match_teams SET eliminated = true WHERE match_id = $1 AND team_key = $2")
                     .bind(id)
                     .bind(team_key)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 out.touched.insert(id);
             }

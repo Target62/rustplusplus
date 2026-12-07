@@ -222,7 +222,8 @@ pub fn is_queue_full(e: &sqlx::Error) -> bool {
 /// Counters of the bus (read by tests and, later, the health fields).
 #[derive(Debug, Default)]
 pub struct BusStats {
-    full_queue_reruns: AtomicU64,
+    pub(super) full_queue_reruns: AtomicU64,
+    encode_failures: AtomicU64,
     unknown: AtomicU64,
     malformed: AtomicU64,
 }
@@ -231,6 +232,10 @@ impl BusStats {
     /// Transactions re-run without notifications after a `54000` at commit (RE-9).
     pub fn full_queue_reruns(&self) -> u64 {
         self.full_queue_reruns.load(Ordering::Relaxed)
+    }
+    /// Messages the encoder refused (over the cap); the fact committed without them (R94-06).
+    pub fn encode_failures(&self) -> u64 {
+        self.encode_failures.load(Ordering::Relaxed)
     }
     /// Payloads with a `v` or `k` this build does not know.
     pub fn unknown(&self) -> u64 {
@@ -323,7 +328,7 @@ impl PgBus {
         self.announced.fetch_max(mark, Ordering::SeqCst);
     }
 
-    fn flag_raise(&self) {
+    pub(super) fn flag_raise(&self) {
         self.raised.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -345,7 +350,18 @@ impl PgBus {
         conn: &mut PgConnection,
         env: &Envelope,
     ) -> Result<(), sqlx::Error> {
-        let payload = encode(env).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        // R94-06: a notification never decides whether its fact commits (RE-9). An encoder
+        // error (an over-cap payload) means "not notified": log, count, raise the RE-18 flag
+        // so the next `hb` makes every instance catch up, and let the fact commit.
+        let payload = match encode(env) {
+            Ok(p) => p,
+            Err(e) => {
+                self.stats.encode_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(kind = env.message.kind(), error = %e, "bus message not encoded; fact committed without notification, catch-up will announce it");
+                self.flag_raise();
+                return Ok(());
+            }
+        };
         #[cfg(debug_assertions)]
         if let Some(sql) = self.hook_sql(&env.message) {
             sqlx::query(&sql).execute(&mut *conn).await?;
@@ -476,6 +492,11 @@ impl Notifier<'_> {
         tx: &mut Transaction<'_, Postgres>,
         message: Message,
     ) -> Result<(), sqlx::Error> {
+        if let Message::Rf { families } = &message
+            && families.len() > RF_CHUNK
+        {
+            return self.send_rf(tx, families).await;
+        }
         match self.bus {
             Some(b) => b.send_on(tx, &Envelope::new(message)).await,
             None => Ok(()),
@@ -488,8 +509,9 @@ impl Notifier<'_> {
         tx: &mut Transaction<'_, Postgres>,
         families: &[Uuid],
     ) -> Result<(), sqlx::Error> {
+        let Some(b) = self.bus else { return Ok(()) };
         for m in Message::rf_chunks(families) {
-            self.send(tx, m).await?;
+            b.send_on(tx, &Envelope::new(m)).await?;
         }
         Ok(())
     }

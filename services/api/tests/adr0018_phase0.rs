@@ -105,7 +105,9 @@ async fn migration_adds_the_cluster_tables_and_indexes() {
             "secret_epoch integer",
             "seqs ARRAY",
             "touched ARRAY",
-            "ended jsonb"
+            "ended jsonb",
+            // T2.93 (migration 20261220100001): the resolved match id of each accepted event.
+            "event_matches ARRAY"
         ]
     );
     assert_eq!(
