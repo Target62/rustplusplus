@@ -7,6 +7,7 @@ use crate::testutil::{decode_errors, ffprobe, jf, require_ffmpeg};
 use csl_contracts::clip::AudioRole;
 use csl_contracts::ids::ClipId;
 use csl_contracts::settings::{AudioSettings, VideoSettings};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -314,6 +315,29 @@ fn end_to_end_buffer_and_save() {
         },
     });
     assert_eq!(nack_code(&rel), RecorderErrorCode::InvalidRequest);
+    // SEC-206 / SEC-011: network, device and non-mp4 targets, and existing files, are refused
+    // before anything is written.
+    for bad in [
+        r"\\attacker.example\share\clip.mp4".to_owned(),
+        "//attacker.example/share/clip.mp4".to_owned(),
+        r"\\?\C:\clip.mp4".to_owned(),
+        dir.path().join("clip.exe").to_string_lossy().into_owned(),
+        out2.to_string_lossy().into_owned(),
+    ] {
+        let ev = c.request(RecorderCommand::SaveClip {
+            request: SaveClipRequest {
+                clip_id: ClipId::new(),
+                start_us: now - 1_000_000,
+                end_us: now,
+                output_path: bad.clone(),
+            },
+        });
+        assert_eq!(nack_code(&ev), RecorderErrorCode::InvalidRequest, "{bad}");
+    }
+    assert!(
+        decode_errors(&out2).trim().is_empty(),
+        "existing clip untouched"
+    );
     let (_, ev) = save(
         &mut c,
         now - 1_000_000_000,
@@ -718,6 +742,50 @@ fn waits_for_target_and_recovers() {
     c.shutdown();
 }
 
+/// SEC-206: with a clips root (`csl-recorder --clips-root`), `SaveClip` targets outside it are
+/// refused before the buffer state is even looked at; targets inside pass the path check.
+#[test]
+fn clips_root_confines_save_clip_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("clips");
+    let policy = output::OutputPolicy::with_clips_root(&root.to_string_lossy()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut c = Client {
+        handle: Some(spawn_engine_with(UnsupportedBackend, tx, policy).unwrap()),
+        events: rx,
+        unsolicited: Vec::new(),
+        next_id: 1,
+    };
+    let mut save_to = |p: &Path| {
+        c.request(RecorderCommand::SaveClip {
+            request: SaveClipRequest {
+                clip_id: ClipId::new(),
+                start_us: 0,
+                end_us: 1,
+                output_path: p.to_string_lossy().into_owned(),
+            },
+        })
+    };
+    for outside in [
+        dir.path().join("x.mp4"),
+        dir.path().join("clips2").join("x.mp4"),
+        root.join("..").join("x.mp4"),
+    ] {
+        assert_eq!(
+            nack_code(&save_to(&outside)),
+            RecorderErrorCode::InvalidRequest,
+            "{}",
+            outside.display()
+        );
+    }
+    // Inside the root the path is accepted; the request then fails for the real reason.
+    assert_eq!(
+        nack_code(&save_to(&root.join("x.mp4"))),
+        RecorderErrorCode::NotBuffering
+    );
+    c.shutdown();
+}
+
 #[test]
 fn unsupported_backend_reports_encoder_unavailable() {
     let mut c = Client::new(UnsupportedBackend);
@@ -733,15 +801,13 @@ fn unsupported_backend_reports_encoder_unavailable() {
         panic!()
     };
     assert_eq!(status.state, RecorderState::Error);
+    let tmp = tempfile::tempdir().unwrap();
     let ev = c.request(RecorderCommand::SaveClip {
         request: SaveClipRequest {
             clip_id: ClipId::new(),
             start_us: 0,
             end_us: 1,
-            output_path: std::env::temp_dir()
-                .join("x.mp4")
-                .to_string_lossy()
-                .into_owned(),
+            output_path: tmp.path().join("x.mp4").to_string_lossy().into_owned(),
         },
     });
     assert_eq!(nack_code(&ev), RecorderErrorCode::NotBuffering);

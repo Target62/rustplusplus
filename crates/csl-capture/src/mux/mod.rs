@@ -207,7 +207,8 @@ impl MuxSummary {
     }
 }
 
-/// Mux to `path`, atomically: data goes to `<path>.part`, is fsynced, then renamed.
+/// Mux to `path`, atomically: data goes to `<path>.part`, is fsynced, then renamed. An
+/// existing `path` is never replaced (`Io(AlreadyExists)`; SEC-206/SEC-011).
 pub fn write_mp4(
     path: &Path,
     video: MuxVideoTrack<'_>,
@@ -226,7 +227,7 @@ pub fn write_mp4(
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&part, path)?;
+        crate::fsutil::rename_no_replace(&part, path)?;
         sync_parent_dir(path);
         Ok(summary)
     })();
@@ -254,22 +255,9 @@ pub fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-#[cfg(windows)]
+/// Open a `.part` file: never follows or truncates something already there (SEC-011).
 fn open_for_write(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // FILE_FLAG_SEQUENTIAL_SCAN: hint the cache manager that we stream the file once.
-    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
-}
-
-#[cfg(not(windows))]
-fn open_for_write(path: &Path) -> io::Result<File> {
-    File::create(path)
+    crate::fsutil::create_fresh(path)
 }
 
 #[cfg(unix)]

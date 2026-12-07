@@ -21,6 +21,7 @@ pub mod buffer;
 pub mod clock;
 pub mod crash;
 pub mod engine;
+mod fsutil;
 pub mod ipc;
 pub mod mux;
 pub mod pacer;

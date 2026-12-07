@@ -11,6 +11,7 @@
 pub mod convert;
 pub mod crash;
 pub mod d3d;
+pub mod fs;
 pub mod mf;
 pub mod pipe;
 pub mod wgc;

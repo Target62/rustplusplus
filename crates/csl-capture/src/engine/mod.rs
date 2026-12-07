@@ -15,6 +15,7 @@
 
 pub mod backend;
 mod capture;
+pub mod output;
 mod saver;
 
 pub use backend::{
@@ -34,8 +35,8 @@ use csl_contracts::recorder::{
     RecorderRequest, RecorderState, RecorderStatus, SaveClipRequest,
 };
 use csl_contracts::settings::{ReplaySettings, Resolution};
+use output::OutputPolicy;
 use saver::{SaveJob, Saver};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -140,6 +141,8 @@ pub(crate) struct Engine<B: MediaBackend> {
     audio_status: Vec<AudioSourceStatus>,
     last_audio_poll: Instant,
     saver: Saver,
+    /// Where `SaveClip` may write (SEC-206).
+    output: OutputPolicy,
     fps_window: (Instant, u64),
     fps_actual: f32,
 }
@@ -201,11 +204,13 @@ impl<B: MediaBackend> Engine<B> {
         backend: B,
         events: Sender<RecorderEvent>,
         inputs_tx: Sender<EngineInput>,
+        output: OutputPolicy,
     ) -> Self {
         let limits = BufferLimits::from_settings(&ReplaySettings::default());
         Self {
             backend: Arc::new(backend),
             saver: Saver::spawn(events.clone()),
+            output,
             events,
             inputs_tx,
             config: None,
@@ -542,17 +547,12 @@ impl<B: MediaBackend> Engine<B> {
     }
 
     fn save_clip(&mut self, request: SaveClipRequest) -> Result<(), RecorderError> {
-        let path = Path::new(&request.output_path);
-        let is_mp4 = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-        if !path.is_absolute() || !is_mp4 {
+        // SEC-206 / SEC-011: the path is untrusted (see `output`).
+        if let Err(e) = self.output.check(&request.output_path) {
+            tracing::warn!(path = %request.output_path, error = %e, "SaveClip path refused");
             return Err(error(
                 RecorderErrorCode::InvalidRequest,
-                format!(
-                    "output_path must be an absolute .mp4 path: {}",
-                    request.output_path
-                ),
+                format!("{e}: {}", request.output_path),
             ));
         }
         if let Err(e) = request.validate() {
@@ -631,10 +631,20 @@ impl Drop for EngineHandle {
     }
 }
 
-/// Start an engine on a dedicated thread. Events are delivered to `events`.
+/// Start an engine on a dedicated thread. Events are delivered to `events`. `SaveClip` paths
+/// get the lexical/drive/no-overwrite checks only; see [`spawn_engine_with`].
 pub fn spawn_engine<B: MediaBackend>(
     backend: B,
     events: Sender<RecorderEvent>,
+) -> std::io::Result<EngineHandle> {
+    spawn_engine_with(backend, events, OutputPolicy::without_root())
+}
+
+/// [`spawn_engine`] with an explicit output policy (e.g. a clips root, SEC-206).
+pub fn spawn_engine_with<B: MediaBackend>(
+    backend: B,
+    events: Sender<RecorderEvent>,
+    output: OutputPolicy,
 ) -> std::io::Result<EngineHandle> {
     let (tx, rx) = mpsc::channel();
     let inputs_tx = tx.clone();
@@ -642,7 +652,7 @@ pub fn spawn_engine<B: MediaBackend>(
         .name("csl-engine".into())
         .spawn(move || {
             crate::thread_role::set_current_thread_role(crate::thread_role::ThreadRole::Control);
-            Engine::new(backend, events, inputs_tx).run(rx);
+            Engine::new(backend, events, inputs_tx, output).run(rx);
         })?;
     Ok(EngineHandle {
         inputs: tx,
