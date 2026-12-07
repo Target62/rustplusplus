@@ -661,3 +661,19 @@ Optional queue filter for `declared_understates` once the backend exposes a quer
 **Outstanding issues**: no real-backend run (stubbed fetch and fixture adapter only). "Step-up" is a sign-out and fresh sign-in because the admin console has no in-place re-authentication flow; the form input is lost on that round trip. The page does not show the 5-active limit before the user tries (the server enforces it with 409).
 **Dependencies on other agents**: none. Lead: API.md still says "admin UI pending" in the Monitoring credentials paragraph and the `csl_contracts::monitoring` module doc; both can say the UI shipped (T2.53).
 **Next steps**: manual check against a staging API (create, copy, poll `/v1/monitor/storage`, revoke, 401 on the next poll).
+
+## 2026-12-07 T2.63: F-09d thumbnail refetch, PATCH decode, preview flip
+
+**Tasks completed**
+* Expired thumbnails: the contract and API.md give no expiry for `thumbnail_url` (only "presigned GET <= 10 min"), so an image `onError` is treated as likely expired. `ClipThumb` and `HoverPreview` call `refetchExpiredThumb`, which invalidates `['queue']`, `['collection']` and `['clip', id]` once per clip and URL (module guard, capped at 500 entries, shared by both components), then show the glyph. A fresh URL from the refetch swaps the image back in; the same URL never refetches again, so no loop.
+* `useUpdateCollection` now decodes the PATCH response with `decodeCollection` (runtime validation; a malformed body raises the usual decode error) and writes the decoded collection into the `['collection', id]` cache; the list is refreshed by the existing invalidation.
+* Hover preview: `previewPlacement()` (pure) picks `above` only when it does not fit below but fits above; `HoverPreview` measures on row `mouseenter` and cell `focusin` and sets `data-placement`; CSS `.hover-preview[data-placement='above']` anchors to the cell top. Still `aria-hidden`, `alt=""`, non-interactive; no focus or DOM-order change.
+
+**Files created**: apps/admin/src/components/__tests__/clipParts.test.tsx.
+**Files modified** (apps/admin): src/components/clipParts.tsx, src/api/queries.ts, src/styles/pages.css, src/features/collections/__tests__/CollectionDetailPage.test.tsx.
+
+**Tests**: typecheck clean; lint clean; `Test Files  29 passed (29)`, `Tests  315 passed (315)` (9 new: refetch once and glyph, fresh URL swap and per-URL guard, no loop after remount, preview shares guard, placement function, hover flip, focus flip with a11y attributes, PATCH decoded value in cache, malformed PATCH rejected); build ok, `check-no-fixtures: dist/ is clean (9 markers checked)`; `pnpm a11y` 0 violations on all screens.
+
+**Outstanding issues**: placement uses a fixed preview height (135 px + 8 px) matching the CSS width; jsdom has no layout, so flipping was tested with a mocked rect, not in a real browser. If an expired thumbnail comes from a view not backed by the three invalidated keys, only the glyph shows.
+**Dependencies on other agents**: optional, Agent 08: an `thumbnail_expires_at` field would allow proactive refresh; not assumed here.
+**Next steps**: check the flip in a real browser on the last queue rows.

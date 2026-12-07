@@ -360,12 +360,17 @@ function useCollectionWrite<V>(
 
 export function useUpdateCollection() {
   const api = useApi();
+  const qc = useQueryClient();
   return useCollectionWrite<{ id: string; name?: string; description?: string | null }>(
     'collection_edit',
-    (v) =>
-      api.request('PATCH', `/v1/admin/collections/${v.id}`, {
+    async (v) => {
+      const updated = await api.request('PATCH', `/v1/admin/collections/${v.id}`, {
+        decode: decodeCollection,
         body: { name: v.name, description: v.description } satisfies UpdateCollectionRequest,
-      }),
+      });
+      applyUpdatedCollection(qc, updated);
+      return updated;
+    },
     (v) => [['collections'], ['collection', v.id]],
   );
 }
@@ -406,6 +411,13 @@ export function useReorderCollection() {
         return ordered.length === xs.length ? ordered : xs;
       }),
   );
+}
+
+/** Writes the decoded PATCH response into the detail cache (the list is refreshed by invalidation). */
+function applyUpdatedCollection(qc: QueryClient, updated: Collection): void {
+  const prev = qc.getQueryData<CollectionDetail>(['collection', updated.id]);
+  if (prev)
+    qc.setQueryData<CollectionDetail>(['collection', updated.id], { ...prev, collection: updated });
 }
 
 function setCollectionItems(

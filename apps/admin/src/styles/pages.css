@@ -820,6 +820,10 @@
   box-shadow: var(--shadow-3);
   pointer-events: none;
 }
+.hover-preview[data-placement='above'] {
+  top: auto;
+  bottom: calc(100% - 6px);
+}
 .hover-preview img {
   width: 100%;
   height: 100%;
