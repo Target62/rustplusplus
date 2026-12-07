@@ -174,6 +174,8 @@ pub(crate) fn save(job: &SaveJob) -> Result<RecorderEvent, RecorderError> {
                 sample_rate: c.sample_rate,
                 channels: c.channels,
                 bitrate_kbps: c.bitrate_kbps,
+                // Interim: unknown (fail closed) until the recorder reports what it mixed.
+                sources: None,
             })
             .collect(),
     })
