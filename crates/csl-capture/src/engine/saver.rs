@@ -92,17 +92,41 @@ fn err(code: RecorderErrorCode, message: impl Into<String>) -> RecorderError {
     }
 }
 
+/// How long after the video covers the clip the saver keeps waiting for audio to catch up
+/// (a stalled or restarted audio pipeline must not hold the save for the whole grace).
+pub(crate) const AUDIO_GRACE_US: i64 = 1_500_000;
+
+/// Wait until the video covers `end_us` and every audio track covers the video's end (the
+/// last frame presented before `end_us` ends at most one frame later), so a clip saved under
+/// CPU load does not lose its last audio frames to delivery latency. Bounded by
+/// [`END_GRACE_US`] past the end and [`AUDIO_GRACE_US`] past the video.
 fn wait_for_range(job: &SaveJob) {
     let end = job.request.end_us;
+    let frame_us = 1_000_000 / i64::from(job.fps.max(1));
+    let mut video_ready_at = None;
     loop {
-        let buffered_end = job.ring.lock().video_end_us();
-        if buffered_end.is_some_and(|e| e >= end)
-            || !job.buffering.load(Ordering::Acquire)
-            || clock::now_us() > end + END_GRACE_US
-        {
+        let (video_end, audio_end) = {
+            let ring = job.ring.lock();
+            (ring.video_end_us(), ring.audio_end_us())
+        };
+        let now = clock::now_us();
+        if !job.buffering.load(Ordering::Acquire) || now > end + END_GRACE_US {
             return;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if let Some(v) = video_end.filter(|&v| v >= end) {
+            let audio_ready = audio_end.is_none_or(|a| a >= v.min(end + frame_us));
+            let since = *video_ready_at.get_or_insert(now);
+            if audio_ready || now > since + AUDIO_GRACE_US {
+                if !audio_ready {
+                    tracing::warn!(
+                        clip_id = %job.request.clip_id,
+                        "audio did not catch up with the clip end; saving what is buffered"
+                    );
+                }
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

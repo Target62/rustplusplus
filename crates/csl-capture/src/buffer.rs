@@ -298,6 +298,23 @@ impl ReplayBuffer {
         self.video().back().map(|p| p.end_us())
     }
 
+    /// The earliest buffered end among the configured audio tracks (`None` without audio
+    /// tracks; `CaptureMicros::MIN` for a configured track that holds nothing yet). Audio is
+    /// delivered later than video (mixing deadline + AAC encode), so the saver uses this to
+    /// wait until every track covers the clip.
+    pub fn audio_end_us(&self) -> Option<CaptureMicros> {
+        self.audio_configs
+            .iter()
+            .zip(&self.tracks[1..])
+            .filter(|(config, _)| config.is_some())
+            .map(|(_, ring)| {
+                ring.packets
+                    .back()
+                    .map_or(CaptureMicros::MIN, EncodedPacket::end_us)
+            })
+            .min()
+    }
+
     pub fn stats(&self) -> BufferStats {
         let mut s = self.stats;
         s.video_packets = self.video().len();
@@ -844,6 +861,16 @@ mod tests {
         b.push(apkt(1, 157)).unwrap();
         let s = b.snapshot(0, i64::MAX / 2).unwrap();
         assert_eq!(s.audio[0].config.as_deref(), Some(&acfg));
+
+        // The saver waits on the slowest configured audio track.
+        assert_eq!(b.audio_end_us(), Some(158 * 21_333));
+        b.set_audio_config(2, acfg.clone());
+        assert_eq!(b.audio_end_us(), Some(CaptureMicros::MIN), "empty track");
+        b.push(apkt(2, 165)).unwrap();
+        assert_eq!(b.audio_end_us(), Some(158 * 21_333), "slowest track");
+        b.push(apkt(1, 170)).unwrap();
+        assert_eq!(b.audio_end_us(), Some(166 * 21_333));
+        assert_eq!(ReplayBuffer::new(limits(1, 1)).audio_end_us(), None);
     }
 
     #[test]

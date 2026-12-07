@@ -439,11 +439,43 @@ fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
 }
 
+/// `(pts, duration)` in seconds of every packet of stream `index`, in presentation time (edit
+/// lists applied, so an AAC pre-roll frame has a negative pts), from `ffprobe -show_packets`.
+fn packet_spans(path: &Path, index: usize) -> Vec<(f64, f64)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", &index.to_string()])
+        .args([
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe");
+    assert!(out.status.success(), "ffprobe packets failed");
+    let mut spans: Vec<(f64, f64)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(',').map(str::trim).filter(|f| !f.is_empty());
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    spans
+}
+
 /// F-02a end to end: csl-audio → AudioFeed → replay buffer → muxer. Proves track layout
-/// (Mix, Game, Voice; ADR-0013: Voice not in the Mix), A/V alignment in the saved MP4
-/// (ffprobe start/duration per track, and capture-clock clicks decoding at their exact
-/// time), live volume updates without a restart, status meters, and a lost audio device
-/// reported as a recoverable error while video keeps buffering.
+/// (Mix, Game, Voice; ADR-0013: Voice not in the Mix), A/V alignment in the saved MP4 (each
+/// audio track is one gap-free run of AAC frames that covers the video from its first to its
+/// last frame to within one AAC frame, from the file's packet timestamps; capture-clock clicks
+/// decode at their exact time), live volume updates without a restart, status meters, and a
+/// lost audio device reported as a recoverable error while video keeps buffering.
+///
+/// Load-robust (lead, T2.13b): no fixed sleeps decide what is in the clip. The clip range is
+/// chosen after the audio meters show every source flowing, one GOP later so even the
+/// keyframe the clip snaps back to has audio, and the saver waits for audio delivery
+/// (`saver::wait_for_range`); every assertion is on timestamps read from the file.
 #[test]
 fn audio_pipeline_end_to_end_alignment() {
     require_ffmpeg!();
@@ -469,24 +501,40 @@ fn audio_pipeline_end_to_end_alignment() {
         RecorderEvent::Ack { .. }
     ));
     c.wait_state(RecorderState::Buffering);
-    std::thread::sleep(Duration::from_millis(3_500));
 
-    // Status meters (~4 Hz from csl-audio).
-    let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
-        panic!("status")
+    // Status meters (~4 Hz from csl-audio): wait until every source is flowing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+            panic!("status")
+        };
+        let voice_ok = status
+            .audio
+            .get(2)
+            .is_some_and(|v| (-21.0..-13.0).contains(&v.peak_db));
+        if status.audio.len() == 3 && status.audio.iter().all(|a| a.connected) && voice_ok {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "audio never flowed: {:?}",
+            status.audio
+        );
+        std::thread::sleep(Duration::from_millis(20));
     };
     let roles: Vec<AudioRole> = status.audio.iter().map(|a| a.role).collect();
     assert_eq!(roles, [AudioRole::Mix, AudioRole::Game, AudioRole::Voice]);
-    assert!(
-        status.audio.iter().all(|a| a.connected),
-        "{:?}",
-        status.audio
-    );
-    let voice = &status.audio[2];
-    assert!(
-        (-21.0..-13.0).contains(&voice.peak_db),
-        "voice peak {voice:?}"
-    );
+    let RecorderEvent::Clock {
+        capture_us: audio_flowing,
+        ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
+    // The synthetic stream has a keyframe every 60 frames (1 s); the clip starts at the
+    // keyframe before `clip_start`, which is then after audio started.
+    let clip_start = audio_flowing + 1_200_000;
+    let clip_end = clip_start + 2_000_000;
 
     // Live volume change: acknowledged without restarting video or audio.
     let mut louder = cfg.clone();
@@ -509,15 +557,18 @@ fn audio_pipeline_end_to_end_alignment() {
     });
     assert!(!restarted, "no restart: {:?}", c.unsolicited);
 
-    // Save a clip from the past (the audio deadline is 150 ms; leave margin).
-    let RecorderEvent::Clock {
-        capture_us: now, ..
-    } = c.request(RecorderCommand::GetClock)
-    else {
-        panic!("clock")
-    };
+    // Save the clip once its range is in the past (the saver waits for late video/audio).
+    loop {
+        let RecorderEvent::Clock { capture_us, .. } = c.request(RecorderCommand::GetClock) else {
+            panic!("clock")
+        };
+        if capture_us >= clip_end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out = dir.path().join("av.mp4");
-    let (_, ev) = save(&mut c, now - 2_600_000, now - 600_000, &out);
+    let (_, ev) = save(&mut c, clip_start, clip_end, &out);
     let RecorderEvent::ClipSaved {
         start_us,
         audio_tracks,
@@ -548,26 +599,42 @@ fn audio_pipeline_end_to_end_alignment() {
         .map(|s| s["tags"]["handler_name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["Video", "Mix (Game)", "Game", "Voice"]);
-    let v_start = jf(&streams[0]["start_time"]);
-    let v_dur = jf(&streams[0]["duration"]);
+    // Alignment from the file's own packet timestamps (not ffprobe's per-stream start +
+    // duration, which double-counts an edit-list offset).
     let aac_frame = 1024.0 / 48_000.0;
-    let video_frame = 1.0 / 60.0;
-    assert!(v_start.abs() < 1e-3);
-    for s in &streams[1..] {
+    let tick = 1e-4; // ffprobe prints 6 decimals; one 48 kHz sample is 2.1e-5 s
+    let video = packet_spans(&out, 0);
+    let v_start = video.first().expect("video packets").0;
+    let v_end = video.iter().map(|&(p, d)| p + d).fold(f64::MIN, f64::max);
+    assert!(v_start.abs() < 1e-3, "video starts at {v_start}");
+    assert!(v_end - v_start > 1.9, "video spans {v_start}..{v_end}");
+    for (index, s) in streams.iter().enumerate().skip(1) {
         let name = &s["tags"]["handler_name"];
-        let a_start = jf(&s["start_time"]);
-        let a_dur = jf(&s["duration"]);
-        assert!(
-            (a_start - v_start).abs() <= aac_frame,
-            "{name}: start {a_start} vs video {v_start}"
-        );
-        assert!(
-            (a_start + a_dur - (v_start + v_dur)).abs() <= aac_frame + video_frame,
-            "{name}: end {} vs video {}",
-            a_start + a_dur,
-            v_start + v_dur
-        );
         assert_eq!(s["codec_name"], "aac");
+        let aus = packet_spans(&out, index);
+        for w in aus.windows(2) {
+            let gap = w[1].0 - (w[0].0 + w[0].1);
+            assert!(gap.abs() < tick, "{name}: gap of {gap} s at {}", w[1].0);
+        }
+        // The frame that covers the first video frame, with one pre-roll frame before it.
+        let first = aus
+            .iter()
+            .position(|&(p, d)| p + d > v_start + tick)
+            .expect("audio reaches the video");
+        assert!(
+            aus[first].0 <= v_start + tick,
+            "{name}: audio starts at {} after video {v_start}",
+            aus[first].0
+        );
+        assert!(first >= 1, "{name}: no AAC pre-roll frame");
+        // The last frame starts before the video ends and reaches it: the audio ends within
+        // one AAC frame after the video.
+        let (last_pts, last_dur) = *aus.last().expect("audio packets");
+        let a_end = last_pts + last_dur;
+        assert!(
+            last_pts < v_end && a_end >= v_end - tick && a_end - v_end < aac_frame + tick,
+            "{name}: audio ends at {a_end}, video at {v_end}"
+        );
     }
     let errs = decode_errors(&out);
     assert!(errs.trim().is_empty(), "{errs}");
@@ -624,21 +691,32 @@ fn audio_pipeline_end_to_end_alignment() {
     // reports voice in its Mix (metadata and file), and the upload strip removes that Mix.
     let mut voice_in_mix = louder.clone();
     voice_in_mix.audio.include_voice_in_mix = true;
+    let RecorderEvent::Clock {
+        capture_us: toggled,
+        ..
+    } = c.request(RecorderCommand::GetClock)
+    else {
+        panic!("clock")
+    };
     assert!(matches!(
         c.request(RecorderCommand::Configure {
             config: voice_in_mix
         }),
         RecorderEvent::Ack { .. }
     ));
-    std::thread::sleep(Duration::from_millis(1_200));
-    let RecorderEvent::Clock {
-        capture_us: now, ..
-    } = c.request(RecorderCommand::GetClock)
-    else {
-        panic!("clock")
-    };
+    // A range from before the switch to 1.5 s after it (the saver waits for the audio).
+    let (from, to) = (toggled - 500_000, toggled + 1_500_000);
+    loop {
+        let RecorderEvent::Clock { capture_us, .. } = c.request(RecorderCommand::GetClock) else {
+            panic!("clock")
+        };
+        if capture_us >= to {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out2 = dir.path().join("av-voice-in-mix.mp4");
-    let (_, ev) = save(&mut c, now - 2_400_000, now - 400_000, &out2);
+    let (_, ev) = save(&mut c, from, to, &out2);
     let RecorderEvent::ClipSaved { audio_tracks, .. } = ev else {
         panic!("expected ClipSaved, got {ev:?}")
     };
@@ -689,7 +767,8 @@ fn audio_pipeline_end_to_end_alignment() {
         panic!("status")
     };
     assert_eq!(status.state, RecorderState::Buffering);
-    assert!(status.fps_actual > 30.0, "video continues: {status:?}");
+    // Video continues (a rate, not a wall-clock threshold: CPU load lowers fps_actual).
+    assert!(status.fps_actual > 0.0, "video continues: {status:?}");
     let game = status
         .audio
         .iter()
