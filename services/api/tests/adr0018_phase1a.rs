@@ -1348,8 +1348,8 @@ async fn a_saturated_main_pool_does_not_affect_the_echo() {
 
 // ================================================================== task 7: catch-up
 
-/// Persist a scripted match through the real ingest transaction and write the outbox row the
-/// way phase 1b's producer will. Returns `(outbox id, event ids)`.
+/// Persist a scripted match through the real ingest transaction (in `postgres` mode it writes
+/// its outbox row, phase 1b) and return the outbox row id.
 async fn outbox_for_match(app: &TestApp, admin: &Session, match_key: &str) -> i64 {
     let (sid, _secret) = app
         .register_server(admin, &format!("srv-{match_key}"))
@@ -1380,27 +1380,12 @@ async fn outbox_for_match(app: &TestApp, admin: &Session, match_key: &str) -> i6
     .await
     .unwrap();
     assert_eq!(stored, outcome.event_matches);
-    let seqs: Vec<i64> = outcome.accepted.iter().map(|e| e.seq as i64).collect();
-    let touched: Vec<Uuid> = outcome.touched.iter().copied().collect();
-    let ended = serde_json::json!(
-        outcome
-            .ended
-            .iter()
-            .map(|(id, w)| serde_json::json!([id.to_string(), w]))
-            .collect::<Vec<_>>()
-    );
-    sqlx::query_scalar(
-        "INSERT INTO realtime_outbox (server_id, secret_epoch, seqs, touched, ended)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
-    )
-    .bind(sid.0)
-    .bind(epoch)
-    .bind(&seqs)
-    .bind(&touched)
-    .bind(&ended)
-    .fetch_one(&app.db)
-    .await
-    .unwrap()
+    // Phase 1b: in `postgres` mode `persist_batch` itself writes the outbox row (the producer).
+    sqlx::query_scalar("SELECT max(id) FROM realtime_outbox WHERE server_id = $1")
+        .bind(sid.0)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
 }
 
 /// A family row deleted during the gap closes the socket (catch-up step 1, fail-closed:
@@ -1510,14 +1495,16 @@ async fn a_live_in_for_an_old_outbox_row_is_ignored() {
     let admin = app.login_as(76561198000000099, &[Role::Admin]).await;
     let p1 = app.login(P1).await;
     let mut sub = app.state.hub.subscribe(p1.user_id);
-    let node = Node::plain(&app.state, fast(&app)).await;
-    node.wait_listening().await;
+    // Phase 1b: ingest sends its own `in`, so the row is created and aged before the listener
+    // starts; the `in` sent below is then the only (late) one.
     let old = outbox_for_match(&app, &admin, "old-m1").await;
     sqlx::query("UPDATE realtime_outbox SET created_at = clock_timestamp() - interval '11 minutes' WHERE id = $1")
         .bind(old)
         .execute(&app.db)
         .await
         .unwrap();
+    let node = Node::plain(&app.state, fast(&app)).await;
+    node.wait_listening().await;
     send(&app.state, Message::In { outbox: old }).await;
     assert!(
         drain(&mut sub.rx, Duration::from_millis(500))
