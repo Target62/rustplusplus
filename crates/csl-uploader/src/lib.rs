@@ -19,6 +19,7 @@ mod error;
 mod limiter;
 mod state;
 mod transfer;
+mod url_policy;
 mod worker;
 
 pub use backend::{BackendClient, RegisterOutcome, ReqwestBackend, TokenProvider};
@@ -29,4 +30,5 @@ pub use state::{
     InMemoryStateStore, JsonFileStateStore, UploadItem, UploadSession, UploadStateStore,
 };
 pub use transfer::sha256_file;
+pub use url_policy::{UrlPolicy, UrlPolicyError, parse_host_list};
 pub use worker::{QueueEntry, UploadEvent, UploadFailure, Uploader};

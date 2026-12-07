@@ -175,6 +175,18 @@ impl BackendError {
         }
     }
 
+    /// 429 with reason `daily_upload_cap`: retrying before `Retry-After` cannot succeed.
+    pub fn is_daily_cap(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 429,
+                reason: Some(ApiReason::DailyUploadCap),
+                ..
+            }
+        )
+    }
+
     /// Credentials were refused or unavailable: a new sign-in (not a retry) is needed.
     pub fn is_auth(&self) -> bool {
         matches!(self, Self::Unauthorized | Self::Auth(_))
@@ -202,6 +214,15 @@ impl BackendError {
     }
 }
 
+/// Whether a persisted `UploadStatus::Failed` error text is an authentication failure (the
+/// `Display` of [`UploadError::Backend`] wrapping `Unauthorized` / `Auth`; the failure kind is
+/// not otherwise persisted).
+pub(crate) fn is_auth_failure_text(error: &str) -> bool {
+    let auth_prefix = UploadError::Backend(BackendError::Auth(String::new())).to_string();
+    error == UploadError::Backend(BackendError::Unauthorized).to_string()
+        || error.starts_with(&auth_prefix)
+}
+
 /// Failure of the state store.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -220,6 +241,9 @@ pub enum UploadError {
     State(#[from] StateError),
     #[error("file error: {0}")]
     Io(String),
+    /// SEC-211: the backend returned a presigned URL the [`crate::UrlPolicy`] refuses. Permanent.
+    #[error("refused storage URL: {0}")]
+    UrlPolicy(#[from] crate::UrlPolicyError),
     /// Not retryable: the input or the server's answer is inconsistent.
     #[error("{0}")]
     Fatal(String),
@@ -253,7 +277,11 @@ impl UploadError {
         match self {
             Self::Backend(e) => e.is_retryable(),
             Self::Transient(_) | Self::SessionGone => true,
-            Self::State(_) | Self::Io(_) | Self::Fatal(_) | Self::Cancelled => false,
+            Self::State(_)
+            | Self::Io(_)
+            | Self::Fatal(_)
+            | Self::UrlPolicy(_)
+            | Self::Cancelled => false,
         }
     }
 }
@@ -291,6 +319,25 @@ mod tests {
             assert_eq!(serde_json::from_str::<ApiReason>(&json).unwrap(), parsed);
         }
         assert!(typed(C::Unknown).is_none());
+    }
+
+    #[test]
+    fn auth_failure_text_is_recognised() {
+        for e in [
+            BackendError::Unauthorized,
+            BackendError::Auth("no token".into()),
+        ] {
+            assert!(e.is_auth());
+            let text = UploadError::Backend(e).to_string();
+            assert!(is_auth_failure_text(&text), "{text}");
+        }
+        for e in [
+            BackendError::Transport("x".into()),
+            BackendError::api(429, None),
+        ] {
+            assert!(!is_auth_failure_text(&UploadError::Backend(e).to_string()));
+        }
+        assert!(!is_auth_failure_text("file is empty"));
     }
 
     #[test]

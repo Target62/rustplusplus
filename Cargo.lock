@@ -693,6 +693,7 @@ dependencies = [
  "bytes",
  "csl-contracts",
  "csl-storage",
+ "csl-uploader",
  "fastrand",
  "futures-util",
  "httpdate",

@@ -23,7 +23,13 @@ sha2 = "0.10"
 fastrand = "2"
 httpdate = "1"
 
+[features]
+default = []
+# DEV/TEST ONLY: `UrlPolicy::allow_loopback_http` (http to loopback storage). Never in release builds.
+dev-loopback = []
+
 [dev-dependencies]
+csl-uploader = { path = ".", features = ["dev-loopback"] }
 csl-storage = { workspace = true, features = ["test-util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "io-util", "fs", "sync", "test-util"] }
 axum = "0.8"
