@@ -23,19 +23,25 @@
 //!  9. Highlights: precision/recall of the stored highlights against the QA oracle and the
 //!     csl-highlights targets, plus ADR-0014 integrity of every stored highlight.
 //! 10. GDPR: export contains the clip; `DELETE /v1/me` removes clip rows and objects.
+//!
+//! T2.9 (F-27, F-31) legs: after the upload the async sha256 verifier (interval 1 s in this run)
+//! must verify the honest clip and quarantine the QA-E2E-01 mismatch clip (object deleted, hidden
+//! from the queue, 409 `quarantined` on download and re-upload, `clip_quarantined` pushed to the
+//! owner); refresh-token reuse, a role change and account deletion must push
+//! `Goodbye{SessionRevoked}` to the affected socket within 2 s.
 
 mod e2e_support;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use csl_contracts::api::{
     AccountExport, AdminClipItem, Collection, CollectionDetail, CompleteUploadRequest,
-    CompletedPart, CreateUploadResponse, DownloadUrl, Page, PresignPartsResponse,
-    RegisterClipRequest, ServerSecret,
+    CompletedPart, CreateUploadResponse, DownloadUrl, Page, PresignPartsResponse, RefreshRequest,
+    RegisterClipRequest, Role, ServerSecret, SetRolesRequest, Sha256Verification,
 };
 use csl_contracts::clip::{ClipMetadata, UploadStatus, VideoCodec, VideoInfo};
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource, TimeWindow};
 use csl_contracts::ids::{ClipId, HighlightId, SteamId};
-use csl_contracts::realtime::{LiveMatch, ServerMessage};
+use csl_contracts::realtime::{GoodbyeReason, LiveMatch, ServerMessage};
 use csl_contracts::telemetry::{TelemetryBatch, TelemetryEventKind};
 use csl_integration_tests::oracle::{FAMILIES, detections, label_match, rounds_of, score, targets};
 use csl_integration_tests::sim::{Plan, Scenario, SignedRequest, SimConfig, plan};
@@ -58,6 +64,13 @@ const PLAYER: u64 = 76_561_198_000_000_001;
 const MIB: u64 = 1024 * 1024;
 const PART: u64 = 5 * MIB;
 const ROTATION_GRACE_S: u64 = 6;
+/// F-31: a revoked session's socket must hear `Goodbye{SessionRevoked}` within this time.
+const REVOKE_WAIT: Duration = Duration::from_secs(2);
+/// F-27: upper bound for the verifier (interval 1 s in this run) to settle a clip.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Throwaway users for the revocation legs (not on any roster).
+const REUSE_USER: u64 = 76_561_197_999_999_911;
+const ROLE_USER: u64 = 76_561_197_999_999_912;
 const ROSTERED_QUOTA: u64 = 40 * MIB;
 const ROSTERED_DAILY: u64 = 20 * MIB;
 
@@ -230,6 +243,7 @@ async fn e2e_server_pipeline() -> Result<()> {
                 ROSTERED_DAILY.to_string(),
             ),
             ("CSL_SECRET_ROTATION_GRACE_S", ROTATION_GRACE_S.to_string()),
+            ("CSL_MAINT_SHA256_INTERVAL_S", "1".into()),
         ],
     };
     let log = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("e2e-csl-api.log");
@@ -423,8 +437,13 @@ async fn run(w: &mut World) -> Result<()> {
     ));
     let uploaded = upload_flow(w, &player, &clutch_h).await?;
 
+    // ------------------------------------------------------------- 6. sha256 verifier (T2.9)
+    verifier_flow(w, &admin, &player, &mut pws, &uploaded).await?;
+
     // ------------------------------------------------------------- 7. admin
     admin_flow(w, &admin, &player, &uploaded).await?;
+
+    revocation(w, &admin).await?;
 
     // ------------------------------------------------------------- 8. telemetry negatives
     adversarial(w, &admin, &servers["adversarial"]).await?;
@@ -599,6 +618,8 @@ async fn check_pushed_highlight(w: &World, h: &Highlight) -> Result<()> {
 
 struct Uploaded {
     clip: ClipMetadata,
+    /// QA-E2E-01: the clip whose bytes do not match its declared sha256, and that declared hash.
+    mismatch: (ClipId, String),
     bytes: Vec<u8>,
     sha: String,
 }
@@ -968,7 +989,8 @@ async fn upload_flow(w: &mut World, player: &Session, h: &Highlight) -> Result<U
         &sha[..12]
     ));
 
-    // The declared sha256 is never checked against the stored bytes (only the size is).
+    // The declared sha256 is not checked at complete (the backend never sees the bytes); the
+    // asynchronous verifier quarantines the clip later (see `verifier_flow`).
     let small = clip_bytes(0x5A, usize::try_from(MIB)?);
     let declared = sha256_hex(b"not these bytes");
     let req = register_req("sha mismatch", MIB, &declared, None);
@@ -978,21 +1000,11 @@ async fn upload_flow(w: &mut World, player: &Session, h: &Highlight) -> Result<U
     ensure!(st == 200, "{st} {v}");
     let up2: CreateUploadResponse = serde_json::from_value(v)?;
     let (st, v) = upload_all(w, player, &up2, &small).await?;
-    if st == 200 {
-        w.findings.record(
-            "QA-E2E-01",
-            format!(
-                "upload complete accepts content whose sha256 ({}) differs from the declared \
-                 sha256 ({}): services/api/src/uploads.rs complete() never verifies the hash \
-                 (`let _ = u.sha256;`)",
-                &sha256_hex(&small)[..12],
-                &declared[..12]
-            ),
-        );
-    } else {
-        w.steps
-            .log(format!("sha mismatch rejected at complete: {st} {v}"));
-    }
+    ensure!(
+        st == 200,
+        "complete of the mismatching upload must still succeed (hashing is asynchronous): {st} {v}"
+    );
+    let req_mismatch_id = req.id;
 
     // Quotas (rostered tier: 40 MiB stored, 20 MiB per 24 h in this run).
     let big = register_req("too big", 30 * MIB, &sha256_hex(b"big"), None);
@@ -1021,9 +1033,251 @@ async fn upload_flow(w: &mut World, player: &Session, h: &Highlight) -> Result<U
 
     Ok(Uploaded {
         clip: done,
+        mismatch: (req_mismatch_id, declared),
         bytes,
         sha,
     })
+}
+
+// =============================================================================== step 6
+
+async fn admin_item(w: &World, admin: &Session, id: ClipId) -> Result<AdminClipItem> {
+    let (st, v, _) = w
+        .call(
+            Method::GET,
+            &format!("/v1/admin/clips/{id}"),
+            Some(admin),
+            None,
+        )
+        .await?;
+    ensure!(st == 200, "admin clip {id}: {st} {v}");
+    Ok(serde_json::from_value(v)?)
+}
+
+/// Poll the admin clip until `sha256_verification` is `want` (bounded by `VERIFY_TIMEOUT`).
+async fn await_verification(
+    w: &World,
+    admin: &Session,
+    id: ClipId,
+    want: Sha256Verification,
+) -> Result<(AdminClipItem, Duration)> {
+    let t0 = std::time::Instant::now();
+    loop {
+        let item = admin_item(w, admin, id).await?;
+        if item.sha256_verification == want {
+            return Ok((item, t0.elapsed()));
+        }
+        ensure!(
+            t0.elapsed() < VERIFY_TIMEOUT,
+            "clip {id}: sha256_verification is {:?}, wanted {want:?} after {:?}",
+            item.sha256_verification,
+            t0.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// T2.9 / F-27 (resolves QA-E2E-01): the verifier quarantines the clip whose bytes do not match
+/// its declared sha256 and verifies the honest one.
+async fn verifier_flow(
+    w: &World,
+    admin: &Session,
+    player: &Session,
+    pws: &mut WsProbe,
+    up: &Uploaded,
+) -> Result<()> {
+    let (bad, declared) = (up.mismatch.0, up.mismatch.1.as_str());
+    let (item, took) = await_verification(w, admin, bad, Sha256Verification::Mismatch).await?;
+    ensure!(
+        item.quarantined_at.is_some(),
+        "mismatch clip has no quarantined_at: {item:?}"
+    );
+    ensure!(
+        !matches!(item.clip.upload, UploadStatus::Uploaded { .. }),
+        "quarantined clip still reads as uploaded: {:?}",
+        item.clip.upload
+    );
+    let key: String = sqlx::query_scalar("SELECT object_key FROM clips WHERE id = $1")
+        .bind(bad.0)
+        .fetch_one(&w.db)
+        .await?;
+    // The object is deleted right after the quarantine commit; allow a short window for that.
+    let gone_at = std::time::Instant::now();
+    while w
+        .store
+        .head(&key)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .is_some()
+    {
+        ensure!(
+            gone_at.elapsed() < Duration::from_secs(10),
+            "object {key} of the quarantined clip is still in the bucket 10 s after quarantine"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    w.steps.log(format!(
+        "quarantined object gone from the bucket {:.2} s after the state flipped",
+        gone_at.elapsed().as_secs_f64()
+    ));
+    // Hidden from the admin queue (every page); the honest clip is listed.
+    let mut cursor: Option<String> = None;
+    let mut honest_listed = false;
+    loop {
+        let mut path = "/v1/admin/highlights?limit=100".to_owned();
+        if let Some(c) = &cursor {
+            path.push_str(&format!("&cursor={c}"));
+        }
+        let (st, v, _) = w.call(Method::GET, &path, Some(admin), None).await?;
+        ensure!(st == 200, "queue: {st} {v}");
+        let page: Page<AdminClipItem> = serde_json::from_value(v)?;
+        ensure!(
+            page.items.iter().all(|i| i.clip.id != bad),
+            "quarantined clip {bad} is in the admin queue"
+        );
+        honest_listed |= page.items.iter().any(|i| i.clip.id == up.clip.id);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    ensure!(honest_listed, "honest clip missing from the admin queue");
+    // Download and re-upload are refused with reason `quarantined`.
+    let (st, v, _) = w
+        .call(
+            Method::GET,
+            &format!("/v1/admin/clips/{bad}/download"),
+            Some(admin),
+            None,
+        )
+        .await?;
+    ensure!(
+        st == StatusCode::CONFLICT && v["reason"] == "quarantined",
+        "admin download of a quarantined clip: {st} {v}"
+    );
+    let (st, v, _) = create_upload(w, player, bad, MIB, declared, "video/mp4").await?;
+    ensure!(
+        st == StatusCode::CONFLICT && v["reason"] == "quarantined",
+        "upload create for a quarantined clip: {st} {v}"
+    );
+    // The owner's socket was told.
+    let msg = pws
+        .wait_for(
+            Duration::from_secs(5),
+            |m| matches!(m, ServerMessage::ClipQuarantined { clip_id, .. } if *clip_id == bad),
+        )
+        .await
+        .context("owner's socket got no clip_quarantined")?;
+    if let ServerMessage::ClipQuarantined { reason, .. } = &msg {
+        ensure!(reason == "sha256_mismatch", "quarantine reason {reason:?}");
+    }
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'clip.quarantine' AND target_id = $1",
+    )
+    .bind(bad.to_string())
+    .fetch_one(&w.db)
+    .await?;
+    ensure!(audit == 1, "clip.quarantine audit rows: {audit}");
+    w.steps.log(format!(
+        "QA-E2E-01 resolved: mismatch clip {bad} quarantined {:.1} s after upload (object gone, \
+         hidden from queue, 409 quarantined on download + re-upload, clip_quarantined pushed, \
+         audit row written)",
+        took.as_secs_f64()
+    ));
+    // The honest 11 MiB clip verifies.
+    let (ok, took) = await_verification(w, admin, up.clip.id, Sha256Verification::Verified).await?;
+    ensure!(
+        ok.quarantined_at.is_none(),
+        "honest clip quarantined: {ok:?}"
+    );
+    w.steps.log(format!(
+        "honest 11 MiB clip {} verified after {:.1} s",
+        up.clip.id,
+        took.as_secs_f64()
+    ));
+    Ok(())
+}
+
+// =============================================================================== revocation
+
+fn is_revoked(m: &ServerMessage) -> bool {
+    matches!(
+        m,
+        ServerMessage::Goodbye {
+            reason: GoodbyeReason::SessionRevoked
+        }
+    )
+}
+
+/// F-31: refresh-token reuse and a role change push `Goodbye{SessionRevoked}` to the affected
+/// socket within 2 s.
+async fn revocation(w: &World, admin: &Session) -> Result<()> {
+    // --- refresh-token reuse
+    let victim = device_login(&w.api, &w.steam, REUSE_USER).await?;
+    let target = device_login(&w.api, &w.steam, ROLE_USER).await?;
+    let mut vws = WsProbe::connect(&w.api, victim.token()).await?;
+    let mut tws = WsProbe::connect(&w.api, target.token()).await?;
+    let old = victim.tokens.refresh_token.clone();
+    let body = |t: &str| {
+        serde_json::to_value(RefreshRequest {
+            refresh_token: t.to_owned(),
+        })
+    };
+    let (st, v, _) = w
+        .call(Method::POST, "/v1/auth/refresh", None, Some(body(&old)?))
+        .await?;
+    ensure!(st == 200, "first refresh: {st} {v}");
+    ensure!(
+        vws.drain(Duration::from_millis(500))
+            .await
+            .iter()
+            .all(|m| !is_revoked(m)),
+        "a legitimate refresh closed the socket"
+    );
+    let t0 = std::time::Instant::now();
+    let (st, v, _) = w
+        .call(Method::POST, "/v1/auth/refresh", None, Some(body(&old)?))
+        .await?;
+    ensure!(
+        st == StatusCode::UNAUTHORIZED,
+        "refresh-token reuse: {st} {v}"
+    );
+    ensure!(
+        vws.wait_for(REVOKE_WAIT, is_revoked).await.is_some(),
+        "refresh-token reuse: no Goodbye{{SessionRevoked}} within 2 s"
+    );
+    w.steps.log(format!(
+        "refresh-token reuse: 401, socket got Goodbye{{SessionRevoked}} after {:.2} s",
+        t0.elapsed().as_secs_f64()
+    ));
+
+    // --- role change (admin, recent login) signs the target out
+    let t0 = std::time::Instant::now();
+    let (st, v, _) = w
+        .call(
+            Method::POST,
+            &format!("/v1/admin/users/{}/roles", target.me.user_id),
+            Some(admin),
+            Some(serde_json::to_value(SetRolesRequest {
+                roles: vec![Role::Player, Role::Editor],
+            })?),
+        )
+        .await?;
+    ensure!(st == 200, "role change: {st} {v}");
+    ensure!(
+        tws.wait_for(REVOKE_WAIT, is_revoked).await.is_some(),
+        "role change: no Goodbye{{SessionRevoked}} within 2 s"
+    );
+    w.steps.log(format!(
+        "role change: target socket got Goodbye{{SessionRevoked}} after {:.2} s",
+        t0.elapsed().as_secs_f64()
+    ));
+    let (st, _, _) = w.call(Method::GET, "/v1/me", Some(admin), None).await?;
+    ensure!(
+        st == 200,
+        "admin session after another user's role change: {st}"
+    );
+    Ok(())
 }
 
 // =============================================================================== step 7
@@ -1561,12 +1815,8 @@ async fn gdpr(
         ids.len(),
         uploaded_keys.len()
     ));
-    // The open socket of the deleted account is closed by the periodic revalidation (<= 60 s).
-    let bye = pws
-        .wait_for(Duration::from_secs(75), |m| {
-            matches!(m, ServerMessage::Goodbye { .. })
-        })
-        .await;
+    // F-31: the deleted account's socket is closed at once (no wait for the 60 s revalidation).
+    let bye = pws.wait_for(REVOKE_WAIT, is_revoked).await;
     match bye {
         Some(m) => w.steps.log(format!(
             "deleted account's socket got {m:?} after {:.1} s",
@@ -1574,7 +1824,7 @@ async fn gdpr(
         )),
         None => w.findings.record(
             "QA-E2E-02",
-            "the realtime socket of a deleted account stayed open > 75 s",
+            "the realtime socket of a deleted account got no Goodbye{SessionRevoked} within 2 s",
         ),
     }
     Ok(())
