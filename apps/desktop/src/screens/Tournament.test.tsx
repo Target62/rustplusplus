@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import { authEventStore, statusStore, toastStore } from '../state/app';
-import { setupApp } from '../test/harness';
+import { emitEvent, setupApp } from '../test/harness';
 import { Tournament } from './Tournament';
 
 let teardown: () => void = () => undefined;
@@ -41,22 +41,50 @@ describe('Tournament (ADR-0012: no enemy information during live rounds)', () =>
   });
 });
 
+/**
+ * The login button stays busy (disabled) until the profile query has answered; a click before
+ * that is ignored. Wait for the state, not for time (F-38).
+ */
+async function enabledLoginButton(): Promise<HTMLElement> {
+  const button = await screen.findByRole('button', { name: /Login with Steam/ });
+  await waitFor(() => expect(button).toBeEnabled());
+  return button;
+}
+
 describe('Tournament login', () => {
+  // F-38: the outcome is driven by the test (`device_auth=manual`: no wall-clock approval timer
+  // that a slow run could hit first) and goes through the transport like the core's event.
   it('closes the device-code dialog when the core reports the outcome', async () => {
-    teardown = await setupApp('signed_out');
+    teardown = await setupApp('signed_out', { device_auth: 'manual' });
     const user = userEvent.setup();
     render(<Tournament />);
-    await user.click(await screen.findByRole('button', { name: /Login with Steam/ }));
+    await user.click(await enabledLoginButton());
     expect(await screen.findByRole('dialog', { name: 'Finish logging in' })).toBeInTheDocument();
     await waitFor(() => expect(authEventStore.get()?.state).toBe('pending'));
 
     act(() => {
-      authEventStore.set({ state: 'denied' });
+      emitEvent('app://auth', { state: 'denied' });
     });
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Finish logging in' })).not.toBeInTheDocument(),
     );
     expect(toastStore.get().some((t) => t.title === 'Login cancelled')).toBe(true);
+  });
+
+  // F-38 root cause: the dialog subscribed to outcomes in an effect that runs after it opens. An
+  // outcome that arrived before that (a fast core, or a slow test run) was lost and the dialog
+  // stayed open. `deny_now` makes that ordering deterministic: `denied` lands before `sign_in`
+  // even resolves.
+  it('handles an outcome that arrives before the dialog is open', async () => {
+    teardown = await setupApp('signed_out', { device_auth: 'deny_now' });
+    const user = userEvent.setup();
+    render(<Tournament />);
+    await user.click(await enabledLoginButton());
+    await waitFor(() =>
+      expect(toastStore.get().some((t) => t.title === 'Login cancelled')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Finish logging in' })).not.toBeInTheDocument();
+    expect(authEventStore.get()).toBeNull();
   });
 
   it('shows the league art and the partner descriptor on the login screen', async () => {

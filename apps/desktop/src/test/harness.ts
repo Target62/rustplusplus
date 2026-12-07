@@ -1,6 +1,10 @@
 /** Test harness: fresh fixture transport + reset global stores for each test. */
-import { createFixtureTransport, type Scenario } from '../dev/fixtureTransport';
-import { setTransport } from '../lib/api';
+import {
+  createFixtureTransport,
+  type FixtureTransport,
+  type Scenario,
+} from '../dev/fixtureTransport';
+import { setTransport, type EventMap, type EventName } from '../lib/api';
 import {
   authEventStore,
   connectApp,
@@ -31,6 +35,15 @@ export async function setupApp(
   recorderHealthStore.set(null);
   authEventStore.set(null);
   clearClipCache();
-  setTransport(createFixtureTransport(new URLSearchParams({ scenario, ...extra })));
+  active = createFixtureTransport(new URLSearchParams({ scenario, ...extra }));
+  setTransport(active);
   return connectApp();
+}
+
+let active: FixtureTransport | null = null;
+
+/** Push an event as the core would (`app://…`), through the fixture transport's listeners. */
+export function emitEvent<E extends EventName>(event: E, payload: EventMap[E]): void {
+  if (!active) throw new Error('setupApp() first');
+  active.emit(event, payload);
 }
