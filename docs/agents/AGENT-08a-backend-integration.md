@@ -626,3 +626,41 @@ No fixtures regenerated. Lead: note these under ADR-0011 / the ADR-0013 amendmen
 
 ### Recommended next steps
 Mark F-51 and F-53 done and F-58 backend part done; Agent 06 csl-storage helper switch (F-55); admin UI for the new flag.
+
+## 2026-12-07 — T2.21 (F-60): engine restore config, telemetry state stats, csl-storage helpers
+
+Commits: e7e8a9a (code, API.md) plus a follow-up commit for the test fix and this report.
+
+### Tasks completed
+1. **`EngineSink::restore`** uses `HighlightEngine::restore_with_config(snapshot, self.cfg.clone())` (Agent 04's option B: the deployment's whole config wins). `override_max_event_age` is deleted; module docs updated. `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` still takes effect because `highlight_engine_config()` already carries it. New test `old_snapshot_restores_under_the_deployment_config` (t215_backend.rs) restores the pinned pre-change snapshot (copied to `services/api/tests/fixtures/snapshot_v1_2026-12-07.json`) under a 60 s age and asserts the stale drop; the existing `restored_engine_uses_the_configured_max_event_age` still passes.
+2. **`GET /v1/admin/stats/telemetry`** now returns `expired_matches` (sum of `EngineStats::expired_matches`) and `state` (summed `state_counts()`). Documented in API.md.
+3. **store.rs** uses `csl_storage::{streaming_sha256, ranged_get}` and re-exports `csl_storage::ObjectDigest`; the two LazyLock HTTP clients and the duplicated hashing/range code are gone. 404/403/416 handling and size limits are unchanged (the `hash_object` 403-then-HEAD disambiguation stays in store.rs). Verifier tests and the moto r2_storage test pass.
+4. **Tidy-up:** `/health/ready` 503 now carries `Retry-After: 5` (API.md updated). Other T2.15 outstanding items need decisions or other agents, skipped.
+
+### Contract changes (csl-contracts, additive, ADR-0011)
+* `TelemetryEngineStats` gains `expired_matches: Option<u64>` and `state: Option<EngineStateSummary>`, both `#[serde(default, skip_serializing_if = "Option::is_none")]`, so the existing golden JSON is unchanged.
+* New `EngineStateSummary` (all `u64`, `#[serde(default)]`): `servers, matches, ended_matches, scrims, players, pending, buffered, dedupe_ids, bound_match_ids, floors`.
+* Golden test literal updated (`expired_matches: None, state: None`).
+
+### Files
+Modified: `crates/csl-contracts/src/api.rs`, `services/api/src/{highlights,store,app}.rs`, `services/api/tests/t215_backend.rs`, `API.md`. Created: `services/api/tests/fixtures/snapshot_v1_2026-12-07.json`.
+
+### Tests
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: Finished, no warnings.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5183 cargo test --workspace --no-fail-fast`: every `test result` line is `ok`, 0 failed (largest suite 62 passed / 1 ignored; csl-api t215_backend 13 passed). The first run failed once on my own new test (an over-strict `servers == 1` assertion, since the fixture's server is also restored); fixed to `>= 1`.
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `ok`, `1 passed`.
+* `(cd apps/desktop/src-tauri && cargo check --tests)`: Finished, no errors.
+* Admin (contracts changed): `pnpm fixtures:sync` synced 206 fixtures (no diff), `pnpm typecheck` clean, `pnpm test` passed; `node_modules` removed.
+* moto on 5183 stopped; leftover `csl_a08_*` test databases dropped. `target/` deleted at the end.
+
+### Outstanding issues
+* `state`/`expired_matches` are process-local and aggregated only (no per-server breakdown); add per-server if ops wants it.
+* reqwest 0.12 via csl-telemetry, shutdown goodbye per-instance (F-08d), `job_panics()` not exported: unchanged.
+
+### Dependencies on other agents
+* Agent 09 (admin UI): optional display of `expired_matches` and `state` on the telemetry stats page; both can be absent (older servers). No admin source was edited.
+* Agent 04: none; option B adopted, so tuning changes to the engine config now apply to restored engines after a restart.
+
+### Recommended next steps
+Mark F-60 done. Alert on a growing `state.dedupe_ids`/`state.players` with no traffic, and on `expired_matches` growth.

@@ -290,7 +290,7 @@ async fn old_snapshot_restores_under_the_deployment_config() {
     assert_eq!(s.max_event_age_ms, 60_000);
     assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
     assert_eq!(s.expired_matches, Some(0));
-    assert_eq!(s.state.expect("state summary").servers, 1);
+    assert!(s.state.expect("state summary").servers >= 1);
     sqlx::query("DELETE FROM highlight_engine_snapshots WHERE server_id = $1")
         .bind(sid.0)
         .execute(&app.db)
