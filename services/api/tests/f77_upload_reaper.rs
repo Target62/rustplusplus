@@ -197,7 +197,10 @@ async fn completion_racing_the_reaper() {
 
     // (a) Completion commits first: the row is no longer a candidate; the clip stays uploaded.
     let done = upload_clip(&app, &s, &win).await;
-    assert!(matches!(done.upload, csl_contracts::clip::UploadStatus::Uploaded { .. }));
+    assert!(matches!(
+        done.upload,
+        csl_contracts::clip::UploadStatus::Uploaded { .. }
+    ));
     sqlx::query("UPDATE uploads SET created_at = created_at - $1")
         .bind(4 * DAY_MS)
         .execute(&app.db)
