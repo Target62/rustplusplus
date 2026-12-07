@@ -127,6 +127,21 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?
         .rows_affected();
+    // ADR-0017 (RE-1): backstop for the synchronous erasure of refresh-successor nonce material
+    // older than the retry window. `UPDATE` has no `SKIP LOCKED`, so the rows are picked in a
+    // subselect: one held by a concurrent refresh is skipped (never waited for, which could
+    // deadlock against the refresh lock order) and caught by the next run.
+    n += sqlx::query(
+        "UPDATE refresh_tokens
+            SET successor_nonce = NULL, successor_key_epoch = NULL, used_ip_mac = NULL
+          WHERE id IN (SELECT id FROM refresh_tokens
+                        WHERE successor_nonce IS NOT NULL AND used_at < $1
+                        FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(now - crate::auth::to_ms(state.cfg.refresh_grace_s))
+    .execute(&state.db)
+    .await?
+    .rows_affected();
     // Nonces older than the accepted skew can never validate again.
     n += sqlx::query("DELETE FROM steam_nonces WHERE seen_at < $1")
         .bind(now - 3_600_000)
@@ -171,6 +186,31 @@ pub async fn run_retention(
         state.cfg.maintenance.retention_batch,
     )
     .await
+}
+
+/// ADR-0017 Decision 7: log the refresh outcome counters (cumulative since start), once per
+/// maintenance prune tick and only after the first refresh activity. Counts only, no secrets.
+fn log_refresh_stats(state: &AppState) {
+    let s = state.refresh_stats.snapshot();
+    if s.is_zero() {
+        return;
+    }
+    let reuse: String = s
+        .reuse
+        .iter()
+        .map(|(n, c)| format!("{n}={c}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        rotations_armed = s.rotations_armed,
+        unarmed_grace_off = s.rotations_unarmed_grace_off,
+        unarmed_address_not_vouched = s.rotations_unarmed_address_not_vouched,
+        unarmed_token_format = s.rotations_unarmed_token_format,
+        replays = s.replays,
+        invalid = s.invalid,
+        reuse = %reuse,
+        "refresh counters"
+    );
 }
 
 fn ticker(every: Option<Duration>) -> Option<Interval> {
@@ -327,6 +367,9 @@ pub fn spawn(state: AppState) -> Maintenance {
             sha256_s = m.sha256.every.map(|d| d.as_secs()),
             "maintenance scheduled"
         );
+        let mut key_t = ticker((state.cfg.refresh_grace_s > 0).then(|| {
+            Duration::from_secs(state.cfg.refresh_grace_s.div_ceil(2).max(1))
+        }));
         let (mut prune_t, mut del_t, mut ret_t) = (
             ticker(m.prune_every),
             ticker(m.deletions_every),
@@ -336,11 +379,16 @@ pub fn spawn(state: AppState) -> Maintenance {
             tokio::select! {
                 biased;
                 () = stopped(&mut stop_main) => return,
-                () = tick(&mut prune_t) => match supervised("prune", prune(&state)).await {
-                    Some(Ok(n)) if n > 0 => tracing::info!(rows = n, "pruned expired rows"),
-                    Some(Ok(_)) | None => {}
-                    Some(Err(e)) => tracing::warn!(error = %e, "prune failed"),
-                },
+                () = tick(&mut prune_t) => {
+                    match supervised("prune", prune(&state)).await {
+                        Some(Ok(n)) if n > 0 => tracing::info!(rows = n, "pruned expired rows"),
+                        Some(Ok(_)) | None => {}
+                        Some(Err(e)) => tracing::warn!(error = %e, "prune failed"),
+                    }
+                    log_refresh_stats(&state);
+                }
+                // ADR-0017: an idle process still drops expired derivation keys.
+                () = tick(&mut key_t) => state.refresh_keys.tick(),
                 () = tick(&mut del_t) => match supervised("pending_deletions", run_pending_deletions(&state)).await {
                     Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
                     Some(Ok(_)) | None => {}

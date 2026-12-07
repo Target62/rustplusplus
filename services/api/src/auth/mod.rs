@@ -8,6 +8,7 @@
 
 pub mod browser;
 pub mod monitor;
+pub mod refresh;
 pub mod routes;
 pub mod steam;
 
@@ -19,6 +20,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use csl_contracts::api::{Role, TokenPair};
 use csl_contracts::ids::{SteamId, UserId};
+pub use refresh::{RefreshOutcome, ReuseReason, rotate_refresh};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -102,7 +104,8 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<Auth
         ));
     }
     let row = sqlx::query(
-        "SELECT a.user_id, a.family_id, a.expires_at, u.steam_id, f.created_at AS family_created_at,
+        "SELECT a.user_id, a.family_id, a.expires_at, a.first_used_at, u.steam_id,
+                f.created_at AS family_created_at,
                 COALESCE((SELECT array_agg(r.role) FROM user_roles r WHERE r.user_id = u.id), '{}') AS roles
          FROM access_tokens a
          JOIN token_families f ON f.id = a.family_id
@@ -114,6 +117,19 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> ApiResult<Auth
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| ApiErr::unauthorized("invalid or expired token"))?;
+    // ADR-0017 (g), RE-4b: the first use of an access token is recorded BEFORE the request is
+    // served and an error fails the request closed (never spawned, never fire-and-forget). One
+    // conditional write per access token; the realtime upgrade goes through this same function.
+    let first_used_at: Option<i64> = row.try_get("first_used_at")?;
+    if first_used_at.is_none() {
+        sqlx::query(
+            "UPDATE access_tokens SET first_used_at = $2 WHERE token_hash = $1 AND first_used_at IS NULL",
+        )
+        .bind(hash_token(token))
+        .bind(now_ms())
+        .execute(&state.db)
+        .await?;
+    }
     let roles: Vec<String> = row.try_get("roles")?;
     let steam: i64 = row.try_get("steam_id")?;
     Ok(AuthUser {
@@ -213,7 +229,18 @@ async fn clamp_staff_family(
     conn: &mut sqlx::PgConnection,
     family_id: Uuid,
 ) -> Result<(i64, bool, Option<i64>), sqlx::Error> {
-    let row = sqlx::query(&format!(
+    clamp_staff_family_opt(conn, family_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// [`clamp_staff_family`] for the refresh path (RE-4f): a family deleted under the refresh
+/// (cascade) is `None`, which the caller answers with 401 instead of a 500.
+pub(crate) async fn clamp_staff_family_opt(
+    conn: &mut sqlx::PgConnection,
+    family_id: Uuid,
+) -> Result<Option<(i64, bool, Option<i64>)>, sqlx::Error> {
+    let Some(row) = sqlx::query(&format!(
         "UPDATE token_families f
             SET expires_at = CASE WHEN {STAFF_ROLES_SQL}
                                   THEN LEAST(f.expires_at, f.created_at + $2)
@@ -223,16 +250,19 @@ async fn clamp_staff_family(
     ))
     .bind(family_id)
     .bind(to_ms(browser::POLICY.staff_session_max_s))
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
         row.try_get("expires_at")?,
         row.try_get("staff")?,
         row.try_get("revoked_at")?,
-    ))
+    )))
 }
 
-fn to_ms(secs: u64) -> i64 {
+pub(crate) fn to_ms(secs: u64) -> i64 {
     i64::try_from(secs)
         .unwrap_or(i64::MAX / 1000)
         .saturating_mul(1000)
@@ -245,9 +275,32 @@ pub async fn issue_tokens(
     user_id: UserId,
     family_id: Uuid,
 ) -> Result<TokenPair, sqlx::Error> {
+    issue_pair(
+        state,
+        conn,
+        user_id,
+        family_id,
+        random_token(),
+        random_token(),
+        Uuid::now_v7(),
+    )
+    .await
+}
+
+/// Insert a pair whose tokens the caller chose: random ones ([`issue_tokens`], device flow and
+/// unarmed rotations) or the derived successor of an armed rotation (ADR-0017,
+/// `refresh::rotate_refresh`). `refresh_id` is the new refresh row's id, so the predecessor can
+/// point at it.
+pub(crate) async fn issue_pair(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    user_id: UserId,
+    family_id: Uuid,
+    access: String,
+    refresh: String,
+    refresh_id: Uuid,
+) -> Result<TokenPair, sqlx::Error> {
     let now = now_ms();
-    let access = random_token();
-    let refresh = random_token();
     let (family_expires, staff, _) = clamp_staff_family(conn, family_id).await?;
     let refresh_ttl = if staff {
         state
@@ -272,7 +325,7 @@ pub async fn issue_tokens(
         "INSERT INTO refresh_tokens (id, family_id, token_hash, created_at, expires_at)
          VALUES ($1,$2,$3,$4,$5)",
     )
-    .bind(Uuid::now_v7())
+    .bind(refresh_id)
     .bind(family_id)
     .bind(hash_token(&refresh))
     .bind(now)
@@ -292,6 +345,21 @@ pub async fn revoke_family(
     reason: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = state.db.begin().await?;
+    revoke_family_in(&mut tx, family_id, reason).await?;
+    tx.commit().await?;
+    // F-31: close the family's open sockets now (Goodbye { session_revoked }).
+    state.hub.revoke_families(&[family_id]);
+    Ok(())
+}
+
+/// The statements of [`revoke_family`] on a caller's transaction (no commit, no socket close):
+/// lock and revoke the family row, delete its access tokens, erase its nonce material
+/// (`SKIP LOCKED`, ADR-0017). Exposed so tests can interleave a revocation with a refresh.
+pub async fn revoke_family_in(
+    conn: &mut sqlx::PgConnection,
+    family_id: Uuid,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE token_families SET revoked_at = $2, revoked_reason = $3
          WHERE id = $1 AND revoked_at IS NULL",
@@ -299,15 +367,13 @@ pub async fn revoke_family(
     .bind(family_id)
     .bind(now_ms())
     .bind(reason)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM access_tokens WHERE family_id = $1")
         .bind(family_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
-    // F-31: close the family's open sockets now (Goodbye { session_revoked }).
-    state.hub.revoke_families(&[family_id]);
+    erase_family_nonces(conn, &[family_id]).await?;
     Ok(())
 }
 
@@ -335,84 +401,50 @@ pub async fn revoke_user_families(
         .bind(&ids)
         .execute(&mut *tx)
         .await?;
+    erase_family_nonces(&mut tx, &ids).await?;
     tx.commit().await?;
     // F-31: close their open sockets now (Goodbye { session_revoked }).
     state.hub.revoke_families(&ids);
     Ok(ids)
 }
 
-pub enum RefreshOutcome {
-    Rotated {
-        pair: TokenPair,
-        user_id: UserId,
-    },
-    Invalid,
-    /// An already-used refresh token was presented; the family has been revoked.
-    Reuse {
-        user_id: UserId,
-        family_id: Uuid,
-    },
+/// ADR-0017 erasure (RC-4, RE-1, RE-2): set the derivation nonce, key epoch and IP MAC of every
+/// token of the given families to NULL. PostgreSQL's `UPDATE` has no `SKIP LOCKED`, so the rows
+/// are picked `FOR UPDATE SKIP LOCKED` in a subselect: a row held by a concurrent refresh is
+/// skipped (never waited for, which would break the lock order of Decision 6) and that refresh
+/// erases it itself before it commits. Rows locked by this very transaction are not skipped.
+pub(crate) async fn erase_family_nonces(
+    conn: &mut sqlx::PgConnection,
+    family_ids: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE refresh_tokens
+            SET successor_nonce = NULL, successor_key_epoch = NULL, used_ip_mac = NULL
+          WHERE id IN (SELECT id FROM refresh_tokens
+                        WHERE family_id = ANY($1) AND successor_nonce IS NOT NULL
+                        FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(family_ids)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
 }
 
-pub async fn rotate_refresh(
-    state: &AppState,
-    refresh_token: &str,
-) -> Result<RefreshOutcome, sqlx::Error> {
-    let now = now_ms();
-    let mut tx = state.db.begin().await?;
-    let Some(row) = sqlx::query(
-        "SELECT t.id, t.family_id, t.expires_at AS t_exp, t.used_at, f.user_id
-         FROM refresh_tokens t JOIN token_families f ON f.id = t.family_id
-         WHERE t.token_hash = $1 FOR UPDATE OF t",
+/// The rotation of `token_id` makes its predecessor's nonce useless: erase it (`SKIP LOCKED`,
+/// see [`erase_family_nonces`]).
+pub(crate) async fn erase_predecessor_nonce(
+    conn: &mut sqlx::PgConnection,
+    token_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE refresh_tokens
+            SET successor_nonce = NULL, successor_key_epoch = NULL, used_ip_mac = NULL
+          WHERE id IN (SELECT id FROM refresh_tokens
+                        WHERE successor_id = $1 AND successor_nonce IS NOT NULL
+                        FOR UPDATE SKIP LOCKED)",
     )
-    .bind(hash_token(refresh_token))
-    .fetch_optional(&mut *tx)
+    .bind(token_id)
+    .execute(&mut *conn)
     .await?
-    else {
-        return Ok(RefreshOutcome::Invalid);
-    };
-    let token_id: Uuid = row.try_get("id")?;
-    let family_id: Uuid = row.try_get("family_id")?;
-    let user_id = UserId(row.try_get("user_id")?);
-    let used_at: Option<i64> = row.try_get("used_at")?;
-    let t_exp: i64 = row.try_get("t_exp")?;
-    // A player promoted to staff mid-session gets the staff lifetime from now on (SEC-005).
-    // D17-04 (i): the family is re-read after the token row lock (the joined row may be a
-    // stale snapshot if we waited on a transaction that revoked the family).
-    let (f_exp, _, revoked_at) = clamp_staff_family(&mut tx, family_id).await?;
-
-    if revoked_at.is_some() || t_exp <= now || f_exp <= now {
-        return Ok(RefreshOutcome::Invalid);
-    }
-    if used_at.is_some() {
-        sqlx::query(
-            "UPDATE token_families SET revoked_at = $2, revoked_reason = 'refresh_reuse'
-             WHERE id = $1 AND revoked_at IS NULL",
-        )
-        .bind(family_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM access_tokens WHERE family_id = $1")
-            .bind(family_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        // F-31: close the family's open sockets now.
-        state.hub.revoke_families(&[family_id]);
-        return Ok(RefreshOutcome::Reuse { user_id, family_id });
-    }
-    sqlx::query("UPDATE refresh_tokens SET used_at = $2 WHERE id = $1")
-        .bind(token_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE token_families SET last_refreshed_at = $2 WHERE id = $1")
-        .bind(family_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    let pair = issue_tokens(state, &mut tx, user_id, family_id).await?;
-    tx.commit().await?;
-    Ok(RefreshOutcome::Rotated { pair, user_id })
+    .rows_affected())
 }
