@@ -155,3 +155,15 @@ After T2.25 merge: admin typecheck, lint OK; `Tests 242 passed (242)`; build cle
 - Desktop: typecheck, lint OK; `Test Files 21 passed (21)`, `Tests 362 passed (362)`; build OK (no dev fixtures); a11y no serious/critical (incl. `home-whole-pc`, `settings-audio`).
 - Desktop core: fmt and clippy clean; `cargo test` 82 passed (incl. `sec_301_*`) + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` all ok; updater config OK; `security_round2` 8 passed.
 - T2.26: `actionlint` clean; `shellcheck .github/scripts/*.sh infra/deploy/*.sh` clean; `check-release-features.sh` OK.
+
+## 2026-12-07 — lead verification T2.29 (uploader SEC-304b/302), T2.30 (backend SEC-307/308/305 parser), T2.31, T2.28 (desktop SEC-315/310/F-63)
+
+After T2.29/T2.30/T2.31 merges (backend + uploader):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 651 passed, 0 failed, 13 ignored; Windows-target check OK; e2e --strict 1 passed, `findings reproduced: 0`.
+- Admin `Tests 244 passed (244)`, build OK; desktop `Tests 362 passed (362)`, build OK; desktop core 82 + 2 passed.
+
+After T2.28 merge + lead 7165aba (behavioural pins for SEC-304(b)/SEC-310):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 653 passed, 0 failed, 11 ignored; Windows-target check OK; e2e --strict 1 passed, `findings reproduced: 0`.
+- Admin `Tests 244 passed (244)`, build OK.
+- Desktop typecheck, lint OK; `Test Files 21 passed (21)`, `Tests 370 passed (370)`; build OK (no dev fixtures); a11y no serious/critical.
+- Desktop core fmt/clippy clean; `cargo test` 88 passed + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` advisories/bans/licenses/sources ok; updater config OK; `security_round2` 8 passed; `security_round3` 16 passed, 0 ignored.
