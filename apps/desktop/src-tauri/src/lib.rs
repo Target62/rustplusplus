@@ -23,6 +23,7 @@ mod timesync;
 mod token_store;
 mod tray;
 mod uploads;
+mod url_policy;
 mod util;
 
 use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth, UploadDetail, events};

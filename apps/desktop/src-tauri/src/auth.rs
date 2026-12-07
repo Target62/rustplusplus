@@ -89,6 +89,8 @@ pub struct Auth {
     signed_in: watch::Sender<bool>,
     /// Running device-code poll (cancelled by a new `sign_in` or `sign_out`).
     poll: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// SEC-211: client for presigned storage URLs; never follows redirects.
+    storage: tokio::sync::OnceCell<reqwest::Client>,
 }
 
 pub fn http_client() -> Result<reqwest::Client, CommandError> {
@@ -98,6 +100,17 @@ pub fn http_client() -> Result<reqwest::Client, CommandError> {
         .user_agent(concat!("csl-capture-desktop/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| CommandError::internal(format!("HTTP client: {e}")))
+}
+
+/// SEC-211: presigned storage `PUT`s go only to the checked URL, never to a redirect target.
+fn storage_client() -> Result<reqwest::Client, AuthError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("csl-capture-desktop/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| AuthError::Transport(format!("HTTP client: {e}")))
 }
 
 impl Auth {
@@ -118,6 +131,7 @@ impl Auth {
             }),
             signed_in,
             poll: std::sync::Mutex::new(None),
+            storage: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -263,9 +277,14 @@ impl Auth {
             let st = resp.status();
             return Err(api_error(st, resp).await);
         }
-        resp.json()
+        let start: DeviceAuthStart = resp
+            .json()
             .await
-            .map_err(|e| AuthError::Decode(e.to_string()))
+            .map_err(|e| AuthError::Decode(e.to_string()))?;
+        // SEC-211: the link is opened in the browser (and shown in the UI).
+        crate::url_policy::check_verification_url(&self.base, &start.verification_url)
+            .map_err(AuthError::Decode)?;
+        Ok(start)
     }
 
     /// Poll `POST /v1/auth/device/token` until approved, denied or expired, honouring the
@@ -423,10 +442,16 @@ impl Auth {
                 Some(&request),
             )
             .await?;
-        // The presigned URL carries its own authorization: no bearer token to R2.
-        let resp = self
-            .http
-            .put(&target.url)
+        // SEC-211: https on an allowed storage host, no redirects. The presigned URL carries
+        // its own authorization: no bearer token to R2.
+        let url = crate::url_policy::check_upload_url(&self.base, &target.url)
+            .map_err(AuthError::Decode)?;
+        let storage = self
+            .storage
+            .get_or_try_init(|| async { storage_client() })
+            .await?;
+        let resp = storage
+            .put(url)
             .header(reqwest::header::CONTENT_TYPE, THUMBNAIL_CONTENT_TYPE)
             .body(jpeg)
             .send()
@@ -499,6 +524,8 @@ pub(crate) mod tests {
         pub thumb_put: Mutex<Option<(String, Vec<u8>)>>,
         pub thumb_completed: AtomicU32,
         pub logouts: AtomicU32,
+        /// SEC-211 test: presign a storage URL that redirects to `/r2/thumb.jpg`.
+        pub thumb_redirect: std::sync::atomic::AtomicBool,
     }
 
     fn pair(n: u32, ttl_ms: i64) -> TokenPair {
@@ -513,11 +540,14 @@ pub(crate) mod tests {
         let app = Router::new()
             .route(
                 "/v1/auth/device",
-                post(|| async {
+                post(|State(api): State<Arc<FakeApi>>| async move {
                     Json(DeviceAuthStart {
                         device_code: "dev-code".into(),
                         user_code: "ABCD-EFGH".into(),
-                        verification_url: "http://x/auth/steam/start?user_code=ABCD-EFGH".into(),
+                        verification_url: format!(
+                            "{}/auth/steam/start?user_code=ABCD-EFGH",
+                            api.base.get().unwrap()
+                        ),
                         expires_in_s: 30,
                         poll_interval_s: 1,
                     })
@@ -585,8 +615,13 @@ pub(crate) mod tests {
                     |State(api): State<Arc<FakeApi>>,
                      Json(req): Json<ThumbnailUploadRequest>| async move {
                         *api.thumb_request.lock().await = Some(req);
+                        let object = if api.thumb_redirect.load(Ordering::SeqCst) {
+                            "redirect.jpg"
+                        } else {
+                            "thumb.jpg"
+                        };
                         Json(DownloadUrl {
-                            url: format!("{}/r2/thumb.jpg?sig=x", api.base.get().unwrap()),
+                            url: format!("{}/r2/{object}?sig=x", api.base.get().unwrap()),
                             expires_at: now_ms() + 600_000,
                         })
                     },
@@ -609,6 +644,15 @@ pub(crate) mod tests {
                         StatusCode::OK
                     },
                 ),
+            )
+            .route(
+                "/r2/redirect.jpg",
+                axum::routing::put(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/r2/thumb.jpg?sig=x")],
+                    )
+                }),
             )
             .route(
                 "/v1/clips/{id}/thumbnail/complete",
@@ -748,5 +792,23 @@ pub(crate) mod tests {
         assert!(!auth.is_signed_in());
         assert!(rx.has_changed().unwrap());
         assert_eq!(auth.access_token().await, Err(AuthError::NotSignedIn));
+    }
+
+    #[tokio::test]
+    async fn sec_211_thumbnail_put_does_not_follow_redirects() {
+        let api = Arc::new(FakeApi::default());
+        api.thumb_redirect.store(true, Ordering::SeqCst);
+        let base = serve(api.clone()).await;
+        let store = MemoryStore::default();
+        store.save("family").unwrap();
+        let auth = Auth::new(http_client().unwrap(), &base, Box::new(store));
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let err = auth
+            .upload_thumbnail(ClipId::new(), jpeg)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::Api { status: 307, .. }), "{err:?}");
+        assert!(api.thumb_put.lock().await.is_none());
+        assert_eq!(api.thumb_completed.load(Ordering::SeqCst), 0);
     }
 }
