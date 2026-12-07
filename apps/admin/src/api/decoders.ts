@@ -40,6 +40,7 @@ import type {
   Sha256Verification,
   HighlightEngineCounters,
   StorageAnalytics,
+  EngineStateSummary,
   TelemetryEngineStats,
   TeamFormat,
   TokenPair,
@@ -248,6 +249,21 @@ export const decodeTelemetryStats: Decoder<TelemetryEngineStats> = obj<Telemetry
   max_event_age_ms: num,
   totals: obj<HighlightEngineCounters>(engineCounters),
   servers: arr(obj({ server_id: str, ...engineCounters }), true),
+  expired_matches: opt(num),
+  state: opt(
+    obj<EngineStateSummary>({
+      servers: num0,
+      matches: num0,
+      ended_matches: num0,
+      scrims: num0,
+      players: num0,
+      pending: num0,
+      buffered: num0,
+      dedupe_ids: num0,
+      bound_match_ids: num0,
+      floors: num0,
+    }),
+  ),
 });
 
 export const decodeServerSecret: Decoder<ServerSecret> = obj({ server_id: str, secret: str });

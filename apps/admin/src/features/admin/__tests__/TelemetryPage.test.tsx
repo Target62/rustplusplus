@@ -108,6 +108,54 @@ describe('TelemetryPage (F-57)', () => {
     expect(screen.getByText(/No game server has sent telemetry/)).toBeInTheDocument();
   });
 
+  const at = (extra: object) => (c: Call) =>
+    c.path === '/v1/admin/stats/telemetry' ? jsonResponse(200, { ...STATS, ...extra }) : undefined;
+
+  it('older server: no expired-matches text and no state section', async () => {
+    render(at({}));
+    await screen.findByRole('table');
+    expect(screen.queryByText(/Expired matches/i)).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Engine state' })).toBeNull();
+  });
+
+  it('expired_matches > 0 shows the warning with the plain-words explanation', async () => {
+    render(at({ expired_matches: 3 }));
+    expect(await screen.findByText(/3 expired matches/)).toBeInTheDocument();
+    expect(screen.getByText(/closed after 6 hours without events/)).toBeInTheDocument();
+    expect(screen.getByText(/plugin\s+stopped sending before the match ended/)).toBeInTheDocument();
+  });
+
+  it('expired_matches = 0 is shown calmly, without a warning', async () => {
+    render(at({ expired_matches: 0 }));
+    expect(await screen.findByText(/Expired matches: 0/)).toBeInTheDocument();
+    expect(screen.queryByText(/expired match/)).toBeNull();
+  });
+
+  it('renders the engine state summary', async () => {
+    render(
+      at({
+        state: {
+          servers: 2,
+          matches: 7,
+          ended_matches: 1,
+          scrims: 0,
+          players: 40,
+          pending: 3,
+          buffered: 12,
+          dedupe_ids: 99,
+          bound_match_ids: 5,
+          floors: 2,
+        },
+      }),
+    );
+    const h = await screen.findByRole('heading', { name: 'Engine state' });
+    const sec = h.closest('section');
+    expect(sec).not.toBeNull();
+    if (!sec) return;
+    expect(within(sec).getByText('Dedupe ids').nextElementSibling).toHaveTextContent('99');
+    expect(within(sec).getByText('Players').nextElementSibling).toHaveTextContent('40');
+  });
+
   it('404 not_found (no engine attached) is a normal state, not an error', async () => {
     render((c) =>
       c.path === '/v1/admin/stats/telemetry'

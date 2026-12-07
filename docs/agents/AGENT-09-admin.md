@@ -538,3 +538,26 @@ pnpm a11y: 0 violations on all 15 routes incl. telemetry, storage, clip-deep-lin
 
 ### Recommended next steps
 Alert on `ignored_stale` growth server-side; poll/auto-refresh the engine page if staff want live counters.
+
+## 2026-12-07 — T2.25 (F-62): expired_matches and engine state on the telemetry page
+
+### Tasks completed
+1. `TelemetryEngineStats` TS mirror gains optional `expired_matches` and `state` (new `EngineStateSummary`); `decodeTelemetryStats` decodes both (`opt(num)`; state members default to 0 like serde; wrong types throw). Absent fields stay absent and are not shown.
+2. `TelemetryPage`: warning box when `expired_matches > 0` (matches closed after 6 hours without events; the game-server plugin stopped sending before the match ended); a calm line when 0; an "Engine state" list when `state` is present.
+3. csl-contracts fixtures have no golden file for `TelemetryEngineStats`, so `pnpm fixtures:sync` was not needed and there is no drift.
+4. Tests: decoder (present, absent, members missing, wrong types) and page (older server, warning, zero, state).
+
+### Files
+Modified: `apps/admin/src/api/{contracts,decoders}.ts`, `src/features/admin/TelemetryPage.tsx`, `src/styles/pages.css`, `src/api/__tests__/telemetryStats.test.ts`, `src/features/admin/__tests__/TelemetryPage.test.tsx`.
+
+### Tests
+typecheck, lint, prettier --check clean; `Test Files 23 passed (23), Tests 242 passed (242)`; build ok (check-no-fixtures clean); a11y 0 violations on all routes. node_modules and dist removed.
+
+### Outstanding issues
+Dev fixture adapter (`buildTelemetryStats`) does not emit the new fields, so fixture mode shows the older-server view.
+
+### Dependencies on other agents
+None. Agent 01 could add a golden fixture for `TelemetryEngineStats` for drift protection.
+
+### Recommended next steps
+Per-server state breakdown if the backend adds it.
