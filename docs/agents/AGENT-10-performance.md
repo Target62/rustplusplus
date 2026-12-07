@@ -206,3 +206,111 @@ Cleanup:
 1. Add the two Windows items to the Windows benchmark plan, and run it (P-WIN).
 2. Optionally use a dedicated PostgreSQL cluster for benchmarks (own port, tuned `max_wal_size`), to take the WAL checkpoint out of the telemetry window and isolate from other agents' databases entirely.
 3. Investigate per-request DB CPU of the admin queue (`pg_stat_statements`: planning vs execution).
+
+## 2026-12-07 - T2.81 replay-ring memory with the T2.75 PacketArena (review T77-05, nit T77-06)
+
+### Tasks completed
+* **The `capture_bench ring` case now builds packets as production does.**
+  * Each video frame is written into one reused scratch buffer, which stands in for the encoder's sample buffer.
+  * The payload is then copied out with `PacketArena::new().copy(..)`, the same call `crates/csl-capture/src/win/mf.rs` makes (production chunk size 2 MiB, pooling limit 256 KiB).
+  * The old one-allocation-per-packet layout is still available as `payload=vec`.
+  * New: a P-frame jitter argument, RSS/payload samples every 5 s in steady state, an allocator-level "held" count (live arena chunks x 2 MiB + bypass payloads + audio, each pooled packet mapped to its chunk by address), payload-copy timing, and a machine-readable `RESULT` line.
+  * `capture_bench save` is unchanged and still uses `vec`.
+* **Measurement.** 8 profiles x {arena, vec} x 3 runs, each in a fresh process, with a 150 s buffer and 330 s pushed.
+  * Profiles: the three T3.2 profiles (60 Mbit/s at 60/144/240 fps); the H6 profiles at the desktop's CQP-20 bitrate estimate (1080p60 at 40 Mbps, 1440p144 at 170.667 Mbps, 4K60 at 160 Mbps); 4K60 at 102.4 Mbps, where the largest P frame is just under 256 KiB; and a synthetic worst case with constant 233,110 B P frames.
+  * An extra set of 3 runs with `MALLOC_MMAP_THRESHOLD_=131072` checks how much of the result depends on the allocator.
+* **BENCHMARKS.md.**
+  * T3.2 section 1 memory line marked as superseded.
+  * H6 hotspot row updated.
+  * New section "2026-12-07 - T2.81" with method, host and load, a per-profile table, the allocator check, and a "Hotspot status after T2.81" row.
+* **T77-06.** The minimum `bytes` version for `BytesMut::try_reclaim` is **1.7.0**, not 1.8 as the review says.
+  * The bytes CHANGELOG lists 1.7.0 (2024-07-31): "Add reclaim method without additional allocation (#686)".
+  * The 1.6.1 source has no `try_reclaim`; the 1.7.0 source has `pub fn try_reclaim(&mut self, additional: usize) -> bool`.
+  * Checked by building: a scratch crate with an exact copy of `crates/csl-capture/src/arena.rs` (tests included) fails to compile against `bytes = "=1.6.1"` (E0599 `try_reclaim` not found). Against `=1.7.0` all 3 arena tests pass.
+  * The arena uses no other API newer than 1.7.
+
+### Results (Linux, glibc 2.39, synthetic packet sizes; per-run values in `tools/perf/results/2026-12-07-t281/summary.txt`)
+The runs are deterministic. For every profile and metric, the 3 runs differ by at most 0.0002.
+
+| Profile | RSS/payload end, arena | steady 5 s samples, arena | allocated/payload, arena | RSS/payload end, vec |
+|---|---|---|---|---|
+| 60 fps 60 Mbps | 1.028 | 1.010-1.033 | 1.030 | 1.069 |
+| 144 fps 60 Mbps | 1.018 | 1.011-1.024 | 1.014 | 1.087 |
+| 240 fps 60 Mbps | 1.018 | 1.011-1.025 | 1.009 | 1.060 |
+| 1080p60 40 Mbps | 1.027 | 1.013-1.033 | 1.020 | 1.071 |
+| 1440p144 170.667 Mbps | 1.024 | 1.006-1.030 | 1.036 | 1.081 |
+| 4K60 160 Mbps | 1.052 | 1.006-1.058 | 1.014 | 1.064 |
+| 4K60 102.4 Mbps (P max just under 256 KiB) | 1.033 | 1.008-1.039 | 1.050 | 1.064 |
+| synthetic worst case (P 233,110 B constant) | 1.019 | 1.007-1.025 | 1.117 | 1.006 |
+
+* **Arena: resident 1.02-1.06x, allocated 1.009-1.050x (1.117x in the synthetic worst case).** The vec control reproduces T3.2 (1.07 / 1.09 / 1.06).
+* **Allocated is not resident.** The synthetic worst case allocates 1.117x but RSS is only 1.019x: the unused chunk tails are never written, so Linux never makes them resident. On Windows they would still count toward the commit charge if the heap commits whole blocks. Not measured.
+* **Allocator check** (`MALLOC_MMAP_THRESHOLD_=131072`, 3 runs): arena RSS is 1.003-1.010x in every profile. The rest of the arena's overhead in the main table is glibc heap retention, mostly from the individual allocations of payloads over 256 KiB at 4K60.
+* **Load.** The 1-min load average was 3.98-4.54 for the main set (other agents working) and 1.85-4.11 for the allocator set. Memory ratios do not depend on load; runs at different loads gave the same values.
+
+### Files created / modified
+* `tools/perf/src/bin/capture_bench.rs`
+* `tools/perf/scripts/ring_overhead_runs.sh` (new)
+* `tools/perf/scripts/ring_overhead_summary.py` (new)
+* `tools/perf/README.md`
+* `tools/perf/Cargo.lock` (was stale: synced with the new `csl-clock` path dependency, in a separate commit)
+* `tools/perf/results/2026-12-07-t281/` (new: 48 + 48 run files, `summary.txt`, `summary_table.md`)
+* `BENCHMARKS.md`
+* `docs/agents/AGENT-10-performance.md`
+
+### Tests performed
+```
+(cd tools/perf && cargo fmt --check)                              -> clean
+(cd tools/perf && cargo clippy --all-targets -- -D warnings)      -> Finished, 0 warnings
+cargo fmt --all --check  (root)                                   -> clean
+shellcheck tools/perf/scripts/ring_overhead_runs.sh               -> clean
+ring_overhead_runs.sh (RUNS=3, default malloc and MMAP_THRESHOLD) -> 96 runs, all RESULT lines present
+re-check after rustfmt / the shellcheck fix: 1440p144 arena+vec and 60 fps arena+vec, with and
+  without MALLOC_ENV                                              -> identical RESULT values
+bytes min-version check: arena.rs copy vs bytes =1.6.1            -> E0599 try_reclaim not found
+                                       vs bytes =1.7.0            -> 3 passed; 0 failed
+```
+Workspace clippy/test and the app commands were not run: no product crate or app changed, and `tools/perf` is not a workspace member.
+
+### Outstanding issues
+* All of this is Linux with glibc and synthetic frame sizes. Recorder memory against the cap on Windows (with the Windows heap, a real encoder, and commit charge as well as working set) is still P-WIN.
+* `capture_bench save` still uses `vec` payloads. Its T3.2 numbers were not re-measured with the arena.
+* The payload-copy timings (p50 for 60 fps 60 Mbps: 16.2 us arena vs 16.6 us vec) are dominated by first-touch page faults in a fresh process. They are not a recorder CPU-time figure.
+
+### Dependencies on other agents
+* **Agent 07 (desktop), T77-05.** Do not change `estimateReplayMemory`'s arithmetic.
+  * `apps/desktop/src/lib/replayEstimate.ts:19`:
+    ```ts
+    /**
+     * Measured resident memory / encoded payload of the replay ring with the T2.75 packet arena
+     * (BENCHMARKS.md §T2.81: Linux container, glibc, synthetic H.264 packet sizes; 1080p60 40 Mbps,
+     * 1440p144 170.7 Mbps, 4K60 160 Mbps and 60 Mbps at 60/144/240 fps, 150 s buffer).
+     */
+    export const RING_OVERHEAD = { low: 1.02, high: 1.06 } as const;
+    ```
+  * Header comment, lines 6-7, replace the MEASURED bullet with:
+    "MEASURED: with the T2.75 packet arena the ring keeps 1.02–1.06× the encoded payload resident
+    (BENCHMARKS.md §T2.81, synthetic H.264 packet sizes, Linux container; not yet measured on
+    Windows). A synthetic worst case for the arena allocates up to 1.12×, but that memory is not resident."
+  * Line 50 doc: `(avg × 1.02 … peak × 1.06)`.
+  * `apps/desktop/src/screens/Settings.tsx:844` copy:
+    `(estimate: bitrate × length, plus the 1.02–1.06× buffer overhead measured in a synthetic benchmark).`
+  * Tests that hard-code the old factors need the new values:
+    * `replayEstimate.test.ts:22-23, 35-36, 42-43`
+    * `Settings.test.tsx:193, 208` and any expected GiB/MiB strings that follow from them
+  * Reasoning: the realistic profiles never exceed 1.058x resident or 1.050x allocated. The memory cap bounds payload bytes, so the suggested cap stays above the payload either way.
+  * If you or the lead prefer a guaranteed ceiling over the measured range, use `high: 1.12` (the measured synthetic worst case for allocated bytes) and say "up to 1.12×". It is not a measurement of typical use.
+* **Agent 02 (csl-capture):**
+  * T77-06: set `bytes = "1.7"` in `crates/csl-capture/Cargo.toml` (minimum for `BytesMut::try_reclaim`, verified above). The review's "1.8" is one minor version too high. "1.8" would also work but is stricter than needed.
+  * `arena.rs` module docs: "an unused tail of under 1/8 of every chunk" is correct per chunk. Relative to the pooled payload it is up to 1/7 (14.3 %), so the "+12.5 %" quoted in the review and the task understates the relative bound. The measured synthetic worst case is +12.6 % on pooled bytes. Suggested wording: "an unused tail of under 1/8 of every chunk (at most 1/7 of the pooled payload bytes); the tail is never written".
+* **Lead:** H6 hotspot row updated in BENCHMARKS.md. The desktop constant change is open (Agent 07). AGENTS.md still lists my path as `tools/bench`; the harness is in `tools/perf`.
+
+### Recommended next steps
+1. Agent 07 applies the constants and copy above. Agent 02 applies `bytes = "1.7"`.
+2. On Windows (P-WIN): recorder private bytes (commit) and working set against `replay.max_memory_mb` for 1080p60/1440p144/4K60 with the real encoder. These would replace the Linux factor.
+3. Optionally re-run `capture_bench save` with arena payloads (add the payload argument to `save`).
+
+Commits (worktree branch, not pushed):
+* `2b95235` perf: sync tools/perf Cargo.lock with the csl-clock path dependency
+* `d5f89ed` perf: build capture_bench ring payloads through PacketArena (T2.81)
+* `f5eba4d` perf: record T2.81 replay-ring memory with the packet arena

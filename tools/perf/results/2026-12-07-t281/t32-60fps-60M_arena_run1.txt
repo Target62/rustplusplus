@@ -1,0 +1,22 @@
+# loadavg 4.01 4.04 3.67 at 14:21:36 UTC (before)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg at start: 4.01 4.04 3.67 5/179 30718
+# build: release profile
+## ring: 60 fps, 60 Mbit/s H.264 (2 s GOP, IDR=8x P, +-30 % P jitter), 4 AAC tracks 160 kbit/s, buffer 150 s, pushes 330 s
+# video payload: arena (PacketArena::new(), 2 MiB chunks, as win/mf.rs)
+# timer overhead (Instant+elapsed, median): 27 ns (subtracted below)
+# frame model: mean P 118110 B, IDR 944882 B; arena pools payloads <= 262144 B
+steady-state samples start after video frame 9120 (buffer first full)
+push (video P-frame):   n=10591 p50=33.0 p95=95.0 p99=1899.0 p99.9=6767.0 max=41332.0 mean=100.8 ns
+push (video keyframe, evicts a GOP): n=89 p50=8100.0 p95=12488.0 p99=55231.0 p99.9=55231.0 max=55231.0 mean=9465.2 ns
+push (audio AU):        n=33372 p50=82.0 p95=428.0 p99=665.0 p99.9=2564.0 max=35414.0 mean=161.1 ns
+ring CPU at real-time rate (mean push cost x pushes/s, excl. keyframe spikes): 0.036 ms/s = 0.0036 % of one core
+ring state: 9120 video + 28124 audio packets, 1095.6 MiB payload, 152.0 s buffered, evicted GOPs 89, overflow resets 0
+RSS: before 2.4 MiB, at first-full 1109.4 MiB, peak sampled 1128.1 MiB, end 1128.1 MiB; end - before = 1125.7 MiB (1.03x payload)
+RSS/payload, steady state every 5 s: n=36 min=1.010 p50=1.022 max=1.033 x
+per-packet bookkeeping: sizeof(EncodedPacket)=64 B; wall 0.9 s (generation included)
+held allocations: 1127 MiB (1.0295x payload); 524 live 2 MiB chunks (1139 allocated in total), pooled video 1015.7 MiB = 96.91 % of chunk bytes; bypass 76 packets 68.5 MiB; audio 11.4 MiB
+payload copy (video P-frame): n=10591 p50=16189.0 p95=33530.0 p99=58871.0 p99.9=84279.0 max=364421.0 mean=19364.8 ns
+payload copy (video keyframe): n=88 p50=126691.0 p95=237939.0 p99=305398.0 p99.9=305398.0 max=305398.0 mean=155230.7 ns
+RESULT payload_mib=1095.6 rss_end_ratio=1.0275 rss_steady_min=1.0096 rss_steady_p50=1.0219 rss_steady_max=1.0332 held_ratio=1.0295 loadavg_end=4.01
+snapshot of last 30 s (1920 video pkts): n=200 p50=119.1 p95=150.2 p99=181.6 p99.9=187.2 max=187.2 mean=122.8 us
+# loadavg 4.01 4.04 3.67 at 14:21:37 UTC (after)

@@ -15,7 +15,11 @@ Run under `nice -n -5` on a quiet machine and record `uptime`; every tool prints
 ## csl-capture
 ```bash
 $B/capture_bench ring 60 60 150 330      # fps, Mbit/s, buffer_s, push_s (also 144, 240)
-$B/capture_bench save 60 60 11           # fps, Mbit/s, runs (30/60/150 s clips)
+$B/capture_bench ring 60 60 150 330 vec  # 6th arg: arena (default, PacketArena as win/mf.rs) | vec (pre-T2.75)
+$B/capture_bench ring 60 118.42 150 330 arena 0   # 7th arg: P-frame jitter (default 0.3 = +-30 %)
+$B/capture_bench save 60 60 11           # fps, Mbit/s, runs (30/60/150 s clips; vec payloads)
+OUT=/tmp/t281 tools/perf/scripts/ring_overhead_runs.sh   # T2.81: 8 profiles x {arena, vec} x 3 runs
+python3 -I tools/perf/scripts/ring_overhead_summary.py /tmp/t281   # summary.txt + summary_table.md
 ```
 
 ## csl-audio

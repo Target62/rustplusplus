@@ -47,6 +47,7 @@ Data model (stated, not measured from a real encoder): H.264, 2 s GOP, IDR = 8x 
 | 240 | 28-63 ns | 1.9-2.4 us | 79-102 us | 0.26-3.9 ms (pre-emption) | n/a | n/a | 0.010-0.019 % | 1165 MiB = 1.06x | 226-305 us |
 
 A push costs tens of ns. The tail is freeing an evicted GOP. Resident memory is 1.06-1.09x payload, so "bitrate / 8 x seconds" sizing is accurate to ~10 %.
+**Superseded for memory by T2.81** (end of this file): these RSS figures used one heap allocation per video packet. Production copies payloads into `PacketArena` since T2.75; re-measured with the arena: 1.02-1.06x.
 
 **Save-clip** (`capture_bench save <fps> 60 <runs>`; 4 audio tracks, faststart, real file on the container disk; n = 11 / 11 / 7 for 30 / 60 / 150 s, so p95 = max):
 
@@ -161,7 +162,7 @@ Limits: in a plain browser the production app shows the "open from the desktop a
 | H3 | Auth runs a 3-table join per request (`/v1/me` ~8 k req/s vs `/health` 39 k+) | Optional short-TTL cache keyed by token hash, honouring revocation. Low priority | Agent 08 |
 | H4 | Recorder reports only a mean `encode_latency_us`; encoder p95/p99 cannot be measured on Windows | Add a per-frame latency histogram to `RecorderStatus` | Agent 02 |
 | H5 | Highlights state of an ended match is as large as a live one for long matches (63 KiB at 50 rounds) | Confirm pruning of ended-match state | Agent 04 |
-| H6 | Replay cap: 1440p144 and 4K60 need more than a 1 GiB cap; resident is 1.06-1.09x payload | Surface the sizing arithmetic in settings (**done, T2.67**); verify on Windows (**open**, P-WIN) | Agent 07 / Agent 02 |
+| H6 | Replay cap: 1440p144 and 4K60 need more than a 1 GiB cap; resident is 1.06-1.09x payload with one allocation per packet (T3.2), **1.02-1.06x with the T2.75 `PacketArena` (T2.81: Linux, glibc, synthetic packet sizes; allocated, not resident, up to 1.12x in a synthetic worst case)** | Surface the sizing arithmetic in settings (**done, T2.67**); update the factor to the T2.81 figure (**open**, Agent 07); verify on Windows (**open**, P-WIN) | Agent 07 / Agent 02 |
 | H7 | Save latency is disk-bound (file write adds 40-70 % over mux-to-memory) | None needed now; recheck on Windows | Agent 02 |
 | H8 | Home screen: 3 infinite CSS animations = 15 % of a core in software-GL Chromium | Reduce, or animate transform/opacity only; confirm the motion gate in WebView2 (F-36) | Agent 07 |
 
@@ -538,3 +539,81 @@ All values in ms. The other indexed variants (oldest, score, status, kind, min_s
   Says nothing about Windows, WASAPI or AAC; check `AudioStats::engine_wakeups` (~100/s) on the
   hardware run.
 
+## 2026-12-07 - T2.81 replay-ring memory with the T2.75 packet arena (review T77-05; Agent 10)
+
+**Read this first.**
+- **Linux, glibc malloc, synthetic packet sizes.** These numbers come from the 4-vCPU Linux dev container. No encoder, no GPU, no Windows heap. The frame sizes come from the T3.2 model below, not from a real encoder. **Windows recorder memory against the cap is still unmeasured (P-WIN).**
+- **Why this was re-measured.** The 1.06-1.09x in T3.2 section 1 (and in the desktop's `RING_OVERHEAD`) was measured with one heap allocation per video packet. Since T2.75, `win/mf.rs` copies each encoded payload into `csl_capture::arena::PacketArena` (2 MiB chunks; payloads over 256 KiB get their own allocation). The bench did not do that.
+- **Result.** With the arena, resident memory is **1.02-1.06x the ring payload** for every profile below (end-of-run 1.018-1.052, every 5 s steady-state sample 1.006-1.058). The heap bytes the ring keeps allocated are **1.009-1.050x** for those profiles, and **1.117x** in a synthetic worst case built to waste chunk tails. On Linux those tails are not resident because they are never written.
+- **Spread.** The data and the bench are deterministic and single-threaded. All 3 runs of each profile agree to within 0.0002 in every ratio; the per-run values are in `summary.txt`.
+- Base `2828ffe` plus this task's `tools/perf` changes. Raw outputs: `tools/perf/results/2026-12-07-t281/` (one file per run, `summary.txt` = per-run `RESULT` lines with the 1-min load before each run, `summary_table.md` = min-max over runs). Allocator check: `malloc-mmap-threshold-128k/`.
+
+### Method
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+cargo build --release --manifest-path tools/perf/Cargo.toml
+OUT=tools/perf/results/2026-12-07-t281 tools/perf/scripts/ring_overhead_runs.sh
+OUT=tools/perf/results/2026-12-07-t281/malloc-mmap-threshold-128k \
+  MALLOC_ENV=MALLOC_MMAP_THRESHOLD_=131072 tools/perf/scripts/ring_overhead_runs.sh
+R=tools/perf/results/2026-12-07-t281
+python3 -I tools/perf/scripts/ring_overhead_summary.py $R $R/malloc-mmap-threshold-128k
+```
+
+- **Host.** Intel Xeon @ 2.30 GHz, 4 vCPU, 15.7 GiB RAM, kernel 6.18.44, glibc 2.39, rustc 1.97.0, release build. **Not idle:** the 1-min load average was 3.98-4.54 before the main runs and 1.85-4.11 before the allocator runs (other agents were working). The ratios below are memory counts. They do not depend on timing, and runs at different loads gave the same values.
+- **`capture_bench ring <fps> <mbps> 150 330 <payload> <jitter>`.** It uses a 150 s buffer (the default) and pushes 330 s, so the second half is steady-state eviction. Each run is a fresh process. The script runs the profiles in sequence and interleaves the two modes. It does 3 runs per profile and mode.
+  - `payload=arena` (new default) writes each frame into one reused scratch `Vec` (the encoder's sample buffer) and copies it out with `PacketArena::new().copy(..)`. That is the `win/mf.rs` call with the production chunk size.
+  - `payload=vec` is the T3.2 layout: one exact-size allocation per video packet (`Bytes::copy_from_slice`).
+  - Audio packets are one `Vec` each in both modes, as in production (`csl-capture/src/audio.rs`).
+- **Frame model (unchanged from T3.2).** H.264, 2 s GOP, IDR = 8x the mean P frame, P frames uniform within +-`jitter` (default 30 %). 4 AAC tracks at 160 kbit/s. Mean bitrate = `mbps`.
+- **Metrics.**
+  - *RSS/payload end:* (VmRSS at end - VmRSS before the ring was created) / ring payload bytes (`BufferStats::bytes`, video + audio). This is the T3.2 metric.
+  - *Steady samples:* the same ratio every 5 s of video after the buffer was first full (n = 36 per run).
+  - *Allocated/payload:* heap bytes kept alive by the buffered packets, counted without malloc headers or allocator caching. In arena mode each pooled packet is mapped to its chunk by address: the most recently allocated chunk whose range contains it. A chunk address can only be reused after the chunk is freed, and a buffered packet keeps its chunk alive. Allocated = live chunks x 2 MiB + payloads that bypassed the arena + audio. In vec mode it equals the payload.
+- **Profiles.**
+  - The three T3.2 profiles: 60 Mbit/s at 60, 144 and 240 fps.
+  - The three H6 / Settings sizing profiles at the desktop's CQP-20 bitrate (`replayEstimate.ts`: 40 Mbps x pixels x fps / 1080p60). That bitrate is **an estimate, not an encoder measurement**: 1080p60 40 Mbps, 1440p144 170.667 Mbps, 4K60 160 Mbps.
+  - Two stress profiles for the arena's chunk tails:
+    - 4K60 at 102.4 Mbps: every P frame is pooled, and the largest is just under the 256 KiB pooling limit.
+    - A synthetic worst case: constant 233,110 B P frames (jitter 0), just over 1/9 of a chunk. Only 8 fit in a chunk, so 11 % of each chunk is left unused.
+- **Not measured.** Windows heap, real encoder frame sizes, the recorder process as a whole (see T3.2 section 3), and recorder CPU time. The bench also times each payload copy. Both modes are comparable (60 fps 60 Mbps P-frame copy p50 16.2 us arena vs 16.6 us vec). The time is dominated by first-touch page faults, so it is not a recorder CPU figure.
+
+### Results (default glibc malloc; min-max over 3 runs, a single value when all runs agree to 3 decimals)
+
+| Profile | Mean P / IDR | Payload | RSS/payload end, arena | steady samples, arena | Allocated/payload, arena | RSS/payload end, vec (T3.2 layout) | steady samples, vec |
+|---|---|---|---|---|---|---|---|
+| 60 fps 60 Mbps (T3.2) | 118 KB / 945 KB | 1095.6 MiB | 1.028 | 1.010-1.033 | 1.030 | 1.069 | 1.007-1.075 |
+| 144 fps 60 Mbps (T3.2) | 51 KB / 407 KB | 1098.9 MiB | 1.018 | 1.011-1.024 | 1.014 | 1.087 | 1.008-1.093 |
+| 240 fps 60 Mbps (T3.2) | 31 KB / 246 KB | 1097.8 MiB | 1.018 | 1.011-1.025 | 1.009 | 1.060 | 1.008-1.067 |
+| 1080p60, 40 Mbps (CQP est.) | 79 KB / 630 KB | 734.2 MiB | 1.027 | 1.013-1.033 | 1.020 | 1.071 | 1.009-1.076 |
+| 1440p144, 170.667 Mbps (CQP est.) | 145 KB / 1157 KB | 3104.8 MiB | 1.024 | 1.006-1.030 | 1.036 | 1.081 | 1.005-1.088 |
+| 4K60, 160 Mbps (CQP est.) | 315 KB / 2520 KB | 2902.5 MiB | 1.052 | 1.006-1.058 | 1.014 | 1.064 | 1.006-1.070 |
+| 4K60, 102.4 Mbps, P max just under 256 KiB | 202 KB / 1613 KB | 1861.7 MiB | 1.033 | 1.008-1.039 | 1.050 | 1.064 | 1.006-1.070 |
+| Synthetic worst case, constant P 233,110 B | 233 KB / 1865 KB | 2157.2 MiB | 1.019 | 1.007-1.025 | **1.117** | 1.006 | 1.004-1.012 |
+
+- **The vec mode reproduces T3.2 exactly** (1.07 / 1.09 / 1.06 at 60 / 144 / 240 fps). It is the same-host control.
+- **Arena chunk use.** Pooled video fills 97-99 % of the live chunk bytes in the T3.2 and 1080p/1440p profiles, 92 % at 4K60 160 Mbps (78 % of its P frames exceed 256 KiB and bypass the arena), 95 % at 4K60 102.4 Mbps and 88.8 % in the synthetic worst case (per-run `held allocations` lines).
+- **About the documented bound.** `arena.rs` says the unused tail of each chunk is under 1/8 of the chunk. Relative to the pooled payload, that is up to 1/7 (14.3 %), plus about two chunks. The synthetic worst case reaches 12.6 % on pooled bytes and 11.7 % overall, because the IDR frames bypass the arena and audio is exact.
+- **Allocated is not the same as resident.** The unused tail of a chunk is never written. On Linux those pages are not resident, which is why the worst case shows 1.117x allocated but 1.019x RSS. On Windows such memory still counts toward the process commit charge if the heap commits the whole 2 MiB block. That is not measured here.
+
+**Allocator sensitivity** (`MALLOC_MMAP_THRESHOLD_=131072`: glibc's dynamic mmap threshold is off, so every allocation of 128 KiB or more is its own mapping and is returned to the OS on free; 3 runs each):
+- Arena RSS/payload is 1.003-1.010 in every profile. This is close to the written bytes.
+- Vec is 1.004-1.093 (1.051 / 1.087 / 1.059 for the T3.2 profiles).
+- So the remaining arena overhead in the main table (up to ~1.06 at 4K60, where most P frames are individual allocations) is glibc heap retention and fragmentation, not the arena. A different allocator, such as the Windows heap, will give a different figure.
+
+### What changes
+
+- **For the desktop estimate (Agent 07):**
+  - The measured range with the production arena is **1.02-1.06x** (Linux, synthetic sizes). That is lower than the 1.06-1.09x the UI shows.
+  - The allocated (commit-like) figure stays within 1.06x for the realistic profiles. It reaches 1.12x only in a synthetic worst case.
+  - Exact constants and copy are in AGENT-10 T2.81.
+- **Bench (`tools/perf`).**
+  - `capture_bench ring` now defaults to the arena, and `vec` reproduces the old method.
+  - The new `ring_overhead_runs.sh` runs the whole matrix.
+  - `capture_bench save` still uses `vec`; its T3.2 numbers were recorded that way and were not re-measured.
+
+### Hotspot status after T2.81
+
+| # | Status | Evidence |
+|---|---|---|
+| H6 | Re-measured with the production arena: resident 1.02-1.06x payload; allocated 1.009-1.050x for realistic profiles and 1.117x in the synthetic worst case (Linux, glibc, synthetic sizes, 3 runs each, deterministic). The desktop constant and copy still say 1.06-1.09x (Agent 07). Windows check still open (P-WIN) | this section |
