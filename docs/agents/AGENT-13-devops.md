@@ -405,3 +405,23 @@ Duration thresholds for listener/leader-session/bus-degraded logs are TBD.
 * Agent 10: budget for the TBD thresholds.
 ### Recommended next steps
 Make the phase-3 alerts live and validate Caddy with several upstreams before allowing N = 2.
+
+## 2026-12-07 - T2.108 release compile gate (R105-01)
+
+### Tasks completed
+* `.github/workflows/ci.yml`: new job `rust-release-check` (own rust-cache prefix `v1-linux-release`):
+  `cargo check --release --workspace --all-targets --locked` (superset of the Dockerfile's
+  `cargo build --release --locked -p csl-api --bin csl-api`) and
+  `cargo check --release --locked --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`.
+  Added to `ci-ok` needs. Runs on every PR and push to main.
+* Docker image build is not run in CI (only hadolint); documented in `docs/release/ci-cd.md`
+  (job table row added). `check` rather than `build` chosen for cost.
+### Tests performed
+actionlint / YAML validation (see commit run).
+### Outstanding issues
+The new job will FAIL until Agent 08's T2.107 (fix of the debug-only hook E0560) merges; do not
+merge this before it, or expect `ci-ok` red.
+### Dependencies on other agents
+Agent 08: T2.107. Optional: a docker build job on PRs could be added later if wanted.
+### Recommended next steps
+Add the new job to branch protection only via `ci-ok` (already aggregated).
