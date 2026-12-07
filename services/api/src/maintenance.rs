@@ -15,6 +15,15 @@
 //! its own task (a run can take minutes on multi-GB clips and must not delay the other jobs);
 //! it claims work with `FOR UPDATE SKIP LOCKED` + a lease, so instances share the queue.
 //!
+//! **`postgres` cluster mode (ADR-0018, task 15).** The four jobs above the verifier (prune,
+//! pending deletions, retention, upload reaper) run only on the instance that holds the
+//! maintenance role (`CSLLDMNT`): at every tick [`gate`] checks the role and the lease
+//! ([`crate::cluster::ClusterStatus::check_lease`]) and skips the run on any other instance.
+//! A run that returns `Ok` records `maintenance_runs.last_success_at` ([`record_success`]); a
+//! failed or panicked run records nothing, so the job's age in the cluster health object keeps
+//! growing. The verifier and its recheck, the key-ring tick and the refresh-counter log run on
+//! every instance. `single` mode behaves as before: no gate, nothing recorded.
+//!
 //! The ADR-0017 key-ring tick and the refresh-counter log each have their own ticker task, so a
 //! long job never delays them and (ADR-0018, phase 2) they keep running on an instance that is
 //! not the maintenance leader. The tables the prune job also cleans, `realtime_outbox` and
@@ -27,7 +36,8 @@
 //! or every instance down) shows as a growing `sha256_oldest_pending_at` in
 //! `GET /v1/admin/storage`.
 
-use crate::config::{ConfigResult, bail};
+use crate::cluster::{LeaderError, Role};
+use crate::config::{ClusterMode, ConfigResult, bail};
 use crate::state::{AppState, now_ms};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
@@ -264,6 +274,55 @@ fn log_refresh_stats(state: &AppState) {
     );
 }
 
+/// Job names in `maintenance_runs` (ADR-0018 Decision 5): the four jobs behind the maintenance
+/// leader. The health object ages exactly these.
+pub const JOB_PRUNE: &str = "prune";
+pub const JOB_PENDING_DELETIONS: &str = "pending_deletions";
+pub const JOB_RETENTION: &str = "retention";
+pub const JOB_UPLOAD_REAPER: &str = "upload_reaper";
+
+/// May the leader-only job `job` run now (ADR-0018 task 15)? `single` mode: always. `postgres`
+/// mode: only while this instance holds the maintenance role with a fresh lease; the check runs
+/// before every job, so a demoted instance starts nothing. A `postgres`-mode state without an
+/// installed runtime never runs them (fail closed: it cannot know it is the leader).
+fn gate(state: &AppState, job: &'static str) -> bool {
+    if state.cfg.cluster_mode != ClusterMode::Postgres {
+        return true;
+    }
+    let Some(cluster) = state.cluster() else {
+        return false;
+    };
+    match cluster.check_lease(Role::Maintenance) {
+        Ok(()) => true,
+        Err(LeaderError::NotLeader(_)) => false,
+        Err(e) => {
+            tracing::warn!(job, error = %e, "maintenance job not run: lease check failed");
+            false
+        }
+    }
+}
+
+/// Record that `job` succeeded, in database time (`maintenance_runs.last_success_at`). Only in
+/// `postgres` mode (`single` never writes the cluster tables).
+async fn record_success(state: &AppState, job: &'static str) {
+    let Some(cluster) = state.cluster() else {
+        return;
+    };
+    let r = sqlx::query(
+        "INSERT INTO maintenance_runs (job, last_success_at, instance_id)
+         VALUES ($1, clock_timestamp(), $2)
+         ON CONFLICT (job) DO UPDATE SET last_success_at = EXCLUDED.last_success_at,
+                                         instance_id = EXCLUDED.instance_id",
+    )
+    .bind(job)
+    .bind(cluster.bus().instance())
+    .execute(&state.db)
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(job, error = %e, "recording the maintenance job's success failed");
+    }
+}
+
 fn ticker(every: Option<Duration>) -> Option<Interval> {
     every.map(|p| {
         let mut i = tokio::time::interval_at(Instant::now() + p, p);
@@ -312,6 +371,18 @@ async fn supervised<T>(job: &'static str, fut: impl Future<Output = T>) -> Optio
             None
         }
     }
+}
+
+/// DEV/TEST ONLY: ticks of the ADR-0017 key-ring ticker in this process (a test observes that
+/// the ticker runs on an instance that is not the maintenance leader). Compiled out of release
+/// builds.
+#[cfg(debug_assertions)]
+static KEY_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// DEV/TEST ONLY: see [`KEY_TICKS`].
+#[cfg(debug_assertions)]
+pub fn key_ticks() -> u64 {
+    KEY_TICKS.load(Ordering::Relaxed)
 }
 
 static JOB_PANICS: AtomicU64 = AtomicU64::new(0);
@@ -413,7 +484,11 @@ fn spawn_key_ticker(
             tokio::select! {
                 biased;
                 () = stopped(&mut stop) => return,
-                () = tick(&mut t) => state.refresh_keys.tick(),
+                () = tick(&mut t) => {
+                    #[cfg(debug_assertions)]
+                    KEY_TICKS.fetch_add(1, Ordering::Relaxed);
+                    state.refresh_keys.tick();
+                }
             }
         }
     })
@@ -486,41 +561,61 @@ pub fn spawn(state: AppState) -> Maintenance {
             tokio::select! {
                 biased;
                 () = stopped(&mut stop_main) => return,
-                () = tick(&mut prune_t) => {
+                () = tick(&mut prune_t) => if gate(&state, JOB_PRUNE) {
                     match supervised("prune", prune(&state)).await {
-                        Some(Ok(n)) if n > 0 => tracing::info!(rows = n, "pruned expired rows"),
-                        Some(Ok(_)) | None => {}
+                        Some(Ok(n)) => {
+                            if n > 0 { tracing::info!(rows = n, "pruned expired rows"); }
+                            record_success(&state, JOB_PRUNE).await;
+                        }
+                        None => {}
                         Some(Err(e)) => tracing::warn!(error = %e, "prune failed"),
                     }
-                }
-                () = tick(&mut del_t) => match supervised("pending_deletions", run_pending_deletions(&state)).await {
-                    Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
-                    Some(Ok(_)) | None => {}
-                    Some(Err(e)) => tracing::warn!(error = %e, "pending object deletions failed"),
                 },
-                () = tick(&mut reap_t) => match supervised("upload_reaper", run_upload_reaper(&state)).await {
-                    Some(Ok(r)) if r != crate::uploads::ReapReport::default() => {
-                        tracing::info!(
-                            reaped = r.reaped,
-                            provider_abort_failed = r.provider_abort_failed,
-                            assembled_at_provider = r.assembled_at_provider,
-                            assembled_object_kept = r.assembled_object_kept,
-                            "reaped stuck uploads"
-                        );
+                () = tick(&mut del_t) => if gate(&state, JOB_PENDING_DELETIONS) {
+                    match supervised("pending_deletions", run_pending_deletions(&state)).await {
+                        Some(Ok(n)) => {
+                            if n > 0 { tracing::info!(objects = n, "processed pending object deletions"); }
+                            record_success(&state, JOB_PENDING_DELETIONS).await;
+                        }
+                        None => {}
+                        Some(Err(e)) => tracing::warn!(error = %e, "pending object deletions failed"),
                     }
-                    Some(Ok(_)) | None => {}
-                    Some(Err(e)) => tracing::warn!(error = %e, "upload reaper failed"),
                 },
-                () = tick(&mut ret_t) => match supervised("retention", run_retention(&state)).await {
-                    Some(Ok(r)) if r != crate::account::RetentionReport::default() => tracing::info!(
-                        audit_rows = r.audit_rows,
-                        telemetry_rows = r.telemetry_rows,
-                        highlight_rows = r.highlight_rows,
-                        expired_clips = r.expired_clips,
-                        "retention applied"
-                    ),
-                    Some(Ok(_)) | None => {}
-                    Some(Err(e)) => tracing::warn!(error = %e, "retention failed"),
+                () = tick(&mut reap_t) => if gate(&state, JOB_UPLOAD_REAPER) {
+                    match supervised("upload_reaper", run_upload_reaper(&state)).await {
+                        Some(Ok(r)) => {
+                            if r != crate::uploads::ReapReport::default() {
+                                tracing::info!(
+                                    reaped = r.reaped,
+                                    provider_abort_failed = r.provider_abort_failed,
+                                    assembled_at_provider = r.assembled_at_provider,
+                                    assembled_object_kept = r.assembled_object_kept,
+                                    "reaped stuck uploads"
+                                );
+                            }
+                            record_success(&state, JOB_UPLOAD_REAPER).await;
+                        }
+                        None => {}
+                        Some(Err(e)) => tracing::warn!(error = %e, "upload reaper failed"),
+                    }
+                },
+                () = tick(&mut ret_t) => if gate(&state, JOB_RETENTION) {
+                    match supervised("retention", run_retention(&state)).await {
+                        Some(Ok(r)) => {
+                            if r != crate::account::RetentionReport::default() {
+                                tracing::info!(
+                                    audit_rows = r.audit_rows,
+                                    telemetry_rows = r.telemetry_rows,
+                                    highlight_rows = r.highlight_rows,
+                                    expired_clips = r.expired_clips,
+                                    "retention applied"
+                                );
+                            }
+                            record_success(&state, JOB_RETENTION).await;
+                        }
+                        None => {}
+                        Some(Err(e)) => tracing::warn!(error = %e, "retention failed"),
+                    }
                 },
             }
         }
