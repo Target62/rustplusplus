@@ -7,8 +7,9 @@
 //!
 //! * [`check_startup`]: `CSL_CLUSTER_MODE=postgres` is *parsed and validated* by
 //!   [`Config`](crate::config::Config) (unknown mode, unusable session URL, a
-//!   `CSL_WS_REVALIDATE_S` above 60) but refused here until phases 1 and 2 exist. A
-//!   half-working cluster mode must not be startable.
+//!   `CSL_WS_REVALIDATE_S` above 60). Phase 2b lifted the refusal of the mode itself; what
+//!   remains is the dev memory store, whose objects exist in one process only. [`ClusterRuntime`]
+//!   is what `serve` starts in `postgres` mode.
 //! * [`Guard`]: the mixed-mode guard of Decision 1. One dedicated idle [`PgConnection`] (never
 //!   a pool connection: sqlx recycles pool connections, which would silently drop a session
 //!   lock) on `CSL_DATABASE_SESSION_URL` (default `CSL_DATABASE_URL`). In `single` mode it holds
@@ -34,6 +35,7 @@
 //! 7), so the role locks it holds are released about 25 s after a silent loss of its host.
 
 pub mod bus;
+pub mod engine;
 pub mod handlers;
 pub mod health;
 pub mod leader;
@@ -47,6 +49,7 @@ pub use runtime::{Cluster, ClusterConfig, ClusterError, ClusterStatus};
 pub use txn::BusTx;
 
 use crate::config::{ClusterMode, Config, ConfigResult, bail};
+use crate::state::AppState;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, PgConnection};
 use std::str::FromStr;
@@ -98,11 +101,59 @@ pub fn check_startup(cfg: &Config, memory_store: bool) -> ConfigResult<()> {
              (its objects exist in one process only); configure CSL_R2_*"
         );
     }
-    bail!(
-        "CSL_CLUSTER_MODE=postgres is not implemented yet (ADR-0018 phases 1 and 2: the bus, \
-         the listener and the singleton roles are missing); run with CSL_CLUSTER_MODE=single \
-         and exactly one instance"
-    );
+    Ok(())
+}
+
+/// Everything `serve` starts in `postgres` mode (ADR-0018 phase 2b): the cluster runtime (the
+/// listener, the leader session with the two roles, the heartbeat, catch-up, the instance row)
+/// and the engine driver, installed on the state. [`Self::shutdown`] is the one graceful order:
+/// the engine leader's last fenced flush first, while the leader session is open, then the
+/// cluster (which releases the roles).
+pub struct ClusterRuntime {
+    cluster: Cluster,
+    driver: Arc<engine::EngineDriver>,
+}
+
+impl ClusterRuntime {
+    /// Start the runtime for `state`, whose sink must be `sink`, built with
+    /// [`EngineSink::with_cluster`](crate::highlights::EngineSink::with_cluster). Fails when the
+    /// listener cannot connect or the startup probe does not arrive (RE-20 excepted).
+    pub async fn start(
+        state: &AppState,
+        sink: Arc<crate::highlights::EngineSink>,
+    ) -> Result<Self, ClusterError> {
+        let Some(bus) = state.bus.pg() else {
+            return Err(ClusterError::NotPostgresMode);
+        };
+        let handlers = Arc::new(StateHandlers::new(state.clone()));
+        let cluster = Cluster::start(
+            ClusterConfig::from_config(&state.cfg),
+            state.db.clone(),
+            bus.clone(),
+            handlers,
+        )
+        .await?;
+        let status = cluster.status();
+        state.install_cluster(status.clone());
+        let driver = engine::EngineDriver::start(state, sink, status);
+        Ok(Self { cluster, driver })
+    }
+
+    /// The runtime's status (readiness, roles).
+    pub fn status(&self) -> Arc<ClusterStatus> {
+        self.cluster.status()
+    }
+
+    /// The engine driver.
+    pub fn driver(&self) -> &Arc<engine::EngineDriver> {
+        &self.driver
+    }
+
+    /// Stop: the engine leader's last fenced flush, then the cluster.
+    pub async fn shutdown(self, timeout: Duration) {
+        self.driver.shutdown(timeout).await;
+        self.cluster.shutdown().await;
+    }
 }
 
 /// RE-13: is a `single`-mode instance live? A read of `pg_locks`; **never takes the lock**.
@@ -495,17 +546,12 @@ mod tests {
     }
 
     #[test]
-    fn single_mode_starts_and_postgres_mode_is_refused_in_phase_0() {
+    fn single_and_postgres_mode_start_but_postgres_not_with_the_memory_store() {
         check_startup(&cfg("single"), false).unwrap();
         // The dev memory store only matters for postgres mode (single is unchanged).
         check_startup(&cfg("single"), true).unwrap();
-        let e = check_startup(&cfg("postgres"), false)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("CSL_CLUSTER_MODE=postgres") && e.contains("not implemented"),
-            "{e}"
-        );
+        // Phase 2b lifted the refusal of the mode itself.
+        check_startup(&cfg("postgres"), false).unwrap();
         let e = check_startup(&cfg("postgres"), true)
             .unwrap_err()
             .to_string();

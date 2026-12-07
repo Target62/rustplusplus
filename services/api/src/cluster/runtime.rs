@@ -196,6 +196,8 @@ pub enum ClusterError {
     BadUrl,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("the state is not in postgres cluster mode")]
+    NotPostgresMode,
     #[error("the listener connection could not be established within {0:?}")]
     ListenerUnavailable(Duration),
     #[error(
@@ -795,6 +797,7 @@ impl ClusterStatus {
             self.handlers.catch_up_revocations().await?;
             self.handlers.catch_up_outbox(window).await?;
             self.handlers.catch_up_highlights(window).await?;
+            self.handlers.catch_up_engine().await?;
             Ok(s)
         }
         .await;
@@ -1245,6 +1248,15 @@ impl ClusterStatus {
             OpOutput::Rows(n) => Ok(n),
             _ => Ok(0),
         }
+    }
+
+    /// Did the last `hb` send on the leader session succeed? `false` while it is down or its
+    /// last send failed (the engine leader then feeds every second, task 14).
+    pub fn own_hb_ok(&self) -> bool {
+        self.echo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .own_send_ok
     }
 
     /// Fenced write of the engine stats row (Decision 7); the same rules as

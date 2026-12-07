@@ -172,8 +172,8 @@ async fn serve_api() -> anyhow::Result<()> {
     // F-25: fail fast on invalid CSL_TRUSTED_PROXIES / CSL_CLIENT_IP_HEADER, quota and
     // retention variables instead of silently using defaults.
     csl_api::validate_policy_env().context("invalid configuration")?;
-    // ADR-0018 phase 0: postgres mode is validated by Config but refused here until phases 1
-    // and 2 exist; it must fail before any connection is opened.
+    // ADR-0018: `postgres` mode is refused with the dev memory store (its objects exist in one
+    // process only); it must fail before any connection is opened.
     csl_api::cluster::check_startup(&cfg, dev_memory_store_requested())
         .context("invalid configuration")?;
     // ADR-0017: the refresh retry window (default off).
@@ -213,22 +213,39 @@ async fn serve_api() -> anyhow::Result<()> {
     // In `postgres` mode there is none (R94-07): the check runs on the leader session.
     let guard = csl_api::cluster::start_guard(&cfg);
 
-    let sink = Arc::new(
-        EngineSink::new(pool.clone(), cfg.highlight_engine_config())
-            .context("invalid highlight engine configuration")?,
-    );
+    let cluster = cfg.cluster_mode == csl_api::config::ClusterMode::Postgres;
+    let mut engine_sink = EngineSink::new(pool.clone(), cfg.highlight_engine_config())
+        .context("invalid highlight engine configuration")?;
+    if cluster {
+        // ADR-0018 task 14: the sink is passive on every instance; only the engine leader's
+        // driver feeds, ticks and snapshots, with fenced writes.
+        engine_sink = engine_sink.with_cluster();
+    }
+    let sink = Arc::new(engine_sink);
     let bind = cfg.bind_addr;
     let state = csl_api::build_state(cfg, pool, store, sink.clone())?;
-    // Finalized-while-down highlights are stored (idempotently) and pushed like any other.
-    for (server, h) in sink
-        .restore()
-        .await
-        .context("highlight engine restore failed")?
-    {
-        csl_api::highlights::publish_all(&state, server, std::slice::from_ref(&h)).await;
-    }
+    let runtime = if cluster {
+        // The listener, the leader session and the roles; the engine restores only when this
+        // instance wins `CSLLDENG`. It must run before `maintenance::spawn`, which reads the
+        // roles through the state.
+        Some(
+            csl_api::cluster::ClusterRuntime::start(&state, sink.clone())
+                .await
+                .context("cluster runtime failed to start")?,
+        )
+    } else {
+        // Finalized-while-down highlights are stored (idempotently) and pushed like any other.
+        for (server, h) in sink
+            .restore()
+            .await
+            .context("highlight engine restore failed")?
+        {
+            csl_api::highlights::publish_all(&state, server, std::slice::from_ref(&h)).await;
+        }
+        None
+    };
     let maintenance = csl_api::maintenance::spawn(state.clone());
-    let _highlights = csl_api::highlights::spawn_background(state.clone());
+    let _highlights = (!cluster).then(|| csl_api::highlights::spawn_background(state.clone()));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
@@ -238,7 +255,11 @@ async fn serve_api() -> anyhow::Result<()> {
     maintenance
         .shutdown(std::time::Duration::from_secs(10))
         .await;
-    sink.flush().await;
+    match runtime {
+        // The engine leader's last fenced flush, then the cluster runtime releases the roles.
+        Some(rt) => rt.shutdown(std::time::Duration::from_secs(5)).await,
+        None => sink.flush().await,
+    }
     // Closing the guard's session releases its locks at once, so a successor starts cleanly.
     if let Some(guard) = guard {
         guard.shutdown(std::time::Duration::from_secs(5)).await;

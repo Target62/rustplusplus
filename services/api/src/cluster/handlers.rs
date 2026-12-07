@@ -78,6 +78,11 @@ pub trait Handlers: Send + Sync + 'static {
     async fn catch_up_outbox(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
     /// Catch-up step 3: deliver recent `detected` and `delivered` highlights of local users.
     async fn catch_up_highlights(&self, window_start_us: i64) -> Result<(), sqlx::Error>;
+    /// Catch-up step 4 (task 14): the engine leader feeds every server's outbox rows above its
+    /// watermark. Default: nothing (not the engine leader, or no engine).
+    async fn catch_up_engine(&self) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
     /// Listener outage (RE-6, task 17): tell the local sockets `Goodbye { server_shutdown }`
     /// so their clients reconnect to a ready instance; the instance keeps serving. Returns the
     /// number of sockets signalled. Default: nothing to close.
@@ -379,6 +384,10 @@ impl Handlers for StateHandlers {
     }
 
     async fn inbound(&self, outbox: i64) -> Result<(), sqlx::Error> {
+        // The engine leader feeds its engines from every `in`, sockets or not (task 14).
+        if let Some(engine) = self.state.engine() {
+            engine.on_in(outbox).await?;
+        }
         if !self.has_sockets() || self.is_processed(outbox) {
             return Ok(());
         }
@@ -403,6 +412,13 @@ impl Handlers for StateHandlers {
             if !self.is_processed(id) {
                 self.fan_out(id, false).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn catch_up_engine(&self) -> Result<(), sqlx::Error> {
+        if let Some(engine) = self.state.engine() {
+            engine.feed_all().await?;
         }
         Ok(())
     }
