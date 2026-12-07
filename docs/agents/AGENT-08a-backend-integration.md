@@ -1465,3 +1465,32 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 
 ### Recommended next steps
 * None required.
+
+## 2026-12-07 - T2.78 (F-84): trigram GIN indexes with fastupdate = off
+
+### Tasks completed
+* New migration `20261217100001_t278_trigram_fastupdate_off.sql`: `ALTER INDEX ... SET
+  (fastupdate = off)` then `gin_clean_pending_list()` on `clips_tournament_name_trgm_idx` and
+  `clips_team_names_trgm_idx` (the two admin-queue indexes) and also
+  `users_display_name_trgm_idx` (same pg_trgm pattern, used by the player filter and
+  `GET /v1/admin/users?query=`; drop that line pair if only the clips pair was wanted).
+  The comment notes the trade-off (slightly slower inserts into clips/users on those columns).
+  No other migration touched.
+* Test `services/api/tests/t278_gin_fastupdate.rs` asserts `pg_class.reloptions` contains
+  `fastupdate=off` for all three indexes after migrations.
+
+### Tests
+* `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `cargo test -p csl-api`: 272 passed, 0 failed, 1 ignored (includes the new test; no S3 needed).
+* `tools/perf/scripts/gin_pending.sh` not re-run (not needed for correctness). Expected effect:
+  the pending list stays empty, so no-match searches stay at the post-flush figures
+  (0.16-0.65 ms, 24 buffers) instead of 2.1-2.8 ms / 206 buffers after bulk inserts. Not measured.
+
+### Outstanding issues
+* Insert cost increase for clips/users is not measured.
+
+### Dependencies on other agents
+* Agent 10: optionally re-run `gin_pending.sh` against this branch and record in BENCHMARKS.md.
+
+### Recommended next steps
+* None required.
