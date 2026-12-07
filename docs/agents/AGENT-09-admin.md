@@ -504,3 +504,37 @@ New tests:
   filter.
 - **Lead / CI:** `pnpm fixtures:sync` has to run whenever golden fixtures change (the drift test
   enforces this).
+
+## 2026-12-07 — T2.19 (F-57, storage SHA-256 backlog, queue filter, SEC-201, SEC-215)
+
+### Tasks completed
+- **F-57 engine health** (`/telemetry`, admin-only, nav "Engine health"): per-server counters + totals incl. `ignored_stale`, `ignored_clock`, `max_event_age_ms`; stale/clock > 0 flagged and a warning shown. API `404 not_found` shows "Highlight engine not attached" (not an error); unrouted 404/405 and other failures stay errors. TS types + strict decoder (`decodeTelemetryStats`; counters default to 0 like serde, wrong types throw).
+- **Storage**: "Hash checks pending" tile from `sha256_pending` / `sha256_oldest_pending_at`; warning style + alert when oldest pending is more than 1 h old (`lib/age.ts`, uses fetch time so render stays pure).
+- **Queue filter**: "File hash" select, URL param `integrity`, sent to the API as `sha256_verification` (pending, verified, mismatch, error). `unknown` is deliberately not offered (serde `other` placeholder, never a server state).
+- **SEC-201**: clip detail audio table gets a Sources column and a "May contain voice/mic" badge for voice/microphone tracks and for mixes whose `sources` is absent/null or includes voice/microphone (`lib/audio.ts`).
+- **SEC-215** (coordinator extra): `vite.config.ts` brand copy now mirrors desktop 2a74054 (`readBrandArt`, `isWebp`): refuses symlinks, paths escaping `assets/brand/csl`, non-WebP, oversized; writes the exact checked bytes. Tests in `components/brand/__tests__/brandCopy.test.ts`.
+- `pnpm fixtures:sync`: ran, 206 files, no drift. csl-contracts has no golden fixtures for `TelemetryEngineStats` / new storage fields, so shapes are pinned in `api/__tests__/telemetryStats.test.ts`.
+- Dev-fixture adapter (`src/fixtures`) serves the new endpoint/fields/filter; `scripts/a11y.mjs` covers `/telemetry`.
+
+### Files
+Created: `src/features/admin/TelemetryPage.tsx`, `src/lib/{age,audio}.ts`, tests `api/__tests__/telemetryStats.test.ts`, `features/admin/__tests__/TelemetryPage.test.tsx`, `features/storage/__tests__/StoragePage.test.tsx`, `features/clip/__tests__/ClipAudioSources.test.tsx`, `lib/__tests__/audio.test.ts`, `components/brand/__tests__/brandCopy.test.ts`.
+Modified: `vite.config.ts`, `App.tsx`, `Shell.tsx`, `api/{contracts,decoders,queries}.ts`, `components/ui.tsx`, `features/clip/ClipDetailPage.tsx`, `features/storage/StoragePage.tsx`, `features/queue/{filters.ts,FilterBar.tsx}`, `fixtures/{adapter,data}.ts`, `styles/pages.css`, `scripts/a11y.mjs`, role-gate/queue/filter tests.
+
+### Tests
+```
+pnpm typecheck: clean; pnpm lint (eslint + prettier --check): clean
+pnpm test: Test Files 23 passed (23), Tests 229 passed (229)
+pnpm build: built; check-no-fixtures: dist/ is clean (9 markers checked)
+pnpm a11y: 0 violations on all 15 routes incl. telemetry, storage, clip-deep-link
+```
+
+### Outstanding issues
+- Older backend (unrouted 404) on `/telemetry` shows the generic error text, not the "backend too old" message.
+- Engine counters are process-local (F-08d): with several API instances the page shows only the instance that answered.
+
+### Dependencies on other agents
+- Agent 01: golden fixtures for `TelemetryEngineStats` and the new `StorageAnalytics` fields, then `pnpm fixtures:sync`.
+- Agent 08: confirm `sha256_verification` filter values match (pending, verified, mismatch, error).
+
+### Recommended next steps
+Alert on `ignored_stale` growth server-side; poll/auto-refresh the engine page if staff want live counters.
