@@ -1191,6 +1191,15 @@ edits are marked "(T2.96)". No public wire or contract change (item 17).
     changes are the `/health/ready` 503 body in `postgres` mode (item 11, additive) and, from
     phase 2, the optional `cluster` health object (Decision 7).
 
+Lead decision on the T2.96 amendment (2026-12-07): accepted. (a) Item 15 / task 19 with the
+database-time anchor: a VM pause is one of the delays the flag must cover, and the monotonic clock
+may not advance across it. This replaces the earlier option of accepting the backstops for that
+case; Agent 11 checks task 19 in the phase-2 review. (b) Item 14: `cq` in `postgres` mode keeps no
+local delivery and no catch-up; the server state stays authoritative and the desktop learns of the
+quarantine from the 409 on its next upload, as an offline owner does today. (c) Item 4: the empty
+`COMMIT` on refresh early returns. The R94-14 log move rides with the phase-1 review fixes if cheap,
+otherwise with phase 2.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
