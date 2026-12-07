@@ -284,3 +284,356 @@ unchanged. QA's e2e "staff saw 9 live" positive control is inverted to "staff sa
 Addendum (lead, SEC-307, 2026-12-07): admin telemetry engine stats (`GET /v1/admin/stats/telemetry`)
 are served from a snapshot at least 60 s old (60–75 s for a steady poller), so per-server
 counters cannot signal live round activity. Alert thresholds tolerate the lag.
+
+## ADR-0016 — Read-only monitoring credential (F-64) · Accepted (lead approval required before implementation) · 2026-12-07
+Context: the alert poller (`docs/release/ops-alerting.md`, `infra/deploy/poll-admin-alerts.sh`)
+reads `GET /v1/admin/storage` and `GET /v1/admin/stats/telemetry`. These are admin routes, and
+the only credentials are 15 min access tokens and rotating refresh tokens (ADR-0010). Today the
+poller has to hold a **staff refresh token**. That token has full admin power (roles, server
+secrets, downloads). Under SEC-005 it dies after 12 h idle and 7 d absolute, so someone must
+sign in again every week. Each poll also rotates it, so the poller has to write the secret store
+on every run and only one poller can exist. Design proposal: AGENT-08a T2.30.
+
+Data check (code at `280d7da`): `StorageAnalytics` (`admin::storage`) **contains personal
+data**: `top_users[]` = `user_id`, `display_name` and per-user clip count/bytes (top 10 by
+volume). The other fields are aggregate (`by_review_status`, `by_day`, totals, verifier backlog,
+`maintenance_job_panics`). `TelemetryEngineStats` (`admin::telemetry_stats`) has no per-user
+data: it holds game-server ids and counters, and `state.players` is a count. It is served from
+the ≥ 60 s delayed snapshot (ADR-0012a addendum, SEC-307).
+
+Decision:
+1. **Principal.** A *monitoring credential* is an admin-issued bearer secret. It is not a user,
+   holds no role and is never granted by Steam sign-in. Table `monitoring_credentials`.
+   At most 5 are active at once (`MAX_ACTIVE_MONITORING_CREDENTIALS`).
+2. **Separate namespace, explicit allow-list view.** A credential can read exactly two routes,
+   both `GET`:
+   * `GET /v1/monitor/storage` returns `MonitoringStorageHealth`: totals, uploads in progress or
+     aborted, `sha256_pending`, `sha256_oldest_pending_at` and `maintenance_job_panics`. It
+     has **no `top_users` and no `by_day`**. The type is an allow-list
+     (`csl_contracts::monitoring`), so a field added to `StorageAnalytics` later is not exposed
+     until someone adds it here on purpose. Field names match `StorageAnalytics`, so the
+     poller's `jq` filters stay the same.
+   * `GET /v1/monitor/telemetry` returns `TelemetryEngineStats`, the same delayed snapshot as the
+     admin route.
+
+   Both also accept an admin access token, so a poller can be tested with a personal session.
+   `/v1/admin/*` is unchanged and admin-only. `/health` and `/health/ready` stay public and need
+   no credential.
+3. **Refused everywhere else, structurally.** `authenticate_token` serves `AuthUser`,
+   `RequireEditor`, `RequireAdmin` and the realtime upgrade. It refuses any bearer starting with
+   `csl_mon_` with `403 forbidden` before it touches the database. A route added later is
+   therefore closed to monitoring credentials by default. Only the new `RequireMonitor`
+   extractor accepts the credential, and only the two routes above use it.
+4. **Token.** The token is `csl_mon_<id: 32 lowercase hex>.<secret: 32 random bytes,
+   base64url, 43 chars>`, 84 characters in all, parsed strictly (`MonitoringToken::parse`).
+   * It is shown once, in the `201` response (`Cache-Control: no-store`).
+   * The server stores `SHA-256(secret)` only, as ADR-0010 does for other tokens. Salting and
+     key stretching are unnecessary for a 256-bit random secret.
+   * The id is not secret. It allows a per-credential lookup, `last_used`, auditing and log
+     lines without the secret. The prefix allows secret scanning.
+   * The hash comparison is constant-time.
+   * An unknown id, a wrong secret, a revoked or expired credential and a malformed token all
+     get the same `401 unauthorized` body (no oracle).
+5. **Lifetime.** `expires_at` is mandatory: 1–90 days, default 90. There is no renewal.
+   * **Rotation:** create a new credential, deploy it, then revoke the old one. Overlap is
+     allowed, unlike refresh tokens.
+   * **Revocation:** an admin revokes with no step-up, because an incident must not wait for a
+     re-login. It takes effect on the next request (one indexed lookup per request, no cache).
+   * **Creation** needs admin plus a recent login (≤ 10 min, `reauth_required`), like
+     server-secret operations.
+   * Credentials survive when their creator is demoted or deleted (`created_by` → `NULL`). The
+     runbook rotates them when staff leave.
+   * Rows are purged 90 days after revocation or expiry.
+6. **Rate limit.** Each credential may make 30 requests per minute (`CSL_RL_MONITOR_PER_MIN`,
+   per process as with every limit, F-08d). Requests over the limit get `429` with
+   `Retry-After`. Failed monitoring-token authentications count against the existing per-IP
+   `AuthIp` bucket.
+7. **Audit and visibility.** The audit log records `monitoring_credential.create`, `.revoke`,
+   `.use` (first accepted request per credential per UTC day) and `.rejected` (a well-formed
+   token for a known id with a bad secret, or revoked or expired; at most once per credential
+   per hour). None of these rows contains the token, the secret or its hash. A monitoring token
+   presented on any other route is logged at `warn` with its id and path. It gets no audit row,
+   because the input is unauthenticated. Admins see `last_used_at` and `last_used_ip`, updated
+   at most once a minute. Responses to a credential carry `X-CSL-Credential-Expires-At`
+   (Unix ms) so the poller can warn before expiry.
+
+Alternatives:
+* **Static env token `CSL_MONITOR_TOKEN`** as a stop-gap: **rejected**. It would need the same
+  extractor, routes and prefix refusal, which is about 70 % of this work. It would also be one
+  shared value with no expiry, no per-poller identity and no audit, revocable only by a redeploy,
+  and a second auth path that would never be removed. Phase 1 below makes the real credential
+  usable with `curl` before the admin UI exists, so a stop-gap gains nothing. Until phase 1
+  ships, the documented staff refresh-token workaround stays, with its weekly re-login.
+* **Service account (a user with the admin role and a long-lived token):** rejected. It has full
+  admin power and bypasses the SEC-005 staff lifetimes.
+* **Same paths with principal dispatch** (`/v1/admin/storage` empties `top_users` for a monitor):
+  rejected. It fails open for future fields, an empty list looks like "no uploads", and it puts
+  a non-user principal inside the admin namespace.
+* **Making the two endpoints public, or IP allow-listing:** rejected. Counts and server ids are
+  not public (SEC-307), and the deployment has no stable source IPs or mTLS at the edge.
+
+Consequences: one forward-only migration, about 1.5 days of backend work and a small admin page.
+Contracts are additive (T2.40; module `csl_contracts::monitoring`, fixtures `api/monitoring_*`).
+`PROTOCOL_VERSION` is unchanged. The poller no longer holds an admin-capable secret, and several
+pollers can run. A monitoring credential leaked from a scheduler exposes aggregate health
+counters, delayed engine counters and the credential's own expiry, nothing else.
+
+**Implementation checklist, Agent 08** (phase 1, API only):
+1. Migration `…_adr0016_monitoring_credentials.sql`:
+   ```sql
+   CREATE TABLE monitoring_credentials (
+       id           uuid   PRIMARY KEY,                         -- UUIDv7
+       name         text   NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+       secret_hash  bytea  NOT NULL CHECK (octet_length(secret_hash) = 32),  -- SHA-256(secret)
+       created_by   uuid   REFERENCES users (id) ON DELETE SET NULL,
+       created_at   bigint NOT NULL,
+       expires_at   bigint NOT NULL CHECK (expires_at > created_at),
+       last_used_at bigint,
+       last_used_ip text,
+       revoked_at   bigint,
+       revoked_by   uuid   REFERENCES users (id) ON DELETE SET NULL
+   );
+   CREATE INDEX monitoring_credentials_active_idx ON monitoring_credentials (expires_at) WHERE revoked_at IS NULL;
+   CREATE INDEX monitoring_credentials_created_by_idx ON monitoring_credentials (created_by);
+   CREATE INDEX monitoring_credentials_revoked_by_idx ON monitoring_credentials (revoked_by);
+   ```
+2. In `authenticate_token`, before the query:
+   `if csl_contracts::monitoring::is_monitoring_token(token)` → `ApiErr::forbidden("monitoring
+   credentials can only read /v1/monitor/*")`, with a `warn!` (credential id when it parses,
+   never the token).
+3. `auth::monitor::RequireMonitor`, an enum `Credential { id, expires_at } | Admin(AuthUser)`:
+   * A bearer with the prefix goes through `MonitoringToken::parse`, then
+     `SELECT secret_hash, expires_at, revoked_at … WHERE id = $1`, then a constant-time compare
+     of `crypto::hash_token(secret)`. Every failure is the same 401 and counts against
+     `Limit::AuthIp`.
+   * An accepted credential gets the new `Limit::MonitorCredential` (`mon:<id>`, 30/min). Then
+     `UPDATE … SET last_used_at, last_used_ip WHERE id = $1 AND (last_used_at IS NULL OR
+     last_used_at < now - 60000)`, which also decides the daily `.use` audit row. The response
+     carries `X-CSL-Credential-Expires-At`.
+   * Any other bearer goes through `AuthUser` and must be admin, else 403.
+4. Routes `GET /v1/monitor/storage` (aggregate SQL only: do not run the `top_users` or `by_day`
+   queries) and `GET /v1/monitor/telemetry` (`state.sink.stats()`, 404 without an engine). No
+   other handler takes `RequireMonitor`.
+5. Admin endpoints (contracts in `csl_contracts::monitoring`):
+   * `GET /v1/admin/monitoring-credentials` (admin) → `[MonitoringCredentialSummary]`, newest
+     first. `status` comes from `MonitoringCredentialStatus::at` and `created_by_name` from a
+     join.
+   * `POST` (admin plus `require_recent_login`) → `MonitoringCredentialCreateRequest::validate`
+     (400 `validation_failed`, `field`). Under `pg_advisory_xact_lock`: 5 active credentials →
+     409 `conflict`. The secret is `crypto::random_token()` and the token
+     `MonitoringToken::format`. Returns 201 `MonitoringCredentialCreated` with
+     `Cache-Control: no-store`.
+   * `DELETE /{id}` (admin, no step-up) → 204, idempotent; 404 unknown.
+6. Audit actions as in decision 7, with `target_type = "monitoring_credential"`. Maintenance
+   `prune` deletes rows 90 days after `revoked_at` or `expires_at`.
+7. Config `CSL_RL_MONITOR_PER_MIN` (default 30), documented in `services/api/README.md`.
+8. Tests that must exist:
+   * **Route sweep:** with a valid monitoring token, every route in `app.rs` and every method
+     gets no 2xx. Every bearer route gets exactly 403 `forbidden`, and so does the realtime
+     upgrade via `Authorization` and via `Sec-WebSocket-Protocol`. The route list must fail the
+     test when `app.rs` gains a route it does not list (export the table from `app.rs`).
+   * `/v1/monitor/*`: the token gets 200 and an admin token gets 200. Editor and player get 403;
+     no token gets 401. The storage JSON keys equal the allow-list and contain no user id or
+     display name.
+   * Revoked, expired, wrong-secret, unknown-id and malformed tokens get the same 401.
+   * The 31st request per minute gets 429 with `Retry-After`.
+   * Create needs admin (403), a recent login (403 `reauth_required`) and valid input (400); a
+     6th active credential gets 409.
+   * The DB and the audit log never contain the token or the secret; the list never contains a
+     hash.
+   * `last_used` is throttled; the `.use` and `.rejected` audit rows are throttled.
+
+**Agent 09** (phase 2, admin UI; admin role only, hidden for editors):
+* A "Monitoring credentials" page. The list shows name, status badge (`active`/`expired`/
+  `revoked`/`unknown`), created (time and creator, or "deleted account"), expires ("in N days",
+  warning under 14), last used (time and IP, or "never") and a revoke action on active rows.
+* Create dialog: name 1–64 and days 1–90 (default 90). Reuse the `reauth_required` step-up
+  flow; a 409 says "5 active credentials: revoke one first".
+* Show the token **once**, with copy and a "will not be shown again" warning. Keep it only in
+  the mutation result or component state and clear it on close. Never put it in
+  `sessionStorage`/`localStorage`, a query cache, the URL, logs or error reports.
+* Revoke asks for confirmation, then reloads the list.
+* Decoders follow the `api/monitoring_*` fixtures (`pnpm fixtures:sync`).
+
+**Agent 13** (runbook `docs/release/ops-alerting.md` "Credential" and
+`infra/deploy/poll-admin-alerts.sh`), once phase 1 is deployed:
+* The poller uses `CSL_MONITOR_TOKEN` from the scheduler's secret store and calls
+  `/v1/monitor/storage` and `/v1/monitor/telemetry`. The `jq` fields are unchanged. Remove the
+  staff refresh-token workaround.
+* Exit codes: 401 means revoked or expired, so page. 403 means wrong route or old script. 429
+  means polling too fast.
+* Warn (exit 1) when `X-CSL-Credential-Expires-At` is less than 14 days away.
+* **Rotate** every ≤ 90 days and when an admin leaves: create, store, verify one poll, then
+  revoke the old one.
+* **Leak response:** revoke in the admin UI (immediate), create a replacement, then review
+  `audit_log` actions `monitoring_credential.use` and `.rejected` for unknown IPs.
+* Add a secret-scanning custom pattern: `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`.
+
+## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted (lead approval required before implementation) · 2026-12-07
+Context (code at `280d7da`):
+* **Current behaviour.** `auth::rotate_refresh` locks the presented token's row
+  (`FOR UPDATE OF t`). An unused token is marked used and a new random pair is issued. A token
+  that was **already used** revokes its whole family (`revoked_reason = 'refresh_reuse'`),
+  deletes the family's access tokens, closes its sockets (`Goodbye{session_revoked}`, F-31),
+  writes audit `auth.refresh_reuse` and answers 401. Unknown, expired or revoked tokens get 401
+  without revocation. Rotation with reuse detection is the OAuth 2.0 Security BCP (RFC 9700)
+  pattern and stays.
+* **m-9, lost response.** If the response to a successful rotation is lost (Wi-Fi blip, proxy
+  reset, client timeout), the client never learns the successor, and its only possible retry
+  (the old token) revokes the family. The user is signed out and their sockets close. The
+  desktop's HTTP client allows 60 s per request (`auth.rs`), so even a quick retry arrives late.
+* **Concurrency.** The desktop core already single-flights refreshes in-process (`auth.rs`, one
+  async lock). The tray is in the same process and the recorder holds no token, so desktop plus
+  tray is **not** a concurrent-refresh case. The admin SPA single-flights per tab, but a
+  *duplicated* browser tab copies `sessionStorage`. Two tabs then hold the same refresh token and
+  the same expiry, so they refresh almost together, and the second refresh signs both out.
+
+Decision:
+1. **Keep** single-use refresh tokens, reuse detection and family revocation.
+2. **Add an idempotent retry window.** A presented refresh token that is already used is answered
+   with **the very same `TokenPair` its first use produced** (same access token, same refresh
+   token, same `access_expires_at`) instead of revoking, when **all** of these hold:
+   * **(a)** at most G seconds have passed since its use: `CSL_REFRESH_GRACE_S`, default **60**,
+     `0` disables (today's behaviour), at most 120, and it must be below `CSL_ACCESS_TTL_S`;
+   * **(b)** its successor refresh token is still unused;
+   * **(c)** the client IP bucket (IPv4 /32, IPv6 /64, `ratelimit::ip_bucket`; never `unknown`)
+     equals that of the first use;
+   * **(d)** the family is neither revoked nor expired, and the token itself has not expired.
+     Otherwise the answer is 401 *without* revocation, as today;
+   * **(e)** the pair can be re-derived and checks out (see 3);
+   * **(f)** the window was **not** used on the previous rotation of this family: the token's
+     predecessor has no `replayed_at`. The first replay of a token sets its `replayed_at`.
+
+   If (d) holds but any other condition fails, it is **reuse** and the family is revoked as
+   today. Replays inside the window insert no rows, extend no lifetime and leave
+   `last_refreshed_at` unchanged. Because the answer is identical, the number of replays is not
+   security-relevant (no cap beyond `AuthIp`).
+3. **Same pair without storing it (hashed tokens only, ADR-0010).** Successor tokens are
+   **derived**, not drawn.
+   * **Key.** `K_r = HMAC-SHA256(CSL_SECRET_KEY, "csl/refresh-successor/v1")`.
+   * **Derivation.** On each rotation of token `R0`, draw a 32-byte nonce `N` (OsRng) and
+     compute `R1 = b64url(HMAC-SHA256(K_r, "refresh" ‖ N ‖ R0))` and
+     `A1 = b64url(HMAC-SHA256(K_r, "access" ‖ N ‖ R0))`. Both have the same 43-character format
+     as today. Only `SHA-256(R1)` and `SHA-256(A1)` are stored, as now.
+   * **Stored on `R0`'s row:** `N`, the successor's row id and
+     `used_ip_mac = HMAC-SHA256(K_r, "ip" ‖ bucket)`, so no raw IP is stored.
+   * **Replay check.** A replay recomputes `A1`/`R1` from the presented `R0` and `N`. It requires
+     `SHA-256(R1)` to equal the successor row's hash and `SHA-256(A1)` to be a live access
+     token, and returns the stored `access_expires_at`.
+   * **Fail closed.** A changed `CSL_SECRET_KEY`, an erased nonce or any mismatch means reuse.
+   * **Erasure.** Maintenance `prune` sets `N` and `used_ip_mac` to `NULL` once a token has been
+     used for longer than G. After that, nothing (not even the database and the key together)
+     can turn an old `R0` into its successor.
+   * **Initial pairs** (device flow) stay plain random.
+4. **Decision table** for a presented refresh token:
+
+   | Token state | Result |
+   |---|---|
+   | not found | 401, no revocation |
+   | family revoked or expired, or token expired | 401, no revocation |
+   | unused | rotate (derived successor, store `N`, IP MAC and successor id) |
+   | used, (a)–(c), (e) and (f) hold | 200, same pair; set `replayed_at` once; audit `auth.refresh_grace` |
+   | used, anything else | revoke family, 401; audit `auth.refresh_reuse` with `reason` |
+
+   The `reason` is one of `outside_window`, `successor_used`, `ip_mismatch`, `no_nonce`,
+   `derivation_mismatch` or `consecutive_replay`.
+
+Threats:
+* **Stolen token replayed from another network inside the window:** (c) fails, so the family is
+  revoked (as today).
+* **Stolen token replayed from the same IP bucket inside the window, after the user rotated it:**
+  the attacker receives the user's *same* pair rather than a new branch. This is the accepted
+  residual. It needs theft of a token that is at most 60 s old, the same /32 or /64, and that
+  timing. Detection is deferred, not lost. Both holders now share one access expiry, so they
+  refresh `R1` at about the same time. Whoever comes second is refused by (f), even inside the
+  window, and the family is revoked. That happens at the next rotation, within one access
+  lifetime (≤ 15 min). Today the family would be revoked at once.
+* **Attacker uses a stolen token first, user replays within G from the same bucket:** the user
+  shares the attacker's pair, and detection is deferred as above. From another bucket the family
+  is revoked at once, as today.
+* **Database read plus `CSL_SECRET_KEY` plus a used token:** this can derive the successor only
+  while `N` exists, at most G plus the prune interval (≤ about 11 min with defaults). Holding
+  both secrets is already a full compromise (game-server secrets). A database read alone is
+  useless: `N` without `K_r` and `R0` reveals nothing.
+* **Flooding:** replays are answered from existing rows and stay under `AuthIp`.
+
+Alternatives:
+* **No window, client-only fixes:** rejected as the sole fix. A lost response cannot be repaired
+  by the client, which never received `R1`, so the only recovery is a new sign-in. The client
+  rules below are still required.
+* **Accept the previous token and mint a new sibling pair** (the "reuse interval" or "grace
+  period" of hosted identity providers): rejected. It forks the family, and a thief replaying
+  inside the window gets an independent long-lived branch that reuse detection never links back.
+* **Mint a new pair and invalidate the first successor ("supersede"):** no key and no fork, but
+  not idempotent. Two near-simultaneous callers get different pairs, and the loser's next
+  refresh revokes the family, so duplicated tabs still break, and every replay writes rows. This
+  is the fallback if the lead rejects derived tokens.
+* **Keep the successor encrypted for G seconds:** rejected. Database plus key alone would recover
+  live tokens, which contradicts hashed-at-rest.
+
+Consequences: no wire change: same endpoint, request, response and 401 cases (with `G = 0` the
+behaviour is exactly today's). ADR-0010 is amended: rotated tokens are HMAC-derived but still
+opaque, unpredictable and hashed at rest. There is one migration, one config variable and a new
+branch in `rotate_refresh`. SECURITY.md (Agent 11) records the residual above.
+
+**Implementation checklist, Agent 08:**
+1. Migration `…_adr0017_refresh_retry_window.sql`:
+   ```sql
+   ALTER TABLE refresh_tokens
+       ADD COLUMN successor_id    uuid  REFERENCES refresh_tokens (id) ON DELETE SET NULL,
+       ADD COLUMN successor_nonce bytea CHECK (successor_nonce IS NULL OR octet_length(successor_nonce) = 32),
+       ADD COLUMN used_ip_mac     bytea CHECK (used_ip_mac IS NULL OR octet_length(used_ip_mac) = 32),
+       ADD COLUMN replayed_at     bigint;
+   CREATE INDEX refresh_tokens_successor_idx ON refresh_tokens (successor_id);
+   CREATE INDEX refresh_tokens_nonce_idx ON refresh_tokens (used_at) WHERE successor_nonce IS NOT NULL;
+   ```
+2. `crypto.rs` gains `refresh_successor_key`, `derive_successor(k, nonce, prev) -> (access,
+   refresh)` and `ip_mac(k, bucket)`. `issue_tokens` (random, device flow) is split from
+   `issue_successor_tokens`.
+3. `rotate_refresh(state, token, client_ip)`:
+   * Keep `FOR UPDATE OF t`. Read the successor row without a lock (a concurrent rotation of
+     `R1` only defers detection, see Threats).
+   * Add `RefreshOutcome::Replayed { pair, user_id, family_id }` and follow the decision table
+     in that order.
+   * With G = 0, or an `unknown` IP, store no nonce or MAC.
+4. Audit `auth.refresh_grace` with `{seconds_since_use}`, and `auth.refresh_reuse` with
+   `{reason}`. Never put tokens, nonces, hashes or MACs in audit rows or logs.
+5. Config `CSL_REFRESH_GRACE_S`: default 60, at most 120; a startup error if it is at least
+   `CSL_ACCESS_TTL_S`.
+6. `prune`: `UPDATE refresh_tokens SET successor_nonce = NULL, used_ip_mac = NULL WHERE
+   successor_nonce IS NOT NULL AND used_at < now - G`.
+7. API.md and README notes: request them from Agent 01.
+8. Tests that must exist:
+   * **Lost response:** a replay within G from the same IP gets 200, a byte-identical body,
+     no revocation and no `Goodbye`. `A1` works and `R1` rotates normally afterwards.
+   * **Concurrency:** two concurrent refreshes with one token both get 200 with identical pairs.
+   * Revoke with `outside_window` (G = 1 s), `successor_used` (`R0`→`R1`→`R2`, then `R0`),
+     `ip_mismatch`, `no_nonce` (after prune), `derivation_mismatch` (key changed between
+     rotation and replay) and `consecutive_replay` (replay `R0`, rotate `R1`, then replay `R1`
+     inside its window). Each revokes the family, closes its sockets and writes a reuse audit
+     row with that reason.
+   * A replay into a revoked family gets 401 and does not revive it.
+   * G = 0 reproduces today's `refresh_rotates_and_detects_reuse`.
+   * Lifetimes, `last_refreshed_at` and the staff clamp are unchanged by a replay.
+   * Derivation unit tests: deterministic, `refresh` and `access` differ, the nonce and `R0`
+     each change the output, the output is 43-character base64url.
+   * No audit row or captured log line contains a token, nonce or MAC.
+
+**Agent 07 (desktop), required with or without the window:**
+* Keep the single flight and persist-before-use (`set_tokens` stores the refresh token before the
+  pair is used). Pin both with tests.
+* Give `POST /v1/auth/refresh` its own timeout: connect 5 s, total 10 s, not the 60 s default.
+* On a transport error, timeout, 5xx or 429, retry with the **same** refresh token at most twice
+  (after about 1 s and 4 s). Stop 30 s after the first send (`REFRESH_RETRY_BUDGET`, below G).
+  After that keep the token and show "offline", not "signed out".
+* 401 means signed out (as today) and is never retried.
+* If storing a received pair fails, keep using it in memory, log, and retry the store at the next
+  refresh. Never go back to the old token while a newer pair is held.
+* Test: a mock API that rotates but drops the first response. The retry must get the same pair
+  and the session must survive.
+
+**Agent 09 (admin):**
+* The same retry budget (`AbortController`, 10 s per attempt, 30 s total) and 401 handling.
+* Recommended: share a rotated pair with tabs that hold the same refresh token over a
+  `BroadcastChannel`. The window covers a duplicated tab only once, because of rule (f), so
+  without this a duplicated tab signs both tabs out at the second rotation (about 15 min).

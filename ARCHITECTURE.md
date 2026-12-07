@@ -152,6 +152,12 @@ core product; any future CV must run off the game process and never read game me
 * Auth: Steam OpenID 2.0 (verified server-side with `check_authentication`), desktop uses a
   device-code flow; short-lived access tokens (15 min, opaque, hashed at rest) + rotating
   refresh tokens. Roles: player, editor, admin.
+  Planned:
+  * ADR-0017: an idempotent 60 s retry window on refresh rotation for lost responses. Reuse
+    detection is kept, and successor tokens are HMAC-derived so that the server stores hashes
+    only.
+  * ADR-0016: read-only monitoring credentials (`csl_mon_…`, not users) for alert pollers,
+    accepted only on `/v1/monitor/*`.
 * Uploads: desktop registers clip → backend `CreateMultipartUpload` on R2 → desktop requests
   presigned `UploadPart` URLs (≤15 min TTL, scoped to one object/part) → PUTs parts directly
   to R2 → backend `CompleteMultipartUpload` and verifies size. **The desktop never holds R2
