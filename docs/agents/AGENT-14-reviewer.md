@@ -77,3 +77,65 @@ The fixes are listed per owner in the review:
 2. Decide on M-3/M-4 (fix or accept in writing).
 3. Before or early in the pilot, add a migration with the missing foreign-key indexes (m-7) and supervision and alerting for the verifier (m-4).
 4. After the pilot, a cleanup sprint on the API duplication (m-11 to m-13).
+
+## 2026-12-07 — T2.77 independent code review of T2.55 to T2.76
+
+### Tasks completed
+- I reviewed the merged diffs of T2.55, T2.58, T2.59/T2.60, T2.63, T2.64, T2.65, T2.66, T2.67,
+  T2.75 and T2.76, plus F-80 (`5b2c30b`) and the env.example reaper variables (`3e7a476`). Range
+  `f459466..43905a4`. I read the code, not the agent summaries.
+- Report: `docs/reviews/review-2026-12-07-t255-t276.md`. 0 Critical, 0 High, 1 Medium, 4 Low,
+  7 Nit.
+
+### Files created/modified
+- Created `docs/reviews/review-2026-12-07-t255-t276.md`.
+- Appended this section to `docs/agents/AGENT-14-reviewer.md`.
+- No code changed.
+
+### Tests performed + results
+- `cargo test -p csl-api --test t255_refresh_window --test f77_upload_reaper`:
+  `test result: ok. 7 passed` (f77) and `test result: ok. 31 passed` (t255).
+- `cargo test -p csl-clock -p csl-capture -p csl-audio`: `ok. 63 passed; 1 ignored` (csl-audio),
+  `ok. 77 passed; 2 ignored` (csl-capture), integration binaries 1 + 1 + 5 + 5 passed.
+  `arena_alloc` and `latency_no_alloc` exit 0.
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -p csl-clock`:
+  `Finished`, exit 0.
+- `apps/admin` `vitest run src/components/__tests__/clipParts.test.tsx`:
+  `Tests 7 passed (7)`.
+
+### Outstanding issues
+- **T77-01 (Medium):** the admin thumbnail refetch guard is keyed by URL. Every presign yields
+  a new URL, because `X-Amz-Date` changes each second. A thumbnail that keeps failing therefore
+  keeps re-invalidating the queue and collection queries. Examples: an undecodable JPEG that
+  passes the sniff, a missing object, a blocked host.
+- **T77-02 (Low):** the upload reaper can mark aborted an upload that `complete` has already
+  assembled at the provider. `NoSuchUpload` counts as success, and `complete` holds no row lock.
+- **T77-03 (Low):** reaper failures count toward the batch, so the oldest persistent failures
+  starve the rest. Each attempt holds a transaction across a provider call of up to 60 s in the
+  shared maintenance loop.
+- **T77-04 (Low):** the key-ring tick shares that loop, so the documented "held at most 2G +
+  one tick" bound does not hold while a long job runs. This affects memory residency only; the
+  key is never usable past 2G.
+- **T77-05 (Low):** the "measured 1.06–1.09×" replay overhead predates PacketArena. The bench
+  does not use the arena, and the arena's own bound is up to 12.5 %.
+- **Nits T77-06 to T77-12:** listed in the review.
+- I did not judge Windows runtime behaviour (WASAPI, MF, WER, NSIS) beyond compiling it.
+- An untracked `services/api/build.rs` appeared in the shared worktree during my run. Another
+  agent created it (its comment says T2.78), and I did not commit it.
+
+### Dependencies on other agents
+- 09: T77-01, T77-12.
+- 08: T77-02, T77-03, and `CSL_RL_DEVICE_POLL_IP_PER_MIN` (T77-09).
+- 08b: T77-04.
+- 02/10: T77-05 re-measurement; 02: T77-06, T77-07.
+- 07: T77-05 constant and copy, T77-11.
+- 03: T77-08.
+- 13: T77-09, T77-10.
+
+### Recommended next steps
+1. Fix T77-01 before staff use the queue on a slow link. It is small: a per-clip cooldown and
+   coalesced invalidation.
+2. Add the reaper `HEAD` check (T77-02) and persistent failure ordering (T77-03). Move the
+   key-ring tick to its own task (T77-04).
+3. Re-run `capture_bench ring` through `PacketArena`, then update the desktop overhead constant
+   (T77-05).
