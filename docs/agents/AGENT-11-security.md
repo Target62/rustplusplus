@@ -616,3 +616,106 @@ changed only one integration test file and docs). `target/` was deleted afterwar
    contains that merge).
 2. Agent 08 adds the I-01 test in its next backend task.
 3. Keep `CSL_REFRESH_GRACE_S=0` until Agent 13's gate has passed for the deployment.
+
+## 2026-12-07 — T2.68 ADR-0018 design review (running more than one API instance)
+
+### Tasks completed
+* Independent design review of ADR-0018 (Proposed, T2.62), checked against the code at
+  `53922be`. Under `services/` this is identical to the ADR's `b8f0cb1`. Read in full: ADR-0018,
+  ADR-0010/0012/0012a/0016/0017 and SECURITY.md.
+* Checked every inventory row and file:line claim against `services/api/src`. All are accurate
+  except one off-by-one (`main.rs:186` is now `:187`). A search for statics, `LazyLock`,
+  mutexes, atomics and spawns found no missed in-process state. There is no cache of tokens,
+  roles, secrets or credentials. Missing from the table: config and `CSL_SECRET_KEY`
+  consistency, wall-clock use in security comparisons, the F-45 timer, and the socket
+  `staff`/`family` captured at upgrade.
+* Read sqlx-postgres 0.8.6 `PgListener::try_recv` to check the catch-up trigger the ADR relies
+  on.
+* Scratch PostgreSQL 16 checks:
+  * a role with no grants can `NOTIFY`, `LISTEN` and squat the leader lock;
+  * session advisory locks are re-entrant;
+  * the payload limit is 8,000 bytes, and an `rf` with 150 ids is 5,915 bytes;
+  * the ADR's `rf` predicate misses deleted families;
+  * an in-statement `pg_locks` fence works;
+  * the TCP keepalive GUCs are user-settable.
+* **Verdict: approve with required changes RC-1..RC-6.** 15 findings: 0 High, 4 Medium, 6 Low,
+  5 Info.
+  * RC-1 (D18-01, Medium): the `rf` handler and catch-up must fail closed. Account deletion
+    cascades away the family row right after revoking it, so the ADR's handler closes nothing.
+  * RC-2 (D18-02, Medium): send `rf` inside the revoking transaction, and keep the direct local
+    `hub.revoke_families` after the commit.
+  * RC-3 (D18-03, Medium): a listener heartbeat. A half-open `LISTEN` connection is never
+    detected, and `try_recv` returns `Err` (not `None`) for resets and terminated backends.
+  * RC-4 (D18-04, Medium): leadership.
+    * Overlap is possible, so the ADR must say so.
+    * Fenced writes must check lock ownership in-statement, on a non-reconnecting
+      `PgConnection`.
+    * A lease check before each leader action.
+    * Add `tcp_user_timeout`.
+    * The 25 s/40 s bounds hold only on direct connections, not behind the Fly, Neon or
+      Supabase proxies.
+    * Re-entrancy: release by close or `pg_advisory_unlock_all`.
+  * RC-5 (D18-05/07, Low): the trust boundary is `CONNECT`, not "reads the whole database".
+    * `REVOKE CONNECT … FROM PUBLIC` and a dedicated role become a phase-3 prerequisite.
+    * A maintenance-liveness alert covers lock squatting and wedged leaders (GDPR jobs, the
+      ADR-0017 erasure backstop).
+  * RC-6 (D18-06, Low): state the three-tier revocation bound. In `postgres` mode,
+    `CSL_WS_REVALIDATE_S > 60` is a startup error.
+  * RE-1..RE-8 are recommendations:
+    * drop `u` from `hl`/`cq`;
+    * age bounds on hints;
+    * `single` mode also holds the role locks, and the mode switch happens at N = 1;
+    * guard and probe details;
+    * a config fingerprint;
+    * close sockets when the bus is down;
+    * aggregate monitoring fields and SEC-307/key-ring tests;
+    * correctness notes for Agent 08.
+* Agreed without change: Decision 3 (no shared rate-limit store for N ≤ 3; user-code math
+  reproduced, about 2.1·10⁻⁷), Decision 6 (ADR-0017 key ring per instance; nothing persists key
+  material), the 7,000-byte cap, maintenance concurrency safety (every job checked), and the
+  default `single` mode with only one idle connection added.
+
+### Files created/modified
+* `docs/reviews/adr-0018-design-review-2026-12-07.md` (new). It follows the ADR-0017 review
+  format (`adr-0017-design-review-2026-12-07.md`), as the lead asked, rather than a
+  `security-*.md` name.
+* This report.
+* DECISIONS.md, SECURITY.md and code are not edited. Agent 01 applies the RCs. SECURITY.md's
+  "Revoked sessions" row gets the bound at the implementation review.
+
+### Tests performed + results
+* Design review only; no code changed. The scratch-database checks are in §11 of the review;
+  the database and role were dropped afterwards.
+* `git diff --check`: clean.
+* `cargo fmt --all --check`: exit 0. Not otherwise affected: docs only.
+
+### Outstanding issues
+* ADR-0018 stays Proposed until RC-1..RC-6 are applied.
+* I review the implementation PRs (phases 1–2) against the checklist in §12 of the review.
+
+### Dependencies on other agents
+* **Agent 01:** apply RC-1..RC-6 to ADR-0018 (edits in §9 of the review). Optionally adopt
+  RE-1..RE-8.
+* **Agent 08:** at implementation, follow the RC wording and the §12 checklist. The D18-15 notes
+  cover:
+  * `received_at` for the engine feed;
+  * outbox insert order and the catch-up margin;
+  * catch-up on the FIFO task;
+  * highlight catch-up including `delivered`.
+* **Agent 12:** the two-instance harness gains these tests:
+  * account deletion (RC-1);
+  * a rolled-back revocation sends nothing (RC-2);
+  * a frozen-listener TCP relay (RC-3);
+  * the leader-overlap fenced-write test (RC-4).
+* **Agent 13:**
+  * a direct session endpoint per platform, or matching proxy keepalives (RC-4);
+  * the dedicated role and `REVOKE CONNECT … FROM PUBLIC` as a phase-3 gate (RC-5);
+  * a maintenance-liveness alert (RC-5);
+  * the mode switch at N = 1 (RE-3).
+* **Agent 10:** measure the `Goodbye` p99 and the failover time on a direct connection.
+
+### Recommended next steps
+1. The lead decides on the RCs. Agent 01 amends ADR-0018. I do a short follow-up check, as T2.51
+   did for ADR-0017.
+2. Implementation in phases 0–2 with the §12 checklist. Keep "exactly ONE machine" in the deploy
+   files until phase 3.
