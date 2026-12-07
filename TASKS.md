@@ -87,7 +87,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-44 Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
 - ✅ T2.13a (merged) Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
 - ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
-- ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
+- ▶ T2.13c (+ installer "Official CSL partner", F-47, P-H8) Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
 - ✅ R-M1 (T2.13a merged) Upload create holds global lock + pooled conn across R2 call (Agent 08)
 - ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job red until T2.13c desktop lock update) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
 - ✅ R-M4 (T2.12 merged) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
@@ -95,7 +95,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
 - ▶ (T2.15) F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
 - ⛔ F-46 Retention rule for match rosters/results kept after account deletion (CSL / owner decision)
-- ☐ F-47 Desktop: delete-dialog wording incl. kept match records (SEC-207), re-sign-in flow on `reauth_required` (SEC-204), WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
+- ▶ (T2.13c) F-47 Desktop: delete-dialog wording incl. kept match records (SEC-207), re-sign-in flow on `reauth_required` (SEC-204), WS 429 back-off with Retry-After, thumbnail ≥128 B (fold into T2.13c) (Agent 07)
 - ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
 - ☐ F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
 - ☐ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
@@ -103,7 +103,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02)
 - ☐ P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
-- ☐ P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
+- ▶ (T2.13c) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
 - ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
 - ☐ F-50 Uploader: typed `limit_bytes`/`tier` on UploadFailure; expose capacity-wait next-retry time in QueueEntry; auto-retry honours Retry-After for `daily_upload_cap`; decide auto re-queue of auth-failed uploads after re-login (Agent 06)
 - ☐ F-51 Backend: optional `sha256_verification=` filter on /v1/admin/highlights (Agent 08)
@@ -112,7 +112,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 ## Release blockers from security round 2
 - ▶ (T2.13b recorder/contracts → then desktop) SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
 - ✅ (T2.13a merged) SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
-- ☐ SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
+- ▶ (T2.13c) SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
 
 ## Release blockers from security round 1 (must close before pilot)
 - ☐ SEC-001 (H) Steam login state not bound to browser → `__Host-` cookie checked on callback; staff sessions shorter (SEC-005) — Agent 08
