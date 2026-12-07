@@ -6,6 +6,12 @@
 //! [`core::Core`] holds the app logic independent of Tauri; this file wires it to Tauri:
 //! events ([`TauriSink`]), tray, hotkeys, autostart, and a graceful shutdown on exit.
 
+// SEC-211: http loopback upload storage is for debug builds against a local backend only.
+#[cfg(all(feature = "dev-loopback", not(debug_assertions)))]
+compile_error!(
+    "the `dev-loopback` feature is dev only (http loopback upload storage); never build a release with it"
+);
+
 mod auth;
 mod commands;
 pub mod contracts_ext;
