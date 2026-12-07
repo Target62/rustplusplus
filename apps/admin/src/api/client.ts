@@ -20,6 +20,27 @@ export interface ApiClientOptions {
   session: Session;
   /** Injected for tests / the dev fixture adapter. Resolved lazily so global stubs work. */
   fetchImpl?: typeof fetch;
+  /**
+   * ADR-0017 client rule: retry a refresh with the SAME token (10 s per attempt, 30 s total) after
+   * a timeout, 408, 429, 5xx or transport error. Only safe once the server's idempotent retry
+   * window is deployed (`CSL_REFRESH_GRACE_S` > 0). Against today's server (grace 0) a retry after
+   * a committed rotation is token reuse and revokes the whole session, so this defaults to OFF:
+   * a transient failure then surfaces as "connection problem, retrying later" and the next
+   * refresh decides. See DECISIONS.md ADR-0017 (Agent 09 checklist, RC-10).
+   */
+  retryRefreshWithSameToken?: boolean;
+  /** Test seams for the retry loop. */
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export const REFRESH_ATTEMPT_TIMEOUT_MS = 10_000;
+export const REFRESH_TOTAL_BUDGET_MS = 30_000;
+
+function isTransientRefreshError(e: unknown): boolean {
+  if (!(e instanceof ApiRequestError)) return false;
+  if (e.kind === 'network') return true;
+  return e.status === 408 || e.status === 429 || e.status >= 500;
 }
 
 export function buildUrl(base: string, path: string, query?: Record<string, QueryValue>): string {
@@ -43,8 +64,14 @@ export class ApiClient {
   readonly session: Session;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch | undefined;
+  private readonly retryRefresh: boolean;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
 
   constructor(opts: ApiClientOptions) {
+    this.retryRefresh = opts.retryRefreshWithSameToken ?? false;
+    this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.now = opts.now ?? Date.now;
     this.session = opts.session;
     this.baseUrl = opts.baseUrl ?? '';
     this.fetchImpl = opts.fetchImpl;
@@ -152,13 +179,48 @@ export class ApiClient {
     }
   }
 
-  /** `POST /v1/auth/refresh` (public, rotating). Used by the session single-flight. */
+  /**
+   * `POST /v1/auth/refresh` (public, rotating). Used by the session single-flight.
+   * 10 s timeout per attempt (surfaces as code `timeout`). Retrying with the same token is
+   * behind {@link ApiClientOptions.retryRefreshWithSameToken} (default off, see there).
+   */
   async refreshTokens(refreshToken: string): Promise<TokenPair> {
-    return this.request('POST', '/v1/auth/refresh', {
-      auth: false,
-      body: { refresh_token: refreshToken },
-      decode: decodeTokenPair,
-    });
+    const start = this.now();
+    let delay = 1_000;
+    for (;;) {
+      try {
+        return await this.refreshAttempt(refreshToken);
+      } catch (e) {
+        const left = REFRESH_TOTAL_BUDGET_MS - (this.now() - start);
+        if (!this.retryRefresh || !isTransientRefreshError(e) || left <= delay) throw e;
+        await this.sleep(delay);
+        delay *= 2;
+      }
+    }
+  }
+
+  private async refreshAttempt(refreshToken: string): Promise<TokenPair> {
+    const ctl = new AbortController();
+    const flag = { timedOut: false };
+    const timer = setTimeout(() => {
+      flag.timedOut = true;
+      ctl.abort();
+    }, REFRESH_ATTEMPT_TIMEOUT_MS);
+    try {
+      return await this.request('POST', '/v1/auth/refresh', {
+        auth: false,
+        body: { refresh_token: refreshToken },
+        decode: decodeTokenPair,
+        signal: ctl.signal,
+      });
+    } catch (e) {
+      if (flag.timedOut && e instanceof ApiRequestError && e.kind === 'aborted') {
+        throw new ApiRequestError('network', 0, 'timeout', 'Refresh timed out');
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   get<T>(

@@ -62,6 +62,10 @@ export function isApiError(e: unknown): e is ApiRequestError {
 /** Human readable message for toasts and error states. */
 export function describeError(e: unknown): string {
   if (e instanceof ApiRequestError) {
+    // Refresh timeout or 408: the outcome is unknown, so the session is kept and retried later.
+    if (e.status === 408 || e.code === 'timeout') {
+      return 'Connection problem, retrying later.';
+    }
     if (e.isQuarantined) return QUARANTINED_MESSAGE;
     switch (e.code) {
       case 'network':
