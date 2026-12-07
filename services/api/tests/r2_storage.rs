@@ -41,6 +41,11 @@ fn pattern(len: usize) -> Vec<u8> {
 #[tokio::test]
 async fn register_upload_complete_against_s3_emulator() {
     let Ok(endpoint) = std::env::var("CSL_S3_TEST_ENDPOINT") else {
+        // CI sets CSL_REQUIRE_S3=1 so a missing emulator fails instead of passing vacuously (M-2).
+        assert!(
+            std::env::var_os("CSL_REQUIRE_S3").is_none(),
+            "CSL_REQUIRE_S3 is set but CSL_S3_TEST_ENDPOINT is not: the S3 emulator did not start"
+        );
         eprintln!("SKIP: CSL_S3_TEST_ENDPOINT not set");
         return;
     };
