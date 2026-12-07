@@ -1494,3 +1494,39 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 
 ### Recommended next steps
 * None required.
+
+## 2026-12-07 - T2.80 (review findings T77-02, T77-03, T77-04, T77-09 backend part)
+
+### Tasks completed
+* **T77-02** (`uploads.rs` reaper). Chosen option: HEAD after NotFound (the `ObjectStore` trait already has `head`, no new provider API). When `abort_multipart` answers NotFound, the reaper HEADs the clip key; if the object exists the session was assembled by a `complete` and the row is left alone (counted in new `ReapReport.assembled_at_provider`, no abort, no clip reset, no quota release, no audit). Simpler than a `completing_at` state, needs no change in `complete`, and also covers a `complete` whose answer was lost. Doc comment rewritten. Residual: a row whose object was assembled but never committed stays active (the reaper skips it each run, quota stays held) until the client retries `complete`; that is the correct state (the bytes exist).
+* **T77-03.** Reaper reworked into claim (single `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING`, sets a 10 min lease in `reap_next_at`) -> provider call with no lock/transaction -> finalize (tx, re-lock, re-check state still active, abort row, reset clip, audit). Failure: `reap_attempts+1`, `reap_next_at = now + min(15min * 2^attempts, 24h)`; rows in backoff are excluded from the claim so newer uploads proceed. A run ends after `batch` handled uploads (failures no longer count), 10 provider failures, or a 10 min budget (`reap_stale_uploads_within` for tests). Migration `20261218100001_t280_upload_reap_backoff.sql` (new file, forward-only).
+* **T77-04.** Key-ring tick now runs in its own task (`maintenance::spawn_key_ticker`, same stop channel); removed from the job `select!`. `crypto.rs` doc updated. `EpochKeyRing::holds` is now `pub` (was cfg(test)) so tests can observe the tick.
+* **T77-09 (backend).** Wired, not removed: `CSL_RL_DEVICE_POLL_IP_PER_MIN` is read in `config.rs` (the `rl_device_poll_ip_per_min` field and the `DevicePollIp` bucket already existed); ratelimit.rs doc is now true. Unvalidated beyond number parsing (0 follows the other RL vars).
+
+### Files
+* Created: `services/api/migrations/20261218100001_t280_upload_reap_backoff.sql`, `services/api/tests/t280_backend.rs`.
+* Modified: `services/api/src/uploads.rs`, `maintenance.rs`, `crypto.rs`, `config.rs`, `dev_store.rs` (test double: `fail_abort_ids`), `services/api/README.md`, `services/api/tests/f77_upload_reaper.rs`.
+
+### Tests
+* New: `an_upload_assembled_at_the_provider_is_not_reaped` (store complete_multipart, then reap), `reaper_skips_an_upload_assembled_on_a_real_s3_api` (moto: real part PUTs, complete_multipart, NoSuchUpload on abort, HEAD finds object), `failing_old_uploads_back_off_and_do_not_starve_newer_ones`, `a_run_is_bounded_by_failures_and_by_time`, `the_key_tick_fires_while_a_long_maintenance_job_runs` (key period 1 s state, pending deletions 1.5 s each; key erased while job still running).
+* Existing race test (c) (explicit row lock skipped) kept: it still tests SKIP LOCKED on the claim.
+* Results: fmt clean; clippy --workspace --all-targets -D warnings clean; `cargo test -p csl-api` (PG16 + own moto on 5187, CSL_REQUIRE_S3=1): 277 passed, 0 failed, 1 ignored.
+
+### Outstanding issues
+* The key-tick test needs a state built without `Config::validate` (production minimum G is 30 s).
+
+### Dependencies on other agents
+* Lead: API.md/env.example lines below. Agent 13: T77-09 script half (scan `crates/csl-storage/src`) is theirs.
+  * env.example: `#CSL_RL_DEVICE_POLL_IP_PER_MIN=600` (next to `CSL_RL_UPLOAD_COMPLETE_PER_MIN`).
+  * API.md (upload reaper / ops section): "The stuck-upload reaper never aborts an upload the storage provider has already assembled (it HEADs the object after a NoSuchUpload); a provider failure backs that upload off 15 min doubling up to 24 h, and a run stops after 10 provider failures or 10 minutes."
+  * No public API shape changed.
+
+### Recommended next steps
+* None required.
+
+### T2.80 follow-up: stale object must not pin an upload (coordinator review)
+* `ObjectStore::head` returns only `size_bytes`, `etag`, `content_type`: no `Last-Modified`, so the requested timestamp check is not possible without adding a field to `csl-storage` (not my path, not invented). Used instead: (1) skip only if the HEAD size equals the upload's declared `size_bytes`; (2) hard bound: an upload older than reap age + 7 days (`REAP_ASSEMBLED_GRACE`) is reaped even if a matching object exists; the object is kept, audit details carry `assembled_object_kept: true`, and `ReapReport.assembled_object_kept` counts it.
+* Residual: a stale object of the same size from an older attempt still delays the reap by up to 7 days (quota held meanwhile), then resolves.
+* Test `a_stale_object_does_not_pin_an_upload_forever` (memory store: wrong-size object reaped; matching object skipped; past the hard bound reaped, object kept, audit flag set). The moto test (matching size, skipped) still passes; moto has no Last-Modified in `ObjectHead`, so no moto timestamp test.
+* Results: fmt clean, clippy clean, `cargo test -p csl-api` (PG16 + moto 5187, CSL_REQUIRE_S3=1): 278 passed, 0 failed, 1 ignored.
+* Request for Agent 06/storage owner (optional): expose `last_modified` in `ObjectHead` to allow the `created_at - 5 min` check.

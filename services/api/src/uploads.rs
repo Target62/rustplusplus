@@ -496,56 +496,156 @@ pub async fn abort_stale_reservations(state: &AppState) -> Result<u64, sqlx::Err
 pub struct ReapReport {
     /// Uploads moved to `aborted`.
     pub reaped: u64,
-    /// Uploads left for the next run because the provider abort failed (not `NotFound`).
+    /// Uploads whose provider abort failed (not `NotFound`); they back off exponentially.
     pub provider_abort_failed: u64,
+    /// Uploads left alone because the provider had already assembled the object (a `complete`
+    /// is in flight or its answer was lost); see [`reap_stale_uploads`].
+    pub assembled_at_provider: u64,
+    /// Uploads reaped although an object of the declared size exists at the key, because they
+    /// passed the hard bound ([`REAP_ASSEMBLED_GRACE`]); the object is kept.
+    pub assembled_object_kept: u64,
 }
+
+/// Lease a claimed row holds against other reaper runs while the provider is being called.
+const REAP_LEASE_MS: i64 = 10 * 60_000;
+/// First backoff after a provider failure; doubles per consecutive failure up to the cap.
+const REAP_BACKOFF_BASE_MS: i64 = 15 * 60_000;
+const REAP_BACKOFF_CAP_MS: i64 = 24 * 3_600_000;
+/// Provider failures after which one run stops (a brown-out: do not burn the run on it).
+const REAP_MAX_FAILURES_PER_RUN: u64 = 10;
+/// Wall-clock budget of one run (checked between uploads; one provider call can add its own
+/// request timeout on top).
+const REAP_RUN_BUDGET: Duration = Duration::from_secs(10 * 60);
+
+/// An upload this much older than the reap age is reaped even if an object exists at its key
+/// (a stale object of an earlier attempt must not pin the upload, its quota and the clip's
+/// `uploading` state forever). The object is kept.
+const REAP_ASSEMBLED_GRACE: Duration = Duration::from_secs(7 * 86_400);
+
+type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64, i64);
 
 /// Maintenance (F-77): abort uploads still in `created`/`uploading` more than `older_than`
 /// after they were created (the bucket's abort-incomplete-multipart lifecycle would drop the
 /// parts anyway, leaving the row and the clip's `uploading` slot, i.e. its quota, stuck).
 ///
-/// One upload per transaction: `FOR UPDATE SKIP LOCKED` claims it (a row a live request holds
-/// is never waited for, so this cannot block or deadlock with it), the provider session is
-/// aborted (best effort: `NotFound` / `NoSuchUpload` is success; any other error leaves the
-/// row for the next run), then, like a client abort, the row becomes `aborted` and the clip
-/// returns to `not_uploaded` unless it has another active upload. An audit row `upload.reaped`
-/// is written in the same transaction. A `complete` racing the reaper either commits first
-/// (the reaper no longer matches it) or finds the row `aborted` and gets the same `409 upload
-/// was aborted` a client abort gives.
+/// Per upload, in three steps, none of which holds a lock across a provider call (T77-03):
+/// 1. **Claim**: one statement picks the oldest eligible row (`FOR UPDATE SKIP LOCKED`, so a
+///    row a live request holds is never waited for) and sets `reap_next_at` to a short lease.
+/// 2. **Provider**: `abort_multipart`. `NotFound` / `NoSuchUpload` means either the session
+///    expired or a `complete` already assembled it. The two are told apart with `HEAD` on the
+///    object key (T77-02): if the object exists the row is left alone for `complete` (or a
+///    later run) and nothing is reset. Any other error (or a failing `HEAD`) records
+///    `reap_attempts` and an exponential `reap_next_at` backoff (15 min doubling, cap 24 h) so
+///    the row moves behind newer ones.
+/// 3. **Finalize**: a transaction re-locks the row and re-checks that it is still
+///    `created`/`uploading` (a `complete` or client abort may have won meanwhile), then, like
+///    a client abort, the row becomes `aborted`, the clip returns to `not_uploaded` unless it
+///    has another active upload, and an `upload.reaped` audit row is written.
+///
+/// `ObjectStore::head` returns only size, etag and content type (no `Last-Modified`), so "the
+/// object belongs to this upload" is judged by its size equalling the upload's declared size,
+/// bounded by age: an upload older than `older_than` + [`REAP_ASSEMBLED_GRACE`] is reaped
+/// even if such an object exists (the object is kept, the audit row says
+/// `assembled_object_kept`), so a stale object cannot pin an upload for good.
+///
+/// A run ends after `batch` uploads were handled (reaped or skipped as assembled), after
+/// [`REAP_MAX_FAILURES_PER_RUN`] provider failures, or after [`REAP_RUN_BUDGET`].
 pub async fn reap_stale_uploads(
     state: &AppState,
     older_than: Duration,
     batch: i64,
 ) -> Result<ReapReport, sqlx::Error> {
+    reap_stale_uploads_within(state, older_than, batch, REAP_RUN_BUDGET).await
+}
+
+/// [`reap_stale_uploads`] with an explicit run budget (tests).
+pub async fn reap_stale_uploads_within(
+    state: &AppState,
+    older_than: Duration,
+    batch: i64,
+    budget: Duration,
+) -> Result<ReapReport, sqlx::Error> {
     let cutoff = now_ms() - i64::try_from(older_than.as_millis()).unwrap_or(i64::MAX);
+    let started = std::time::Instant::now();
+    let hard_cutoff = cutoff - i64::try_from(REAP_ASSEMBLED_GRACE.as_millis()).unwrap_or(i64::MAX);
     let mut report = ReapReport::default();
-    let mut skipped: Vec<Uuid> = Vec::new();
-    for _ in 0..batch {
-        let mut tx = state.db.begin().await?;
-        let row: Option<(Uuid, Uuid, Uuid, String, String, String, i64)> = sqlx::query_as(
-            "SELECT id, clip_id, owner_id, object_key, provider_upload_id, state, created_at
-               FROM uploads
-              WHERE state IN ('created', 'uploading') AND created_at < $1
-                AND id <> ALL($2)
-              ORDER BY created_at
-              LIMIT 1
-                FOR UPDATE SKIP LOCKED",
+    let mut handled: i64 = 0;
+    while handled < batch
+        && report.provider_abort_failed < REAP_MAX_FAILURES_PER_RUN
+        && started.elapsed() < budget
+    {
+        let now = now_ms();
+        let claimed: Option<ReapClaim> = sqlx::query_as(
+            "UPDATE uploads SET reap_next_at = $3
+              WHERE id = (SELECT id FROM uploads
+                           WHERE state IN ('created', 'uploading') AND created_at < $1
+                             AND reap_next_at <= $2
+                           ORDER BY created_at
+                           LIMIT 1
+                             FOR UPDATE SKIP LOCKED)
+          RETURNING id, clip_id, owner_id, object_key, provider_upload_id, state, created_at,
+                    size_bytes",
         )
         .bind(cutoff)
-        .bind(&skipped)
-        .fetch_optional(&mut *tx)
+        .bind(now)
+        .bind(now + REAP_LEASE_MS)
+        .fetch_optional(&state.db)
         .await?;
-        let Some((id, clip_id, owner_id, key, provider_id, prev_state, created_at)) = row else {
+        let Some((id, clip_id, owner_id, key, provider_id, prev_state, created_at, declared)) =
+            claimed
+        else {
             break;
         };
-        match state.store.abort_multipart(&key, &provider_id).await {
-            Ok(()) | Err(StorageError::NotFound) => {}
-            Err(e) => {
-                tracing::warn!(upload = %id, error = %e, "stale upload: provider abort failed; retrying next run");
-                report.provider_abort_failed += 1;
-                skipped.push(id);
+        let mut kept = false;
+        let provider = match state.store.abort_multipart(&key, &provider_id).await {
+            Ok(()) => Ok(false),
+            Err(StorageError::NotFound) => state
+                .store
+                .head(&key)
+                .await
+                .map(|h| h.is_some_and(|h| i64::try_from(h.size_bytes) == Ok(declared))),
+            Err(e) => Err(e),
+        };
+        match provider {
+            Ok(false) => {}
+            Ok(true) if created_at >= hard_cutoff => {
+                tracing::info!(upload = %id, "stale upload already assembled at the provider; leaving it for complete");
+                report.assembled_at_provider += 1;
+                handled += 1;
                 continue;
             }
+            Ok(true) => kept = true,
+            Err(e) => {
+                tracing::warn!(upload = %id, error = %e, "stale upload: provider call failed; backing off");
+                sqlx::query(
+                    "UPDATE uploads
+                        SET reap_attempts = reap_attempts + 1,
+                            reap_next_at = $2 + LEAST($3 * (1::bigint << LEAST(reap_attempts, 7)), $4)
+                      WHERE id = $1",
+                )
+                .bind(id)
+                .bind(now_ms())
+                .bind(REAP_BACKOFF_BASE_MS)
+                .bind(REAP_BACKOFF_CAP_MS)
+                .execute(&state.db)
+                .await?;
+                report.provider_abort_failed += 1;
+                continue;
+            }
+        }
+        let mut tx = state.db.begin().await?;
+        let still_active: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM uploads
+              WHERE id = $1 AND state IN ('created', 'uploading')
+                FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still_active.is_none() {
+            // A complete or a client abort committed first; nothing left to do.
+            tx.rollback().await?;
+            continue;
         }
         let now = now_ms();
         sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
@@ -565,11 +665,14 @@ pub async fn reap_stale_uploads(
             "owner_id": owner_id,
             "state": prev_state,
             "age_s": (now - created_at) / 1000,
+            "assembled_object_kept": kept,
         }))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         report.reaped += 1;
+        report.assembled_object_kept += u64::from(kept);
+        handled += 1;
     }
     Ok(report)
 }

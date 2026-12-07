@@ -374,6 +374,24 @@ impl Maintenance {
     }
 }
 
+/// The ADR-0017 key-ring tick loop, independent of the job loop.
+fn spawn_key_ticker(
+    state: AppState,
+    every: Duration,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut t = ticker(Some(every));
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop) => return,
+                () = tick(&mut t) => state.refresh_keys.tick(),
+            }
+        }
+    })
+}
+
 /// Start the maintenance tasks: the main job loop and the sha256 verifier loop. Each run is
 /// supervised ([`supervised`]): a panic is logged and counted, and the loop goes on.
 pub fn spawn(state: AppState) -> Maintenance {
@@ -381,6 +399,15 @@ pub fn spawn(state: AppState) -> Maintenance {
     let mut tasks: Vec<_> = spawn_verifier(state.clone(), stop.clone())
         .into_iter()
         .collect();
+    // ADR-0017 (T77-04): the key-ring tick runs in its own task so a long maintenance job
+    // cannot delay it; an idle process still drops expired derivation keys within one tick.
+    if state.cfg.refresh_grace_s > 0 {
+        tasks.push(spawn_key_ticker(
+            state.clone(),
+            crate::crypto::tick_every(state.cfg.refresh_grace_s),
+            stop.clone(),
+        ));
+    }
     let mut stop_main = stop;
     tasks.push(tokio::spawn(async move {
         let m = state.cfg.maintenance.clone();
@@ -391,10 +418,6 @@ pub fn spawn(state: AppState) -> Maintenance {
             upload_reaper_s = m.upload_reaper_every.map(|d| d.as_secs()),
             sha256_s = m.sha256.every.map(|d| d.as_secs()),
             "maintenance scheduled"
-        );
-        let mut key_t = ticker(
-            (state.cfg.refresh_grace_s > 0)
-                .then(|| crate::crypto::tick_every(state.cfg.refresh_grace_s)),
         );
         let (mut prune_t, mut del_t, mut ret_t, mut reap_t) = (
             ticker(m.prune_every),
@@ -414,8 +437,6 @@ pub fn spawn(state: AppState) -> Maintenance {
                     }
                     log_refresh_stats(&state);
                 }
-                // ADR-0017: an idle process still drops expired derivation keys.
-                () = tick(&mut key_t) => state.refresh_keys.tick(),
                 () = tick(&mut del_t) => match supervised("pending_deletions", run_pending_deletions(&state)).await {
                     Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
                     Some(Ok(_)) | None => {}
@@ -426,6 +447,8 @@ pub fn spawn(state: AppState) -> Maintenance {
                         tracing::info!(
                             reaped = r.reaped,
                             provider_abort_failed = r.provider_abort_failed,
+                            assembled_at_provider = r.assembled_at_provider,
+                            assembled_object_kept = r.assembled_object_kept,
                             "reaped stuck uploads"
                         );
                     }
