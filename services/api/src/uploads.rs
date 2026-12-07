@@ -491,6 +491,89 @@ pub async fn abort_stale_reservations(state: &AppState) -> Result<u64, sqlx::Err
     Ok(u64::try_from(clips.len()).unwrap_or(0))
 }
 
+/// Outcome of one [`reap_stale_uploads`] run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    /// Uploads moved to `aborted`.
+    pub reaped: u64,
+    /// Uploads left for the next run because the provider abort failed (not `NotFound`).
+    pub provider_abort_failed: u64,
+}
+
+/// Maintenance (F-77): abort uploads still in `created`/`uploading` more than `older_than`
+/// after they were created (the bucket's abort-incomplete-multipart lifecycle would drop the
+/// parts anyway, leaving the row and the clip's `uploading` slot, i.e. its quota, stuck).
+///
+/// One upload per transaction: `FOR UPDATE SKIP LOCKED` claims it (a row a live request holds
+/// is never waited for, so this cannot block or deadlock with it), the provider session is
+/// aborted (best effort: `NotFound` / `NoSuchUpload` is success; any other error leaves the
+/// row for the next run), then, like a client abort, the row becomes `aborted` and the clip
+/// returns to `not_uploaded` unless it has another active upload. An audit row `upload.reaped`
+/// is written in the same transaction. A `complete` racing the reaper either commits first
+/// (the reaper no longer matches it) or finds the row `aborted` and gets the same `409 upload
+/// was aborted` a client abort gives.
+pub async fn reap_stale_uploads(
+    state: &AppState,
+    older_than: Duration,
+    batch: i64,
+) -> Result<ReapReport, sqlx::Error> {
+    let cutoff = now_ms() - i64::try_from(older_than.as_millis()).unwrap_or(i64::MAX);
+    let mut report = ReapReport::default();
+    let mut skipped: Vec<Uuid> = Vec::new();
+    for _ in 0..batch {
+        let mut tx = state.db.begin().await?;
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, i64)> = sqlx::query_as(
+            "SELECT id, clip_id, owner_id, object_key, provider_upload_id, state, created_at
+               FROM uploads
+              WHERE state IN ('created', 'uploading') AND created_at < $1
+                AND id <> ALL($2)
+              ORDER BY created_at
+              LIMIT 1
+                FOR UPDATE SKIP LOCKED",
+        )
+        .bind(cutoff)
+        .bind(&skipped)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, clip_id, owner_id, key, provider_id, prev_state, created_at)) = row else {
+            break;
+        };
+        match state.store.abort_multipart(&key, &provider_id).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(e) => {
+                tracing::warn!(upload = %id, error = %e, "stale upload: provider abort failed; retrying next run");
+                report.provider_abort_failed += 1;
+                skipped.push(id);
+                continue;
+            }
+        }
+        let now = now_ms();
+        sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        reset_idle_clips(&mut tx, &[clip_id]).await?;
+        sqlx::query(
+            "INSERT INTO audit_log (at, actor_user_id, action, target_type, target_id, details)
+             VALUES ($1, NULL, 'upload.reaped', 'upload', $2, $3)",
+        )
+        .bind(now)
+        .bind(id.to_string())
+        .bind(serde_json::json!({
+            "clip_id": clip_id,
+            "owner_id": owner_id,
+            "state": prev_state,
+            "age_s": (now - created_at) / 1000,
+        }))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        report.reaped += 1;
+    }
+    Ok(report)
+}
+
 /// `POST /v1/uploads/{id}/parts` — presigned PUT URLs (TTL <= 15 min).
 pub async fn presign(
     State(state): State<AppState>,

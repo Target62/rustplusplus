@@ -149,6 +149,11 @@ pub struct Config {
     /// Active uploads created longer ago than this no longer count towards the cap (abandoned;
     /// the bucket lifecycle aborts them) (`CSL_UPLOAD_INFLIGHT_STALE_S`, default 12 h).
     pub upload_inflight_stale: Duration,
+    /// F-77: an upload still in `created`/`uploading` this long after it was created is
+    /// reaped by the maintenance job (`CSL_UPLOAD_REAP_AFTER_S`, default 3 days = the bucket's
+    /// abort-incomplete-multipart lifecycle, `infra/terraform/r2` `multipart_abort_after_days`;
+    /// 1 h..=365 d and at least `CSL_UPLOAD_INFLIGHT_STALE_S`).
+    pub upload_reap_after: Duration,
     /// m-8: how long `DELETE /v1/me` spends deleting the account's objects before it answers;
     /// what is left stays queued for the maintenance job. Below the 30 s request timeout so a
     /// slow store never turns an erasure into a 504. Not an environment variable (tests).
@@ -248,6 +253,7 @@ impl Config {
             maintenance: crate::maintenance::MaintenanceConfig::default(),
             upload_inflight_max_bytes: 256 * GIB,
             upload_inflight_stale: Duration::from_secs(12 * 3600),
+            upload_reap_after: Duration::from_secs(3 * 86_400),
             account_delete_inline_budget: Duration::from_secs(10),
             refresh_grace_s: 0,
             refresh_grace_allow_local_ip: false,
@@ -393,6 +399,11 @@ impl Config {
             opt("CSL_UPLOAD_INFLIGHT_STALE_S"),
             c.upload_inflight_stale.as_secs(),
         )?);
+        c.upload_reap_after = Duration::from_secs(num(
+            "CSL_UPLOAD_REAP_AFTER_S",
+            opt("CSL_UPLOAD_REAP_AFTER_S"),
+            c.upload_reap_after.as_secs(),
+        )?);
         c.access_ttl_s = num("CSL_ACCESS_TTL_S", opt("CSL_ACCESS_TTL_S"), c.access_ttl_s)?;
         c.refresh_grace_s = num(
             "CSL_REFRESH_GRACE_S",
@@ -522,6 +533,14 @@ impl Config {
         }
         if self.upload_inflight_stale < Duration::from_secs(900) {
             bail!("CSL_UPLOAD_INFLIGHT_STALE_S must be at least 900 (presigned URL lifetime)");
+        }
+        if !(Duration::from_secs(3600)..=Duration::from_secs(365 * 86_400))
+            .contains(&self.upload_reap_after)
+        {
+            bail!("CSL_UPLOAD_REAP_AFTER_S must be 3600..=31536000 (1 hour to 365 days)");
+        }
+        if self.upload_reap_after < self.upload_inflight_stale {
+            bail!("CSL_UPLOAD_REAP_AFTER_S must be >= CSL_UPLOAD_INFLIGHT_STALE_S");
         }
         if self.tls_terminated_upstream && !self.public_base_url.starts_with("https://") {
             tracing::warn!(
@@ -733,6 +752,7 @@ mod tests {
             ("CSL_TLS_TERMINATED_UPSTREAM", "true"),
             ("CSL_UPLOAD_INFLIGHT_MAX_BYTES", "0"),
             ("CSL_UPLOAD_INFLIGHT_STALE_S", "3600"),
+            ("CSL_UPLOAD_REAP_AFTER_S", "7200"),
             ("CSL_MAINT_DELETIONS_INTERVAL_S", "0"),
             ("CSL_MAINT_RETENTION_INTERVAL_S", "7200"),
             ("CSL_MAINT_RETENTION_BATCH", "50"),
@@ -741,6 +761,7 @@ mod tests {
         assert!(c.tls_terminated_upstream);
         assert_eq!(c.upload_inflight_max_bytes, 0);
         assert_eq!(c.upload_inflight_stale, Duration::from_secs(3600));
+        assert_eq!(c.upload_reap_after, Duration::from_secs(7200));
         assert_eq!(c.maintenance.deletions_every, None, "0 disables a job");
         assert_eq!(
             c.maintenance.retention_every,
@@ -873,6 +894,13 @@ mod tests {
         assert!(with(("CSL_TLS_TERMINATED_UPSTREAM", "perhaps")).is_err());
         assert!(with(("CSL_UPLOAD_INFLIGHT_MAX_BYTES", "1024")).is_err());
         assert!(with(("CSL_UPLOAD_INFLIGHT_STALE_S", "60")).is_err());
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "3599")).is_err());
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "31536001")).is_err());
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "0")).is_err());
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "3d")).is_err());
+        // below the capacity-staleness window (default 12 h)
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "7200")).is_err());
+        assert!(with(("CSL_UPLOAD_REAP_AFTER_S", "172800")).is_ok());
         assert!(with(("CSL_MAINT_RETENTION_INTERVAL_S", "soon")).is_err());
         assert!(with(("CSL_MAINT_DELETIONS_BATCH", "0")).is_err());
         assert!(Config::from_lookup(env(&[("CSL_DATABASE_URL", "x")])).is_err());
