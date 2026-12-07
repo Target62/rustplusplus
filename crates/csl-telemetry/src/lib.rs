@@ -8,6 +8,8 @@
 //! * [`batch`] - structural validation; [`replay`] - `seq` replay protection.
 //! * [`directory`] - CSL player/team/tournament/match lookups and account linking
 //!   ([`directory::StaticDirectory`], and a client for the *proposed* CSL API).
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
 
 pub mod batch;
 pub mod directory;

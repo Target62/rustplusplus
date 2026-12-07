@@ -4,6 +4,8 @@
 //! (Agent 08); its signatures were frozen for P1; T2.2b (Agent 08b) added the signed part length (SEC-006),
 //! `list_parts_detailed`, `presign_put` (thumbnails) and GET response overrides (SEC-014).
 //! The desktop never sees credentials: it only receives presigned URLs produced here.
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
 
 use std::time::Duration;
 

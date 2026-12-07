@@ -23,6 +23,8 @@
 //!
 //! `cargo test --release -p csl-uploader` is intentionally unsupported (R-13): the tests need the
 //! feature, which a release build must never contain. Run csl-uploader tests in the dev profile.
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
 
 // SEC-304c: http loopback upload storage is for debug builds against a local backend only
 // (mirrors the desktop's SEC-211 guard). Release builds with the feature must not compile.

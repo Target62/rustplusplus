@@ -25,6 +25,8 @@
 //!   realtime messages, error codes, team format/region) have an `Unknown`/`Other` catch-all
 //!   (`#[serde(other)]`); receivers ignore it. Desktop <-> recorder IPC instead rejects version
 //!   skew with a `Hello` handshake ([`recorder::IPC_PROTOCOL_VERSION`]). DECISIONS.md ADR-0011.
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
 
 pub mod api;
 pub mod audio_names;

@@ -88,6 +88,8 @@
 //! the caller (e.g. the deployment's), starting from [`EngineSnapshot::config`] to change
 //! single fields. Layout changes stay additive (new fields default), so every snapshot with
 //! `version == SNAPSHOT_VERSION` restores; `tests/fixtures/` pins one written before P-H5.
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
 
 pub mod config;
 mod engine;
