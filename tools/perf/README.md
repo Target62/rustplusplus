@@ -44,11 +44,24 @@ $B/recorder_run target/release/csl-recorder v144.h264 a.aac 144 600 5 150 2048
 ## csl-api (PostgreSQL 16)
 ```bash
 pg_ctlcluster 16 main start
-createdb csl_perf                          # then start csl-api against it with the migrations applied,
-                                           # CSL_MAINT_SHA256_INTERVAL_S=0, raised rate limits, dummy R2 endpoint
+createdb csl_perf
+cargo build --release -p csl-api --bin csl-api   # from the repo root, same CARGO_TARGET_DIR
+# Start the server first: it applies the migrations at start (CSL_AUTO_MIGRATE defaults to true).
+# Dummy R2 values only (nothing is uploaded; presign is local SigV4). The key is a throwaway.
+env CSL_DATABASE_URL=postgres://postgres:postgres@localhost:5432/csl_perf \
+    CSL_PUBLIC_BASE_URL=http://localhost:18722 CSL_BIND_ADDR=127.0.0.1:18722 \
+    CSL_SECRET_KEY=$(openssl rand -hex 32) CSL_MAINT_SHA256_INTERVAL_S=0 \
+    CSL_R2_ENDPOINT=http://127.0.0.1:9 CSL_R2_BUCKET=perf-dummy \
+    CSL_R2_ACCESS_KEY_ID=perf-dummy CSL_R2_SECRET_ACCESS_KEY=perf-dummy \
+    CSL_RL_PRESIGN_USER_PER_MIN=1000000 \
+    nice -n -5 $B/csl-api > api.log 2>&1 &
+# Telemetry only (T2.22 re-run used --n 200, as T3.2 did):
+#   tools/perf/cpusplit.sh $B/api_load run --base http://127.0.0.1:18722 --seed seed.json --scenario telemetry --n 200
 $B/api_load seed --db postgres://postgres:postgres@localhost:5432/csl_perf --out seed.json --clips 100000
 $B/api_load run --base http://127.0.0.1:<port> --seed seed.json --scenario all
 tools/perf/cpusplit.sh <command>           # csl-api vs postgres CPU seconds during a command
+# cpusplit caveats: it takes the first `csl-api` process (check `pgrep -a -x csl-api` shows only yours)
+# and sums every postgres process on the host, so other databases in use inflate the postgres figure.
 ```
 EXPLAIN plans: `ALTER DATABASE csl_perf SET session_preload_libraries='auto_explain'`, set
 `auto_explain.log_min_duration=0`, `auto_explain.log_analyze=on`, run the scenarios, read the PG log;
