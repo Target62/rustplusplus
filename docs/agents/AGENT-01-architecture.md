@@ -747,3 +747,128 @@ Applied the lead-approved edits from the "T2.51 follow-up" section of
 2. Agent 08 starts with phase 0: config, guard, migration and the separate refresh-counter
    ticker. Nothing changes in `single` mode.
 3. Agent 01 updates API.md and ARCHITECTURE.md §8 when phase 1 and phase 2 merge.
+
+## 2026-12-07 — T2.69: ADR-0018 amended after the Agent 11 design review (RC-1..RC-6, RE-1..RE-8)
+
+### Tasks completed
+Amended ADR-0018 in place from `docs/reviews/adr-0018-design-review-2026-12-07.md` (T2.68).
+Status stays **Proposed** (lead approves). Added the line "Review status: T2.68 Agent 11:
+approve with RC-1..RC-6 — applied in T2.69" and a review note naming what was adopted.
+
+Required changes (all applied):
+* **RC-1** (D18-01): the `rf` handler closes every listed local socket whose family is *not*
+  returned by `revoked_at IS NULL AND expires_at > $now` (missing row = revoked; the
+  `family_alive` predicate). Catch-up step 1 closes sockets whose family is missing, revoked or
+  expired. Agent 12 test 1 adds account deletion; test 5(c) and Agent 08 task 7 delete the family
+  during the gap.
+* **RC-2** (D18-02): `rf` is sent inside the revoking transaction (chunked) in `revoke_family`,
+  `revoke_user_families` and the reuse branch; the origin also calls `hub.revoke_families`
+  directly after the commit. Agent 08 task 8 tests a rolled-back revocation and the origin with
+  its listener stopped. Failure-mode row added.
+* **RC-3** (D18-03): `hb` kind (`i`, `n`) every 5 s over the main pool, echo expected within
+  10 s; missing echo, overflow, `Ok(None)` and any `Err` from `try_recv` are a loss (sqlx 0.8.6
+  semantics stated); supervised task restarted with catch-up; readiness 503 when the echo is
+  older than 15 s; listener sets the Decision 4 TCP settings incl. `tcp_user_timeout`. Frozen
+  listener via TCP relay in Agent 12 test 5(b) and Agent 08 task 6.
+* **RC-4** (D18-04): (a) "never act at the same time" replaced by an explicit overlap statement;
+  (b) leader session is one dedicated `PgConnection`, never reconnected while holding a role,
+  demote-then-close on any error, same-statement `pg_locks`/`pg_backend_pid()` ownership
+  predicate on every fenced write (SQL included; fencing epoch row allowed as alternative), 0-row
+  snapshot/stats write demotes, release by close or `pg_advisory_unlock_all()`, no lock retry on
+  the same session; (c) lease check (< 8 s since last heartbeat, monotonic) before every leader
+  action; (d) `tcp_user_timeout = 25000`, `SHOW` check with `warn`, the 25 s and 40 s bounds valid
+  only on a direct TCP connection, proxy timeout otherwise, Agent 13 documents a direct endpoint
+  per platform; (e) Agent 12 test 4 and Agent 08 task 13: terminated backend's next fenced write
+  writes nothing before it demotes, plus a freeze/overlap test. The 35 s/40 s inconsistency is
+  resolved to 40 s everywhere.
+* **RC-5** (D18-05, D18-07): security text now states the trust boundary is `CONNECT` (LISTEN
+  with timing metadata, NOTIFY, advisory locks without grants; verified); a dedicated API role,
+  `REVOKE CONNECT … FROM PUBLIC` and a list of other connecting roles are a phase-3 prerequisite
+  (Agent 13 task 3); maintenance liveness: `maintenance_runs.last_success_at` per job, Agent 13
+  alerts (no maintenance leader > 2 min, last success > 3 × interval), elector logs `error` for a
+  role lock held by a backend that is not a live instance's leader session (pid recorded in
+  `api_instances`). The ADR-0012 text is corrected: content holds no live-round information, but
+  existence and timing of messages do.
+* **RC-6** (D18-06): revocation bound table added to Decision 2 (bus healthy p99 ≤ 1 s; lost
+  notification ≤ ~15 s and ≤ `CSL_WS_REVALIDATE_S`; DB unreachable ≤ F-45 access-token lifetime),
+  with the note that revalidation keeps sockets on a DB error. `CSL_WS_REVALIDATE_S > 60` is a
+  startup error in `postgres` mode (Decision 1, Agent 08 task 1); `single` unchanged.
+
+Recommended changes:
+* **RE-1** adopted: `u` dropped from `hl` and `cq`; owner from the row; one PK read per message on
+  instances with sockets. I also dropped `s` from `in` (the row's `server_id` is authoritative per
+  RE-2, so `s` was unused and only exposed per-server timing). Please confirm, Agent 11.
+* **RE-2** adopted: `hl` ignored unless `detected`/`delivered` and < 5 min old; `cq` < 10 min;
+  `in` takes `server_id` from the row, processed set kept 10 min, engine leader per-server
+  watermark outside catch-up.
+* **RE-3** adopted: the `single` guard connection also tries/holds `CSLLDENG` and `CSLLDMNT`;
+  "switch the mode at N = 1" stated in Decision 1, rollout and Agent 13's README section.
+* **RE-4** adopted: guard on a dedicated `PgConnection`, started only from `serve`, postgres-mode
+  check every 60 s (on the leader session), `warn` with backoff on failure; startup probe
+  `NOTIFY` sent over the main pool.
+* **RE-5** adopted: `config_fp` (SHA-256 of security-relevant settings) and `key_check`
+  (HMAC-SHA256(`CSL_SECRET_KEY`, "csl-kcv|v1"), 8 bytes) as two columns so the log can say which
+  differs; `error` every 60 s and a health flag.
+* **RE-6** adopted in part: close sockets with `Goodbye{server_shutdown}` after 30 s of listener
+  failure only while the pool answers and another instance is live. Declined for an instance that
+  cannot reach the database: nothing reaches its sockets meanwhile, catch-up closes revoked ones
+  on return, and a cluster-wide outage would turn it into a reconnect storm.
+* **RE-7** adopted: optional `cluster` health object in `StorageAnalytics` and
+  `MonitoringStorageHealth` (Agent 01, phase 2, additive; queue usage as an integer per mille
+  because both types derive `Eq`); Agent 13 alerts read it. Tests: SEC-307 row never younger than
+  60 s and empty result from a new leader (Agent 08 task 14); key-ring erasure on a non-leader
+  (task 15).
+* **RE-8** adopted: feed `received_at`; outbox row last after the seq-guard lock with
+  `clock_timestamp()`; catch-up margin 60 s with a 10 min processed set (there is no ingest
+  transaction timeout, and with the insert last the margin only has to cover insert→commit and
+  skew); highlight catch-up includes `delivered` rows; catch-up on the FIFO task, at most one run
+  per 5 s; NTP covers the security checks (row 18, Decision 8).
+* Other review text applied: message id `m` on every payload (folding argument, payload test);
+  family ids are not credentials; `cq` moved inside the quarantine transaction (my addition, same
+  reasoning as RC-2) and stated to have no catch-up; Decision 3 names `CodeMissIp` as first
+  candidate and notes N × unthrottled audit rows; prune of `realtime_outbox`/`api_instances` in
+  both modes; phase-3 gate lists the heartbeat/overlap tests, the RC-5 prerequisites and the
+  alerts; rejected alternative "fencing by timing alone" added.
+* Inventory: `main.rs:186` → `:187`; rows 17 (`Config` and `CSL_SECRET_KEY`), 18 (wall clock in
+  security checks), 19 (F-45 access-token socket timer), 20 (`staff`/`family` captured at
+  upgrade) added; row 16 also cites the per-request token and secret reads.
+* Task lists: Agent 08 split into 18 small tasks each with tests; Agent 13 1–5; Agent 12 1–10;
+  Agent 10 and Agent 01 lists added.
+
+### Commits
+* `6876125` docs: ADR-0018 apply Agent 11 review RC-1..RC-6 and RE-1..RE-8 (T2.69)
+* (this report) docs: T2.69 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0018 only), `docs/agents/AGENT-01-architecture.md`.
+* Not changed: code, `csl-contracts`, `API.md`, `ARCHITECTURE.md`, SECURITY.md, other agents' files.
+
+### Tests
+* `cargo fmt --all --check`: clean (no output). Docs-only change; no code or contract touched,
+  so clippy/test/Windows checks are not affected.
+* Checked against code: `main.rs:187` (`csl_api::db::migrate`), `realtime.rs:156-160,169-178,
+  228-232,312-313`, `telemetry.rs:94-99`, `auth/browser.rs:127-129`, `admin.rs:1332`,
+  `StorageAnalytics`/`MonitoringStorageHealth` derive `Eq`. The `CSL_WS_REVALIDATE_S` parse is
+  now at `config.rs:453-459` (review cited `:447`); the ADR cites no line for it.
+
+### Outstanding issues
+* Choices I made beyond the review text, for Agent 11 / lead confirmation: dropping `s` from
+  `in`; `cq` in-transaction; `maintenance_runs` as a separate logged table; two fingerprint
+  columns; catch-up margin of 60 s; RE-6 partial.
+* `telemetry_events.match_id` equality with `IngestOutcome.event_matches` still to be confirmed
+  by Agent 08.
+
+### Dependencies on other agents
+* **Lead:** approve, amend or reject the amended ADR-0018; update TASKS (F-08d phases 0–3).
+* **Agent 11:** confirm the additions above; at implementation review use review §12 and carry
+  the revocation bound into SECURITY.md "Revoked sessions".
+* **Agent 08:** tasks 1–18; **Agent 13:** tasks 1–5 (task 3 is the phase-3 prerequisite);
+  **Agent 12:** harness with TCP relay and tests 1–10; **Agent 10:** measurements 1–4;
+  **Agent 07:** idempotence confirmation for `feed_event` and `match_update`.
+
+### Recommended next steps
+1. Lead decides on ADR-0018.
+2. Agent 08 starts phase 0 (tasks 1–3 and the separate tickers), which changes nothing in
+   `single` mode.
+3. Agent 01 adds the `cluster` health object with phase 2 and updates API.md/ARCHITECTURE.md §8
+   as phases merge.
