@@ -20,6 +20,9 @@
   !define MUI_FINISHPAGE_TEXT "CSL Capture has been installed on your computer.$\r$\n$\r$\nOfficial CSL partner.$\r$\n$\r$\nClick Finish to close Setup."
 !macroend
 
+; WER shares this folder with the in-process crash handler (crates/csl-capture/src/crash.rs).
+; DumpCount (5) rotates only WER's csl-recorder.exe.<pid>.dmp files, and WER ignores the
+; CSL_CRASH_DIR dev override; see docs/release/crash-reporting.md.
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
     WriteRegExpandStr HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpFolder" "%LOCALAPPDATA%\CSL Capture\crashes"
