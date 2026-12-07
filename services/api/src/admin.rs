@@ -188,7 +188,7 @@ pub async fn queue(
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "SELECT {CLIP_COLS}, {ITEM_COLS} FROM clips c {ITEM_JOINS} \
-         WHERE c.upload_status = 'uploaded'"
+         WHERE c.upload_status = 'uploaded' AND c.quarantined_at IS NULL"
     ));
     if let Some(t) = q.tournament.as_deref().filter(|t| !t.is_empty()) {
         match Uuid::parse_str(t) {

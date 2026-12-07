@@ -708,9 +708,10 @@ pub async fn complete(
     }
     let now = now_ms();
     let mut tx = state.db.begin().await?;
+    // m-2: only an active upload can complete; a concurrent abort that committed first wins.
     let first = sqlx::query(
         "UPDATE uploads SET state = 'completed', updated_at = $2, completed_at = $2
-         WHERE id = $1 AND state <> 'completed'",
+         WHERE id = $1 AND state IN ('created', 'uploading')",
     )
     .bind(u.id)
     .bind(now)
@@ -719,8 +720,15 @@ pub async fn complete(
     .rows_affected()
         == 1;
     if !first {
-        // A concurrent complete already finalised the clip (F-06a).
         tx.rollback().await?;
+        let current: Option<String> = sqlx::query_scalar("SELECT state FROM uploads WHERE id = $1")
+            .bind(u.id)
+            .fetch_optional(&state.db)
+            .await?;
+        if current.as_deref() != Some("completed") {
+            return Err(ApiErr::conflict("upload was aborted"));
+        }
+        // A concurrent complete already finalised the clip (F-06a).
         let clip = fetch_clip(&state, u.clip_id)
             .await?
             .ok_or_else(ApiErr::internal)?;
@@ -775,11 +783,28 @@ pub async fn abort(
         Err(e) => return Err(storage_err(e)),
     }
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE uploads SET state = 'aborted', updated_at = $2 WHERE id = $1")
-        .bind(u.id)
-        .bind(now_ms())
-        .execute(&mut *tx)
-        .await?;
+    // m-2: a concurrent complete that committed first wins (409); never flip it to aborted.
+    let aborted = sqlx::query(
+        "UPDATE uploads SET state = 'aborted', updated_at = $2
+         WHERE id = $1 AND state IN ('creating', 'created', 'uploading')",
+    )
+    .bind(u.id)
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !aborted {
+        tx.rollback().await?;
+        let current: Option<String> = sqlx::query_scalar("SELECT state FROM uploads WHERE id = $1")
+            .bind(u.id)
+            .fetch_optional(&state.db)
+            .await?;
+        return match current.as_deref() {
+            Some("completed") => Err(ApiErr::conflict("upload already completed")),
+            _ => Ok(StatusCode::NO_CONTENT),
+        };
+    }
     sqlx::query("UPDATE clips SET upload_status = 'not_uploaded' WHERE id = $1 AND upload_status = 'uploading'")
         .bind(u.clip_id)
         .execute(&mut *tx)

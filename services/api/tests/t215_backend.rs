@@ -280,3 +280,124 @@ fn max_event_age_env_is_validated() {
         );
     }
 }
+
+// ------------------------------------------------------------------ m-2
+
+/// Create an upload for `clip` and store all its parts at the (test) provider; returns the
+/// upload id and the completion body.
+async fn staged_upload(
+    app: &TestApp,
+    s: &Session,
+    clip: &csl_contracts::clip::ClipMetadata,
+) -> (uuid::Uuid, csl_contracts::api::CompleteUploadRequest) {
+    use csl_contracts::api::{
+        CompleteUploadRequest, CompletedPart, CreateUploadRequest, CreateUploadResponse,
+    };
+    let r = app
+        .post_json(
+            s,
+            &format!("/v1/clips/{}/upload", clip.id),
+            &CreateUploadRequest {
+                size_bytes: clip.size_bytes,
+                sha256: clip.sha256.clone().unwrap(),
+                content_type: "video/mp4".into(),
+            },
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let up: CreateUploadResponse = r.json().await.unwrap();
+    let mut parts = vec![];
+    for n in 1..=up.part_count {
+        let len = if n < up.part_count {
+            up.part_size
+        } else {
+            clip.size_bytes - up.part_size * u64::from(up.part_count - 1)
+        };
+        let etag = app
+            .store
+            .put_part(&provider_id(app, up.upload_id.0).await, n, len);
+        parts.push(CompletedPart {
+            part_number: n,
+            etag,
+        });
+    }
+    (up.upload_id.0, CompleteUploadRequest { parts })
+}
+
+/// m-2: racing `complete` and `abort` on the same upload never leaves the upload and the clip
+/// disagreeing (aborted upload + uploaded clip, or completed after a 204 abort).
+#[tokio::test]
+async fn concurrent_complete_and_abort_stay_consistent() {
+    let app = TestApp::spawn().await;
+    let p1 = app.login(P1).await;
+    let mut outcomes = std::collections::BTreeMap::new();
+    for i in 0..12u8 {
+        let clip = sample_clip(i, 6 * 1024 * 1024);
+        register_clip(&app, &p1, &clip).await;
+        let (upload, body) = staged_upload(&app, &p1, &clip).await;
+        let (cpath, apath) = (
+            format!("/v1/uploads/{upload}/complete"),
+            format!("/v1/uploads/{upload}"),
+        );
+        let complete = app.post_json(&p1, &cpath, &body);
+        let abort = app.delete(&p1, &apath);
+        let (c, a) = tokio::join!(complete, abort);
+        let (c, a) = (c.status().as_u16(), a.status().as_u16());
+        let state: String = sqlx::query_scalar("SELECT state FROM uploads WHERE id = $1")
+            .bind(upload)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let clip_status: String =
+            sqlx::query_scalar("SELECT upload_status FROM clips WHERE id = $1")
+                .bind(clip.id.0)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        match state.as_str() {
+            "completed" => {
+                assert_eq!(c, 200, "completed upload, complete answered {c}");
+                assert_eq!(a, 409, "abort after a completed upload must be 409");
+                assert_eq!(clip_status, "uploaded");
+            }
+            "aborted" => {
+                assert_eq!(a, 204);
+                assert_ne!(c, 200, "complete must not succeed on an aborted upload");
+                assert_ne!(clip_status, "uploaded");
+            }
+            other => panic!("unexpected upload state {other}"),
+        }
+        *outcomes.entry(state).or_insert(0) += 1;
+    }
+    eprintln!("complete/abort race outcomes: {outcomes:?}");
+}
+
+/// Agent 10 / T3.2 question: the queue hides quarantined clips. Quarantine resets
+/// `upload_status`, and since T2.15 the queue also filters `quarantined_at IS NULL` explicitly,
+/// so even an inconsistent row (uploaded + quarantined) never shows.
+#[tokio::test]
+async fn admin_queue_never_lists_a_quarantined_clip() {
+    use csl_contracts::api::{AdminClipItem, Page};
+    let app = TestApp::spawn().await;
+    let p1 = app.login(P1).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let (a, b) = (sample_clip(1, 6 * 1024 * 1024), sample_clip(2, 6 * 1024 * 1024));
+    for c in [&a, &b] {
+        register_clip(&app, &p1, c).await;
+        upload_clip(&app, &p1, c).await;
+    }
+    sqlx::query("UPDATE clips SET quarantined_at = $2 WHERE id = $1")
+        .bind(b.id.0)
+        .bind(now_ms())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let page: Page<AdminClipItem> = app
+        .get(&admin, "/v1/admin/highlights")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<_> = page.items.iter().map(|i| i.clip.id).collect();
+    assert_eq!(ids, vec![a.id]);
+}
