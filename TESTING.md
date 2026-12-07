@@ -125,3 +125,12 @@ Merged T2.16 (04dd4be..1af5946) plus lead fix (desktop test literals for `next_r
 - `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
 - Desktop core: clippy clean, `cargo test` 70 passed + fixtures 2 passed; `cargo check --tests` OK.
 - Admin `Tests 231 passed (231)`, build OK; desktop `Tests 339 passed (339)`, build OK.
+
+## 2026-12-07 — lead verification T3.1c (security round 3), T2.22 (benchmarks), T2.21 (backend F-60)
+
+- `cargo fmt --all --check`: clean; `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `CSL_REQUIRE_S3=1 cargo test --workspace` (PG 16 + moto): 614 passed, 0 failed, 12 ignored (new ignored: `security_round3::sec3_313_*`, known-open until T2.23).
+- `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`: OK.
+- `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
+- `tools/perf` release build: OK (harness fixed for `EncodedPacket.sources`).
+- Desktop core `cargo check --tests` OK; admin `Tests 231 passed (231)`, build OK; desktop `Tests 339 passed (339)`, build OK.

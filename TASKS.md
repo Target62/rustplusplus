@@ -103,7 +103,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
 - ▶ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
-- ▶ (T2.21) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
+- ✅ (T2.21; admin display of `expired_matches`/`state` → F-62) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
 - ☐ F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
 - ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
 - ✅ (T2.16 helpers; store.rs switch → F-60) F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
@@ -144,3 +144,4 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
+- ☐ F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
