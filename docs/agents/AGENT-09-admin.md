@@ -415,3 +415,92 @@ pnpm screenshots 18 captured into apps/admin/docs/screenshots/ (reviewed visuall
 3. Wire TierBadge once a tier field lands, and map art after F-19.
 4. Optionally add a dev-only (fixture-gated) brand gallery screen so TierBadge can be
    screenshotted without real data.
+
+## 2026-12-07 — T2.12 admin items (F-40, M-4), done by Agent 07
+
+The lead assigned this to Agent 07 as part of T2.12. Full details are in AGENT-07-desktop-ui.md
+(2026-12-07).
+
+Commits:
+- e7a606d `admin: decode sha256_verification and quarantined_at; sync golden fixtures with a drift check (F-40, M-4)`
+- 57ea16a `admin: show content-hash verification and handle quarantined clips (F-40)`
+
+### Tasks completed
+
+- **Contracts.**
+  - `src/api/contracts.ts` adds `SHA256_VERIFICATIONS`, the type
+    `Sha256Verification = 'pending'|'verified'|'mismatch'|'error'|'unknown'` and
+    `sha256Verification()`. Any value it does not know maps to `unknown` (ADR-0011).
+  - `AdminClipItem` gains `sha256_verification?` and `quarantined_at?`.
+  - `decoders.ts` adds `decodeSha256Verification`, and `decodeAdminClipItem` reads both fields as
+    optional.
+- **Golden fixtures and drift check (M-4).**
+  - `src/api/__fixtures__/contracts` is now a full copy of `tests/integration/fixtures/contracts`
+    except `desktop/` (204 files). It adds the T2.9 items and the realtime, recorder, settings,
+    telemetry and time sets.
+  - `pnpm fixtures:sync` (`scripts/sync-contract-fixtures.mjs`) copies the files and removes
+    stale ones.
+  - `src/api/__tests__/fixturesSync.test.ts` fails on any golden file that is missing, any stale
+    copy, or any copy that is not byte-identical. I checked this by editing one copy and adding an
+    extra file: two tests failed, and a sync fixed both.
+- **Badges.**
+  - `IntegrityBadge` (`components/ui.tsx`) shows:
+    - verified: a check mark and "Hash verified";
+    - pending, error, unknown or a missing field: "Hash unverified" (on the detail page it adds
+      "(check pending)", "(check failed)" or "(unknown state)");
+    - mismatch: "Quarantined", in the danger colour.
+  - It is distinct from the telemetry `VerifiedBadge`, which uses a shield.
+  - Placement:
+    - queue table: Status column;
+    - grid: its own line under the kind chips, so the card footer does not overflow;
+    - clip detail: the header and a new Media "Integrity" row. The SHA-256 row is labelled
+      "SHA-256 (declared)" until the clip is verified, because API.md says sha256 is not proof
+      before that.
+- **Quarantine.**
+  - A quarantined clip's detail page shows:
+    - a danger notice with the quarantine date;
+    - a "File removed" panel, and no presign request is made;
+    - a disabled Download button (the `d` shortcut shows the message instead);
+    - Review, assignment and collections closed (the API refuses them too).
+  - `ApiRequestError` gains `reason` and `isQuarantined`. `describeError` turns a 409
+    `reason: quarantined` into a clear message. This covers download and the video presign; review
+    goes through the same path.
+- **No filter.** API.md lists no `sha256_verification` query parameter on
+  `/v1/admin/highlights`, so the console has no filter for it.
+- **Dev fixtures.** Queue clips get `verified`, `pending` or `error`. One quarantined clip lives in
+  `world.quarantined`: it is not in the queue or storage stats, is reachable via
+  `/v1/admin/clips/{id}`, and returns 409 on download, review or assign. Adding it to a collection
+  returns 404.
+- **Screenshots.**
+  - Regenerated where the badge appears: 04, 05, 06, 08, 16, 17 and 18.
+  - New: `19-clip-quarantined`.
+  - The other shots were reverted because they did not change.
+  - The axe suite gains the page `clip-quarantined`.
+
+### Tests performed + results
+
+```
+(cd apps/admin && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build) + pnpm a11y
+  All matched files use Prettier code style!
+  Test Files  17 passed (17)
+       Tests  197 passed (197)
+  check-no-fixtures: dist/ is clean (9 markers checked)
+  a11y: 14 pages, 0 violations each (clip-quarantined: 0 violations, 26 rules passed)
+```
+
+New tests:
+- `fixturesSync.test.ts` (4 tests).
+- `ClipIntegrity.test.tsx` (7 tests): the badge states, verified, older backend, quarantined
+  (no download or review calls), the 409 download message, and `describeError`.
+- `QueuePage.test.tsx`: 2 tests for the table and grid badges.
+- `contracts.test.ts`: the golden admin items and every verification state, plus older items
+  without the fields.
+- `consistency.test.ts`: 2 tests for the fixture world.
+
+### Dependencies on other agents
+
+- **Agent 08:** if a queue filter for verification state is wanted, add a `sha256_verification=`
+  parameter to `/v1/admin/highlights` and document it in API.md. The console can then add a
+  filter.
+- **Lead / CI:** `pnpm fixtures:sync` has to run whenever golden fixtures change (the drift test
+  enforces this).
