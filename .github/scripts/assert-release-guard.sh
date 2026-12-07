@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# R-DEV proof: `cargo check --release --features dev-loopback` on the desktop crate MUST fail
-# with the compile_error! guard in apps/desktop/src-tauri/src/lib.rs. If it succeeds, or fails
-# for an unrelated reason, this script fails.
+# R-DEV proof: `cargo check --release --features dev-loopback` MUST fail with a compile_error!
+# guard, both for csl-uploader (crates/csl-uploader/src/lib.rs, SEC-304c) and for the desktop
+# crate (apps/desktop/src-tauri/src/lib.rs; its feature enables csl-uploader/dev-loopback, so the
+# uploader guard may fire first). If either build succeeds, or fails for an unrelated reason,
+# this script fails.
 #
 #   assert-release-guard.sh
 #
@@ -10,19 +12,31 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT/apps/desktop/src-tauri" || exit 2
-
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
+
+cd "$ROOT" || exit 2
+if cargo check --release --locked -p csl-uploader --features dev-loopback >"$log" 2>&1; then
+  cat "$log"
+  echo "::error::assert-release-guard: a release build of csl-uploader with dev-loopback COMPILED; the guard in crates/csl-uploader/src/lib.rs is gone"
+  exit 1
+fi
+if ! grep -q -F 'feature of csl-uploader is dev only' "$log"; then
+  tail -40 "$log"
+  echo "::error::assert-release-guard: the csl-uploader build failed, but not with the dev-loopback guard message"
+  exit 1
+fi
+
+cd "$ROOT/apps/desktop/src-tauri" || exit 2
 
 if cargo check --release --locked --features dev-loopback >"$log" 2>&1; then
   cat "$log"
   echo "::error::assert-release-guard: a release build with dev-loopback COMPILED; the guard in src/lib.rs is gone"
   exit 1
 fi
-if ! grep -q -F 'feature is dev only' "$log" || ! grep -q -F 'dev-loopback' "$log"; then
+if ! grep -q -E 'feature (of csl-uploader )?is dev only' "$log" || ! grep -q -F 'dev-loopback' "$log"; then
   tail -40 "$log"
   echo "::error::assert-release-guard: the build failed, but not with the dev-loopback guard message"
   exit 1
 fi
-echo "assert-release-guard: OK (release build with dev-loopback is rejected by the guard)"
+echo "assert-release-guard: OK (release builds of csl-uploader and the desktop with dev-loopback are rejected by a guard)"

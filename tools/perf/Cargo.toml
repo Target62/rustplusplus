@@ -24,7 +24,7 @@ tempfile = "3"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json"] }
 sha2 = "0.10"
 hex = "0.4"
