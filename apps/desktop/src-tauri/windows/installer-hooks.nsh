@@ -1,6 +1,9 @@
 ; NSIS hooks for the CSL Capture installer (docs/release/tauri-bundle-config.md section 3).
 ; Registers WER minidump collection for the recorder sidecar when installed per-machine
 ; (HKLM needs admin). See docs/release/crash-reporting.md.
+; DumpFolder is the folder the in-process handler also uses (crates/csl-capture/src/crash.rs
+; crash_dir()): %LOCALAPPDATA%\CSL Capture\crashes. Uninstall removes only the registry key; crash
+; files are user data and are intentionally left in place.
 ; Untested on Windows: verify `$MultiUser.InstallMode` against the generated installer.nsi of
 ; the Tauri version in use.
 ;
@@ -19,13 +22,15 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
-    WriteRegExpandStr HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpFolder" "%LOCALAPPDATA%\CSL Capture\crashdumps"
+    WriteRegExpandStr HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpFolder" "%LOCALAPPDATA%\CSL Capture\crashes"
     WriteRegDWORD     HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpCount" 5
     WriteRegDWORD     HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpType" 1
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ; Removes the key added in POSTINSTALL (with DumpFolder/DumpCount/DumpType). Does not delete
+  ; %LOCALAPPDATA%\CSL Capture\crashes; the user may delete that folder (privacy inventory item 19).
   ${If} $MultiUser.InstallMode == "AllUsers"
     DeleteRegKey HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe"
   ${EndIf}

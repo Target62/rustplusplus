@@ -49,7 +49,7 @@ Notes:
   `repository` field); adjust if the repo moves.
 * `installMode: both` lets the installer run without elevation (current user) while still
   allowing an elevated install, which is what enables the WER dump registration; with
-  `currentUser` only, the in-process crash handler path of `crash-reporting.md` is required.
+  `currentUser` only, the in-process crash handler (`crash-reporting.md`, implemented) is the only dump source.
 
 ## 2. Sidecar: `csl-recorder`
 
@@ -80,7 +80,7 @@ admin) - details and the alternative in `crash-reporting.md`:
 ```nsis
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
-    WriteRegExpandStr HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpFolder" "%LOCALAPPDATA%\CSL Capture\crashdumps"
+    WriteRegExpandStr HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpFolder" "%LOCALAPPDATA%\CSL Capture\crashes"
     WriteRegDWORD     HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpCount" 5
     WriteRegDWORD     HKLM "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\csl-recorder.exe" "DumpType" 1
   ${EndIf}
