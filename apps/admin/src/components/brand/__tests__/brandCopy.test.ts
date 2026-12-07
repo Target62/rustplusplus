@@ -1,9 +1,24 @@
 /** SEC-215: the brand art copy step refuses symlinks, escapes, non-WebP and oversized files. */
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BRAND_ASSETS, MAX_ART_BYTES, isWebp, readBrandArt } from '../../../../vite.config';
+import {
+  BRAND_ASSETS,
+  MAX_ART_BYTES,
+  isWebp,
+  readBrandArt,
+  writeBrandArt,
+} from '../../../../vite.config';
 
 describe('brand sources', () => {
   it('every real source passes the copy-step checks', () => {
@@ -61,5 +76,40 @@ describe('brand copy hardening (SEC-215)', () => {
       Buffer.concat([webp(), Buffer.alloc(MAX_ART_BYTES)]),
     );
     expect(() => readBrandArt('maps/big.webp', art)).toThrow(/must be <=/);
+  });
+});
+
+describe('brand copy destination (SEC-310)', () => {
+  let dir = '';
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = '';
+  });
+
+  it('replaces a destination symlink instead of writing through it', () => {
+    dir = mkdtempSync(join(tmpdir(), 'csl-brand-dest-'));
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'untouched');
+    const dest = join(dir, 'out.webp');
+    symlinkSync(victim, dest);
+    writeBrandArt(dest, Buffer.from('RIFF....WEBP'));
+    expect(readFileSync(victim, 'utf8')).toBe('untouched');
+    expect(lstatSync(dest).isFile()).toBe(true);
+    expect(readFileSync(dest, 'utf8')).toBe('RIFF....WEBP');
+  });
+
+  it('replaces a dangling symlink and a directory, and overwrites a regular file', () => {
+    dir = mkdtempSync(join(tmpdir(), 'csl-brand-dest-'));
+    const dangling = join(dir, 'dangling.webp');
+    symlinkSync(join(dir, 'nowhere'), dangling);
+    writeBrandArt(dangling, Buffer.from('a'));
+    expect(existsSync(join(dir, 'nowhere'))).toBe(false);
+    expect(lstatSync(dangling).isFile()).toBe(true);
+    const asDir = join(dir, 'dir.webp');
+    mkdirSync(asDir);
+    writeBrandArt(asDir, Buffer.from('b'));
+    expect(readFileSync(asDir, 'utf8')).toBe('b');
+    writeBrandArt(asDir, Buffer.from('c'));
+    expect(readFileSync(asDir, 'utf8')).toBe('c');
   });
 });
