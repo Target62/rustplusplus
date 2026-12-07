@@ -247,3 +247,116 @@ limiters when gains ≤ 1).
 2. Windows CI job: `cargo test -p csl-audio` (pure parts) + an MF AAC smoke test
    (encode 1 s of tone, check AU count and ASC) — hosted runners have the in-box AAC MFT.
 3. Integrate with Agent 02's muxer and run the clap-test A/V measurement.
+
+## 2026-12-07 — T2.76 Audio engine efficiency (code review m-19)
+
+### Tasks completed
+1. **No more fixed 5 ms polling.** The engine thread now waits on a wake hub (mutex + condvar)
+   instead of calling `sleep(poll_interval)`.
+   * Control messages (`set_volumes`, stop/drop) wake it at once in every mode, so shutdown no
+     longer waits out a sleep.
+   * New `CaptureSource::set_waker(SourceWaker) -> bool` (default `false`). A source that queues
+     events from its own thread keeps the waker and calls `packets()` after queueing packets or
+     `event()` after queueing a route change or error. Route and error events wake the engine at
+     once, which keeps the SEC-301 route warning prompt. `WasapiSource` opts in.
+   * When every source opts in, the thread sleeps until `EngineCore::next_block()` says the
+     pending block can be emitted, or until stats are due (every 100 ms). A block can be
+     emitted once its end has passed and every source that lacked it has delivered since, or
+     once it is overdue (end + 150 ms deadline). The times are rounded up to the microsecond
+     on which `process` emits, which a test checks. A single wait is capped at 100 ms.
+   * The emission rule is unchanged. A block still goes out when all sources cover it or when
+     it is overdue; the engine now notices that up to one poll period sooner.
+   * When any source does not opt in (pull sources such as the test `ToneSource` or
+     csl-capture's `SynthAudioSource`), the engine polls every `poll_interval` as before.
+2. **Bounded-wait frame send.** `FrameSender::send_all` replaces the bare `try_send`. When the
+   channel is full, it retries every 1 ms until `EngineOptions::frame_send_timeout` (new field,
+   default 20 ms, under one AAC frame) and only then drops.
+   * The timeout is one budget per batch, so a stalled consumer delays an engine step by at
+     most 20 ms, not 20 ms per frame.
+   * A disconnected consumer drops at once.
+   * Drops are still counted in `frames_dropped`. The stop flush uses the same rule.
+   * std `SyncSender` has no `send_timeout` on stable. I did not add crossbeam because it
+     would change the `frames()` receiver type that csl-capture uses.
+3. **No allocation per WASAPI packet.** New `CaptureSource::recycle(Vec<f32>)` (default: drop).
+   The engine hands back each packet's sample buffer after `push`. `WasapiSource` returns it to
+   its capture thread over a bounded pool (32 buffers; extra buffers are freed). `drain` takes
+   a cleared buffer from the pool and allocates only when the pool is empty.
+4. `AudioStats::engine_wakeups` (new field) counts engine wake-ups. `NextBlock` and
+   `SourceWaker` are re-exported from the crate root.
+
+`clock.rs` was not touched (T2.75). Everything is additive: `EngineOptions` gains a field
+(csl-capture uses `..default()`), and the trait gains methods with default bodies.
+
+### Files modified
+* `crates/csl-audio/src/engine.rs`: wake hub, `SourceWaker`, `NextBlock`,
+  `EngineCore::next_block`, `FrameSender`, engine thread loop, options/stats fields, 5 tests.
+* `crates/csl-audio/src/lib.rs`: re-exports.
+* `crates/csl-audio/src/win/capture.rs`: `EngineLink` (event channel + waker + buffer pool),
+  `set_waker` / `recycle` for `WasapiSource`.
+
+### Tests (new)
+* `next_block_matches_process_emission_times`: `process` emits nothing 1 µs before
+  `end_us` / `overdue_us` and emits exactly one block at that time. Also checks the `missing`
+  mask.
+* `bounded_send_waits_for_room_instead_of_dropping`: a full channel is drained 20 ms later and
+  nothing is dropped.
+* `bounded_send_drops_after_one_timeout_per_batch_and_counts`: 6 frames into a stalled
+  1-slot channel give sent 1 and dropped 5 after one 200 ms budget, not 5 × 200 ms. A
+  disconnected consumer drops at once.
+* `event_driven_engine_wakes_per_block_not_per_poll_and_stops_at_once`: three WASAPI-like
+  push sources, `poll_interval` set to 1 h. The Mix has no gaps, nothing is dropped, buffers
+  are reused, stop is prompt, and there are ≤ 3 wake-ups per block. Measured: 96 wake-ups for
+  48 blocks in 1.024 s, 93.8/s.
+* `polling_engine_wakes_for_control_messages_and_stop`: with pull sources and a 1 h poll
+  interval, `set_volumes` and `stop` each wake the thread once.
+
+### Verification
+```
+cargo fmt --all --check                                        → clean
+cargo clippy --workspace --all-targets -- -D warnings          → clean
+cargo test -p csl-audio      → test result: ok. 63 passed; 0 failed; 1 ignored (65.8 s)
+cargo test -p csl-capture    → ok. 74 passed; 2 ignored / 1 passed / 5 passed
+cargo check --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture → Finished
+cargo clippy --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture --all-targets -- -D warnings → clean
+```
+
+### Measurement (Linux dev container, not committed; for Agent 10)
+* **Method:** a temporary `#[ignore]` test, not committed, run with `cargo test --release`.
+  * Three push sources (10 ms, 48 kHz stereo tone packets in real time, as in the new test)
+    feed a threaded `AudioEngine` with `PcmTestEncoder`, so there is no AAC.
+  * Each run measures a 20 s window after 1 s of warm-up and alternates event-driven and
+    polling mode (same source with `set_waker` returning `false`).
+  * Engine-thread CPU is the first field of `/proc/self/task/<tid>/schedstat` (ns on-CPU)
+    for the thread named `csl-audio-engin`. Wake-ups are `AudioStats::engine_wakeups`.
+  * Machine: 4 vCPU container.
+* **Results:**
+  * Event-driven: 101.3 and 102.5 wake-ups/s; 1.50 % and 1.49 % of one core.
+  * Polling (5 ms): 191.8 and 192.2 wake-ups/s; 1.71 % and 1.62 % of one core.
+  * Both modes: 3 936 frames, 0 dropped.
+* **Reading:** wake-ups roughly halve. Engine-thread CPU drops by about 0.1–0.2 points of one
+  core, about 8–12 %, because the resampler and mixing dominate. This says nothing about
+  Windows, WASAPI or MF AAC cost. The per-packet allocation saving was not measured.
+
+### Outstanding issues
+* Windows path type-checked only: WASAPI waker and buffer pool are not run on hardware. Add
+  to hardware checklist item 10 (CPU / 4 h run): confirm `engine_wakeups` ≈ 100/s with game +
+  mic, and no change in underruns or latency.
+* On Windows, condvar timeouts follow the system timer resolution (as the old 5 ms sleep
+  did), so a block-end wake-up can be up to one timer tick late. Emission still happens by the
+  same rule.
+* Event-driven mode costs about 2 wake-ups per block: one at the block end, and one when the
+  last missing source delivers. The first is often useless (packets that arrived before the
+  block end cannot normally complete it). I did not suppress it because sync phase correction
+  could make such a packet complete the block, and suppressing it would then add latency.
+
+### Dependencies on other agents
+* **Agent 10:** record the measurement above in BENCHMARKS.md (method included) and the
+  Windows CPU figure when hardware is available. Review item m-19's "record the CPU cost".
+* **Agent 02:** none required. The `frames()` consumer behaviour is unchanged, except that a
+  briefly slow consumer now loses no frames within 20 ms. `EngineOptions` gained
+  `frame_send_timeout`; csl-capture already uses `..default()`.
+
+### Recommended next steps
+1. Windows hardware run of the checklist with the new `engine_wakeups` stat.
+2. If more CPU matters, profile the sinc resampler and mixer, which dominate engine-thread
+   time, before working on wake-ups.

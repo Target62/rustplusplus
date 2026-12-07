@@ -3,9 +3,13 @@
 //! * [`EngineCore`] is the platform-independent, single-threaded pipeline. It is driven by
 //!   explicit timestamps (`process(now_us)`), so it runs identically in real time and in fast
 //!   simulations.
-//! * [`AudioEngine`] runs an [`EngineCore`] on a dedicated thread, polling a set of
+//! * [`AudioEngine`] runs an [`EngineCore`] on a dedicated thread over a set of
 //!   [`CaptureSource`]s (WASAPI on Windows, synthetic in tests), and hands encoded frames to the
-//!   recorder over a bounded channel.
+//!   recorder over a bounded channel. When every source wakes the engine itself
+//!   ([`CaptureSource::set_waker`], the WASAPI sources do) the thread sleeps until the next
+//!   block can be emitted ([`EngineCore::next_block`]: its end has passed and every source that
+//!   lacked it has delivered since, or it is overdue) or a control message arrives; otherwise
+//!   it polls every [`EngineOptions::poll_interval`] (m-19).
 //!
 //! ## Emission rule and latency
 //! The mixer emits 1024-frame blocks of the timeline in order. A block is emitted as soon as
@@ -46,10 +50,10 @@ use crate::timeline::TimelineFifo;
 use csl_contracts::clip::AudioRole;
 use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode, RecorderError};
 use csl_contracts::settings::{AudioSettings, AudioSourceSettings};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BLOCK: usize = AAC_FRAME_SAMPLES;
 /// Blocks of source history an AU is stamped with (SEC-201). An AU emitted while encoding
@@ -102,6 +106,139 @@ pub trait CaptureSource: Send {
     fn poll(&mut self, out: &mut Vec<SourceEvent>);
     /// Release OS resources. Called once when the engine stops.
     fn stop(&mut self) {}
+    /// Offer an event-driven wake-up (m-19), called once on the engine thread before the
+    /// first [`CaptureSource::poll`]. A source that queues its events from another thread
+    /// keeps `waker`, calls [`SourceWaker::packets`] after queueing packets and
+    /// [`SourceWaker::event`] after queueing any other event, and returns `true`. When every
+    /// source does, the engine thread sleeps until the next block can be emitted instead of
+    /// polling. Default `false` (e.g. sources that generate data inside `poll`): the engine
+    /// then polls every [`EngineOptions::poll_interval`].
+    fn set_waker(&mut self, waker: SourceWaker) -> bool {
+        let _ = waker;
+        false
+    }
+    /// The engine has consumed a packet polled from this source and hands its sample buffer
+    /// back for reuse (m-19: no allocation per packet). Default: the buffer is dropped.
+    fn recycle(&mut self, samples: Vec<f32>) {
+        let _ = samples;
+    }
+}
+
+/// Engine statistics publication period (capture µs).
+const STATS_INTERVAL_US: i64 = 100_000;
+/// Longest single wait of the event-driven engine thread (capture µs): bounds the effect of a
+/// clock that does not advance in real time.
+const MAX_WAIT_US: i64 = STATS_INTERVAL_US;
+/// Retry step of the bounded-wait frame send.
+const SEND_RETRY: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Default)]
+struct WakeState {
+    /// A control message or a non-packet source event is queued: handle it at once.
+    urgent: bool,
+    /// Sources (bit = source index) that queued packets since the engine last woke.
+    delivered: u64,
+}
+
+/// What the engine thread waits on (m-19): control messages and source notifications.
+#[derive(Debug, Default)]
+struct WakeHub {
+    state: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl WakeHub {
+    fn notify(&self, urgent: bool, delivered: u64) {
+        let mut st = lock(&self.state);
+        st.urgent |= urgent;
+        st.delivered |= delivered;
+        drop(st);
+        self.cv.notify_one();
+    }
+
+    /// Wake-up flags since the previous call (cleared).
+    fn take(st: &mut WakeState) {
+        *st = WakeState::default();
+    }
+
+    /// Polling mode: wait up to `timeout` or until something urgent is queued.
+    fn wait_polling(&self, timeout: Duration) {
+        let st = lock(&self.state);
+        let (mut st, _) = self
+            .cv
+            .wait_timeout_while(st, timeout, |st| !st.urgent)
+            .unwrap_or_else(|p| p.into_inner());
+        Self::take(&mut st);
+    }
+
+    /// Event-driven mode: wait until something urgent is queued, `timer_us` is reached, or
+    /// the pending block can be emitted (`plan.end_us` reached and every source in
+    /// `plan.missing` delivered since the previous wake-up).
+    fn wait_event_driven(&self, plan: &NextBlock, timer_us: i64, clock: &ClockFn) {
+        let timer_us = timer_us.min(plan.overdue_us);
+        let mut st = lock(&self.state);
+        loop {
+            if st.urgent {
+                break;
+            }
+            let now = clock();
+            if now >= timer_us {
+                break;
+            }
+            let data_ready = plan.missing & !st.delivered == 0;
+            if data_ready && now >= plan.end_us {
+                break;
+            }
+            let until = if data_ready {
+                plan.end_us.min(timer_us)
+            } else {
+                timer_us
+            };
+            let wait = Duration::from_micros((until - now).clamp(1, MAX_WAIT_US) as u64);
+            st = self
+                .cv
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        Self::take(&mut st);
+    }
+}
+
+/// Lets a [`CaptureSource`] that captures on its own thread wake the engine thread (m-19).
+#[derive(Debug, Clone)]
+pub struct SourceWaker {
+    hub: Arc<WakeHub>,
+    bit: u64,
+}
+
+impl SourceWaker {
+    /// Packets were queued for the next [`CaptureSource::poll`].
+    pub fn packets(&self) {
+        self.hub.notify(false, self.bit);
+    }
+
+    /// A route change or error was queued: the engine handles it at once.
+    pub fn event(&self) {
+        self.hub.notify(true, self.bit);
+    }
+}
+
+/// Wake-up bit of source `index` (sources beyond the 64th share the last bit, which only makes
+/// the engine wake up more often for them).
+fn source_bit(index: usize) -> u64 {
+    1u64 << index.min(63)
+}
+
+/// When the block at the emission cursor can be emitted (see [`EngineCore::next_block`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextBlock {
+    /// Earliest capture time (µs) at which it can be emitted: its end is in the past.
+    pub end_us: i64,
+    /// Capture time (µs) from which it is emitted even if a source has not delivered it.
+    pub overdue_us: i64,
+    /// Sources (bit = source index) whose buffered data does not cover it yet.
+    pub missing: u64,
 }
 
 /// Core configuration.
@@ -245,8 +382,11 @@ pub struct AudioStats {
     pub mix_limiter_min_gain: f32,
     pub blocks_emitted: u64,
     pub frames_sent: u64,
-    /// Encoded frames dropped because the consumer did not keep up.
+    /// Encoded frames dropped because the consumer did not keep up (no room in the frame
+    /// channel within [`EngineOptions::frame_send_timeout`]) or is gone.
     pub frames_dropped: u64,
+    /// Times the engine thread woke up to poll its sources (m-19).
+    pub engine_wakeups: u64,
     /// Capture time up to which audio has been emitted.
     pub emitted_until_us: i64,
     /// `now − emitted_until` at the last processing step.
@@ -505,6 +645,33 @@ impl EngineCore {
         Ok(())
     }
 
+    /// When the block at the emission cursor can be emitted by [`EngineCore::process`]: from
+    /// `end_us` once no source is `missing` it any more, and from `overdue_us` regardless
+    /// (m-19: lets the engine thread sleep until then instead of polling).
+    pub fn next_block(&self) -> NextBlock {
+        let end = self.cursor + BLOCK as i64;
+        let missing = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.fifo.covers(self.cursor, BLOCK))
+            .fold(0u64, |m, (i, _)| m | source_bit(i));
+        NextBlock {
+            end_us: self.index_time_ceil(end),
+            overdue_us: self.index_time_ceil(end + self.deadline_frames),
+            missing,
+        }
+    }
+
+    /// Earliest capture time whose [`EngineCore::now_index`] is at least `index`.
+    fn index_time_ceil(&self, index: i64) -> i64 {
+        let rate = i128::from(self.cfg.sample_rate);
+        let n = i128::from(index) * 1_000_000;
+        // Ceiling division (`rate` > 0).
+        let us = -((-n).div_euclid(rate));
+        self.epoch_us + us as i64
+    }
+
     /// Emit everything up to `now_us` regardless of the deadline and drain the encoders.
     pub fn finish(&mut self, now_us: i64, out: &mut Vec<EncodedAudioFrame>) -> Result<()> {
         let now_idx = self.now_index(now_us);
@@ -632,6 +799,7 @@ impl EngineCore {
             blocks_emitted: self.blocks_emitted,
             frames_sent: 0,
             frames_dropped: 0,
+            engine_wakeups: 0,
             emitted_until_us,
             latency_us: now - emitted_until_us,
         }
@@ -645,8 +813,15 @@ pub struct EngineOptions {
     pub game_process: String,
     /// Capacity of the encoded-frame channel (all tracks together).
     pub frame_queue: usize,
-    /// Engine thread polling period.
+    /// Engine thread polling period, used only when a source is not event-driven
+    /// ([`CaptureSource::set_waker`]); otherwise the thread sleeps until the next block can be
+    /// emitted. Control messages ([`AudioEngine::set_volumes`], stop) wake it either way.
     pub poll_interval: Duration,
+    /// How long the engine thread waits for room in a full frame channel before it drops
+    /// encoded frames (`AudioStats::frames_dropped`); one budget per batch of frames, so a
+    /// stalled consumer delays the engine by at most this much per step. Default 20 ms, just
+    /// under one AAC frame (21.3 ms at 48 kHz).
+    pub frame_send_timeout: Duration,
 }
 
 impl Default for EngineOptions {
@@ -655,6 +830,7 @@ impl Default for EngineOptions {
             game_process: "RustClient.exe".into(),
             frame_queue: 1024,
             poll_interval: Duration::from_millis(5),
+            frame_send_timeout: Duration::from_millis(20),
         }
     }
 }
@@ -697,6 +873,7 @@ pub struct AudioEngine {
     frames: Receiver<EncodedAudioFrame>,
     errors: Receiver<RecorderError>,
     control: Sender<Control>,
+    wake: Arc<WakeHub>,
     stats: Arc<Mutex<AudioStats>>,
     meters: Arc<Mutex<SharedMeters>>,
     thread: Option<JoinHandle<()>>,
@@ -755,14 +932,19 @@ impl AudioEngine {
             windows: core.take_meters(),
         }));
         let meters_thread = Arc::clone(&meters);
+        let wake = Arc::new(WakeHub::default());
+        let wake_thread = Arc::clone(&wake);
         let thread = std::thread::Builder::new()
             .name("csl-audio-engine".into())
             .spawn(move || {
                 engine_thread(
                     core,
                     sources,
-                    frame_tx,
-                    control_rx,
+                    EngineIo {
+                        frames: FrameSender::new(frame_tx, options.frame_send_timeout),
+                        control: control_rx,
+                        wake: wake_thread,
+                    },
                     Published {
                         errors: error_tx,
                         stats: stats_thread,
@@ -780,6 +962,7 @@ impl AudioEngine {
             frames,
             errors,
             control,
+            wake,
             stats,
             meters,
             thread: Some(thread),
@@ -802,7 +985,8 @@ impl AudioEngine {
     }
 
     /// Bounded stream of encoded frames, interleaved across tracks, each track in pts order.
-    /// If the consumer falls behind, new frames are dropped (`AudioStats::frames_dropped`).
+    /// If the consumer falls behind for longer than [`EngineOptions::frame_send_timeout`],
+    /// new frames are dropped (`AudioStats::frames_dropped`).
     pub fn frames(&self) -> &Receiver<EncodedAudioFrame> {
         &self.frames
     }
@@ -825,7 +1009,9 @@ impl AudioEngine {
     pub fn set_volumes(&self, settings: &AudioSettings) -> Result<()> {
         self.control
             .send(Control::Volumes(settings.clone()))
-            .map_err(|_| AudioError::NotRunning)
+            .map_err(|_| AudioError::NotRunning)?;
+        self.wake.notify(true, 0);
+        Ok(())
     }
 
     pub fn stats(&self) -> AudioStats {
@@ -883,7 +1069,8 @@ impl AudioEngine {
     }
 
     /// Stop capture, flush the encoders (remaining frames are delivered to `frames()` if
-    /// there is room) and return the final statistics.
+    /// there is room within [`EngineOptions::frame_send_timeout`]) and return the final
+    /// statistics.
     pub fn stop(mut self) -> AudioStats {
         self.shutdown();
         self.stats()
@@ -891,6 +1078,7 @@ impl AudioEngine {
 
     fn shutdown(&mut self) {
         let _ = self.control.send(Control::Stop);
+        self.wake.notify(true, 0);
         if let Some(t) = self.thread.take()
             && t.join().is_err()
         {
@@ -912,28 +1100,91 @@ struct Published {
     meters: Arc<Mutex<SharedMeters>>,
 }
 
+/// Hands encoded frames to the consumer over the bounded frame channel (m-19): when the
+/// channel is full it waits for room, up to `timeout` per batch, before dropping frames.
+struct FrameSender {
+    tx: SyncSender<EncodedAudioFrame>,
+    timeout: Duration,
+    sent: u64,
+    dropped: u64,
+}
+
+impl FrameSender {
+    fn new(tx: SyncSender<EncodedAudioFrame>, timeout: Duration) -> Self {
+        Self {
+            tx,
+            timeout,
+            sent: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Send (or count as dropped) every frame of `frames`, in order. Blocks at most `timeout`
+    /// in total; once the budget is spent the rest of the batch is only sent if there is room.
+    /// A disconnected consumer drops at once.
+    fn send_all(&mut self, frames: &mut Vec<EncodedAudioFrame>) {
+        let mut deadline: Option<Instant> = None;
+        for mut frame in frames.drain(..) {
+            loop {
+                match self.tx.try_send(frame) {
+                    Ok(()) => {
+                        self.sent += 1;
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.dropped += 1;
+                        break;
+                    }
+                    Err(TrySendError::Full(back)) => {
+                        let now = Instant::now();
+                        let until = *deadline.get_or_insert(now + self.timeout);
+                        if now >= until {
+                            self.dropped += 1;
+                            break;
+                        }
+                        frame = back;
+                        std::thread::sleep((until - now).min(SEND_RETRY));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Channels the engine thread works with.
+struct EngineIo {
+    frames: FrameSender,
+    control: Receiver<Control>,
+    wake: Arc<WakeHub>,
+}
+
 fn engine_thread(
     mut core: EngineCore,
     mut sources: Vec<Box<dyn CaptureSource>>,
-    frame_tx: SyncSender<EncodedAudioFrame>,
-    control_rx: Receiver<Control>,
+    io: EngineIo,
     published: Published,
     options: EngineOptions,
     clock: ClockFn,
 ) {
+    let EngineIo {
+        frames: mut sender,
+        control: control_rx,
+        wake,
+    } = io;
     let mut events = Vec::new();
     let mut frames = Vec::new();
-    let mut sent = 0u64;
-    let mut dropped = 0u64;
+    let mut wakeups = 0u64;
     let mut last_stats = clock();
-    let send = |frames: &mut Vec<EncodedAudioFrame>, sent: &mut u64, dropped: &mut u64| {
-        for f in frames.drain(..) {
-            match frame_tx.try_send(f) {
-                Ok(()) => *sent += 1,
-                Err(_) => *dropped += 1,
-            }
-        }
-    };
+    // m-19: sleep until the next block can be emitted when every source wakes the engine
+    // itself; otherwise poll (sources that only produce data inside `poll`).
+    let mut event_driven = true;
+    for (i, src) in sources.iter_mut().enumerate() {
+        let waker = SourceWaker {
+            hub: Arc::clone(&wake),
+            bit: source_bit(i),
+        };
+        event_driven &= src.set_waker(waker);
+    }
     let mut stopping = false;
     while !stopping {
         loop {
@@ -952,7 +1203,10 @@ fn engine_thread(
             src.poll(&mut events);
             for ev in events.drain(..) {
                 match ev {
-                    SourceEvent::Packet(p) => core.push(i, &p, now),
+                    SourceEvent::Packet(p) => {
+                        core.push(i, &p, now);
+                        src.recycle(p.samples);
+                    }
                     SourceEvent::Error(e) => {
                         tracing::warn!(role = ?src.role(), error = %e, "audio source error");
                         core.note_error(i);
@@ -976,20 +1230,26 @@ fn engine_thread(
             let _ = published.errors.send(e.to_recorder_error());
             stopping = true;
         }
-        send(&mut frames, &mut sent, &mut dropped);
+        sender.send_all(&mut frames);
         // A route change is published at once: the desktop warns while game audio is captured
         // from the whole output device (SEC-301).
-        if stopping || route_changed || now - last_stats >= 100_000 {
+        if stopping || route_changed || now - last_stats >= STATS_INTERVAL_US {
             last_stats = now;
             let mut snapshot = core.stats();
-            snapshot.frames_sent = sent;
-            snapshot.frames_dropped = dropped;
+            snapshot.frames_sent = sender.sent;
+            snapshot.frames_dropped = sender.dropped;
+            snapshot.engine_wakeups = wakeups;
             *lock(&published.stats) = snapshot;
             let windows = core.take_meters();
             lock(&published.meters).merge(&windows);
         }
         if !stopping {
-            std::thread::sleep(options.poll_interval);
+            if event_driven {
+                wake.wait_event_driven(&core.next_block(), last_stats + STATS_INTERVAL_US, &clock);
+            } else {
+                wake.wait_polling(options.poll_interval);
+            }
+            wakeups += 1;
         }
     }
     for s in &mut sources {
@@ -1687,5 +1947,336 @@ mod tests {
                 .filter(|f| f.role != AudioRole::Mix)
                 .all(|f| f.sources == SourceSet::only(f.role))
         );
+    }
+
+    // ---- m-19: event-driven engine thread, bounded-wait frame send, buffer reuse ----
+
+    /// `next_block` names the exact capture times at which `process` emits the pending block:
+    /// from `end_us` once nothing is missing, from `overdue_us` regardless.
+    #[test]
+    fn next_block_matches_process_emission_times() {
+        let s = AudioSettings::default();
+        let roles = [AudioRole::Game, AudioRole::Microphone];
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let epoch = 1_000_000;
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, epoch).unwrap();
+        let packet = |k: i64| SourcePacket {
+            sample_rate: 48_000,
+            samples: vec![0.1; 960],
+            timestamp_us: epoch + k * 10_000,
+            device_position: Some(k as u64 * 480),
+            discontinuity: false,
+        };
+        let mut out = Vec::new();
+        let mut step = |core: &mut EngineCore, now_us: i64| -> u64 {
+            let before = core.blocks_emitted;
+            core.process(now_us, &mut out).unwrap();
+            core.blocks_emitted - before
+        };
+        let nb = core.next_block();
+        // Block 0 ends at 1024 / 48 kHz = 21 333.3 µs; overdue 150 ms (7 200 frames) later.
+        assert_eq!(nb.end_us, epoch + 21_334);
+        assert_eq!(nb.overdue_us, epoch + 171_334);
+        assert_eq!(nb.missing, 0b11);
+        // Only the Game source delivers: the Microphone is missing until the deadline.
+        for k in 0..20 {
+            core.push(0, &packet(k), epoch + k * 10_000);
+        }
+        let nb = core.next_block();
+        assert_eq!(nb.missing, 0b10);
+        assert_eq!(step(&mut core, nb.end_us), 0);
+        assert_eq!(step(&mut core, nb.overdue_us - 1), 0);
+        assert_eq!(step(&mut core, nb.overdue_us), 1);
+        // Both deliver: each next block goes out at its end, not a microsecond earlier.
+        let first = core.next_block();
+        for k in 0..40 {
+            core.push(1, &packet(k), epoch + k * 10_000);
+        }
+        for k in 20..40 {
+            core.push(0, &packet(k), epoch + k * 10_000);
+        }
+        let mut nb = core.next_block();
+        assert_eq!(
+            nb,
+            NextBlock {
+                missing: 0,
+                ..first
+            }
+        );
+        // Catch up to block 1 (already past its end), then step block by block.
+        assert_eq!(step(&mut core, nb.end_us - 1), 0);
+        while nb.missing == 0 && nb.end_us < epoch + 300_000 {
+            assert_eq!(step(&mut core, nb.end_us - 1), 0, "early at {}", nb.end_us);
+            assert_eq!(step(&mut core, nb.end_us), 1, "late at {}", nb.end_us);
+            let next = core.next_block();
+            assert!(next.end_us - nb.end_us == 21_333 || next.end_us - nb.end_us == 21_334);
+            nb = next;
+        }
+        assert!(nb.end_us >= epoch + 300_000, "{nb:?}");
+    }
+
+    fn test_frame(n: i64) -> EncodedAudioFrame {
+        EncodedAudioFrame {
+            role: AudioRole::Mix,
+            pts_us: n * 21_333,
+            duration_us: 21_333,
+            data: vec![0; 4],
+            sources: SourceSet::EMPTY,
+        }
+    }
+
+    /// A full channel is waited on (up to the timeout) instead of dropping at once.
+    #[test]
+    fn bounded_send_waits_for_room_instead_of_dropping() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut sender = FrameSender::new(tx, Duration::from_secs(60));
+        sender.send_all(&mut vec![test_frame(0)]);
+        // The consumer frees the slot 20 ms later, then takes the next frame too.
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let a = rx.recv().unwrap();
+            let b = rx.recv().unwrap();
+            (a.pts_us, b.pts_us, rx)
+        });
+        let mut batch = vec![test_frame(1)];
+        sender.send_all(&mut batch);
+        assert!(batch.is_empty());
+        let (a, b, _rx) = consumer.join().unwrap();
+        assert_eq!((a, b), (0, 21_333));
+        assert_eq!((sender.sent, sender.dropped), (2, 0));
+    }
+
+    /// A stalled consumer: the batch waits once for the timeout, then every frame that finds
+    /// no room is counted as dropped; a vanished consumer drops at once.
+    #[test]
+    fn bounded_send_drops_after_one_timeout_per_batch_and_counts() {
+        let timeout = Duration::from_millis(200);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut sender = FrameSender::new(tx, timeout);
+        let t = Instant::now();
+        sender.send_all(&mut (0..6).map(test_frame).collect());
+        let elapsed = t.elapsed();
+        assert_eq!((sender.sent, sender.dropped), (1, 5));
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        // One budget for the batch, not one per frame (5 × 200 ms).
+        assert!(elapsed < 4 * timeout, "{elapsed:?}");
+        assert_eq!(rx.try_recv().unwrap().pts_us, 0);
+
+        drop(rx);
+        let mut sender = FrameSender::new(sender.tx, Duration::from_secs(60));
+        let t = Instant::now();
+        sender.send_all(&mut (0..3).map(test_frame).collect());
+        assert_eq!((sender.sent, sender.dropped), (0, 3));
+        assert!(t.elapsed() < Duration::from_secs(30));
+    }
+
+    /// A WASAPI-like push source: a producer thread queues 10 ms tone packets in real time,
+    /// reusing the buffers the engine recycles, and wakes the engine.
+    struct PushSource {
+        role: AudioRole,
+        rx: Receiver<SourceEvent>,
+        waker: Arc<std::sync::OnceLock<SourceWaker>>,
+        recycled: SyncSender<Vec<f32>>,
+        reused: Arc<std::sync::atomic::AtomicU64>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl PushSource {
+        fn spawn(role: AudioRole, clock: ClockFn, start_us: i64) -> Self {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            let (tx, rx) = mpsc::channel();
+            let (recycled, buffers) = mpsc::sync_channel::<Vec<f32>>(32);
+            let waker: Arc<std::sync::OnceLock<SourceWaker>> = Arc::default();
+            let reused = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (w, r, st) = (Arc::clone(&waker), Arc::clone(&reused), Arc::clone(&stop));
+            let thread = std::thread::spawn(move || {
+                let mut next_frame = 0u64;
+                while !st.load(Ordering::SeqCst) {
+                    let t0 = start_us + (next_frame as i64 * 1_000_000) / 48_000;
+                    let due = t0 + 10_000;
+                    let now = clock();
+                    if now < due {
+                        std::thread::sleep(Duration::from_micros((due - now) as u64));
+                        continue;
+                    }
+                    let mut samples = match buffers.try_recv() {
+                        Ok(b) => {
+                            r.fetch_add(1, Ordering::Relaxed);
+                            b
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    assert!(samples.is_empty(), "recycled buffers come back empty");
+                    samples.extend((0..480u64).flat_map(|i| {
+                        let n = (next_frame + i) as f32;
+                        let v = 0.2 * (std::f32::consts::TAU * 1_000.0 * n / 48_000.0).sin();
+                        [v, v]
+                    }));
+                    let pkt = SourcePacket {
+                        sample_rate: 48_000,
+                        samples,
+                        timestamp_us: t0,
+                        device_position: Some(next_frame),
+                        discontinuity: false,
+                    };
+                    if tx.send(SourceEvent::Packet(pkt)).is_err() {
+                        return;
+                    }
+                    if let Some(w) = w.get() {
+                        w.packets();
+                    }
+                    next_frame += 480;
+                }
+            });
+            Self {
+                role,
+                rx,
+                waker,
+                recycled,
+                reused,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl CaptureSource for PushSource {
+        fn role(&self) -> AudioRole {
+            self.role
+        }
+        fn poll(&mut self, out: &mut Vec<SourceEvent>) {
+            out.extend(self.rx.try_iter());
+        }
+        fn set_waker(&mut self, waker: SourceWaker) -> bool {
+            self.waker.set(waker).is_ok()
+        }
+        fn recycle(&mut self, mut samples: Vec<f32>) {
+            samples.clear();
+            let _ = self.recycled.try_send(samples);
+        }
+        fn stop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                t.join().unwrap();
+            }
+        }
+    }
+
+    /// m-19: with event-driven sources the engine needs no polling at all (the poll interval
+    /// is an hour), produces a gap-free Mix without drops, wakes up about twice per block
+    /// instead of every 5 ms, hands sample buffers back for reuse and stops at once.
+    #[test]
+    fn event_driven_engine_wakes_per_block_not_per_poll_and_stops_at_once() {
+        let base = Instant::now();
+        let clock: ClockFn = Arc::new(move || 5_000_000 + base.elapsed().as_micros() as i64);
+        let s = settings();
+        let start = clock();
+        let sources: Vec<PushSource> = [AudioRole::Game, AudioRole::Voice, AudioRole::Microphone]
+            .into_iter()
+            .map(|role| PushSource::spawn(role, Arc::clone(&clock), start))
+            .collect();
+        let reused: Vec<_> = sources.iter().map(|s| Arc::clone(&s.reused)).collect();
+        let mut engine = AudioEngine::start_with(
+            &s,
+            sources
+                .into_iter()
+                .map(|s| Box::new(s) as Box<dyn CaptureSource>)
+                .collect(),
+            Box::new(PcmTestEncoderFactory { priming: 0 }),
+            EngineOptions {
+                frame_queue: 1 << 16,
+                poll_interval: Duration::from_secs(3_600),
+                ..EngineOptions::default()
+            },
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let rx = engine.take_frames();
+        let mut frames: Vec<EncodedAudioFrame> = Vec::new();
+        let a = wait_for("steady capture", || {
+            frames.extend(rx.try_iter());
+            let st = engine.stats();
+            (st.blocks_emitted >= 10 && st.sources.iter().all(|s| s.active)).then_some(st)
+        });
+        let b = wait_for("47 more blocks (1 s)", || {
+            frames.extend(rx.try_iter());
+            let st = engine.stats();
+            (st.blocks_emitted >= a.blocks_emitted + 47).then_some(st)
+        });
+        let blocks = (b.blocks_emitted - a.blocks_emitted) as f64;
+        let wakeups = (b.engine_wakeups - a.engine_wakeups) as f64;
+        let elapsed_s = (b.emitted_until_us - a.emitted_until_us) as f64 / 1e6;
+        eprintln!(
+            "event-driven engine: {wakeups} wake-ups for {blocks} blocks in {elapsed_s:.3} s \
+             ({:.1}/s; polling every 5 ms: 200/s)",
+            wakeups / elapsed_s
+        );
+        // ≈ 2 per block (block end + last source's packet) + 10 stats/s ≈ 104/s; 5 ms
+        // polling is 200/s ≈ 4.3 per block.
+        assert!(
+            wakeups <= 3.0 * blocks,
+            "{wakeups} wake-ups for {blocks} blocks"
+        );
+        assert!(b.latency_us < 500_000, "{b:?}");
+        let t = Instant::now();
+        let fin = engine.stop();
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        frames.extend(rx.try_iter());
+        assert_eq!(fin.frames_dropped, 0);
+        assert_eq!(fin.frames_sent as usize, frames.len());
+        let mut mix: Vec<&EncodedAudioFrame> =
+            frames.iter().filter(|f| f.role == AudioRole::Mix).collect();
+        mix.sort_by_key(|f| f.pts_us);
+        assert!(mix.len() >= 57);
+        for w in mix.windows(2) {
+            assert_eq!(w[0].pts_us + w[0].duration_us, w[1].pts_us);
+        }
+        for r in &reused {
+            assert!(
+                r.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                "no buffer reused"
+            );
+        }
+    }
+
+    /// m-19: a polling engine (sources without a waker) still wakes at once for a control
+    /// message and for stop, however long its poll interval.
+    #[test]
+    fn polling_engine_wakes_for_control_messages_and_stop() {
+        let base = Instant::now();
+        let clock: ClockFn = Arc::new(move || 5_000_000 + base.elapsed().as_micros() as i64);
+        let s = settings();
+        let engine = AudioEngine::start_with(
+            &s,
+            vec![Box::new(ToneSource {
+                role: AudioRole::Game,
+                clock: Arc::clone(&clock),
+                next_frame: 0,
+                start_us: clock(),
+                amp: 0.2,
+            })],
+            Box::new(PcmTestEncoderFactory { priming: 0 }),
+            EngineOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..EngineOptions::default()
+            },
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        // Past the stats period, so the next wake-up publishes its count.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(engine.stats().engine_wakeups, 0);
+        engine.set_volumes(&s).unwrap();
+        wait_for("woken by set_volumes", || {
+            (engine.stats().engine_wakeups == 1).then_some(())
+        });
+        let t = Instant::now();
+        let fin = engine.stop();
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(fin.engine_wakeups, 2);
+        assert!(fin.blocks_emitted > 0);
     }
 }

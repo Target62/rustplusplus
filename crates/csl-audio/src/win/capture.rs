@@ -3,13 +3,15 @@
 //! Each [`WasapiSource`] owns a dedicated, MMCSS-registered capture thread that
 //! (re)opens its stream with exponential back-off, waits on the WASAPI event, drains packets,
 //! converts them to stereo `f32` ([`Downmixer`]) and sends them, stamped with the QPC position
-//! reported by `IAudioCaptureClient::GetBuffer`, to the engine thread.
+//! reported by `IAudioCaptureClient::GetBuffer`, to the engine thread, which it wakes
+//! ([`SourceWaker`]). Sample buffers come back from the engine ([`CaptureSource::recycle`]) and
+//! are reused, so steady-state capture does not allocate per packet (m-19).
 
 use super::devices::{Binding, NotifierRegistration, device_id, enumerator, resolve_endpoint};
 use super::process::{TargetWatch, snapshot};
 use super::{ComGuard, MmcssGuard, OwnedHandle, win_err};
 use crate::clock::{hns_to_us, now_us};
-use crate::engine::{CaptureSource, SourceEvent};
+use crate::engine::{CaptureSource, SourceEvent, SourceWaker};
 use crate::error::{AudioError, Result};
 use crate::format::{Downmixer, InputFormat, SampleFormat};
 use crate::procs::select_first_running;
@@ -19,8 +21,8 @@ use crate::route::{
 use crate::sync::{DevicePositionFilter, SourcePacket};
 use csl_contracts::clip::AudioRole;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
@@ -55,6 +57,8 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const TARGET_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Sample buffers kept for reuse per source (a few packets are in flight per engine step).
+const RECYCLED_BUFFERS: usize = 32;
 
 /// What a WASAPI source captures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +83,8 @@ pub enum StreamTarget {
 pub struct WasapiSource {
     role: AudioRole,
     rx: Receiver<SourceEvent>,
+    waker: Arc<OnceLock<SourceWaker>>,
+    recycled: SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -86,18 +92,57 @@ pub struct WasapiSource {
 impl WasapiSource {
     pub fn spawn(role: AudioRole, target: StreamTarget) -> Result<Self> {
         let (tx, rx) = channel();
+        let (recycled, buffers) = sync_channel(RECYCLED_BUFFERS);
+        let waker = Arc::new(OnceLock::new());
+        let link = EngineLink {
+            tx,
+            waker: Arc::clone(&waker),
+            buffers,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name(format!("csl-audio-{role:?}").to_lowercase())
-            .spawn(move || capture_thread(role, target, tx, stop_thread))
+            .spawn(move || capture_thread(role, target, link, stop_thread))
             .map_err(|e| AudioError::Backend(format!("spawn capture thread: {e}")))?;
         Ok(Self {
             role,
             rx,
+            waker,
+            recycled,
             stop,
             thread: Some(thread),
         })
+    }
+}
+
+/// The capture thread's side of the link to the engine thread.
+struct EngineLink {
+    tx: Sender<SourceEvent>,
+    /// Set by the engine thread before its first poll ([`CaptureSource::set_waker`]).
+    waker: Arc<OnceLock<SourceWaker>>,
+    /// Sample buffers handed back by the engine ([`CaptureSource::recycle`]).
+    buffers: Receiver<Vec<f32>>,
+}
+
+impl EngineLink {
+    /// Queue `ev` for the engine and wake it. `false` if the engine is gone.
+    fn send(&self, ev: SourceEvent) -> bool {
+        let packet = matches!(ev, SourceEvent::Packet(_));
+        if self.tx.send(ev).is_err() {
+            return false;
+        }
+        if let Some(w) = self.waker.get() {
+            if packet { w.packets() } else { w.event() }
+        }
+        true
+    }
+
+    /// An empty sample buffer: a recycled one when available.
+    fn buffer(&self) -> Vec<f32> {
+        let mut b = self.buffers.try_recv().unwrap_or_default();
+        b.clear();
+        b
     }
 }
 
@@ -108,6 +153,18 @@ impl CaptureSource for WasapiSource {
 
     fn poll(&mut self, out: &mut Vec<SourceEvent>) {
         out.extend(self.rx.try_iter());
+    }
+
+    fn set_waker(&mut self, waker: SourceWaker) -> bool {
+        // Set once per source; the engine calls this once, before its first poll.
+        let _ = self.waker.set(waker);
+        true
+    }
+
+    fn recycle(&mut self, mut samples: Vec<f32>) {
+        samples.clear();
+        // Pool full (or capture thread gone): the buffer is freed.
+        let _ = self.recycled.try_send(samples);
     }
 
     fn stop(&mut self) {
@@ -159,12 +216,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
     }
 }
 
-fn capture_thread(
-    role: AudioRole,
-    target: StreamTarget,
-    tx: Sender<SourceEvent>,
-    stop: Arc<AtomicBool>,
-) {
+fn capture_thread(role: AudioRole, target: StreamTarget, link: EngineLink, stop: Arc<AtomicBool>) {
     let _com = ComGuard::init_mta();
     let _mmcss = MmcssGuard::register();
     let reopen = Arc::new(AtomicBool::new(false));
@@ -210,7 +262,7 @@ fn capture_thread(
             log_route(role, route);
             // Sent before any packet captured on this route, on the same channel, so the
             // engine labels every one of them (SEC-301).
-            let _ = tx.send(SourceEvent::Route(route));
+            let _ = link.send(SourceEvent::Route(route));
             reported_route = Some(route);
         }
         let opened = open_stream(&target, route, &binding);
@@ -221,7 +273,7 @@ fn capture_thread(
                     tracing::info!(role = ?role, "audio source recovered");
                 }
                 backoff.reset();
-                match stream.run(&tx, &stop, &reopen) {
+                match stream.run(&link, &stop, &reopen) {
                     Ok(RunEnd::Stopped) => break,
                     Ok(RunEnd::Reopen(why)) => {
                         tracing::info!(role = ?role, reason = why, "reopening audio stream");
@@ -230,7 +282,7 @@ fn capture_thread(
                     Err(e) => {
                         let msg = e.to_string();
                         if last_report.as_deref() != Some(msg.as_str()) {
-                            let _ = tx.send(SourceEvent::Error(AudioError::DeviceLost(format!(
+                            let _ = link.send(SourceEvent::Error(AudioError::DeviceLost(format!(
                                 "{role:?}: {msg}"
                             ))));
                             last_report = Some(msg);
@@ -265,7 +317,7 @@ fn capture_thread(
                 let msg = e.to_string();
                 if last_report.as_deref() != Some(msg.as_str()) {
                     tracing::warn!(role = ?role, error = %msg, "audio source open failed; retrying");
-                    let _ = tx.send(SourceEvent::Error(AudioError::DeviceLost(format!(
+                    let _ = link.send(SourceEvent::Error(AudioError::DeviceLost(format!(
                         "{role:?}: {msg}"
                     ))));
                     last_report = Some(msg);
@@ -401,12 +453,7 @@ impl OpenStream {
         })
     }
 
-    fn run(
-        &mut self,
-        tx: &Sender<SourceEvent>,
-        stop: &AtomicBool,
-        reopen: &AtomicBool,
-    ) -> Result<RunEnd> {
+    fn run(&mut self, link: &EngineLink, stop: &AtomicBool, reopen: &AtomicBool) -> Result<RunEnd> {
         // SAFETY: plain COM call on an initialised client.
         unsafe { self.client.Start() }.map_err(classify("IAudioClient::Start"))?;
         let mut last_check = Instant::now();
@@ -419,7 +466,7 @@ impl OpenStream {
             }
             // SAFETY: valid event handle owned by this stream.
             let _ = unsafe { WaitForSingleObject(self.event.0, self.wait_ms) };
-            if let Err(e) = self.drain(tx) {
+            if let Err(e) = self.drain(link) {
                 break Err(e);
             }
             if last_check.elapsed() >= TARGET_CHECK_INTERVAL {
@@ -447,7 +494,7 @@ impl OpenStream {
         }
     }
 
-    fn drain(&mut self, tx: &Sender<SourceEvent>) -> Result<()> {
+    fn drain(&mut self, link: &EngineLink) -> Result<()> {
         loop {
             // SAFETY: plain COM call on a started capture client.
             let next = unsafe { self.capture.GetNextPacketSize() }
@@ -473,7 +520,9 @@ impl OpenStream {
             }
             .map_err(classify("GetBuffer"))?;
             let received_us = now_us();
-            let mut samples = Vec::with_capacity(frames as usize * 2);
+            // Reused buffer (m-19): no allocation once the pool has warmed up.
+            let mut samples = link.buffer();
+            samples.reserve(frames as usize * 2);
             let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
             if silent || data.is_null() {
                 Downmixer::silence(frames as usize, &mut samples);
@@ -504,7 +553,7 @@ impl OpenStream {
                 device_position: self.positions.filter(device_pos, frames as u64),
                 discontinuity: flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0,
             };
-            if tx.send(SourceEvent::Packet(pkt)).is_err() {
+            if !link.send(SourceEvent::Packet(pkt)) {
                 return Ok(()); // engine gone; the stop flag follows.
             }
         }
