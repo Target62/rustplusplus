@@ -83,6 +83,8 @@ pub struct MemStore {
     pub create_delay_ms: std::sync::atomic::AtomicU64,
     /// Make `create_multipart` fail with a backend error (after the delay).
     pub fail_create: AtomicBool,
+    /// Provider upload ids whose `abort_multipart` fails with a backend error (reaper tests).
+    pub fail_abort_ids: Mutex<std::collections::HashSet<String>>,
 }
 
 impl MemStore {
@@ -372,8 +374,19 @@ impl ObjectStore for MemStore {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<(), StorageError> {
+        let fail = self
+            .fail_abort_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(upload_id);
         let mut g = self.lock();
         g.calls.push(format!("abort:{key}"));
+        if fail {
+            return Err(StorageError::Backend {
+                status: Some(403),
+                message: "injected abort failure".into(),
+            });
+        }
         g.uploads
             .remove(upload_id)
             .map(|_| ())

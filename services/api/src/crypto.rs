@@ -155,7 +155,8 @@ struct Ring {
 /// persisted, logged or derived from configuration). Holds the current and the previous key and
 /// rotates every `period` (= G): a key is used for derivation only while current, and every key
 /// is unusable 2G after it was drawn (checked on each access, so the bound does not depend on a
-/// timer). [`Self::tick`] (every [`tick_every`]) erases expired keys from an idle process, so a
+/// timer). [`Self::tick`] (every [`tick_every`], from its own maintenance task so a long job
+/// cannot delay it) erases expired keys from an idle process, so a
 /// key is held in memory at most 2G + one tick interval.
 pub struct EpochKeyRing {
     period: std::time::Duration,
@@ -252,9 +253,9 @@ impl EpochKeyRing {
         r.born = std::time::Instant::now();
     }
 
-    /// Whether the ring still holds `epoch` in memory (no rotation).
-    #[cfg(test)]
-    fn holds(&self, epoch: i64) -> bool {
+    /// Whether the ring still holds `epoch` in memory (no rotation; tests observe the tick
+    /// with it, as every other accessor rotates first).
+    pub fn holds(&self, epoch: i64) -> bool {
         let r = self.lock();
         r.current.epoch == epoch || r.previous.as_ref().is_some_and(|(k, _)| k.epoch == epoch)
     }

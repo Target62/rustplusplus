@@ -443,6 +443,11 @@ impl Config {
             opt("CSL_RL_AUTH_IP_PER_MIN"),
             c.rl_auth_ip_per_min,
         )?;
+        c.rl_device_poll_ip_per_min = num(
+            "CSL_RL_DEVICE_POLL_IP_PER_MIN",
+            opt("CSL_RL_DEVICE_POLL_IP_PER_MIN"),
+            c.rl_device_poll_ip_per_min,
+        )?;
         c.rl_presign_user_per_min = num(
             "CSL_RL_PRESIGN_USER_PER_MIN",
             opt("CSL_RL_PRESIGN_USER_PER_MIN"),

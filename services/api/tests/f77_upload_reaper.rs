@@ -256,6 +256,122 @@ async fn completion_racing_the_reaper() {
     assert_eq!(reap(&app).await.reaped, 1);
 }
 
+/// T77-02: the provider already assembled the object (a `complete` is in flight, or its answer
+/// was lost) while the row is still active. The abort answers NotFound, the HEAD finds the
+/// object, and the reaper leaves the row, the clip and the quota alone.
+#[tokio::test]
+async fn an_upload_assembled_at_the_provider_is_not_reaped() {
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+    let c = register_clip(&app, &s, &sample_clip(1, 6 * MIB)).await;
+    let up = create(&app, &s, &c).await;
+    let key = upload_key(&app, up.upload_id.0).await;
+    let pid = provider_id(&app, up.upload_id.0).await;
+    let mut parts = vec![];
+    for n in 1..=up.part_count {
+        let len = if n < up.part_count {
+            up.part_size
+        } else {
+            c.size_bytes - up.part_size * u64::from(up.part_count - 1)
+        };
+        parts.push(csl_storage::PartEtag {
+            part_number: n,
+            etag: app.store.put_part(&pid, n, len),
+        });
+    }
+    // The in-flight complete has assembled the object at the provider, not yet committed.
+    app.state
+        .store
+        .complete_multipart(&key, &pid, &parts)
+        .await
+        .unwrap();
+    backdate(&app, up.upload_id.0, 4).await;
+    let r = reap(&app).await;
+    assert_eq!(
+        (r.reaped, r.provider_abort_failed, r.assembled_at_provider),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        state_of(&app, up.upload_id.0).await,
+        ("created".into(), "uploading".into())
+    );
+    assert_eq!(audit_rows(&app).await, 0);
+    assert!(app.store.object_size(&key).is_some(), "object untouched");
+}
+
+/// T77-03: permanently failing old uploads must not starve newer ones, and back off.
+#[tokio::test]
+async fn failing_old_uploads_back_off_and_do_not_starve_newer_ones() {
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+    let mut bad = vec![];
+    for i in 0..3u8 {
+        let c = register_clip(&app, &s, &sample_clip(i, 6 * MIB)).await;
+        let up = create(&app, &s, &c).await;
+        backdate(&app, up.upload_id.0, 10).await;
+        let pid = provider_id(&app, up.upload_id.0).await;
+        app.store.fail_abort_ids.lock().unwrap().insert(pid);
+        bad.push(up.upload_id.0);
+    }
+    let c = register_clip(&app, &s, &sample_clip(9, 6 * MIB)).await;
+    let good = create(&app, &s, &c).await;
+    backdate(&app, good.upload_id.0, 4).await; // newer than the failing ones
+    // Batch of 3 = exactly the number of failing rows: the old code spent the batch on them.
+    let r = csl_api::uploads::reap_stale_uploads(&app.state, AGE, 3)
+        .await
+        .unwrap();
+    assert_eq!((r.reaped, r.provider_abort_failed), (1, 3));
+    assert_eq!(state_of(&app, good.upload_id.0).await.0, "aborted");
+    for b in &bad {
+        assert_eq!(state_of(&app, *b).await.0, "created");
+        let (attempts, next): (i32, i64) =
+            sqlx::query_as("SELECT reap_attempts, reap_next_at FROM uploads WHERE id = $1")
+                .bind(*b)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(next > now_ms_test() + 10 * 60_000, "backed off: {next}");
+    }
+    // The next run does not retry them (no provider call), until the backoff is over.
+    let n = app.store.calls().len();
+    assert_eq!(reap(&app).await, csl_api::uploads::ReapReport::default());
+    assert_eq!(app.store.calls().len(), n);
+    sqlx::query("UPDATE uploads SET reap_next_at = 0")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.store.fail_abort_ids.lock().unwrap().clear();
+    assert_eq!(reap(&app).await.reaped, 3);
+}
+
+/// T77-03: a run stops after its failure cap and respects its time budget.
+#[tokio::test]
+async fn a_run_is_bounded_by_failures_and_by_time() {
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+    for i in 0..12u8 {
+        let c = register_clip(&app, &s, &sample_clip(i, 6 * MIB)).await;
+        let up = create(&app, &s, &c).await;
+        backdate(&app, up.upload_id.0, 4).await;
+        let pid = provider_id(&app, up.upload_id.0).await;
+        app.store.fail_abort_ids.lock().unwrap().insert(pid);
+    }
+    let r = reap(&app).await;
+    assert_eq!((r.reaped, r.provider_abort_failed), (0, 10), "failure cap");
+    let r = csl_api::uploads::reap_stale_uploads_within(&app.state, AGE, 100, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(r, csl_api::uploads::ReapReport::default(), "zero budget");
+}
+
+fn now_ms_test() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
 #[test]
 fn config_defaults_to_the_bucket_lifecycle_age() {
     let c = csl_api::config::Config::with_defaults("postgres://x", "https://a.example", [7u8; 32]);
@@ -350,4 +466,88 @@ async fn realtime_without_upgrade_headers_is_400_even_without_a_token() {
     assert_eq!(r.status(), 400);
     let r = app.get(&s, "/v1/realtime").await;
     assert_eq!(r.status(), 400);
+}
+
+/// T77-02 on a real S3 API: the object was assembled by `complete_multipart` while the row is
+/// still active. `abort_multipart` answers NoSuchUpload; the reaper must HEAD, find the
+/// object and leave the row. Skips without `CSL_S3_TEST_ENDPOINT`.
+#[tokio::test]
+async fn reaper_skips_an_upload_assembled_on_a_real_s3_api() {
+    let Ok(endpoint) = std::env::var("CSL_S3_TEST_ENDPOINT") else {
+        assert!(
+            std::env::var_os("CSL_REQUIRE_S3").is_none(),
+            "CSL_REQUIRE_S3 is set but CSL_S3_TEST_ENDPOINT is not"
+        );
+        eprintln!("SKIP: CSL_S3_TEST_ENDPOINT not set");
+        return;
+    };
+    let bucket = format!("csl-t280-{}", Uuid::new_v4().simple());
+    let http = reqwest::Client::new();
+    let r = http
+        .put(format!("{endpoint}/{bucket}"))
+        .header("content-length", "0")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let store = csl_api::store::build_r2_store(&R2Config {
+        account_id: None,
+        access_key_id: "testing".into(),
+        secret_access_key: "testing".into(),
+        bucket: bucket.clone(),
+        endpoint: endpoint.clone(),
+        region: "us-east-1".into(),
+        path_style: true,
+    })
+    .unwrap();
+    let app = TestApp::spawn_full(|c| c.default_part_size = 5 * MIB, Some(store), None).await;
+    let s = app.login(P1).await;
+    let c = register_clip(&app, &s, &sample_clip(1, 6 * MIB)).await;
+    let up = create(&app, &s, &c).await;
+    let key = upload_key(&app, up.upload_id.0).await;
+    let pid = provider_id(&app, up.upload_id.0).await;
+    let mut parts = vec![];
+    for n in 1..=up.part_count {
+        let len = if n < up.part_count {
+            up.part_size
+        } else {
+            c.size_bytes - up.part_size * u64::from(up.part_count - 1)
+        };
+        let url = app
+            .state
+            .store
+            .presign_upload_part(&key, &pid, n, len, Duration::from_secs(300))
+            .unwrap();
+        let r = http
+            .put(url)
+            .body(vec![7u8; usize::try_from(len).unwrap()])
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        parts.push(csl_storage::PartEtag {
+            part_number: n,
+            etag: r.headers()["etag"].to_str().unwrap().to_owned(),
+        });
+    }
+    // Assembled at the provider; the API row is still `created`.
+    app.state
+        .store
+        .complete_multipart(&key, &pid, &parts)
+        .await
+        .unwrap();
+    backdate(&app, up.upload_id.0, 4).await;
+    let r = reap(&app).await;
+    assert_eq!(
+        (r.reaped, r.provider_abort_failed, r.assembled_at_provider),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        state_of(&app, up.upload_id.0).await,
+        ("created".into(), "uploading".into())
+    );
+    assert!(
+        app.state.store.head(&key).await.unwrap().is_some(),
+        "the assembled object stays"
+    );
 }
