@@ -4,7 +4,8 @@
 ignore = [
     # rsa via sqlx-mysql: lockfile-only, never compiled.
     "RUSTSEC-2023-0071",
-    # libsqlite3-sys 0.30 pinned in the root lock by sqlx 0.8; the desktop workspace uses the
-    # fixed rusqlite 0.43. Remove with the sqlx >= 0.9 upgrade.
+    # libsqlite3-sys 0.30 pinned in the ROOT lock by sqlx 0.8 (server uses PostgreSQL, no SQLite
+    # database is opened). Applies to the root Cargo.lock only; the desktop lock is audited from
+    # apps/desktop/src-tauri, where this file is not read (SEC-203). Remove with sqlx >= 0.9.
     "RUSTSEC-2026-0459",
 ]
