@@ -52,6 +52,9 @@ pub(crate) struct Player {
     pub participant: bool,
     pub streak: u32,
     pub clutch: Option<ClutchState>,
+    /// Scrims only: latest combat event naming this player (idle players leave the session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +123,17 @@ pub(crate) struct MatchState {
     /// credit starts a new highlight; cleared at round end.
     #[serde(default)]
     orphans: Vec<(SteamId, Moment)>,
+    /// Latest `occurred_at` applied to this match (idle expiry). `None` in snapshots written
+    /// before P-H5: the first frontier advance after restore starts the idle clock.
+    #[serde(default)]
+    last_event_at: Option<i64>,
+    /// Scrim compaction threshold (players tracked); 0 = `IngestConfig::scrim_compact_players`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compact_at: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 impl MatchState {
@@ -166,6 +180,8 @@ impl MatchState {
             pending: BTreeMap::new(),
             final_end: BTreeMap::new(),
             orphans: Vec::new(),
+            last_event_at: Some(t),
+            compact_at: 0,
         }
     }
 
@@ -186,6 +202,8 @@ impl MatchState {
             pending: BTreeMap::new(),
             final_end: BTreeMap::new(),
             orphans: Vec::new(),
+            last_event_at: Some(t),
+            compact_at: 0,
         }
     }
 
@@ -195,6 +213,134 @@ impl MatchState {
 
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
+    /// Ends the match without a winner if it received no event for longer than
+    /// `IngestConfig::match_idle_timeout_ms` before `now` (frontier, server clock). Returns
+    /// whether it expired. Its highlights are final by then (the timeout exceeds the replay
+    /// budget), so this only closes the state; the caller drops it once idle.
+    pub fn expire_if_idle(&mut self, ctx: &mut Ctx<'_>, now: i64) -> bool {
+        if self.ended {
+            return false;
+        }
+        let last = *self.last_event_at.get_or_insert(now);
+        if now.saturating_sub(last) <= ctx.cfg.ingest.match_idle_timeout_ms {
+            return false;
+        }
+        let e = Ev {
+            id: EventId(Uuid::nil()),
+            t: last,
+            verified: true,
+        };
+        // No winner: unresolved downs are retracted, no RoundWin/MatchWin moments.
+        self.end_match(ctx, e, None);
+        ctx.stats.expired_matches += 1;
+        true
+    }
+
+    /// Free-for-all only: once `compact_at` players are tracked, drops every player whose
+    /// state cannot influence a future highlight, or who left the session, and renumbers the
+    /// per-player teams. `now` is the frontier; `horizon` the oldest clip end that can still
+    /// floor a new clip.
+    ///
+    /// Kept: players with an open highlight or a recoverable orphaned down credit, players
+    /// whose last clip ends at or after `horizon`, and players seen within
+    /// `match_idle_timeout_ms` who are downed, credited with an unresolved down, or on a
+    /// streak. Everyone else dropped is standing or dead with streak 0, connected and a
+    /// participant (scrims never see connection or round events), which is exactly what
+    /// `ensure_ffa_player` + `implicit_respawn` produce when they reappear, so detection is
+    /// unchanged. The exception is the idle rule: a scrim player unseen for the idle
+    /// timeout has left the session like an idle match ends, losing a streak or an
+    /// unresolved down (a death after that credits whoever kills them).
+    ///
+    /// Orphaned down credits older than the replay budget are dropped: confirming one only
+    /// counts `late_credits`, which a missing orphan counts the same way. Team indices
+    /// only need to be distinct per player in a scrim (`victim_team` of moments and the
+    /// per-team death log are read for team wipes, which scrims never detect), so stale
+    /// indices left in open moments are harmless.
+    pub fn compact_ffa(&mut self, cfg: &EngineConfig, now: i64, horizon: i64) {
+        if !self.ffa() || self.ended {
+            return;
+        }
+        let min_players = cfg.ingest.scrim_compact_players;
+        let threshold = if self.compact_at == 0 {
+            min_players
+        } else {
+            self.compact_at
+        };
+        if self.players.len() < threshold {
+            return;
+        }
+        let w = &cfg.windows;
+        // `confirm_down` recovers an orphan only while `t <= at - pre_roll_base + budget`,
+        // and every future event has `t > now`.
+        let recoverable = now.saturating_sub(w.replay_budget_ms) + w.pre_roll_base_ms;
+        self.orphans.retain(|(_, m)| m.at >= recoverable);
+        let idle_before = now.saturating_sub(cfg.ingest.match_idle_timeout_ms);
+        let mut keep: BTreeSet<SteamId> = self.pending.keys().copied().collect();
+        keep.extend(self.orphans.iter().map(|(p, _)| *p));
+        for (id, pl) in &mut self.players {
+            // Snapshots written before P-H5 have no `seen_at`: start the clock now.
+            let seen = *pl.seen_at.get_or_insert(now);
+            if seen < idle_before {
+                continue;
+            }
+            if let Life::Downed(d) = &pl.life {
+                keep.insert(*id);
+                keep.extend(d.by);
+            }
+            if pl.streak > 0 || pl.clutch.is_some() {
+                keep.insert(*id);
+            }
+        }
+        self.final_end.retain(|_, end| *end >= horizon);
+        keep.extend(self.final_end.keys().copied());
+        // Orphans whose victim leaves can never be confirmed or retracted.
+        self.orphans.retain(|(_, m)| match m.kind {
+            MomentKind::Elimination { victim, .. } => keep.contains(&victim),
+            _ => true,
+        });
+        let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut teams = Vec::with_capacity(keep.len());
+        let mut players = BTreeMap::new();
+        for (id, mut pl) in std::mem::take(&mut self.players) {
+            if !keep.contains(&id) {
+                continue;
+            }
+            if pl.seen_at.is_some_and(|s| s < idle_before) {
+                // Left the session but kept for an open highlight or clip floor only.
+                pl.life = Life::Standing;
+                pl.streak = 0;
+                pl.clutch = None;
+            }
+            let idx = teams.len() as u32;
+            remap.insert(pl.team, idx);
+            pl.team = idx;
+            teams.push(Team {
+                key: id.to_string(),
+                players: vec![id],
+                rounds_won: 0,
+            });
+            players.insert(id, pl);
+        }
+        self.players = players;
+        self.teams = teams;
+        if let Some(r) = self.round.as_mut() {
+            r.deaths = std::mem::take(&mut r.deaths)
+                .into_iter()
+                .filter_map(|(t, d)| remap.get(&t).map(|n| (*n, d)))
+                .collect();
+            r.wiped = r
+                .wiped
+                .iter()
+                .filter_map(|t| remap.get(t).copied())
+                .collect();
+        }
+        self.compact_at = min_players.max(self.players.len().saturating_mul(2));
     }
 
     fn ffa(&self) -> bool {
@@ -286,6 +432,7 @@ impl MatchState {
             t: ev.occurred_at,
             verified,
         };
+        self.last_event_at = Some(self.last_event_at.map_or(e.t, |l| l.max(e.t)));
         match &ev.kind {
             TelemetryEventKind::MatchStarted { .. } => {}
             TelemetryEventKind::MatchEnded {
@@ -374,9 +521,11 @@ impl MatchState {
         other: Option<SteamId>,
     ) -> bool {
         if self.ffa() {
-            self.ensure_ffa_player(subject);
-            if let Some(o) = other {
-                self.ensure_ffa_player(o);
+            for p in std::iter::once(subject).chain(other) {
+                self.ensure_ffa_player(p);
+                if let Some(pl) = self.players.get_mut(&p) {
+                    pl.seen_at = Some(pl.seen_at.map_or(e.t, |s| s.max(e.t)));
+                }
             }
         }
         if !self.players.contains_key(&subject) {
@@ -1293,6 +1442,7 @@ impl Player {
             participant: true,
             streak: 0,
             clutch: None,
+            seen_at: None,
         }
     }
 }

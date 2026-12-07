@@ -3,7 +3,7 @@
 
 use crate::config::{EngineConfig, ScrimPolicy};
 use crate::matchstate::MatchState;
-use crate::output::{Ctx, EngineOutput, EngineStats, IgnoreReason};
+use crate::output::{Ctx, EngineOutput, EngineStateCounts, EngineStats, IgnoreReason};
 use crate::{ConfigError, SnapshotError};
 use csl_contracts::ids::{EventId, MatchId, ServerId, SteamId};
 use csl_contracts::telemetry::{TelemetryEvent, TelemetryEventKind};
@@ -155,6 +155,7 @@ impl ServerState {
         for m in self.matches_mut() {
             m.finalize_due(ctx, target, true);
         }
+        self.expire_idle(ctx, target);
         let idle: Vec<String> = self
             .matches
             .iter()
@@ -167,11 +168,60 @@ impl ServerState {
             }
             self.match_ids.remove(&k);
         }
+        if let Some(m) = self.scrim.take_if(|m| m.is_idle()) {
+            m.merge_floors_into(&mut self.floors);
+        }
         // A new window can reach back at most one clip length plus pre-roll from the
         // frontier (clutch extents included); older floors are irrelevant.
         let w = &ctx.cfg.windows;
         let horizon = target.saturating_sub(w.max_clip_ms + w.pre_roll_max_ms);
         self.floors.retain(|_, end| *end >= horizon);
+        if let Some(m) = self.scrim.as_mut() {
+            // A recovered down credit reaches back up to the replay budget, and its window
+            // a pre-roll and a clip further.
+            let reach = w.replay_budget_ms + w.pre_roll_max_ms + w.max_clip_ms;
+            m.compact_ffa(ctx.cfg, target, target.saturating_sub(reach));
+        }
+        self.forget_if_quiescent();
+    }
+
+    /// Ends matches (and the scrim session) idle past `IngestConfig::match_idle_timeout_ms`.
+    fn expire_idle(&mut self, ctx: &mut Ctx<'_>, target: i64) {
+        let mut expired = false;
+        for (k, m) in &mut self.matches {
+            if m.expire_if_idle(ctx, target) {
+                expired = true;
+                if self.active.as_ref() == Some(k) {
+                    self.active = None;
+                }
+            }
+        }
+        if let Some(m) = self.scrim.as_mut() {
+            expired |= m.expire_if_idle(ctx, target);
+        }
+        if expired {
+            // Nothing should be pending any more (timeout > replay budget); be safe anyway.
+            for m in self.matches_mut() {
+                m.finalize_due(ctx, target, true);
+            }
+        }
+    }
+
+    /// With no match, no scrim and nothing buffered, every remembered event id is at or behind
+    /// the frontier, so a repeat of it is already rejected (as `Late`, or `ClockOutOfRange` if
+    /// it is also older than `max_event_age_ms`) without the dedupe ring: drop the ring so an
+    /// idle server holds no per-event state. Only the `IgnoreReason` of such a repeat changes
+    /// (it was `Duplicate`); no repeat can reach match state either way.
+    fn forget_if_quiescent(&mut self) {
+        if self.seen_order.is_empty()
+            || !self.buffer.is_empty()
+            || !self.matches.is_empty()
+            || self.scrim.is_some()
+        {
+            return;
+        }
+        self.seen = HashSet::new();
+        self.seen_order = VecDeque::new();
     }
 
     fn process(&mut self, ctx: &mut Ctx<'_>, b: Buffered) {
@@ -239,6 +289,12 @@ impl ServerState {
                     && ev.match_key.is_none()
                     && ctx.cfg.ingest.scrim_policy == ScrimPolicy::FreeForAll
                 {
+                    // An expired session still holding open highlights (cannot happen with a
+                    // valid config) is closed out; the new kill starts a fresh session.
+                    if let Some(mut old) = self.scrim.take_if(|m| m.ended) {
+                        old.force_finalize(ctx, ev.occurred_at);
+                        old.merge_floors_into(&mut self.floors);
+                    }
                     self.scrim
                         .get_or_insert_with(|| MatchState::new_ffa(ev.occurred_at))
                 } else {
@@ -300,6 +356,28 @@ impl HighlightEngine {
             .flat_map(|s| s.matches.values().chain(s.scrim.iter()))
             .map(MatchState::pending_len)
             .sum()
+    }
+
+    /// Sizes of the retained state (see [`EngineStateCounts`]).
+    pub fn state_counts(&self) -> EngineStateCounts {
+        let mut c = EngineStateCounts {
+            servers: self.servers.len(),
+            ..EngineStateCounts::default()
+        };
+        for s in self.servers.values() {
+            c.matches += s.matches.len();
+            c.ended_matches += s.matches.values().filter(|m| m.ended).count();
+            c.scrims += usize::from(s.scrim.is_some());
+            for m in s.matches.values().chain(s.scrim.iter()) {
+                c.players += m.player_count();
+                c.pending += m.pending_len();
+            }
+            c.buffered += s.buffer.len();
+            c.dedupe_ids += s.seen_order.len();
+            c.bound_match_ids += s.match_ids.len();
+            c.floors += s.floors.len();
+        }
+        c
     }
 
     /// Processing frontier of a server (server clock, ms), if any event was processed.

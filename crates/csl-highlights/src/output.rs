@@ -103,6 +103,36 @@ pub struct EngineStats {
     pub finalized: u64,
     pub suppressed_low_score: u64,
     pub retracted: u64,
+    /// Matches and scrim sessions closed by `IngestConfig::match_idle_timeout_ms` (no
+    /// `MatchEnded`, no superseding `MatchStarted`). A rising count means plugins stop
+    /// mid-match.
+    pub expired_matches: u64,
+}
+
+/// Sizes of the engine's retained state (metrics and tests). Every count is bounded on a
+/// long-running server: see the crate docs, "State lifetime".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStateCounts {
+    /// Servers the engine has seen (one small record each, kept for the late-event guard).
+    pub servers: usize,
+    /// Keyed matches held, live or ended with highlights still open.
+    pub matches: usize,
+    /// Subset of `matches` that already ended (waiting for their last highlights).
+    pub ended_matches: usize,
+    /// Free-for-all scrim sessions held.
+    pub scrims: usize,
+    /// Players tracked across held matches and scrims.
+    pub players: usize,
+    /// Open (not yet final) highlights.
+    pub pending: usize,
+    /// Events in reorder buffers.
+    pub buffered: usize,
+    /// Event ids in dedupe rings.
+    pub dedupe_ids: usize,
+    /// Backend `MatchId` bindings.
+    pub bound_match_ids: usize,
+    /// Per-player clip floors carried between matches.
+    pub floors: usize,
 }
 
 impl EngineStats {
