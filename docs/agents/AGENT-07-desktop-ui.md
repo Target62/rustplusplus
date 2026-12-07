@@ -1761,3 +1761,84 @@ cargo test -p csl-integration-tests --test security_round3
     `*.r2.cloudflarestorage.com` applies **only when the variable is empty**, and that a release
     build without it logs a start-up warning.
   - Agent 11 and the lead/Agent 08 (`adopt_upload` in API.md): as above.
+
+## 2026-12-07 — T2.38: P-H4 encode latency histogram (contract mirror, dev sample, About row)
+
+Base `cfccdec` (lead T2.32 integration). Additive mirror of the T2.32 field
+`RecorderStatus.encode_latency_histogram` (ADR-0011); no breaking change.
+
+### Tasks completed
+1. **Contract mirror.** `src/lib/contracts.ts`: new `LatencyHistogram { p50_us, p95_us, p99_us,
+   max_us, samples }` and `RecorderStatus.encode_latency_histogram?: LatencyHistogram | null`, with
+   the window/precision/invariant notes from `recorder.rs`. `src/test/contractSchemas.ts`: the
+   recorder schema is now a named `recorderStatusS` (plus `recorderState`, `gameAudioMode`,
+   `audioSourceStatusS`, `latencyHistogramS`); `appStatus.recorder` uses it, so the shape is
+   unchanged apart from `encode_latency_histogram: opt(nullable(latencyHistogramS))`.
+   `contracts.test.ts` gains compile-time `Same<>` checks for all five.
+2. **Golden drift test.** `recorder/` golden files were previously all "not mirrored", so the new
+   `recorder/status_encode_latency_histogram.json` would never have been validated. The desktop
+   does mirror `RecorderStatus` (inside `AppStatus`), so `goldenContracts.node.test.ts` now
+   validates `recorder/status_*`, `recorder/latency_histogram`, `recorder/audio_source_status`,
+   `recorder/game_audio_mode_*` and `recorder/state_*` against the strict schemas (14 files); the
+   rest of `recorder/` (IPC envelopes) stays not mirrored. The base also failed the
+   classification test on the ten new staff-only `api/file_audio_check_*` fixtures from T2.32; they
+   are now listed as "staff API: apps/admin only (SEC-305)".
+3. **Dev sample.** `src-tauri/fixtures/samples.rs` `status_live()` now carries
+   `LatencyHistogram { p50_us: 1_790, p95_us: 3_120, p99_us: 4_010, max_us: 7_350, samples: 1_437 }`
+   (right-skewed around the 1.85 ms mean, ~10 s at 143.8 fps). `pnpm fixtures` regenerated
+   `src/lib/__fixtures__/app_status.live.json` (only that file changed). The production-bundle
+   check still passes.
+4. **UI.** Settings → About → Recorder: an "Encode latency" row after "Game audio", e.g.
+   `p50 1.8 ms · p95 3.1 ms · p99 4.0 ms` (tabular figures). It shows "—" when the field is absent,
+   when the recorder is disconnected (a stale status is not shown, same rule as Game audio), or
+   when the values break the contract invariants (`samples >= 1`, ordered percentiles; the
+   contract says to show those as unavailable). Technical details only; nothing new elsewhere and
+   no new polling (the row reads the pushed `app://status`).
+   - Formatters in `src/lib/format.ts`: `formatLatencyUs(us)` rounds to integer tenths first (no
+     `toFixed` binary-rounding surprises), and a non-zero value below 0.05 ms reads `<0.1 ms`;
+     `formatLatencyHistogram(h)` builds the row text.
+
+### Files modified
+- `apps/desktop/src/lib/contracts.ts`, `apps/desktop/src/test/contractSchemas.ts`,
+  `apps/desktop/src/lib/contracts.test.ts`, `apps/desktop/src/lib/goldenContracts.node.test.ts`
+- `apps/desktop/src-tauri/fixtures/samples.rs`, `apps/desktop/src/lib/__fixtures__/app_status.live.json`
+- `apps/desktop/src/lib/format.ts`, `apps/desktop/src/lib/format.test.ts`
+- `apps/desktop/src/screens/Settings.tsx`, `apps/desktop/src/screens/Settings.test.tsx`
+
+### Tests
+New: `format.test.ts` "encode latency (P-H4)" (4 tests: ms rounding incl. `1_050 → 1.1`,
+`49 → <0.1`; row text; absent; each invariant break, negative and NaN) and `Settings.test.tsx`
+"shows encode latency percentiles in the About recorder details" (live fixture row text, then
+"—" for an omitted field and for a disconnected recorder, then back).
+```
+pnpm install --frozen-lockfile    Done
+pnpm typecheck                    tsc -b --noEmit (clean)
+pnpm lint                         All matched files use Prettier code style! (eslint 0 warnings)
+pnpm test                         Test Files 21 passed (21)  Tests 389 passed (389)
+  goldenContracts.node.test.ts    Tests 171 passed (171), incl.
+                                  recorder/status_encode_latency_histogram.json matches the TypeScript contract
+pnpm build                        OK: no dev fixture data in the production bundle.
+pnpm a11y                         OK: no serious or critical axe violations. (settings-about: 25 rules passed)
+src-tauri: cargo fmt --check      clean
+cargo clippy --all-targets -- -D warnings   Finished `dev` profile (no warnings)
+cargo test                        lib: ok. 88 passed; fixtures_up_to_date: ok. 2 passed
+```
+
+### Commits
+| Commit | Summary |
+|---|---|
+| 353dc09 | desktop: mirror RecorderStatus.encode_latency_histogram (P-H4) |
+| 4b1e1cb | desktop: show encode latency percentiles in About recorder details |
+
+### Outstanding issues
+- The row shows "—" in real use until Agent 02 wires the P-H4 ring in `csl-capture` (today the
+  engine sends `None`).
+
+### Dependencies on other agents
+- Agent 02: populate `encode_latency_histogram` in the engine's `status()` (T2.32 report steps).
+- Agent 09 (admin): the `file_audio_check_*` golden fixtures are classified as admin-only on the
+  desktop side; the admin mirror is theirs.
+
+### Recommended next steps
+- Once Agent 02 reports real values, Agent 10 can cross-check the About row against the perf
+  tool's p95/p99 for BENCHMARKS H4.
