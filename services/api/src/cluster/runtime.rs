@@ -287,6 +287,8 @@ pub(crate) enum OpKind {
 pub(crate) enum OpOutput {
     Rows(u64),
     Highlight(HighlightOutcome),
+    /// Only the debug-only `TestSql` hook produces it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Done,
 }
 
@@ -2619,6 +2621,7 @@ impl Cluster {
             flagged_hb_seen: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             inject_listener_panic: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
             inject_leader_panic: AtomicBool::new(false),
         });
         let (stop, stop_rx) = watch::channel(false);

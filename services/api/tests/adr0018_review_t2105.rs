@@ -150,7 +150,6 @@ async fn raw(app: &TestApp) -> PgConnection {
 /// image (`services/api/Dockerfile`: `cargo build --release --locked -p csl-api`) cannot be
 /// built. This test runs `cargo check --release` on the library in its own target directory
 /// (slow on a cold cache).
-#[ignore = "R105-01: the release build of csl-api does not compile"]
 #[test]
 fn r105_01_the_release_build_of_csl_api_compiles() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());

@@ -8,6 +8,10 @@
 //!
 //! The harness is a trimmed copy of `adr0018_phase2a.rs` (own fresh database per test, so the
 //! advisory locks never collide between tests; timings scaled through `ClusterConfig`).
+
+// These tests drive the debug-only test hooks (`cfg(debug_assertions)`); a release build of
+// the test targets compiles them out (R105-01).
+#![cfg(debug_assertions)]
 mod common;
 
 use common::*;
