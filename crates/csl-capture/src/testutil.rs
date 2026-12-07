@@ -570,6 +570,9 @@ pub struct SynthAudioSource {
     pub next_frame: i64,
     pub lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reported_lost: bool,
+    /// Reported (once, before the first packet) like a WASAPI source on that route, e.g.
+    /// `SystemLoopback` for the opt-in Game fallback (SEC-301). `None`: never reported.
+    pub route: Option<csl_audio::SourceRoute>,
 }
 
 impl SynthAudioSource {
@@ -588,6 +591,7 @@ impl SynthAudioSource {
             next_frame: 0,
             lost,
             reported_lost: false,
+            route: None,
         }
     }
 
@@ -622,6 +626,9 @@ impl csl_audio::CaptureSource for SynthAudioSource {
 
     fn poll(&mut self, out: &mut Vec<csl_audio::SourceEvent>) {
         use std::sync::atomic::Ordering;
+        if let Some(route) = self.route.take() {
+            out.push(csl_audio::SourceEvent::Route(route));
+        }
         if self.lost.load(Ordering::Acquire) {
             if !self.reported_lost {
                 self.reported_lost = true;

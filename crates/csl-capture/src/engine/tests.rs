@@ -375,6 +375,8 @@ struct AvBackend {
     video: SyntheticBackend,
     /// Simulates unplugging the Game endpoint.
     game_lost: Arc<AtomicBool>,
+    /// Route the Game source reports before its first packet (SEC-301).
+    game_route: Option<csl_audio::SourceRoute>,
 }
 
 /// Clicks every 250 ms on the capture clock (Game), a continuous tone (Voice).
@@ -396,6 +398,7 @@ impl MediaBackend for AvBackend {
     fn open_audio(&self, _video: &VideoSettings) -> Option<Box<dyn crate::audio::AudioFeed>> {
         use crate::testutil::{FfmpegAacFactory, SynthAudioSource, SynthSignal};
         let lost = self.game_lost.clone();
+        let game_route = self.game_route;
         Some(Box::new(crate::audio::CslAudioFeed::new(Box::new(
             move |settings: &AudioSettings| {
                 let start = clock::now_us();
@@ -419,8 +422,11 @@ impl MediaBackend for AvBackend {
                                     Arc::new(AtomicBool::new(false)),
                                 ),
                             };
-                            Box::new(SynthAudioSource::new(role, signal, start, lost))
-                                as Box<dyn csl_audio::CaptureSource>
+                            let mut src = SynthAudioSource::new(role, signal, start, lost);
+                            if role == AudioRole::Game {
+                                src.route = game_route;
+                            }
+                            Box::new(src) as Box<dyn csl_audio::CaptureSource>
                         })
                         .collect();
                 csl_audio::AudioEngine::start_with(
@@ -484,6 +490,7 @@ fn audio_pipeline_end_to_end_alignment() {
     let mut c = Client::new(AvBackend {
         video: synthetic_backend(dir.path()),
         game_lost: game_lost.clone(),
+        game_route: None,
     });
     let mut cfg = config(60);
     cfg.audio.voice.enabled = true;
@@ -784,6 +791,109 @@ fn audio_pipeline_end_to_end_alignment() {
         panic!("status")
     };
     assert!(status.audio.is_empty(), "meters cleared when stopped");
+    c.shutdown();
+}
+
+/// SEC-301 end to end (synthetic video, the real csl-audio pipeline): with the opt-in fallback,
+/// a Game source on system loopback is reported in `RecorderStatus.game_audio_mode` (pushed
+/// unsolicited too), its clip's Game and Mix tracks are declared and named as possibly
+/// carrying voice, and the fail-closed strip leaves no audio.
+#[test]
+fn system_loopback_game_audio_is_reported_labelled_and_stripped() {
+    use csl_contracts::recorder::GameAudioMode;
+    require_ffmpeg!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(AvBackend {
+        video: synthetic_backend(dir.path()),
+        game_lost: Arc::new(AtomicBool::new(false)),
+        game_route: Some(csl_audio::SourceRoute::SystemLoopback),
+    });
+    let mut cfg = config(60);
+    // Privacy defaults (game only, separate tracks) plus the opt-in.
+    cfg.audio = AudioSettings {
+        allow_system_loopback_fallback: true,
+        bitrate_kbps: 128,
+        ..AudioSettings::default()
+    };
+    assert!(matches!(
+        c.request(RecorderCommand::Configure { config: cfg }),
+        RecorderEvent::Ack { .. }
+    ));
+    assert!(matches!(
+        c.request(RecorderCommand::StartBuffer),
+        RecorderEvent::Ack { .. }
+    ));
+    c.wait_state(RecorderState::Buffering);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let RecorderEvent::Status { status, .. } = c.request(RecorderCommand::GetStatus) else {
+            panic!("status")
+        };
+        if status.game_audio_mode == Some(GameAudioMode::SystemLoopback)
+            && status.audio.len() == 2
+            && status.audio.iter().all(|a| a.connected)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never reported: {status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        c.unsolicited.iter().any(|e| matches!(
+            e,
+            RecorderEvent::Status { request_id: None, status }
+                if status.game_audio_mode == Some(GameAudioMode::SystemLoopback)
+        )),
+        "mode change pushed: {:?}",
+        c.unsolicited
+    );
+    let now = |c: &mut Client| match c.request(RecorderCommand::GetClock) {
+        RecorderEvent::Clock { capture_us, .. } => capture_us,
+        other => panic!("clock: {other:?}"),
+    };
+    let clip_start = now(&mut c) + 200_000;
+    let clip_end = clip_start + 1_000_000;
+    while now(&mut c) < clip_end + 300_000 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let path = dir.path().join("fallback.mp4");
+    let (_, done) = save(&mut c, clip_start, clip_end, &path);
+    let RecorderEvent::ClipSaved { audio_tracks, .. } = done else {
+        panic!("save failed: {done:?}")
+    };
+    let declared: Vec<(AudioRole, Option<Vec<AudioRole>>)> = audio_tracks
+        .iter()
+        .map(|t| (t.role, t.sources.clone()))
+        .collect();
+    let game_voice = Some(vec![AudioRole::Game, AudioRole::Voice]);
+    assert_eq!(
+        declared,
+        [
+            (AudioRole::Mix, game_voice.clone()),
+            (AudioRole::Game, game_voice)
+        ]
+    );
+    assert!(csl_contracts::clip::tracks_may_contain_private_audio(
+        &audio_tracks
+    ));
+    let names: Vec<String> = crate::mux::probe_audio_tracks(&path)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.handler_name)
+        .collect();
+    assert_eq!(names, ["Mix (Game + Voice)", "Game (system loopback)"]);
+    let out = dir.path().join("stripped.mp4");
+    let info =
+        crate::mux::remux_without_roles(&path, &out, &[AudioRole::Voice, AudioRole::Microphone])
+            .unwrap();
+    assert_eq!(info.dropped, [AudioRole::Mix, AudioRole::Game]);
+    assert!(
+        info.audio_tracks.is_empty(),
+        "no audio left: refused upstream"
+    );
     c.shutdown();
 }
 

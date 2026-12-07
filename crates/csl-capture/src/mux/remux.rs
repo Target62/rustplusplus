@@ -47,8 +47,12 @@ pub struct AudioTrackLayout {
 
 impl AudioTrackLayout {
     /// Whether the track may carry audio of `source`. Fail closed: unknown content (legacy Mix,
-    /// unidentified track) may carry anything.
+    /// unidentified track) may carry anything, and a track always may carry its own role
+    /// (SEC-313, as `AudioTrackInfo::may_contain`).
     pub fn may_contain(&self, source: AudioRole) -> bool {
+        if self.role == Some(source) {
+            return true;
+        }
         match &self.sources {
             Some(list) => list.contains(&source),
             None => true,

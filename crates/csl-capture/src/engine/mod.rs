@@ -29,7 +29,7 @@ use crate::clock;
 use crate::pacer::{MAX_FPS, MIN_FPS};
 use capture::{CaptureParams, CaptureReport};
 use csl_contracts::clip::VideoCodec;
-use csl_contracts::recorder::AudioSourceStatus;
+use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode};
 use csl_contracts::recorder::{
     RecorderCommand, RecorderConfig, RecorderError, RecorderErrorCode, RecorderEvent,
     RecorderRequest, RecorderState, RecorderStatus, SaveClipRequest,
@@ -139,6 +139,8 @@ pub(crate) struct Engine<B: MediaBackend> {
     audio_tracks: Vec<AudioTrackConfig>,
     /// Latest meters from the audio feed (refreshed every [`AUDIO_POLL`]).
     audio_status: Vec<AudioSourceStatus>,
+    /// How game audio is captured (SEC-301), from the same poll.
+    game_audio_mode: Option<GameAudioMode>,
     last_audio_poll: Instant,
     saver: Saver,
     /// Where `SaveClip` may write (SEC-206).
@@ -223,6 +225,7 @@ impl<B: MediaBackend> Engine<B> {
             audio: None,
             audio_tracks: Vec::new(),
             audio_status: Vec::new(),
+            game_audio_mode: None,
             last_audio_poll: Instant::now(),
             fps_window: (Instant::now(), 0),
             fps_actual: 0.0,
@@ -260,6 +263,7 @@ impl<B: MediaBackend> Engine<B> {
             encode_latency_us: self.stats.latency_ewma_us.load(Ordering::Relaxed),
             target_process,
             audio: self.audio_status.clone(),
+            game_audio_mode: self.game_audio_mode,
         }
     }
 
@@ -286,6 +290,19 @@ impl<B: MediaBackend> Engine<B> {
         };
         let report = feed.poll();
         self.audio_status = report.sources;
+        if report.game_audio_mode != self.game_audio_mode {
+            self.game_audio_mode = report.game_audio_mode;
+            if self.game_audio_mode == Some(GameAudioMode::SystemLoopback) {
+                tracing::warn!(
+                    "game audio is captured from the whole output device (opted-in fallback): Game and Mix tracks are labelled as possibly containing voice"
+                );
+            }
+            // Pushed at once so the desktop can warn while the fallback is active (SEC-301).
+            self.emit(RecorderEvent::Status {
+                request_id: None,
+                status: self.status(),
+            });
+        }
         for mut error in report.errors {
             // Audio problems never stop video; the feed retries on its own.
             error.recoverable = true;
@@ -531,6 +548,7 @@ impl<B: MediaBackend> Engine<B> {
             feed.stop();
         }
         self.audio_status.clear();
+        self.game_audio_mode = None;
     }
 
     fn stop_pipeline(&mut self) {

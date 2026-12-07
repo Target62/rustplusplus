@@ -516,6 +516,17 @@ fn remux_rejects_invalid_input_without_leaving_files() {
 
 /// A tiny clip without ffmpeg: 10 H.264 frames + one dummy-AAC track per `(role, sources)`.
 fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
+    let roles: Vec<AudioRole> = tracks.iter().map(|t| t.0).collect();
+    tiny_clip_stamped(path, &roles, &|t, _| tracks[t].1);
+}
+
+/// [`tiny_clip`] with a per-AU stamp: `stamp(track index, AU index 0..9)`. Returns the
+/// muxer's per-track source summary.
+fn tiny_clip_stamped(
+    path: &Path,
+    roles: &[AudioRole],
+    stamp: &dyn Fn(usize, i64) -> csl_audio::SourceSet,
+) -> Vec<csl_audio::SourceSet> {
     let sps = baseline_sps(4, 3);
     let pps = vec![0x68, 0xce, 0x3c, 0x80];
     let cfg = VideoCodecConfig::from_parameter_sets(VideoCodec::H264, vec![sps, pps]).unwrap();
@@ -530,9 +541,9 @@ fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
             sources: csl_audio::SourceSet::EMPTY,
         })
         .collect();
-    let configs: Vec<AudioTrackConfig> = tracks
+    let configs: Vec<AudioTrackConfig> = roles
         .iter()
-        .map(|&(role, _)| AudioTrackConfig {
+        .map(|&role| AudioTrackConfig {
             role,
             sample_rate: 48_000,
             channels: 2,
@@ -541,10 +552,8 @@ fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
             priming_samples: 1024,
         })
         .collect();
-    let packets: Vec<Vec<EncodedPacket>> = tracks
-        .iter()
-        .enumerate()
-        .map(|(t, &(_, sources))| {
+    let packets: Vec<Vec<EncodedPacket>> = (0..roles.len())
+        .map(|t| {
             (0..9i64)
                 .map(|k| EncodedPacket {
                     track: t as u32 + 1,
@@ -553,7 +562,7 @@ fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
                     duration_us: 21_333,
                     keyframe: true,
                     data: bytes::Bytes::from(vec![0x21, 0x10, 0x04, k as u8]),
-                    sources,
+                    sources: stamp(t, k),
                 })
                 .collect()
         })
@@ -573,7 +582,8 @@ fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
         &MuxOptions::default(),
     )
     .unwrap();
-    assert_eq!(summary.audio_sources.len(), tracks.len());
+    assert_eq!(summary.audio_sources.len(), roles.len());
+    summary.audio_sources
 }
 
 /// Overwrite the first occurrence of `from` (a handler name) with `to` (same length; NUL
@@ -690,6 +700,108 @@ fn remux_fails_closed_on_voice_in_mix_legacy_and_unidentified_tracks() {
     assert_eq!(info.audio_tracks.len(), 2);
     assert_eq!(info.audio_tracks[0].role, None);
     assert_eq!(info.audio_roles, [AudioRole::Game]);
+}
+
+/// SEC-301: a Game track captured with the opt-in system-loopback fallback (frames stamped
+/// `{Game, Voice}` by csl-audio) is written as `Game (system loopback)` and read back as
+/// `[game, voice]`, even when only part of the clip was captured that way. The desktop's
+/// fail-closed strip then removes Game and Mix, leaving no audio, so the upload is refused
+/// unless voice uploads are opted in.
+#[test]
+fn system_loopback_game_track_is_labelled_and_stripped_like_voice() {
+    use csl_audio::SourceSet;
+    use csl_contracts::clip::{AudioCodec, AudioTrackInfo, tracks_may_contain_private_audio};
+    let dir = tempfile::tempdir().unwrap();
+    let game = SourceSet::only(AudioRole::Game);
+    let loopback = csl_audio::SourceRoute::SystemLoopback.sources(AudioRole::Game);
+    let private = [AudioRole::Voice, AudioRole::Microphone];
+    let roles = [AudioRole::Mix, AudioRole::Game];
+
+    // The fallback switched on mid-clip (AU 5 onwards): the whole clip says so.
+    let src = dir.path().join("fallback.mp4");
+    let summary = tiny_clip_stamped(&src, &roles, &|_, k| if k >= 5 { loopback } else { game });
+    assert_eq!(summary, [loopback, loopback]);
+    let probed = probe_audio_tracks(&src).unwrap();
+    let names: Vec<&str> = probed.iter().map(|t| t.handler_name.as_str()).collect();
+    assert_eq!(names, ["Mix (Game + Voice)", "Game (system loopback)"]);
+    for t in &probed {
+        assert_eq!(
+            t.sources.as_deref(),
+            Some(&[AudioRole::Game, AudioRole::Voice][..]),
+            "{}",
+            t.handler_name
+        );
+        assert!(t.may_contain_private_audio(), "{}", t.handler_name);
+    }
+    assert_eq!(probed[1].role, Some(AudioRole::Game));
+    // What the recorder reports in ClipSaved (and the desktop registers): private.
+    let declared: Vec<AudioTrackInfo> = summary
+        .iter()
+        .zip(roles)
+        .enumerate()
+        .map(|(i, (s, role))| AudioTrackInfo {
+            index: i as u32,
+            role,
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            sources: Some(s.to_vec()),
+        })
+        .collect();
+    assert!(tracks_may_contain_private_audio(&declared));
+    // The strip with "upload voice tracks" off: nothing audible is left → refused upstream.
+    let out = dir.path().join("out.mp4");
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.dropped, [AudioRole::Mix, AudioRole::Game]);
+    assert!(info.audio_tracks.is_empty() && info.audio_roles.is_empty());
+    assert!(probe_audio_tracks(&out).unwrap().is_empty(), "video only");
+
+    // Process loopback throughout: unchanged names, nothing removed.
+    let src = dir.path().join("process.mp4");
+    let summary = tiny_clip_stamped(&src, &roles, &|_, _| game);
+    assert_eq!(summary, [game, game]);
+    let names: Vec<String> = probe_audio_tracks(&src)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.handler_name)
+        .collect();
+    assert_eq!(names, ["Mix (Game)", "Game"]);
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert!(info.dropped.is_empty());
+    assert_eq!(info.audio_roles, [AudioRole::Mix, AudioRole::Game]);
+
+    // Separate Game track on system loopback, Mix built without it (Game not in the mix is
+    // impossible today, but the file decides): only the Game track goes.
+    let src = dir.path().join("game-only.mp4");
+    tiny_clip(&src, &[(AudioRole::Mix, game), (AudioRole::Game, loopback)]);
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.dropped, [AudioRole::Game]);
+    assert_eq!(info.audio_roles, [AudioRole::Mix]);
+}
+
+/// SEC-313 (file side): a track's own private role counts whatever its sources list says.
+#[test]
+fn layout_own_private_role_is_always_private() {
+    for role in [AudioRole::Voice, AudioRole::Microphone] {
+        let t = AudioTrackLayout {
+            track_id: 3,
+            role: Some(role),
+            sources: Some(vec![AudioRole::Game]),
+            handler_name: "forged".into(),
+        };
+        assert!(
+            t.may_contain(role) && t.may_contain_private_audio(),
+            "{role:?}"
+        );
+    }
+    let game = AudioTrackLayout {
+        track_id: 2,
+        role: Some(AudioRole::Game),
+        sources: Some(vec![AudioRole::Game]),
+        handler_name: "Game".into(),
+    };
+    assert!(!game.may_contain_private_audio());
 }
 
 #[test]

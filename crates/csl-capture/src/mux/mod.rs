@@ -35,7 +35,7 @@ pub use remux::{
 use crate::audio::AudioTrackConfig;
 use crate::buffer::EncodedPacket;
 use csl_audio::SourceSet;
-use csl_contracts::clip::{AudioRole, VideoCodec};
+use csl_contracts::clip::VideoCodec;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -576,17 +576,16 @@ impl BoxWriter {
     }
 }
 
-/// Sources carried by audio track `ti` (plan index, ≥ 1): its own role for a separate track,
-/// for the Mix the union of the stamps of every AU written (pre-roll included).
+/// Sources carried by audio track `ti` (plan index, ≥ 1): the union of the stamps of every AU
+/// written (pre-roll included); a separate track always includes its own role. A Game track
+/// with any AU captured on system loopback therefore reports `[game, voice]` (SEC-301).
 fn track_sources(plan: &Plan, audio: &[MuxAudioTrack<'_>], ti: usize) -> SourceSet {
     let a = &audio[ti - 1];
-    if a.config.role != AudioRole::Mix {
-        return SourceSet::only(a.config.role);
-    }
+    let own = SourceSet::only(a.config.role);
     plan.tracks[ti]
         .packet_index
         .iter()
-        .fold(SourceSet::EMPTY, |s, &i| s.union(a.packets[i].sources))
+        .fold(own, |s, &i| s.union(a.packets[i].sources))
 }
 
 fn write_ftyp(b: &mut BoxWriter, codec: VideoCodec) {

@@ -17,7 +17,7 @@ use crate::buffer::{EncodedPacket, SharedReplayBuffer};
 use bytes::Bytes;
 use csl_audio::AudioEngine;
 use csl_contracts::clip::AudioRole;
-use csl_contracts::recorder::{AudioSourceStatus, RecorderError};
+use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode, RecorderError};
 use csl_contracts::settings::AudioSettings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,6 +101,9 @@ pub struct AudioFeedReport {
     pub errors: Vec<RecorderError>,
     /// Meters for `RecorderStatus.audio` (Mix first, then the captured sources).
     pub sources: Vec<AudioSourceStatus>,
+    /// How game audio is captured, for `RecorderStatus.game_audio_mode` (SEC-301). `None`
+    /// without a Game source.
+    pub game_audio_mode: Option<GameAudioMode>,
 }
 
 /// An audio producer.
@@ -229,6 +232,7 @@ impl AudioFeed for CslAudioFeed {
             Some(r) => AudioFeedReport {
                 errors: r.engine.take_errors(),
                 sources: r.engine.source_status(),
+                game_audio_mode: r.engine.game_audio_mode(),
             },
             None => AudioFeedReport::default(),
         }
