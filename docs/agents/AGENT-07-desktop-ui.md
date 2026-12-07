@@ -1504,3 +1504,203 @@ bash .github/scripts/check-updater-config.sh   updater config OK (plugin not lin
 1. Regenerate `docs/screenshots` (`pnpm screenshots`) on a machine with the reference fonts. The two
    new entries are already defined.
 2. Run the Windows checklist items above on a pre-19041 VM.
+
+## 2026-12-07 — T2.28: SEC-315 (upload owner), SEC-310 (brand copy destination), SEC-304(b) desktop part
+
+Base: `853988c`. Commits: `6e63b16` (SEC-315), `0433a05` (SEC-310), `c98fe33` (SEC-304(b)).
+csl-uploader was not touched (Agent 06 is changing `UrlPolicy::for_api` in parallel).
+
+### Tasks completed
+
+1. **SEC-315 (a): no adoption in one click (`6e63b16`).**
+   - `UploadService::upload` (Resume/Retry, `upload_clip`) now refuses a queued entry with no owner
+     record (`owner_unknown_error`, `validation_failed`). Before, it set `owner` to whoever was
+     signed in.
+   - New desktop command `adopt_upload { id, user_id }` → `UploadService::adopt`. It runs
+     `require_account`, refuses if `user_id` is not the confirmed account ("The signed-in account
+     changed…"), refuses if the entry has another owner (`other_account`) or is not queued
+     (`not_found`), then records the owner and resumes through `upload` (which re-checks the
+     account and re-prepares when needed). Registered in `build.rs`, `lib.rs`,
+     `capabilities/main.json` (`allow-adopt-upload`) and the generated permission file.
+   - UI: `src/components/AdoptUploadDialog.tsx`. Title "Confirm the account"; text "This upload
+     was queued before accounts were tracked. Upload it to **<display name>**?"; the clip title; a
+     note to choose Not now and cancel if it is someone else's clip; buttons "Not now" and
+     "Upload to <display name>". The name comes from `get_me`, re-read when the dialog opens.
+     The confirm button is disabled until it is known. The call sends that account's `user_id`.
+   - Resume and Retry in Uploads, and the Upload button in the clip viewer, open the dialog for an
+     `owner_unknown` item instead of calling `upload_clip`. The Library bulk upload gets the core's
+     error message, which points to Uploads.
+   - `account_note` now reports `owner_unknown` for every ownerless entry, not only held ones. A
+     legacy entry the player had paused was shown with no note before. The label is now "Confirm
+     account", and the message says Resume asks for the account.
+   - Fixture transport (dev only): `?legacy_upload=1` marks the paused fixture clip as
+     `owner_unknown`. `upload_clip` refuses it and `adopt_upload` accepts only `me.user_id`.
+2. **SEC-315 (b): `upload_local` lives only while queued (`6e63b16`).**
+   - `LocalDbStateStore::remove` deletes the owner record in the same blocking step as the queue
+     row. The uploader calls it on every exit from the queue: player cancel (`cancel_upload`),
+     finished (`finish_ok`, also when the server already has the clip), the cancels in
+     `account_deleted` and in a re-preparation. No crash window is left between the two deletes.
+   - The record is kept while a new copy of the same clip is being prepared. That record already
+     belongs to the new entry. The `preparing` set is now an `Arc` shared by the service and the
+     store, and it is held during the delete.
+   - Start-up: finished or unreadable rows drop their record too. A one-time sweep (KV marker
+     `upload_local_sweep`) deletes the records that older builds left for library clips that are
+     not queued.
+   - The clip-delete path (`forget`) is unchanged.
+3. **SEC-310 (`0433a05`).** `vite.config.ts` now has `writeBrandArt(base, rel, bytes)`, which the
+   plugin calls for every file:
+   - Every folder from the app folder down to `public/brand/<name>` must be a real directory, checked
+     with `lstat`. A symlink fails the build; Node reports a Windows junction as a symlink.
+   - The destination is checked with `lstat`. A symlink is removed (the link itself, not its target).
+     So is a regular file, which may be a hard link. Anything else (a folder, a FIFO) fails the build.
+   - The file is then created with `flag: 'wx'` (`O_CREAT|O_EXCL`). This never follows a link and
+     fails if something reappears at the path in between.
+   - Absolute paths and `..` are refused.
+4. **SEC-304(b), desktop part (`c98fe33`).** `url_policy.rs`:
+   - `host_allowed` takes the `CSL_UPLOAD_HOSTS` value. When it holds at least one entry, thumbnail
+     URLs are allowed only on the API host and the listed hosts, and the `*.r2.cloudflarestorage.com`
+     wildcard is not consulted.
+   - When it is empty, the old behaviour stays.
+   - A bare `.` entry is ignored. It would otherwise allow every host name that ends in a dot.
+   - `log_upload_hosts()`, called in `lib.rs::setup`, logs a `warn` in release builds when the list
+     is empty. It logs `info` with the hosts when the list is set, and `debug` in debug builds.
+   - `uploader_policy` is now `uploader_policy_with(api_base, list)`, so the part-URL policy has the
+     same inputs. Whether it drops the wildcard is up to Agent 06's `for_api`.
+
+### Files created / modified
+
+- Created:
+  - `apps/desktop/src/components/AdoptUploadDialog.tsx`
+  - `apps/desktop/src-tauri/permissions/autogenerated/adopt_upload.toml`
+- Modified (Rust):
+  - `apps/desktop/src-tauri/src/uploads.rs`
+  - `apps/desktop/src-tauri/src/commands.rs`
+  - `apps/desktop/src-tauri/src/core.rs`
+  - `apps/desktop/src-tauri/src/lib.rs`
+  - `apps/desktop/src-tauri/src/url_policy.rs`
+  - `apps/desktop/src-tauri/build.rs`
+  - `apps/desktop/src-tauri/capabilities/main.json`
+- Modified (frontend):
+  - `apps/desktop/src/lib/api.ts`
+  - `apps/desktop/src/lib/uploadIssue.ts`
+  - `apps/desktop/src/lib/uploadIssue.test.ts`
+  - `apps/desktop/src/dev/fixtureTransport.ts`
+  - `apps/desktop/src/screens/Uploads.tsx`
+  - `apps/desktop/src/screens/Uploads.test.tsx`
+  - `apps/desktop/src/screens/ClipViewer.tsx`
+  - `apps/desktop/src/styles/components.css`
+  - `apps/desktop/scripts/a11y.mjs`
+  - `apps/desktop/vite.config.ts`
+  - `apps/desktop/src/components/brand/brandAssets.node.test.ts`
+
+### Tests
+
+New tests:
+- Rust:
+  - `sec_315_upload_of_an_older_build_needs_the_players_confirmation`: Resume refused; confirmation
+    for a signed-out account refused; confirmation by B uploads into B; A can then neither resume
+    nor adopt it; not queued gives `not_found`; no part sent.
+  - `sec_315_owner_record_ends_with_the_upload`: the record is removed on cancel, on finish
+    (duplicate) and on account deletion. The other account's record stays, held.
+  - `sec_315_startup_forgets_records_of_uploads_that_ended`: the finished row and an orphan of an
+    older build are removed. A queued entry keeps its record. The `preparing` guard works.
+  - The SEC-303 test now also asserts that the owner survives a re-preparation.
+  - `sec_304_listed_hosts_replace_the_r2_wildcard` and
+    `sec_304_without_a_list_r2_stays_allowed_and_release_builds_warn`.
+  - `sec_304_uploader_policy_with_a_list_matches_the_thumbnail_check` is `#[ignore]` until Agent
+    06's change lands. Run with `--ignored` today, it fails as expected on
+    `attacker.r2.cloudflarestorage.com`.
+  - The two existing SEC-211 storage tests now pass an explicit empty list, so they hold whatever
+    the build sets.
+- UI:
+  - Uploads: the dialog opens, "Not now" leaves the upload paused, a plain Resume and a wrong-account
+    confirmation are refused, and "Upload to vexa" resumes it.
+  - Clip viewer: Resume opens the dialog.
+  - New a11y page `uploads-adopt` with the dialog open.
+- SEC-310: five new cases in `brandAssets.node.test.ts`: symlink, dangling symlink, hard link,
+  linked folder, folder or escape paths, plus a name check.
+
+Results:
+
+```
+cd apps/desktop && pnpm install        Done in 2.2s using pnpm v10.28.0
+pnpm typecheck                         tsc -b --noEmit (no errors)
+pnpm lint                              eslint 0 warnings; All matched files use Prettier code style!
+pnpm test                              Test Files  21 passed (21)   Tests  370 passed (370)
+pnpm build                             OK: no dev fixture data in the production bundle.
+                                       (run twice: the second build replaces the existing public/brand copies)
+pnpm a11y                              13 pages; uploads-adopt 30 rules passed, 0 serious/critical, 0 minor
+                                       OK: no serious or critical axe violations.
+cd src-tauri && cargo fmt --check      clean
+cargo clippy --all-targets -- -D warnings   Finished `dev` profile ... (no warnings)
+cargo test                             lib: ok. 87 passed; 0 failed; 1 ignored
+                                       fixtures_up_to_date: ok. 2 passed; 0 failed
+CSL_UPLOAD_HOSTS=acc123.r2.cloudflarestorage.com cargo test --lib url_policy
+                                       ok. 6 passed; 0 failed; 1 ignored
+cargo test -p csl-integration-tests --test security_round3
+                                       ok. 14 passed; 0 failed; 2 ignored
+  -- --ignored                         0 passed; 2 failed (see below)
+```
+
+The ignored pins and why they still fail (the test file was not edited):
+- `sec3_304_storage_urls_are_pinned_to_our_r2_account`: it fails first on
+  `crates/csl-uploader/src/url_policy.rs` (Agent 06, in progress). It will keep failing on the
+  desktop file too, because the pin looks for the text `host.ends_with(R2_SUFFIX)` anywhere. As this
+  task asks, that check remains in the empty-list fallback, so the pin cannot pass while beta builds
+  without `CSL_UPLOAD_HOSTS` are supported.
+- `sec3_310_brand_copy_never_writes_through_a_destination_link`: it fails on
+  `apps/desktop/vite.config.ts`. The pin only scans the body of `function cslBrandAssets`, and the
+  `lstatSync`/`unlinkSync` logic is in the exported `writeBrandArt`, which that body calls; it is
+  exported so it can be unit-tested. The admin config (Agent 09) is also still unfixed, so the pin
+  would fail there next.
+
+### Outstanding issues
+
+1. A cancel of an upload that is **running** removes the record when the run stops, not on the
+   click, because the uploader defers `discard`. If the app dies first, the queue row also remains,
+   so the two stay consistent.
+2. The orphan sweep runs once. New orphans should not appear, because the record and the queue row
+   are now deleted together.
+3. The Library bulk "Upload" on a legacy item gets an error toast pointing to Uploads. It does not
+   open the dialog, which is per clip.
+4. The thumbnail host rules and csl-uploader's part rules are still two implementations
+   (Info in the round-3 review).
+5. Not run on Windows: the junction case of `writeBrandArt` is covered by Node's `lstat` semantics,
+   not tested here.
+
+### Dependencies on other agents
+
+- **Agent 06:** `UrlPolicy::for_api` should drop the R2 wildcard when the extra list is non-empty.
+  Please also ignore a bare `.` entry, as the desktop does. When that lands, un-ignore
+  `url_policy::tests::sec_304_uploader_policy_with_a_list_matches_the_thumbnail_check` in
+  `apps/desktop/src-tauri/src/url_policy.rs` (Agent 07 can do it).
+- **Agent 11 (pins):**
+  - `sec3_310`: also accept the checks in `writeBrandArt`. For example, scan the whole file for
+    `lstatSync(dest)` plus `flag: 'wx'`, or scan the body of the function the plugin calls.
+  - `sec3_304`: the desktop keeps the wildcard **only** when no list is compiled in. Suggested pin:
+    both `sec_304_*` desktop tests exist and `hosts_pinned` gates the `R2_SUFFIX` branch. Or
+    require release builds to set the variable (see Agent 13).
+  - SEC-315 can be re-verified with the three `sec_315_*` tests.
+- **Agent 09:** apply the same destination hardening to `apps/admin/vite.config.ts`. It can copy
+  `writeBrandArt`.
+- **Agent 13 (`docs/release/upload-hosts.md`, not edited by me):**
+  - Section "SEC-304 residual": the sentence "the wildcard stays in the allow-list regardless of
+    `CSL_UPLOAD_HOSTS`" is no longer true for the desktop's thumbnail check. With a non-empty list,
+    the desktop accepts only the API host and the listed hosts. Part URLs follow once csl-uploader's
+    `for_api` does the same.
+  - The first list should say that `*.r2.cloudflarestorage.com` applies **only when the variable is
+    empty**.
+  - "Release workflow wiring": add that a release build without the variable logs a start-up
+    warning ("CSL_UPLOAD_HOSTS was empty at build time…").
+  - Consider making `Check CSL_UPLOAD_HOSTS` fail non-beta release tags.
+- **Lead / Agent 08 (API.md):** document the desktop command `adopt_upload { id: ClipId, user_id:
+  UserId } -> null` (SEC-315) next to `pause_upload`.
+
+### Recommended next steps
+
+1. After Agent 06's `for_api` change: un-ignore the parity test, then re-run both `sec3_304` halves.
+2. Agent 11: update the two pins as above, then un-ignore them once admin (SEC-310) and the uploader
+   (SEC-304(b)) are fixed.
+3. Pilot: set `CSL_UPLOAD_HOSTS` to `<account_id>.r2.cloudflarestorage.com` in the release
+   variables. The log line `uploads limited to the API host and these hosts` confirms it in the app
+   log.
