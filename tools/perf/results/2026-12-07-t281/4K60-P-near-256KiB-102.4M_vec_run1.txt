@@ -1,0 +1,22 @@
+# loadavg 4.45 4.14 3.71 at 14:21:56 UTC (before)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg at start: 4.45 4.14 3.71 5/177 31760
+# build: release profile
+## ring: 60 fps, 102.4 Mbit/s H.264 (2 s GOP, IDR=8x P, +-30 % P jitter), 4 AAC tracks 160 kbit/s, buffer 150 s, pushes 330 s
+# video payload: vec (one exact-size allocation per video packet, pre-T2.75)
+# timer overhead (Instant+elapsed, median): 21 ns (subtracted below)
+# frame model: mean P 201575 B, IDR 1612598 B; arena pools payloads <= 262144 B
+steady-state samples start after video frame 9120 (buffer first full)
+push (video P-frame):   n=10591 p50=40.0 p95=202.0 p99=4580.0 p99.9=9764.0 max=101631.0 mean=152.6 ns
+push (video keyframe, evicts a GOP): n=89 p50=48170.0 p95=82445.0 p99=94365.0 p99.9=94365.0 max=94365.0 mean=49509.4 ns
+push (audio AU):        n=33372 p50=234.0 p95=681.0 p99=949.0 p99.9=4191.0 max=256259.0 mean=333.1 ns
+ring CPU at real-time rate (mean push cost x pushes/s, excl. keyframe spikes): 0.072 ms/s = 0.0072 % of one core
+ring state: 9120 video + 28124 audio packets, 1861.7 MiB payload, 152.0 s buffered, evicted GOPs 89, overflow resets 0
+RSS: before 2.4 MiB, at first-full 1878.2 MiB, peak sampled 1983.4 MiB, end 1983.4 MiB; end - before = 1980.9 MiB (1.06x payload)
+RSS/payload, steady state every 5 s: n=36 min=1.006 p50=1.041 max=1.070 x
+per-packet bookkeeping: sizeof(EncodedPacket)=64 B; wall 1.4 s (generation included)
+held allocations: 1861 MiB (1.0000x payload); one exact-size allocation per packet
+payload copy (video P-frame): n=10591 p50=32476.0 p95=66715.0 p99=98009.0 p99.9=167571.0 max=237151.0 mean=37503.5 ns
+payload copy (video keyframe): n=88 p50=804017.0 p95=996726.0 p99=1212293.0 p99.9=1212293.0 max=1212293.0 mean=690966.5 ns
+RESULT payload_mib=1861.7 rss_end_ratio=1.0640 rss_steady_min=1.0062 rss_steady_p50=1.0406 rss_steady_max=1.0701 held_ratio=1.0000 loadavg_end=4.45
+snapshot of last 30 s (1920 video pkts): n=200 p50=95.6 p95=126.1 p99=404.4 p99.9=663.9 max=663.9 mean=107.5 us
+# loadavg 4.45 4.14 3.71 at 14:21:58 UTC (after)

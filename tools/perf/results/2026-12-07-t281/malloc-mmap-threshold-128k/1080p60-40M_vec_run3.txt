@@ -1,0 +1,22 @@
+# loadavg 2.30 3.54 3.57 at 14:24:43 UTC (before)
+# host: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15.7 GiB RAM, loadavg at start: 2.30 3.54 3.57 1/157 8064
+# build: release profile
+## ring: 60 fps, 40 Mbit/s H.264 (2 s GOP, IDR=8x P, +-30 % P jitter), 4 AAC tracks 160 kbit/s, buffer 150 s, pushes 330 s
+# video payload: vec (one exact-size allocation per video packet, pre-T2.75)
+# timer overhead (Instant+elapsed, median): 22 ns (subtracted below)
+# frame model: mean P 78740 B, IDR 629921 B; arena pools payloads <= 262144 B
+steady-state samples start after video frame 9120 (buffer first full)
+push (video P-frame):   n=10591 p50=36.0 p95=68.0 p99=1552.0 p99.9=4639.0 max=8917.0 mean=70.4 ns
+push (video keyframe, evicts a GOP): n=89 p50=69679.0 p95=93056.0 p99=127405.0 p99.9=127405.0 max=127405.0 mean=67965.5 ns
+push (audio AU):        n=33372 p50=73.0 p95=513.0 p99=742.0 p99.9=2002.0 max=51417.0 mean=178.8 ns
+ring CPU at real-time rate (mean push cost x pushes/s, excl. keyframe spikes): 0.038 ms/s = 0.0038 % of one core
+ring state: 9120 video + 28124 audio packets, 734.2 MiB payload, 152.0 s buffered, evicted GOPs 89, overflow resets 0
+RSS: before 2.4 MiB, at first-full 743.4 MiB, peak sampled 785.8 MiB, end 785.8 MiB; end - before = 783.4 MiB (1.07x payload)
+RSS/payload, steady state every 5 s: n=36 min=1.008 p50=1.045 max=1.073 x
+per-packet bookkeeping: sizeof(EncodedPacket)=64 B; wall 0.5 s (generation included)
+held allocations: 734 MiB (1.0000x payload); one exact-size allocation per packet
+payload copy (video P-frame): n=10591 p50=8838.0 p95=27875.0 p99=46116.0 p99.9=75806.0 max=112020.0 mean=10772.4 ns
+payload copy (video keyframe): n=88 p50=259470.0 p95=314715.0 p99=333298.0 p99.9=333298.0 max=333298.0 mean=261575.5 ns
+RESULT payload_mib=734.2 rss_end_ratio=1.0670 rss_steady_min=1.0084 rss_steady_p50=1.0449 rss_steady_max=1.0729 held_ratio=1.0000 loadavg_end=2.19
+snapshot of last 30 s (1920 video pkts): n=200 p50=96.1 p95=125.7 p99=148.1 p99.9=682.5 max=682.5 mean=103.3 us
+# loadavg 2.19 3.50 3.56 at 14:24:44 UTC (after)
