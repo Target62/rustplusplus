@@ -87,3 +87,73 @@
 * If `complete_upload` succeeds server-side but the response is lost, the retry gets 404 and the item restarts
   as a new session; backend should make `complete` idempotent (return the clip if already complete).
 * Uploads are processed one clip at a time; multi-clip parallelism is a config knob away if needed.
+
+## 2026-12-06 — T2.11 uploader: API `reason`, `Retry-After`, capacity waits (F-35, + T2.9 `quarantined`)
+
+Merged `claude/csl-capture-multi-agent-9c4sq9` (5d781cf, then cedd244 with T2.9).
+
+### Tasks completed
+* `ApiReason` (new, `csl-uploader`): typed, forward compatible (`NotMp4`, `QuotaExceeded`,
+  `DailyUploadCap`, `UploadCapacity`, `Quarantined`, `Other(String)`). `BackendError::Api` now
+  carries `reason: Option<ApiReason>` and `retry_after: Option<Duration>`; helpers `reason()`,
+  `retry_after()`, `is_capacity()`, `BackendError::api(status, error)`. The error text includes
+  `(reason: x)`, so the existing `UploadStatus::Failed.error` string already carries it.
+* `Retry-After` parsed in `ReqwestBackend::send` for 429/503 (delta-seconds and HTTP-date, via
+  `httpdate`).
+* Worker policy (`Inner::retrying`): 429 `upload_capacity` waits `max(Retry-After, backoff)` x
+  jitter(1.0..1.25), does not consume `max_attempts`, total capped by new
+  `UploaderConfig::max_capacity_wait` (6 h default), then fails retryable (queue auto-retry takes
+  over). Other retryable errors honour `Retry-After` (min backoff, max `max_retry_after`, 15 min
+  default) and count against attempts. 400 `not_mp4` and 409 `quarantined` are non-retryable
+  (explicit in `is_retryable`, independent of status) and keep their reason. 413
+  `quota_exceeded` stays permanent.
+* Typed state exposed on `QueueEntry` (from `Uploader::snapshot()`): `waiting_for_capacity: bool`
+  and `failure: Option<UploadFailure { reason, http_status, retry_after, retryable }>`.
+
+### Deliberate deviations (to keep the desktop workspace compiling)
+I did NOT change `csl-contracts`:
+* `ApiError` has no `reason`; adding a field breaks struct literals in
+  `apps/desktop/src-tauri` (auth.rs test, fixtures). The uploader parses `reason` from the body
+  itself (`ReasonBody`), so no golden fixture / round-trip change was needed.
+* `UploadStatus` got no new variant and `Failed` no new field: the desktop matches
+  `UploadStatus` and `UploadEvent` exhaustively and builds `Failed` literals
+  (`uploads.rs:77,139,166,670`, `fixtures/samples.rs`), and `csl-localdb::upload_state_name` is
+  exhaustive. A "waiting for capacity" item is therefore still `Queued` in events/persistence,
+  distinguished only by `QueueEntry.waiting_for_capacity`.
+
+### Files
+Modified: `crates/csl-uploader/{Cargo.toml (httpdate), src/{backend,config,error,lib,worker}.rs,
+tests/support/fake_backend.rs (inject_full: reason + Retry-After)}`, `Cargo.lock`.
+Created: `crates/csl-uploader/tests/e2e_reasons.rs`.
+
+### Tests
+* `cargo test -p csl-uploader`: unit 14 passed; e2e_memory 10 passed; e2e_moto 1 passed (skips
+  without `CSL_S3_TEST_ENDPOINT`; moto not started); e2e_reasons 4 passed.
+  e2e_reasons: `Retry-After: 2` honoured (>= 2 s, real time, not paused: reqwest I/O);
+  5 capacity 429s with `max_attempts = 2` still succeed (6 create calls) while 5 plain 429s fail
+  after 2; `waiting_for_capacity` visible then cleared; capacity cap -> retryable failure with
+  `ApiReason::UploadCapacity`; `not_mp4` (complete), `quarantined` (create and complete),
+  `quota_exceeded` are non-retryable, called once, reason carried.
+* `cargo fmt --all --check` OK; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+* `cargo test --workspace --no-fail-fast` (PG up): no failures. One earlier run had
+  `csl-audio engine::tests::threaded_engine_runs_live_volume_and_stops` fail under load (not my
+  area); passes alone and in the rerun.
+* `cd apps/desktop/src-tauri && cargo check`: Finished, no errors.
+
+### Outstanding / dependencies on other agents
+* Lead / Agent 07: to show reason-specific text and a "waiting for capacity" state in the UI, the
+  desktop should read `Uploader::snapshot()` (`QueueEntry.failure`, `.waiting_for_capacity`) or, if
+  a contract change is wanted, coordinate (ADR) these additive edits together with the desktop
+  changes: `csl-contracts` `ApiError.reason: Option<String>` (`#[serde(default,
+  skip_serializing_if)]`), `UploadStatus::Failed { reason: Option<String> }` (serde default) and
+  optionally `UploadStatus::WaitingForCapacity`. A new tagged variant is NOT safe for older
+  clients (no `#[serde(other)]` on `UploadStatus`). If done, TS mirrors to update:
+  `apps/desktop/src/lib/contracts.ts:126` and `contracts.test.ts:88`,
+  `apps/admin/src/api/contracts.ts:117` (`failed` gets `reason?: string`; new
+  `{ type: 'waiting_for_capacity' }` variant), plus golden fixtures
+  `tests/integration/fixtures/contracts/{api/api_error,clip/*upload*}.json`, contract_cases.rs,
+  contract_props.rs and `csl-localdb::upload_state_name`.
+* Player-facing mapping (suggested): not_mp4 -> "This file is not a valid MP4", quarantined ->
+  "This clip was blocked after an integrity check", quota_exceeded / daily_upload_cap -> quota
+  messages, upload_capacity -> "Servers are busy, will retry automatically".
+* Capacity wait cap is per backend call (not per clip lifetime); the queue auto-retry then applies.

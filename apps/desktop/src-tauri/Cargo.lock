@@ -828,6 +828,7 @@ dependencies = [
  "csl-contracts",
  "fastrand",
  "futures-util",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",

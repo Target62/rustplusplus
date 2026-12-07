@@ -16,7 +16,7 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::BackendError;
+use crate::error::{ApiReason, BackendError};
 
 /// Result of `POST /v1/clips`.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,7 +131,7 @@ impl ReqwestBackend {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(StatusCode, bytes::Bytes), BackendError> {
+    ) -> Result<Response, BackendError> {
         let url = format!("{}{}", self.base_url, path);
         for attempt in 0..2 {
             let token = self.tokens.access_token().await?;
@@ -153,11 +153,23 @@ impl ReqwestBackend {
                 }
                 return Err(BackendError::Unauthorized);
             }
+            let retry_after = if matches!(status.as_u16(), 429 | 503) {
+                resp.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after)
+            } else {
+                None
+            };
             let bytes = resp
                 .bytes()
                 .await
                 .map_err(|e| BackendError::Transport(e.without_url().to_string()))?;
-            return Ok((status, bytes));
+            return Ok(Response {
+                status,
+                bytes,
+                retry_after,
+            });
         }
         Err(BackendError::Unauthorized)
     }
@@ -171,19 +183,57 @@ impl ReqwestBackend {
         let body = body
             .map(|b| serde_json::to_vec(b).map_err(|e| BackendError::Decode(e.to_string())))
             .transpose()?;
-        let (status, bytes) = self.send(method, path, body).await?;
-        if !status.is_success() {
-            return Err(api_error(status, &bytes));
+        let resp = self.send(method, path, body).await?;
+        if !resp.status.is_success() {
+            return Err(resp.into_error());
         }
-        serde_json::from_slice(&bytes).map_err(|e| BackendError::Decode(e.to_string()))
+        serde_json::from_slice(&resp.bytes).map_err(|e| BackendError::Decode(e.to_string()))
     }
 }
 
-fn api_error(status: StatusCode, body: &[u8]) -> BackendError {
+/// A received response (status, body, parsed `Retry-After` for 429/503).
+struct Response {
+    status: StatusCode,
+    bytes: bytes::Bytes,
+    retry_after: Option<Duration>,
+}
+
+impl Response {
+    fn into_error(self) -> BackendError {
+        api_error(self.status, &self.bytes, self.retry_after)
+    }
+}
+
+/// Only the optional `reason` of an error body (`csl_contracts::ApiError` does not carry it).
+#[derive(serde::Deserialize)]
+struct ReasonBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn api_error(status: StatusCode, body: &[u8], retry_after: Option<Duration>) -> BackendError {
     BackendError::Api {
         status: status.as_u16(),
         error: serde_json::from_slice::<ApiError>(body).ok(),
+        reason: serde_json::from_slice::<ReasonBody>(body)
+            .ok()
+            .and_then(|b| b.reason)
+            .map(|r| ApiReason::parse(&r)),
+        retry_after,
     }
+}
+
+/// `Retry-After`: delta-seconds or an HTTP-date (relative to now; a past date is zero).
+pub(crate) fn parse_retry_after(v: &str) -> Option<Duration> {
+    let v = v.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = httpdate::parse_http_date(v).ok()?;
+    Some(
+        at.duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// Classify a `409` from `POST /v1/clips` (ADR-0011 C-5, API.md): code `duplicate_clip` with a
@@ -210,16 +260,17 @@ impl BackendClient for ReqwestBackend {
     ) -> Result<RegisterOutcome, BackendError> {
         // `RegisterClipRequest` has no local path: it never leaves the machine (SECURITY.md).
         let body = serde_json::to_vec(request).map_err(|e| BackendError::Decode(e.to_string()))?;
-        let (status, bytes) = self.send(Method::POST, "/v1/clips", Some(body)).await?;
+        let resp = self.send(Method::POST, "/v1/clips", Some(body)).await?;
+        let status = resp.status;
         if status.is_success() {
             return Ok(RegisterOutcome::Registered);
         }
         if status == StatusCode::CONFLICT
-            && let Some(existing) = duplicate_from_conflict(&bytes)
+            && let Some(existing) = duplicate_from_conflict(&resp.bytes)
         {
             return Ok(RegisterOutcome::Duplicate { existing });
         }
-        Err(api_error(status, &bytes))
+        Err(resp.into_error())
     }
 
     async fn create_upload(
@@ -270,13 +321,13 @@ impl BackendClient for ReqwestBackend {
     }
 
     async fn abort_upload(&self, upload_id: UploadId) -> Result<(), BackendError> {
-        let (status, bytes) = self
+        let resp = self
             .send(Method::DELETE, &format!("/v1/uploads/{upload_id}"), None)
             .await?;
-        if status.is_success() || status == StatusCode::NOT_FOUND {
+        if resp.status.is_success() || resp.status == StatusCode::NOT_FOUND {
             Ok(())
         } else {
-            Err(api_error(status, &bytes))
+            Err(resp.into_error())
         }
     }
 }
@@ -303,11 +354,55 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_forms() {
+        assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after(" 60 "), Some(Duration::from_secs(60)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        let future =
+            httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(90));
+        let d = parse_retry_after(&future).unwrap();
+        assert!(d > Duration::from_secs(80) && d <= Duration::from_secs(90));
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    #[test]
+    fn reason_is_parsed_and_typed() {
+        let b = br#"{"code":"validation_failed","message":"m","reason":"not_mp4"}"#;
+        let e = api_error(StatusCode::BAD_REQUEST, b, None);
+        assert_eq!(e.reason(), Some(&ApiReason::NotMp4));
+        assert!(!e.is_retryable());
+        let e = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"code":"rate_limited","message":"m","reason":"upload_capacity"}"#,
+            Some(Duration::from_secs(60)),
+        );
+        assert!(e.is_capacity() && e.is_retryable());
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(60)));
+        let e = api_error(
+            StatusCode::CONFLICT,
+            br#"{"code":"conflict","message":"m","reason":"quarantined"}"#,
+            None,
+        );
+        assert_eq!(e.reason(), Some(&ApiReason::Quarantined));
+        assert!(!e.is_retryable());
+        let e = api_error(
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"x","message":"m","reason":"future_thing"}"#,
+            None,
+        );
+        assert_eq!(e.reason(), Some(&ApiReason::Other("future_thing".into())));
+        assert_eq!(
+            api_error(StatusCode::BAD_REQUEST, b"{}", None).reason(),
+            None
+        );
+    }
+
+    #[test]
     fn retry_classification() {
-        let api = |s| BackendError::Api {
-            status: s,
-            error: None,
-        };
+        let api = |s| BackendError::api(s, None);
         assert!(api(503).is_retryable() && api(429).is_retryable());
         assert!(!api(400).is_retryable() && !api(403).is_retryable() && !api(409).is_retryable());
         assert!(BackendError::Transport("x".into()).is_retryable());

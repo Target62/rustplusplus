@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::{BackendClient, RegisterOutcome};
 use crate::config::UploaderConfig;
-use crate::error::{BackendError, UploadError};
+use crate::error::{ApiReason, BackendError, UploadError};
 use crate::limiter::BandwidthLimiter;
 use crate::state::{UploadItem, UploadSession, UploadStateStore};
 use crate::transfer::{PartRequest, PutOutcome, put_part, sha256_file};
@@ -50,11 +50,29 @@ pub enum UploadEvent {
     },
 }
 
+/// Why the last run of an upload failed (the typed counterpart of the `error` text of
+/// `UploadStatus::Failed`). Cleared when the item is queued again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UploadFailure {
+    /// The API error body's `reason` (e.g. `not_mp4`, `quarantined`, `quota_exceeded`).
+    pub reason: Option<ApiReason>,
+    /// HTTP status of the failing backend call, if it was a backend answer.
+    pub http_status: Option<u16>,
+    /// `Retry-After` the server sent with it.
+    pub retry_after: Option<Duration>,
+    pub retryable: bool,
+}
+
 /// One row of [`Uploader::snapshot`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueEntry {
     pub clip_id: ClipId,
     pub status: UploadStatus,
+    /// The item is queued but the server is at upload capacity (429 `upload_capacity`); it is
+    /// waiting (`Retry-After`) and retries without consuming attempts.
+    pub waiting_for_capacity: bool,
+    /// Typed details of the last failure while `status` is `Failed`.
+    pub failure: Option<UploadFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +88,8 @@ struct Entry {
     intent: Option<Intent>,
     retry_at: Option<Instant>,
     auto_retries: u32,
+    waiting_for_capacity: bool,
+    failure: Option<UploadFailure>,
 }
 
 #[derive(Default)]
@@ -159,6 +179,8 @@ impl Uploader {
                     intent: None,
                     retry_at: None,
                     auto_retries: 0,
+                    waiting_for_capacity: false,
+                    failure: None,
                 },
             );
         }
@@ -228,6 +250,8 @@ impl Uploader {
                     intent: None,
                     retry_at: None,
                     auto_retries: 0,
+                    waiting_for_capacity: false,
+                    failure: None,
                 },
             );
         }
@@ -304,6 +328,7 @@ impl Uploader {
                 e.item.status = UploadStatus::Queued;
                 e.retry_at = None;
                 e.auto_retries = 0;
+                e.failure = None;
                 Some(e.item.clone())
             } else {
                 None
@@ -364,6 +389,8 @@ impl Uploader {
             .map(|e| QueueEntry {
                 clip_id: e.item.clip.id,
                 status: e.live_status(),
+                waiting_for_capacity: e.waiting_for_capacity,
+                failure: e.failure.clone(),
             })
             .collect()
     }
@@ -597,6 +624,7 @@ impl Inner {
                 return;
             };
             e.run = Some(token.clone());
+            e.failure = None;
             e.sent = Some(Arc::clone(&sent));
             e.intent = None;
             e.retry_at = None;
@@ -674,6 +702,19 @@ impl Inner {
                     let mut st = self.lock();
                     if let Some(e) = st.entries.get_mut(&id) {
                         e.item = item.clone();
+                        e.waiting_for_capacity = false;
+                        e.failure = Some(UploadFailure {
+                            reason: err.reason().cloned(),
+                            http_status: match &err {
+                                UploadError::Backend(b) => b.status(),
+                                _ => None,
+                            },
+                            retry_after: match &err {
+                                UploadError::Backend(b) => b.retry_after(),
+                                _ => None,
+                            },
+                            retryable,
+                        });
                         if retryable && e.auto_retries < self.cfg.auto_retry.max_retries {
                             e.auto_retries += 1;
                             e.retry_at = Some(
@@ -769,8 +810,16 @@ impl Inner {
     }
 
     /// Run `f` with exponential backoff for retryable backend errors. Cancellable.
+    ///
+    /// * 429 `upload_capacity`: waits `max(Retry-After, backoff)` plus jitter; these waits do not
+    ///   consume attempts but are capped in total by `max_capacity_wait` (then the error is
+    ///   returned and, being retryable, the queue's auto-retry takes over). The item is flagged
+    ///   `waiting_for_capacity` meanwhile.
+    /// * other retryable errors count against `backoff.max_attempts`; a `Retry-After` (429/503)
+    ///   raises the delay to at least that long (capped by `max_retry_after`).
     async fn retrying<T, F, Fut>(
         &self,
+        id: ClipId,
         token: &CancellationToken,
         mut f: F,
     ) -> Result<T, UploadError>
@@ -779,24 +828,57 @@ impl Inner {
         Fut: std::future::Future<Output = Result<T, BackendError>>,
     {
         let mut attempt = 0u32;
-        loop {
+        let mut capacity_waits = 0u32;
+        let mut capacity_waited = Duration::ZERO;
+        let result = loop {
             let r = tokio::select! {
-                () = token.cancelled() => return Err(UploadError::Cancelled),
+                () = token.cancelled() => break Err(UploadError::Cancelled),
                 r = f() => r,
             };
-            match r {
-                Ok(v) => return Ok(v),
+            let delay = match r {
+                Ok(v) => break Ok(v),
+                Err(e) if e.is_capacity() => {
+                    capacity_waits += 1;
+                    let base = self.cfg.backoff.delay(capacity_waits);
+                    let wanted = e.retry_after().unwrap_or_default().max(base);
+                    let delay = wanted.mul_f64(1.0 + 0.25 * fastrand::f64());
+                    if capacity_waited.saturating_add(delay) > self.cfg.max_capacity_wait {
+                        break Err(UploadError::Backend(e));
+                    }
+                    capacity_waited += delay;
+                    debug!(
+                        ?delay,
+                        ?capacity_waited,
+                        "server at upload capacity; waiting"
+                    );
+                    self.set_waiting(id, true);
+                    delay
+                }
                 Err(e) if e.is_retryable() && attempt + 1 < self.cfg.backoff.max_attempts => {
                     attempt += 1;
-                    let delay = self.cfg.backoff.delay(attempt);
+                    let backoff = self.cfg.backoff.delay(attempt);
+                    let delay = e
+                        .retry_after()
+                        .map_or(backoff, |ra| ra.min(self.cfg.max_retry_after).max(backoff));
                     debug!(error = %e, attempt, ?delay, "backend call failed; retrying");
-                    tokio::select! {
-                        () = token.cancelled() => return Err(UploadError::Cancelled),
-                        () = tokio::time::sleep(delay) => {}
-                    }
+                    delay
                 }
-                Err(e) => return Err(UploadError::Backend(e)),
+                Err(e) => break Err(UploadError::Backend(e)),
+            };
+            tokio::select! {
+                () = token.cancelled() => break Err(UploadError::Cancelled),
+                () = tokio::time::sleep(delay) => {}
             }
+        };
+        if capacity_waits > 0 {
+            self.set_waiting(id, false);
+        }
+        result
+    }
+
+    fn set_waiting(&self, id: ClipId, waiting: bool) {
+        if let Some(e) = self.lock().entries.get_mut(&id) {
+            e.waiting_for_capacity = waiting;
         }
     }
 
@@ -850,7 +932,7 @@ impl Inner {
             let wire = RegisterClipRequest::from_clip(&item.clip, sha.clone());
             let backend = Arc::clone(&self.backend);
             match self
-                .retrying(token, || {
+                .retrying(item.clip.id, token, || {
                     let backend = Arc::clone(&backend);
                     let wire = wire.clone();
                     async move { backend.register_clip(&wire).await }
@@ -901,7 +983,7 @@ impl Inner {
         };
         let backend = Arc::clone(&self.backend);
         let resp = self
-            .retrying(token, || {
+            .retrying(item.clip.id, token, || {
                 let backend = Arc::clone(&backend);
                 let req = req.clone();
                 async move { backend.create_upload(clip_id, &req).await }
@@ -985,7 +1067,7 @@ impl Inner {
                         );
                         let backend = Arc::clone(&self.backend);
                         let parts = self
-                            .retrying(token, || {
+                            .retrying(item.clip.id, token, || {
                                 let backend = Arc::clone(&backend);
                                 let batch = batch.clone();
                                 async move { backend.presign_parts(upload_id, &batch).await }
@@ -1059,7 +1141,7 @@ impl Inner {
         let parts = item.completed_parts.clone();
         let backend = Arc::clone(&self.backend);
         let clip = self
-            .retrying(token, || {
+            .retrying(item.clip.id, token, || {
                 let backend = Arc::clone(&backend);
                 let parts = parts.clone();
                 async move { backend.complete_upload(upload_id, &parts).await }

@@ -1,12 +1,14 @@
 # CSL Capture — Easy Anti-Cheat (EAC) compatibility analysis
 
-Owner: Agent 11 (Security). Round 1, 2026-12-06. Code reviewed at `f274fe8` (dev).
+Owner: Agent 11 (Security). Round 1, 2026-12-06 at `f274fe8`; **re-checked in round 2, 2026-12-06
+at `cedd244`** (merged recorder, audio engine, desktop app and realtime server).
 Status: **analysis only — no approval exists or is claimed** (see §6).
 
 This document describes, with code references, what the CSL Capture recorder does on a player's
 PC while Rust (`RustClient.exe`, protected by Easy Anti-Cheat) is running, what it never does,
 how that compares with mainstream recorders, and which residual risks remain. Findings referenced
-as SEC-NNN are in `docs/reviews/security-2026-12-round1.md`.
+as SEC-0NN are in `docs/reviews/security-2026-12-round1.md`, SEC-2NN in
+`docs/reviews/security-2026-12-round2.md`.
 
 ## 1. Summary
 
@@ -22,10 +24,15 @@ as SEC-NNN are in `docs/reviews/security-2026-12-round1.md`.
   rights that exist: `PROCESS_QUERY_LIMITED_INFORMATION` (transient, to read the image name while
   finding the window) and `PROCESS_SYNCHRONIZE` (held while game audio is captured, to notice the
   game exiting). Both are reductions candidates (§5, SEC-019).
-* One **non-technical** integrity risk was found that matters more than any API call: the backend
-  pushes live enemy alive-counts and a kill feed to players during a match (SEC-003). That is an
-  information advantage a tournament organiser or Facepunch could classify as a cheat aid,
-  independent of EAC. It must be fixed or explicitly approved by CSL before any live use.
+* One **non-technical** integrity risk was found in round 1 that matters more than any API call:
+  the backend pushed live enemy alive-counts and a kill feed to players (SEC-003). **Round 2: fixed
+  for players** (ADR-0012; server `services/api/src/realtime.rs:300-311,355-367,571-632`, desktop
+  `apps/desktop/src-tauri/src/core.rs:953-1003` strips `alive` and drops `FeedEvent` again).
+  **Still open for staff sockets (SEC-202)**: editor/admin connections that are not on the match
+  roster receive enemy alive counts and the kill feed live. No shipped UI shows it, but anyone with
+  a staff token can read it; this must be closed or explicitly approved by CSL before live use.
+* Round-2 re-check of the merged code found **no** process-memory access, injection, hooks,
+  overlays or input synthesis anywhere in `crates/` or `apps/desktop/src-tauri/src` (§2a).
 
 ## 2. What the recorder does (code paths)
 
@@ -52,14 +59,39 @@ Search performed over every Rust source in `crates/` for the APIs that anti-chea
 hooks, `DuplicateOutput`, `PrintWindow`/`BitBlt` on the game window, `SetWindowDisplayAffinity`):
 **no occurrences**. Only `OpenProcess` hits are rows 2 and 9.
 
+### 2a. Round-2 re-check (merged code at `cedd244`)
+
+Same search repeated over `crates/**` and `apps/desktop/src-tauri/src/**`, extended with
+`GetAsyncKeyState`, `RegisterRawInputDevices`, low-level keyboard/mouse hooks (`WH_KEYBOARD_LL`,
+`WH_MOUSE_LL`), `UpdateLayeredWindow`/`WS_EX_LAYERED`/`WS_EX_TOPMOST`/`alwaysOnTop`: **no
+occurrences**. `OpenProcess` still appears only at `crates/csl-capture/src/win/window.rs:32`
+(`PROCESS_QUERY_LIMITED_INFORMATION`) and `crates/csl-audio/src/win/process.rs:54`
+(`PROCESS_SYNCHRONIZE`); `OpenProcessToken` in `crates/csl-capture/src/win/pipe.rs:83` reads the
+recorder's **own** token (pipe ACL). Video is only `CreateForWindow`/`CreateForMonitor`
+(`crates/csl-capture/src/win/wgc.rs:96-116`); game audio only `ActivateAudioInterfaceAsync` with
+process loopback (`crates/csl-audio/src/win/capture.rs:594-640`).
+
+Desktop app (`apps/desktop`, Tauri v2), new since round 1:
+
+| # | Operation | Mechanism | Code | Touches game process? |
+|---|---|---|---|---|
+| D1 | Save-clip / toggle hotkeys | `tauri-plugin-global-shortcut` → `global-hotkey` 0.8 → Win32 `RegisterHotKey` (a registered hotkey message, **not** a keyboard hook; verified in the crate source `platform_impl/windows/mod.rs:96`) | `apps/desktop/src-tauri/src/hotkeys.rs` | No |
+| D2 | Notifications | Native Windows toasts (`tauri-plugin-notification` → WinRT toast), shown only when the app window is hidden/minimised; nothing is drawn over or into the game | `apps/desktop/src-tauri/src/lib.rs:85-98` | No |
+| D3 | Tray icon, own window | Normal top-level window (frameless, not topmost, not layered), tray icon | `tauri.conf.json`, `src/tray.rs` | No |
+| D4 | Recorder supervision | Spawns `csl-recorder.exe` (`CREATE_NO_WINDOW`), named-pipe client | `src/recorder/launcher.rs` | No |
+| D5 | Encoder/device lists, voice-track strip | In-process calls to `csl_capture::list_encoders` (MF enumeration), `csl_audio::list_devices` (MMDevice enumeration), `csl_capture::mux::remux_without_roles` (file I/O on our own MP4) | `src/media.rs` | No |
+| D6 | Realtime | WebSocket to the CSL Capture backend; ADR-0012 filtering applied again on receipt | `src/realtime.rs`, `src/core.rs:953-1003` | No (network only; no game data) |
+
+The desktop process never opens a handle to the game, never reads its files, and never enumerates
+its windows itself (the recorder does, rows 1-2).
+
 ## 3. What the recorder does not do
 
 * No read/write of game memory, no `PROCESS_VM_*`, `PROCESS_DUP_HANDLE`, `PROCESS_CREATE_THREAD`,
   `PROCESS_ALL_ACCESS` or `PROCESS_QUERY_INFORMATION` (full) handles.
 * No DLL injection, no graphics/API hooking (no Present/swap-chain hooks, no overlay renderer in
   the game), no in-game overlay at all. Notifications are native Windows toasts from the desktop
-  app process (desktop app not present in the repository yet — re-verify when `apps/desktop`
-  lands).
+  app process (verified in round 2, row D2).
 * No input synthesis, no reading of the game's input, no packet capture, no file access inside
   the game's install directory, no kernel driver.
 * No computer vision on game frames for gameplay information; highlight detection uses only
@@ -89,10 +121,38 @@ already tolerates for OBS and Overwolf, but tolerance is a vendor decision, not 
 | Process loopback of the game tree | Audio engine feature (`audiodg.exe`), PID only. No known AC interaction. Windows < 19041 falls back to whole-system loopback (captures Discord into the Game track — privacy, see inventory). | Very low | None for AC. |
 | Yellow capture border / capture consent | `SetIsBorderRequired(false)` is honoured for unpackaged desktop apps on Windows 11; on Windows 10 the border may show. Not an AC risk. | — | — |
 | Unsigned binaries | EAC and Windows Defender reputation treat unsigned executables that open handles to the game with more suspicion. | Medium until signed | Authenticode-sign `csl-recorder.exe` and the desktop app (EV cert) before any public build (Agent 13). |
-| Server push of live match state | `MatchUpdate` (per-team alive counts incl. enemy) and `FeedEvent` (kill feed with weapon/headshot) pushed to both teams during a live round: an information channel outside the game client (SEC-003). | **High (integrity)** | Withhold enemy-team state and other players' kills until round end, or make it a CSL-approved server-side setting, default off. |
-| Highlight timing as signal | `HighlightDetected` for the player's own kills arrives after post-roll; it does not reveal anything the player did not just experience. | Very low | Keep highlights strictly player-scoped (verified in `services/api/src/telemetry.rs:277-291`). |
+| Server push of live match state to **players** | Round 1 (SEC-003): alive counts and kill feed pushed live to both teams. **Fixed (ADR-0012)**: players get boundary-only `MatchUpdate` without `alive`, kills only after `RoundEnded`; desktop strips/drops again. Pinned by backend test `telemetry_realtime::match_updates_and_feed_events_reach_rostered_players`, QA e2e (0 feed entries mid-round) and `tests/integration/tests/security_round2.rs::sec2_ok_adr0012_*`. | Low (residual) | Keep both layers; re-run this analysis on any realtime payload change. |
+| Server push of live match state to **staff sockets** | SEC-202: editor/admin connections not on the roster get enemy alive counts and the live kill feed (`services/api/src/realtime.rs:527-538,575-582,655-663`). Not shown by any shipped UI, but readable with a staff token. Contradicts ADR-0012 ("staff … after the round"). | **Medium (integrity)** | Send staff the player view until `RoundEnded`, or a CSL-approved, delayed caster view behind a per-tournament flag. |
+| Highlight timing as signal | `HighlightDetected` for the player's own actions arrives after post-roll; the desktop holds its notification and hides the clip until `RoundEnded` (`apps/desktop/src-tauri/src/core.rs:646-682,837-875`). Residual (SEC-218): the file appears in the clips folder mid-round and the socket message is readable by a modified client; whether a highlight can follow an event the player did not see (e.g. a downed enemy bleeding out out of sight) depends on the engine rules. | Low | CSL to confirm; option: hold such kinds server-side until round end. |
 
 ## 6. Approval status and confirmation path
+
+### 6a. What exactly must be confirmed (round 2)
+
+With **Facepunch / EAC** (via CSL's contact or EAC developer support), in writing:
+1. A separate, unelevated user-mode process may, while `RustClient.exe` runs under EAC:
+   capture the game window with `Windows.Graphics.Capture` (`CreateForWindow`, monitor fallback);
+   capture the game's audio with WASAPI **process loopback** (`ActivateAudioInterfaceAsync`,
+   target PID, include process tree); open the game process with
+   `PROCESS_QUERY_LIMITED_INFORMATION` (transient) and `PROCESS_SYNCHRONIZE` (held) — or confirm
+   that these handles are fine, or ask us to remove them first (SEC-019, planned).
+2. A global hotkey registered with `RegisterHotKey` (no hooks) and Windows toast notifications
+   while the game is focused are acceptable.
+3. Which signing is expected (Authenticode/EV for `CSL Capture.exe` and `csl-recorder.exe`) and
+   whether EAC wants the binaries' hashes or a test build in advance.
+4. Whether an EAC-protected Rust client could flag or block WGC capture (e.g. future
+   `WDA_EXCLUDEFROMCAPTURE`); we will not try to bypass it.
+
+With **CSL / 8v8.gg** (tournament organiser), in writing:
+5. The recorder is permitted in CSL events, and players may run it during official matches.
+6. The realtime data policy: players get no enemy alive counts, positions or kill feed until the
+   round ends (ADR-0012), and **staff live data (SEC-202)**: none, or a delayed caster view only.
+7. The residual in SEC-218 (own-highlight message mid-round, clip file appears mid-round) is
+   acceptable, or the highlight push must be held until round end.
+8. CSL runs the telemetry plugin on its servers and accepts the privacy notice items in
+   `docs/security/privacy-data-inventory.md` §3.
+
+Nothing above has been confirmed yet.
 
 **No approval from Easy Anti-Cheat (Epic Games), Facepunch Studios or CSL/8v8.gg is claimed,
 implied or held.** Nothing in the product, installer, website or marketing may state or suggest
@@ -116,4 +176,6 @@ Confirmation path (tracked in PROGRESS.md §Blockers; owner: lead + CSL liaison)
    "untrusted system file" or integrity violations, and Defender alerts; record results in
    BENCHMARKS.md/TESTING.md. A clean beta does **not** constitute approval.
 5. Re-run this analysis on any change to `crates/csl-capture/src/win/**`,
-   `crates/csl-audio/src/win/**`, the desktop overlay/notification code, or realtime payloads.
+   `crates/csl-audio/src/win/**`, `apps/desktop/src-tauri/src/{hotkeys,lib,tray,realtime,core}.rs`,
+   `apps/desktop/src-tauri/tauri.conf.json` (window flags), or realtime payloads
+   (`services/api/src/realtime.rs`, `crates/csl-contracts/src/realtime.rs`).

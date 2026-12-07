@@ -53,6 +53,12 @@ pub struct UploaderConfig {
     pub send_chunk_bytes: usize,
     pub progress_interval: Duration,
     pub auto_retry: AutoRetry,
+    /// Upper bound honoured for a `Retry-After` on a non-capacity 429/503.
+    pub max_retry_after: Duration,
+    /// Total time one backend call may wait for server upload capacity (429 `upload_capacity`;
+    /// these waits do not count against `backoff.max_attempts`). Afterwards the upload fails as
+    /// retryable and the queue's auto-retry takes over.
+    pub max_capacity_wait: Duration,
     pub content_type: String,
     /// Capacity of the event channel returned by `Uploader::start`.
     pub event_buffer: usize,
@@ -83,6 +89,8 @@ impl Default for UploaderConfig {
                     max_attempts: u32::MAX,
                 },
             },
+            max_retry_after: Duration::from_secs(15 * 60),
+            max_capacity_wait: Duration::from_secs(6 * 3600),
             content_type: "video/mp4".into(),
             event_buffer: 512,
         }

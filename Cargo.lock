@@ -696,6 +696,7 @@ dependencies = [
  "csl-storage",
  "fastrand",
  "futures-util",
+ "httpdate",
  "reqwest 0.13.5",
  "rusty-s3",
  "serde",

@@ -23,10 +23,10 @@ mod worker;
 
 pub use backend::{BackendClient, RegisterOutcome, ReqwestBackend, TokenProvider};
 pub use config::{AutoRetry, BackoffPolicy, UploaderConfig};
-pub use error::{BackendError, StateError, UploadError};
+pub use error::{ApiReason, BackendError, StateError, UploadError};
 pub use limiter::BandwidthLimiter;
 pub use state::{
     InMemoryStateStore, JsonFileStateStore, UploadItem, UploadSession, UploadStateStore,
 };
 pub use transfer::sha256_file;
-pub use worker::{QueueEntry, UploadEvent, Uploader};
+pub use worker::{QueueEntry, UploadEvent, UploadFailure, Uploader};

@@ -57,3 +57,6 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 ### 2026-12-06 — lead verification after T2.9 merge (F-27 sha256 verifier, F-31 revocation)
 * fmt OK; clippy clean; `cargo test --workspace` (PG 16 + moto): **502 passed, 0 failed, 8 ignored**.
 * `tools/qa/e2e.sh`: 1 passed (57.6 s); revoked socket Goodbye after **0.0 s** (was up to 60 s). QA-E2E-01 still printed by the e2e until F-39 updates it (service-level tests t29_backend.rs / r2_storage.rs cover quarantine).
+
+### 2026-12-06 — lead verification T2.11 uploader (F-35)
+* fmt OK; clippy (csl-uploader) clean; `cargo test -p csl-uploader` with moto: unit 14, e2e_memory 10, e2e_moto 1 (ran), e2e_reasons 4 — **all passed**.
