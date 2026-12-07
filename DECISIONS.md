@@ -895,9 +895,9 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94; amended in T2.99 from the review T2.97) · 2026-12-07
 
-Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment.
+Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment. T2.97 Agent 11 (implementation review of phase 1b and the R94 fixes): accepted with the blocker code fix R97-01; its ADR points R97-03..R97-07 are taken into the T2.99 amendment.
 
 Lead decision (2026-12-07): accepted. I checked the T2.74 text of RE-18, RE-19 and RE-20 against addendum B.6 of the review; it matches. The default stays `CSL_CLUSTER_MODE=single` and the deploy files keep exactly one instance until phase 3, whose gate is review §12 items 1-16 plus an Agent 11 implementation review of each phase. Open point carried into the phase-2 implementation review (not a condition): a flagged `hb` delayed more than about 55 s after the queue drains can let catch-up steps 2-3 miss an un-notified `hl`/`in` (T2.74 report); `rf` is unaffected. Agent 08 should either make the receiver use a `t_lost` no later than the sender's first un-notified commit, or Agent 11 accepts the backstops in that review.
 
@@ -1200,6 +1200,152 @@ quarantine from the 409 on its next upload, as an offline owner does today. (c) 
 `COMMIT` on refresh early returns. The R94-14 log move rides with the phase-1 review fixes if cheap,
 otherwise with phase 2.
 
+Amendment (2026-12-07, from T2.97; Agent 01, T2.99): Agent 11's implementation review of phase
+1b and the R94 fixes (`docs/reviews/review-2026-12-07-adr0018-phase1b.md`, R97-01..R97-07, code
+read at `a02e5f9`) asked for ADR decisions on R97-03, R97-04, R97-05 and R97-07. Items 1–4
+decide readiness and the listener outage (new task 20), item 5 the repeated highlight pushes of
+catch-up (new task 21), and item 6 the `single`-mode differences. Item 7 records that R97-01,
+R97-02 and R97-06 are code fixes against the existing text, and states two helper rules
+explicitly. In-place edits are marked "(T2.99)". No public wire or contract change, and the bus
+payloads are unchanged.
+
+*Readiness and the listener outage (R97-03, R97-04)*
+1. **R97-03: an instance whose session endpoint is down answers 503 while another instance's
+   bus works.**
+   * *Problem.* An instance that cannot reach `CSL_DATABASE_SESSION_URL` while its main URL
+     works (a broken route to a direct endpoint) has its listener and its leader session down.
+     The outage rule sends `Goodbye{server_shutdown}` after 30 s, but readiness condition 1
+     needs a successful `hb` send, so the instance stays at 200. The load balancer routes about
+     1/N of the reconnecting clients back to it. No second `Goodbye` follows, and those clients
+     get delivery only from catch-up (every 5 s) and revalidation for the rest of the outage.
+   * *Options.* (a) Accept and call the `Goodbye` best-effort: rejected, because it leaves
+     those clients degraded with no time bound. (b) Send the `Goodbye` only while readiness is
+     503, and leave readiness unchanged: rejected on its own, because readiness never turns 503
+     in this case. The `Goodbye` would never go out, and every client of the instance would stay
+     degraded. (c) Answer 503 in this case, under condition 2, and send the `Goodbye` only while
+     readiness answers 503: **chosen** (items 1–3).
+   * *Rule.* Condition 1 holds when (a) this instance's own `hb` send succeeded and no echo came
+     within 15 s (as before), **or** (b) its listener has not been listening for more than 15 s
+     without interruption. (b) does not depend on an `hb` send, so a failed send alone is still
+     never a readiness event (RE-10): a full queue and a flood leave the listener listening.
+     Condition 2 must still hold (item 2), so no fault can leave the cluster without a ready
+     instance. A leader session that is down while the listener listens satisfies neither (a)
+     nor (b): the listener still delivers, so the instance stays at 200, as before.
+2. **Condition 2 compares with this instance's own echo.** This was found while checking item 1
+   against the R94-02 lesson (never 503 without a healthy peer).
+   * *Problem.* With (b), a cluster-wide session-endpoint outage (the first cluster-wide fault
+     that Readiness names) makes condition 1 true on every instance 15 s after the fault. But
+     every peer's `echo_at` stays less than 30 s old until up to 30 s after the fault. So every
+     instance would answer 503 for up to 15 s: the R94-02 failure mode, this time through
+     condition 2 itself and not through the latch. Condition 1(a) already has the same
+     transient when every listener goes half-open at once while the leader sessions still send.
+     The phase-1 test `no_goodbye_when_every_instances_listener_is_down` avoids it only by
+     shortening the peer window to 1.5 s.
+   * *Rule.* Condition 2 holds when another live instance's `echo_at` is less than 30 s older
+     than `clock_timestamp()` **and at least 10 s later than this instance's own `echo_at`**.
+     The own value is the in-memory one, in database time. If the instance has no echo yet, any
+     fresh peer counts. "Its bus works, so the fault is local" now means "its bus worked after
+     ours stopped".
+   * *Why at least one instance stays ready.* Take the instance X whose in-memory `echo_at` is
+     the latest. A stored `echo_at` is never later than its instance's in-memory value, because
+     the upsert writes the value the instance holds. So no peer's stored value is later than
+     X's, let alone 10 s later. Condition 2 is false on X, and X answers 200 whatever has
+     failed, as long as X serves. The 10 s lead (two `hb` intervals) also keeps the other
+     instances at 200 when one fault reaches every instance at the same time, because their
+     last echoes then lie within one `hb` interval (5 s) of each other.
+   * *Cost.* A peer's stored `echo_at` advances only with its 15 s upsert. A local fault
+     therefore turns readiness 503 between 15 s and about 30 s after its detection, not at
+     15 s. Catch-up covers the gap meanwhile. A crashed peer's row still counts for up to 30 s
+     (unchanged), which matters only together with a second, simultaneous fault.
+   * The latch (R94-02) and the outage rule use the same condition 2. The 10 s lead is a field
+     of the runtime configuration, so tests scale it as they scale the other windows.
+3. **The outage `Goodbye` follows readiness and the echo (R97-03, R97-04).**
+   * *Rule.* `Goodbye{server_shutdown}` is sent once per outage, when `/health/ready` has
+     answered 503 (conditions 1 and 2, the latch included) at every evaluation of the 1 s poll
+     for at least 15 s, and the main pool answers. An outage begins when condition 1 first
+     holds. It **ends only when the echo of an own `hb` arrives**: a listener that reconnects
+     (`LISTEN`) without an echo does not end it (R97-04). The clock of condition 1(a) starts at
+     the first successful send still awaiting its echo. Only an echo resets it, also across
+     listener reconnects (as built: R94-10 clears the registrations, not this clock).
+   * *Timing.* The `Goodbye` goes out at least 30 s after the failure (15 s until condition 1
+     holds, then 15 s of 503), and only while the instance is out of routing. It can take up to
+     about 45 s when condition 2 waits for the peer's next upsert (item 2). This replaces
+     "30–31 s after the listener failed" (T2.96 item 13). For a half-open listener, condition
+     1(a) starts at the first successful send after the silent loss, at most one `hb` interval
+     after it, and not when the watchdog drops the listener. So the `Goodbye` no longer waits
+     the extra 12.5 s that R97-04 measured.
+   * *Why 15 s of 503.* The load balancer must stop routing to the instance before its clients
+     reconnect. With N > 1 the load balancer's `/health/ready` check interval is therefore at
+     most 10 s (Agent 13, phase-3 deploy docs).
+   * In a cluster-wide fault, the instance with the latest echo keeps answering 200 and never
+     sends the `Goodbye` (item 2). If the fault reaches every instance at the same time, no
+     instance sends it.
+4. **Task 20 (a phase-1 follow-up, due with phase 2 and before phase 3 at the latest)**
+   implements items 1–3 and lists its tests. Agent 11 checks tasks 20 and 21 in the phase-2
+   implementation review.
+
+*Catch-up repeats (R97-05, R94-11)*
+
+5. **A delivered-here set for highlights (task 21).**
+   * *Problem.* Since R94-04, catch-up runs every 5 s for the whole of a listener-only outage,
+     and step 3 re-sends every `detected` or `delivered` highlight of its window to the owner's
+     local sockets on every run. That is about 13 pushes per highlight during the 65 s it stays
+     in the window, each with a no-op `UPDATE`. A spoofed `hb` with `c = 600` (T2.96 item 15)
+     makes one run re-send the last 5 min of highlights the same way. The desktop drops the
+     repeats, so nothing is wrong. The repeats are cheap to remove, so they are **not
+     accepted**.
+   * *Rule.* Each instance keeps a delivered-here set of pairs (highlight id, local connection
+     id). A pair is added when the `hl` handler or step 3 hands `HighlightDetected` to that
+     connection, and only if the hub accepted the message. Both send a highlight only to the
+     owner's local connections that have no pair for it, and run the `status = 'delivered'`
+     update only when they sent. An entry is dropped after 6 min, or when its connection
+     closes. Both paths ignore rows older than 5 min, so an expired entry never causes a
+     re-send. Like step 2's processed set, the set lives in memory. A restart loses it, and the
+     resulting re-send is harmless.
+   * The set is keyed by connection and not by user. A socket that connects after the delivery
+     (a reconnect after a `Goodbye`, or a client that moved from another instance) still gets
+     the highlight from the next run, as step 3 intends. `delivered` rows stay in step 3 for
+     that reason.
+   * Size: at most one entry per highlight of the last 6 min and local socket of its owner
+     (at most 8 sockets per user).
+
+*`single` mode (R97-07)*
+
+6. **Benign `single`-mode differences: accepted, and one log fix.** The Constraints sentence
+   "behave exactly as today" means observable behaviour: HTTP responses, committed rows,
+   realtime messages and their order, and what the logs say. It does not mean the statements on
+   the PostgreSQL wire. Accepted as they are:
+   * `BEGIN`, `COMMIT` and `ROLLBACK` go over the extended protocol (`sqlx::query`), where
+     `pool.begin()` sent simple queries. The semantics are the same, and each pool connection
+     caches three more statements. If the R97-01 fix opens the transaction through sqlx's
+     transaction manager, this difference disappears.
+   * The verifier's no-op path (`quarantine_tx` returns `None` when nothing changed) now
+     `COMMIT`s a transaction that only locked the collection rows, where it rolled back before.
+     This is the same as T2.96 item 4 for refresh: nothing is written, and the locks end at the
+     `COMMIT` instead of the deferred `ROLLBACK`. Item 4 now covers the verifier too.
+   * `rotate_refresh`'s invalid paths bump their counter after the `COMMIT`. If that `COMMIT`
+     fails (connection lost), the client gets 500 instead of 401, and its retry then gets the
+     401. This is negligible.
+   * Log fix (Agent 08, with the R97-01 fix): in `postgres` mode, `quarantine_from` logs
+     `delivery = "bus"` instead of `notified_sockets = 0`, because the listener delivers there.
+     `single` mode keeps `notified_sockets = n`.
+
+*Code fixes against the existing text (R97-01, R97-02, R97-06)*
+
+7. **These need no ADR decision. Decision 2 now states the helper rules explicitly.**
+   * R97-01 (blocker, `single` mode included): the commit helper is cancel-safe. If its future
+     is dropped while its transaction is open (the request timeout, a client disconnect), the
+     connection is closed and never returned to the pool, so the server rolls the transaction
+     back. A `COMMIT` whose outcome is unknown (I/O error, cancellation) also closes the
+     connection. The Constraints already required this, and the T2.93 helper broke it. As the
+     review says, the fix is due before the next release of `services/api`, independent of
+     phase 2.
+   * R97-02: the R94-12 policy is the policy of both entry points. A body is re-run on a
+     commit-time `54000` only if its failed attempt sent a notification.
+   * R97-06: an encode error raises the RE-18 flag only after the fact has committed, like the
+     `54000` re-run. A flagged `hb` then never announces a fact that is not yet visible, and a
+     rolled-back body leaves no flag.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
@@ -1233,7 +1379,9 @@ D18-12): they need no new mechanism, but they constrain operation or bound a sec
 
 Constraints: PostgreSQL 16 is the only shared service the project has (ADR-0008). No breaking wire
 change (ADR-0003). With the default configuration a single instance must behave exactly as today.
-ADR-0012/0012a, ADR-0016, ADR-0017 and SEC-307 must hold unchanged.
+"Exactly as today" means observable behaviour: HTTP responses, committed rows, realtime messages
+and their order, and what the logs say. It does not mean the statements on the PostgreSQL wire
+(T2.99, amendment item 6). ADR-0012/0012a, ADR-0016, ADR-0017 and SEC-307 must hold unchanged.
 
 Decision:
 1. **Cluster mode is opt-in.** `CSL_CLUSTER_MODE=single` (default) keeps every code path of
@@ -1323,7 +1471,7 @@ Decision:
      | `k` | Fields | Sent by | Every listener does |
      |---|---|---|---|
      | `rf` | `f`: family ids, at most 150 per message (chunked) | **inside the revoking transaction, before `COMMIT`**, in `revoke_family`, `revoke_user_families` and the reuse branch. After the commit the revoking instance also closes its own sockets directly (below). | If a local socket has one of these families: `SELECT id FROM token_families WHERE id = ANY($1) AND revoked_at IS NULL AND expires_at > $now`, and close (`Goodbye{session_revoked}`) every listed local socket whose family is **not** returned. A missing row counts as revoked: account deletion removes the families by cascade right after revoking them (`account.rs:320,380`, `init.sql:27`), and prune deletes old ones. This is the predicate of `family_alive` (`realtime.rs:169`). |
-     | `hl` | `h`: highlight id | in the transaction that inserts the highlight, on the leader session (Decision 4; `ON CONFLICT DO NOTHING`, no notification when nothing was inserted) | If any local socket exists: load `user_id, body, status, created_at` by `h`. Ignore the row unless `status IN ('detected','delivered')` and `created_at > $now_ms − 300000` (`created_at` is `bigint` ms from the writer's clock, `init.sql:267`; RE-14). Deliver `HighlightDetected` to the local sockets of the row's `user_id`; if one was sent, `UPDATE … SET status='delivered' WHERE id=$1 AND status='detected'`. |
+     | `hl` | `h`: highlight id | in the transaction that inserts the highlight, on the leader session (Decision 4; `ON CONFLICT DO NOTHING`, no notification when nothing was inserted) | If any local socket exists: load `user_id, body, status, created_at` by `h`. Ignore the row unless `status IN ('detected','delivered')` and `created_at > $now_ms − 300000` (`created_at` is `bigint` ms from the writer's clock, `init.sql:267`; RE-14). Deliver `HighlightDetected` to the local sockets of the row's `user_id` (from task 21 only to those without an entry for it in the delivered-here set; T2.99, amendment item 5); if one was sent, `UPDATE … SET status='delivered' WHERE id=$1 AND status='detected'`. |
      | `cq` | `c`: clip id | inside the quarantine transaction (`verifier.rs:568-579`), so a rolled-back quarantine sends nothing | If any local socket exists: load `owner_id, quarantined_at` by `c`. Ignore the row unless `quarantined_at > $now_ms − 600000` (`bigint` ms, migration `20261209100001`; RE-14). Send `ClipQuarantined` to the local sockets of the row's owner. |
      | `in` | `o`: outbox row id | in the ingest transaction (`telemetry::persist_batch`), right after the outbox row | Realtime: if any local socket exists, skip `o` if it is in the processed set; otherwise load the outbox row (its `server_id` is authoritative) and, outside catch-up, ignore it unless `created_at > clock_timestamp() − 10 min` (RE-15: the row can outlive the processed set by up to one prune interval); then load its events and run today's `publish_inner` against the local hub (ADR-0012 views computed per recipient exactly as now). Engine leader: also feed the engine (Decision 4). |
      | `hb` | `i`: instance id, `n`: counter (from 1; `n = 0` is the startup probe, T2.96), optional `c`: an integer ≥ 1 while the sender has a fact committed without its notification to announce (RE-18); phase 1 sends `1`, from phase 2 it is the age of the oldest such fact in seconds, 1..600 (T2.96, amendment item 15) | every 5 s by each instance, on its leader session, in its own short transaction (Decision 4; RE-14, RE-19) | Handled **inline in the receive loop**, at decode time and before any queue (RE-10): the sender records the echo of its own latest `n` (liveness, below). If `c ≥ 1` (any integer ≥ 1 counts as set, R94-09; T2.96), every instance that decodes it, the sender included, schedules catch-up (at most one run per 5 s; RE-18) and, from phase 2, captures `t_lost − c` seconds as the loss (amendment item 15). Otherwise other instances ignore it. |
@@ -1368,7 +1516,9 @@ Decision:
      * If a commit fails with `54000`, the sender re-runs the same transaction once, on the
        same connection, without notifications, logs `error` and counts it. The failed commit
        rolled the first attempt back entirely, so the re-run starts from a clean state. Any
-       other error, or a second failure, is returned as today.
+       other error, or a second failure, is returned as today. A body whose failed attempt
+       sent no notification is not re-run: its `54000` has another cause and is returned
+       (R94-12, at both entry points; T2.99, amendment item 7).
      * This applies to every `NOTIFY`-carrying transaction: revocation (`rf`, all three call
        sites, including the refresh-reuse branch), quarantine (`cq`), the highlight insert
        (`hl`) and ingest (`in`). Revocation and theft detection therefore never fail open
@@ -1377,8 +1527,14 @@ Decision:
        `Bus::transact_owned` (the body gets an owned `BusTx` and hands it back), with one
        policy. A body may run twice, so in-memory side effects follow the helper's return. An
        encode error is never a body error: `rf` is chunked by the sender, and any other encode
-       error is logged, counted and raises the RE-18 flag, and the fact commits (R94-06)
-       (T2.96, amendment items 2–3).
+       error is logged and counted, the fact commits, and the RE-18 flag is raised once the
+       commit has succeeded (R94-06) (T2.96, amendment items 2–3; the flag's timing, R97-06,
+       T2.99).
+     * **The helper is cancel-safe (R97-01; T2.99, amendment item 7).** If its future is
+       dropped while its transaction is open (the request timeout, a client disconnect), the
+       connection is closed and never returned to the pool, so the server rolls the
+       transaction back. A `COMMIT` whose outcome is unknown (I/O error, cancellation) also
+       closes the connection. This holds in `single` mode too (Constraints).
      * For the engine leader a `54000` on the highlight transaction is not a leader-session
        error and does not demote.
      * The revoking instance still closes its own sockets directly. Other instances find the
@@ -1490,7 +1646,10 @@ Decision:
           `delivered` rows are included because another instance may have delivered the
           highlight to the same user's socket there. Duplicates are harmless: the desktop drops
           a `HighlightDetected` id it has already seen
-          (`apps/desktop/src-tauri/src/core.rs:794-800`);
+          (`apps/desktop/src-tauri/src/core.rs:794-800`). From task 21 the step sends a row
+          only to the owner's local connections that have no entry for it in the instance's
+          delivered-here set (highlight id, connection id; 6 min), and runs the `delivered`
+          update only when it sent (R97-05, R94-11; T2.99, amendment item 5);
        4. engine leader only: feed every outbox row above each server's watermark (Decision 4,
           RE-22).
 
@@ -1509,21 +1668,32 @@ Decision:
      the database time of the send of its last echoed `hb`, into its `api_instances` row with
      the 15 s upsert (Decision 7). In `postgres` mode `/health/ready` answers 503 only when both
      hold:
-     1. this instance's own `hb` send succeeded and no echo came within 15 s; and
+     1. (a) this instance's own `hb` send succeeded and no echo came within 15 s (the clock
+        starts at the first successful send still awaiting its echo and is reset only by an
+        echo, also across listener reconnects), **or** (b) its listener has not been listening
+        for more than 15 s without interruption (R97-03; T2.99, amendment item 1); and
      2. another live instance's `echo_at` is less than 30 s older than `clock_timestamp()`
-        (its bus works, so the fault is local).
+        **and at least 10 s later than this instance's own `echo_at`** (its in-memory value;
+        with no own echo yet, any fresh peer counts): its bus worked after ours stopped, so the
+        fault is local (T2.99, amendment item 2).
 
      Otherwise it stays 200 and logs `error` ("cluster bus degraded"): HTTP serving (auth,
      uploads, ingest) is unaffected, and delivery falls back to catch-up and revalidation. A
      cluster-wide bus fault (the session endpoint down while the main URL works, a full
-     queue, a notification flood) therefore never takes every instance out of routing. If
-     condition 2 cannot be evaluated (the main pool fails), it counts as false. Hysteresis:
+     queue, a notification flood) therefore never takes every instance out of routing: the
+     instance with the latest own `echo_at` never satisfies condition 2, because no stored
+     `echo_at` is later than its instance's in-memory value; and when one fault reaches every
+     instance at the same time, the 10 s lead keeps all of them at 200 (T2.99). A failed `hb`
+     send alone is never a readiness event, and a full queue or a flood leaves the listener
+     listening, so condition 1(b) does not fire for them. A leader session that is down while
+     the listener listens satisfies neither 1(a) nor 1(b). If condition 2 cannot be evaluated
+     (the main pool fails), it counts as false. Hysteresis:
      after a 503 the instance returns to 200 only when an echo has arrived again **and** the
      post-reconnect catch-up has finished.
      * The hysteresis never overrides condition 2: while latched, the instance re-evaluates it
-       and answers 200 as soon as no other instance's bus works (R94-02). "The post-reconnect
-       catch-up has finished" means a run that started after the latest listener reconnect
-       completed, whatever losses are pending by then (R94-03).
+       and answers 200 as soon as condition 2 is false (R94-02; condition 2 as amended in
+       T2.99). "The post-reconnect catch-up has finished" means a run that started after the
+       latest listener reconnect completed, whatever losses are pending by then (R94-03).
      * The 503 body is `{"code":"unavailable","message":"cluster bus unavailable"}` with
        `Retry-After: 5`, the shape of the database case (API.md).
      * The decision is made on each `/health/ready` request; the "cluster bus degraded" log
@@ -1532,19 +1702,23 @@ Decision:
        `last_seen_at`, `version`, `leader_pid`, `echo_at`) every 15 s for condition 2 and
        deletes it on shutdown; phase 2 extends the same upsert (Decision 7, task 16).
      (T2.96, amendment items 10–11.)
-   * **Listener outage (RE-6, adopted in part; condition from RE-10).** If the listener has
-     failed for more than 30 s while the main pool still answers, and condition 2 of Readiness
-     holds (another live instance's `echo_at` is less than 30 s old), the instance sends
+   * **Listener outage (RE-6, adopted in part; condition from RE-10).** If `/health/ready` has
+     answered 503 (Readiness conditions 1 and 2, the latch included) at every evaluation of a
+     1 s poll for at least 15 s, and the main pool still answers, the instance sends
      `Goodbye{server_shutdown}` to its sockets once per outage, so clients reconnect to a ready
-     instance (m-5). In a cluster-wide bus fault condition 2 is false on every instance, so
+     instance (m-5). The load balancer has stopped routing to it by then (its `/health/ready`
+     check interval is at most 10 s with N > 1). An outage begins when condition 1 first holds
+     and ends only when the echo of an own `hb` arrives; a listener that reconnects without an
+     echo does not end it (R97-03, R97-04; T2.99, amendment items 1–3). In a cluster-wide bus
+     fault the instance with the latest echo never satisfies condition 2 (Readiness), so
      nobody closes sockets into a cluster without a ready instance. An instance that cannot
      reach the database at all keeps its sockets: nothing reaches them meanwhile, because every
      delivery path reads the database; catch-up step 1 closes the revoked ones as soon as the
      database answers; and closing every socket in a cluster-wide database outage would only
-     cause a reconnect storm. The rule is checked by a 1 s poll (so the `Goodbye` goes out
-     30–31 s after the failure), once per outage (a new outage begins after the listener has
-     listened again); the instance keeps serving and the hub is not marked closing (T2.96,
-     amendment item 13).
+     cause a reconnect storm. The `Goodbye` goes out at least 30 s after the failure (15 s
+     until condition 1 holds, then 15 s of 503), and up to about 45 s after it when condition 2
+     waits for the peer's next 15 s upsert (T2.99, replacing "30–31 s"); the instance keeps
+     serving and the hub is not marked closing (T2.96, amendment item 13).
    * **Revocation bound.** After this design, `Goodbye{session_revoked}` reaches every instance
      within:
 
@@ -1869,11 +2043,12 @@ Failure modes:
 
 | Failure | Effect | Handling |
 |---|---|---|
-| Listener connection lost, or half-open | Notifications during the gap are lost on that instance | Missing heartbeat echo or any `try_recv` error: reconnect and catch-up within about 15 s (2); readiness 503 after 15 s only while another instance's bus works (RE-10); revalidation (≤ 60 s) backstop. |
+| Listener connection lost, or half-open | Notifications during the gap are lost on that instance | Missing heartbeat echo or any `try_recv` error: reconnect and catch-up within about 15 s (2); readiness 503 15–30 s after detection, only while another instance's bus worked after this one's stopped (RE-10; T2.99), and `Goodbye{server_shutdown}` after 15 s of 503 (T2.99); revalidation (≤ 60 s) backstop. |
+| Session endpoint unreachable from one instance while its main URL works (T2.99, R97-03) | Its listener and leader session are down: no notification reaches it, and its `hb` sends fail | Catch-up polls every 5 s (2); readiness 503 once the listener has not listened for 15 s and another instance's bus worked after this one's stopped; `Goodbye{server_shutdown}` after 15 s of 503, so its clients reconnect to a ready instance (2; T2.99, amendment items 1–3). |
 | Listener task exits or panics | No delivery on that instance | Supervised restart with catch-up (2). |
 | A handler's database read or write fails | That message is not delivered on that instance | Counts as a loss: `t_lost` and catch-up, which retries when the database answers (2, RE-12). |
 | Notification flood (any `CONNECT` role) | In-process queue overflows on every instance | Overflow schedules catch-up (at most one per 5 s), no reconnect; `hb` is handled before the queue, so readiness is unaffected (2, RE-10). |
-| Cluster-wide bus fault (session endpoint down while the main URL works, full queue) | No instance receives notifications | Readiness stays 200 and logs "cluster bus degraded"; no `Goodbye{server_shutdown}`; failed `hb` sends make every instance poll by catch-up every 5 s; facts committed without their notification are announced by the `hb` flag `c` once a send succeeds (RE-18); revalidation backstop (2, RE-10). |
+| Cluster-wide bus fault (session endpoint down while the main URL works, full queue) | No instance receives notifications | Readiness stays 200 and logs "cluster bus degraded" (on the instance with the latest echo always, and on every instance when the fault reaches all at the same time; T2.99, amendment item 2); no `Goodbye{server_shutdown}` from an instance that answers 200; failed `hb` sends make every instance poll by catch-up every 5 s; facts committed without their notification are announced by the `hb` flag `c` once a send succeeds (RE-18); revalidation backstop (2, RE-10). |
 | A flagged `hb` is late (the sender's leader session is down or the sender is paused as a full-queue incident ends) | Its un-notified facts are older than the receivers' catch-up window | From phase 2 `c` carries the age of the oldest un-announced fact, in database time, and receivers widen the window by it (2; T2.96, amendment item 15); `rf` is also covered by step 1 and revalidation. |
 | WAL flush or synchronous-standby stall | Durable commits wait | The `hb` commits with `synchronous_commit = off` and `lock_timeout = '1s'`, and any SQL error there is only a failed send; only the lease statement, a connection failure or the 3 s client timeout demote, so a stall does not demote every leader at once (4, RE-19). |
 | Crash between a revocation's commit and its notification | None: `rf` is sent inside the transaction | The origin's own sockets close directly after the commit (2). |
@@ -1918,7 +2093,9 @@ Security considerations:
   * A spoofed `rf` closes only sockets whose family the database says is missing, revoked or
     expired. It can never close a live session.
   * A spoofed `hl` or `cq` can only re-send a recent real highlight (≤ 5 min) or quarantine
-    notice (≤ 10 min) to its rightful owner (owner from the row, never the payload).
+    notice (≤ 10 min) to its rightful owner (owner from the row, never the payload). From
+    task 21 a spoofed `hl` reaches only the owner's connections that have not had that
+    highlight from this instance (delivered-here set; T2.99, amendment item 5).
   * A spoofed `in` can only repeat the ADR-0012 views of a batch at most 10 min old (RE-15);
     the processed set and the engine leader's per-server watermark keep it from re-feeding the
     engine.
@@ -1927,7 +2104,8 @@ Security considerations:
     per instance (RE-18). From phase 2 a spoofed `c = 600` widens that run to the outbox
     lifetime: one index range over at most 10 min of outbox ids (processed rows are not
     reloaded) and re-sends of the last 5 min of highlights to their owners, which the desktop
-    drops (T2.96, amendment item 15).
+    drops (T2.96, amendment item 15). From task 21 those re-sends go only to connections that
+    have not had the highlight from this instance (T2.99, amendment item 5).
   * A flood costs each instance with sockets one read per `in`, `hl` or `cq`; queue overflow
     triggers at most one catch-up per 5 s and never a reconnect or a readiness change, because
     `hb` is handled before the queue (RE-10).
@@ -2131,7 +2309,8 @@ migration.
    re-run that commits while a flagged send is in flight, and clears after a successful one;
    an instance whose own sends succeed runs catch-up on another instance's `hb` with `c`; a
    listener behind a TCP relay that stops forwarding is detected within 15 s and readiness
-   turns 503 while the other instance is healthy; with no healthy other instance it stays 200
+   turns 503 within 30 s while the other instance is healthy (condition 2 as amended, T2.99);
+   with no healthy other instance it stays 200
    and logs "cluster bus degraded"; readiness stays 503 until the catch-up has finished; an
    injected panic restarts the task and runs catch-up; a saturated main pool does not affect
    the echo.
@@ -2243,6 +2422,8 @@ migration.
     after 30 s of listener failure while the pool answers and another live instance's
     `echo_at` is less than 30 s old. Tests: closed in that case; not closed when the database is
     unreachable, when no other instance is live, or when every instance's listener is down.
+    Amended by task 20 (T2.99): the `Goodbye` follows 15 s of readiness 503, and an outage
+    ends only at an echo.
 18. Module docs in `hub.rs`, `ratelimit.rs`, `realtime.rs` and `highlights.rs`, and README
     "Operations notes". Send API.md wording requests to Agent 01.
 19. Catch-up age in `c` (phase 2; T2.96, amendment item 15; needs R94-09 from phase 1). Sender:
@@ -2257,6 +2438,44 @@ migration.
     monotonic clock is read for it); an unknown anchor sends `600`; a spoofed `c = 600000` is
     clamped and the run reloads no processed outbox row; a phase-1 decoder (`c ≥ 1` as a flag)
     reads every new `c` as set.
+20. Readiness and the listener outage (a phase-1 follow-up, due with phase 2 and before phase 3
+    at the latest; T2.99, amendment items 1–3; R97-03, R97-04). Condition 1(b): the listener
+    has not been listening for more than 15 s without interruption. Condition 1(a)'s clock
+    (the first successful send still awaiting its echo) is reset only by an echo. Condition 2:
+    another live instance's `echo_at` is less than 30 s old **and** at least 10 s later than
+    the own in-memory `echo_at` (a bound parameter; any fresh peer if the instance has none),
+    with the 10 s lead a `ClusterConfig` field. The same condition 2 is used by the latch and
+    the outage rule. The outage `Goodbye` goes out once per outage, after `/health/ready` has
+    answered 503 at every 1 s poll for at least 15 s, while the main pool answers. An outage
+    begins when condition 1 first holds and ends only when an own echo arrives. The "cluster
+    bus degraded" log covers 1(b) too. Tests (windows scaled as in the phase-1 suites):
+    * A's session URL through a relay that stops (listener and leader session down), its main
+      URL direct, B healthy: A answers 503 within the scaled 30 s, sends the `Goodbye` once,
+      only after at least 15 s (scaled) of 503, and after the relay resumes returns to 200
+      only after an echo and the finished catch-up;
+    * the same cut for every instance at once: every instance answers 200 at every poll for
+      twice the outage delay, and none sends the `Goodbye`; the cuts staggered (A's earlier
+      than B's by more than the lead): at least one instance answers 200 at every poll;
+    * a listener that reconnects through the relay (`LISTEN` succeeds) but never echoes,
+      repeatedly: one `Goodbye`, not reset by the reconnects; an echo then ends the outage,
+      and a later outage sends one again;
+    * only the leader session down (listener up): 200 and no `Goodbye`;
+    * a unit test over generated `echo_at` sets, including stored values that lag the
+      in-memory ones: condition 2 is false on the instance with the latest in-memory value;
+    * `no_goodbye_when_every_instances_listener_is_down` passes without its shortened peer
+      window.
+21. Delivered-here set for highlights (phase 2, before phase 3 at the latest; T2.99, amendment
+    item 5; R97-05, R94-11). Pairs (highlight id, local connection id), added when the `hl`
+    handler or catch-up step 3 hands `HighlightDetected` to a connection and the hub accepts
+    it; both paths send only to the owner's connections without a pair and run the
+    `delivered` update only when they sent; entries are dropped after 6 min and when their
+    connection closes. Tests: during a listener-only outage of A spanning about 12 catch-up
+    runs, a highlight of a user with a socket on A, committed at its start, reaches that socket
+    exactly once, and the `delivered` update runs once; a second socket of the same user that
+    connects on A after the delivery gets it once from the next run; a spoofed `hl`, and a
+    spoofed `hb` with `c = 600`, send nothing to a connection that already has the highlight;
+    entries older than 6 min are dropped (injected clock), and closing a connection drops its
+    entries.
 
 *Agent 13 (deploy):*
 1. `env.example` and `check-env-reference.sh`: the two new variables, and the note that
@@ -2279,6 +2498,9 @@ migration.
      on catch-up and revalidation only; new instances start without the probe and log
      "notification queue full; startup probe skipped" (RE-20);
    * size the database volume for the 8 GB `pg_notify/` worst case, or alert on free disk;
+   * with N > 1 the load balancer checks `/health/ready` at most every 10 s (Caddy
+     `health_uri` and `health_interval`; the Fly `http_service` check `interval`), because
+     the listener-outage `Goodbye` waits only 15 s of 503 (T2.99, amendment item 3);
    * rollback.
 3. Phase-3 prerequisite (RC-5): a dedicated API role, `REVOKE CONNECT ON DATABASE … FROM
    PUBLIC`, and the list of other roles that can connect (backup, monitoring), with a query
@@ -2338,8 +2560,13 @@ Tests:
       ready (`/health/ready` 200) and their listeners connected (same backend pid);
     * with every listener blocked (the relay stops for all), readiness stays 200 on both and no
       `Goodbye{server_shutdown}` is sent;
-    * with only B blocked, B turns 503 and its sockets get `Goodbye{server_shutdown}` after
-      30 s; B returns to 200 only after its catch-up has finished.
+    * with only B blocked, B turns 503 within 30 s and its sockets get
+      `Goodbye{server_shutdown}` once, after at least 15 s of 503; B returns to 200 only after
+      its catch-up has finished (T2.99);
+    * with only B's session endpoint cut (listener and leader session down, main URL working),
+      the same as for B blocked (R97-03; T2.99);
+    * with the session endpoint cut for both, readiness stays 200 on both at every poll and no
+      `Goodbye{server_shutdown}` is sent (T2.99).
 
 *Agent 10 (performance):* measure the budget and record the method in BENCHMARKS.md:
 1. notification rate at the expected peak, heartbeats included;
