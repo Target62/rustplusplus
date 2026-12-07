@@ -40,6 +40,9 @@ hardware (see PROGRESS.md).
 - API: ADR-0018 phase 1a, inactive in the default `single` mode: cross-instance bus over
   PostgreSQL `NOTIFY` with a re-run on a full notification queue, listener with heartbeat and
   readiness (`/health/ready` 503 "cluster bus unavailable" only in `postgres` mode), catch-up.
+- API: ADR-0018 phase 1b, inactive in `single` mode: revocations, quarantine notices and
+  ingest announcements cross instances through the bus (outbox with `event_matches`); a listener
+  outage of 30 s with a healthy peer ends live sessions once so clients reconnect elsewhere.
 - Desktop: the voice apps setting explains that up to 4 apps are recorded and a game launcher
   never is. Recorder: the "audio feed stopped" log line carries wake-ups/s, emission lateness,
   limiter counts and voice input counts.
