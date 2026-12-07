@@ -5,6 +5,12 @@
 //! token only in memory. Every authenticated call goes through [`Auth::access_token`], which
 //! holds one async lock while refreshing so concurrent callers (uploader, realtime, commands)
 //! trigger a single `POST /v1/auth/refresh` and all receive the rotated token.
+//!
+//! A device sign-in while a session exists (the SEC-204 re-login after `reauth_required`)
+//! replaces it: the new pair is stored first, then [`Auth::revoke_replaced`] revokes the old
+//! refresh family on the server (`POST /v1/auth/logout` with the old access token). Each sign-in
+//! starts a new session generation, so a `Goodbye { session_revoked }` for the replaced session
+//! does not sign the new one out ([`Auth::session_revoked`]).
 
 use crate::contracts_ext::{AuthEvent, CommandError, ErrorCode};
 use crate::token_store::TokenStore;
@@ -19,6 +25,7 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
@@ -91,6 +98,10 @@ pub struct Auth {
     poll: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// SEC-211: client for presigned storage URLs; never follows redirects.
     storage: tokio::sync::OnceCell<reqwest::Client>,
+    /// Session generation: bumped (under the session lock) by every completed sign-in.
+    generation: AtomicU64,
+    /// Tokens of the session the last sign-in replaced, until [`Auth::revoke_replaced`].
+    replaced: std::sync::Mutex<Option<Session>>,
 }
 
 pub fn http_client() -> Result<reqwest::Client, CommandError> {
@@ -132,6 +143,8 @@ impl Auth {
             signed_in,
             poll: std::sync::Mutex::new(None),
             storage: tokio::sync::OnceCell::new(),
+            generation: AtomicU64::new(0),
+            replaced: std::sync::Mutex::new(None),
         })
     }
 
@@ -173,6 +186,18 @@ impl Auth {
     /// A valid access token, refreshing (once, for all concurrent callers) when needed.
     pub async fn access_token(&self) -> Result<String, AuthError> {
         let mut s = self.session.lock().await;
+        self.access_token_locked(&mut s).await
+    }
+
+    /// [`Self::access_token`] and the generation of the session it belongs to, read together
+    /// (realtime: a revocation is matched against the session the socket was opened with).
+    pub async fn session_token(&self) -> Result<(String, u64), AuthError> {
+        let mut s = self.session.lock().await;
+        let token = self.access_token_locked(&mut s).await?;
+        Ok((token, self.generation.load(Ordering::SeqCst)))
+    }
+
+    async fn access_token_locked(&self, s: &mut Session) -> Result<String, AuthError> {
         if let Some((tok, exp)) = &s.access
             && exp - now_ms() > REFRESH_MARGIN_MS
         {
@@ -193,7 +218,7 @@ impl Auth {
         match resp.status() {
             StatusCode::UNAUTHORIZED => {
                 tracing::info!("refresh token rejected; signing out");
-                self.drop_session(&mut s).await;
+                self.drop_session(s).await;
                 Err(AuthError::SessionExpired)
             }
             st if st.is_success() => {
@@ -202,7 +227,7 @@ impl Auth {
                     .await
                     .map_err(|e| AuthError::Decode(e.to_string()))?;
                 let tok = pair.access_token.clone();
-                self.set_tokens(&mut s, pair).await?;
+                self.set_tokens(s, pair).await?;
                 Ok(tok)
             }
             st => Err(api_error(st, resp).await),
@@ -344,9 +369,20 @@ impl Auth {
                 Ok(DeviceTokenResponse::Denied) => return AuthEvent::Denied,
                 Ok(DeviceTokenResponse::Complete { tokens }) => {
                     let mut s = self.session.lock().await;
+                    let previous = Session {
+                        access: s.access.clone(),
+                        refresh: s.refresh.clone(),
+                    };
                     return match self.set_tokens(&mut s, tokens).await {
                         Ok(()) => {
+                            self.generation.fetch_add(1, Ordering::SeqCst);
                             drop(s);
+                            if previous.refresh.is_some() {
+                                // Revoked on the server by `revoke_replaced`, once the
+                                // completion has been reported.
+                                *self.replaced.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(previous);
+                            }
                             self.signed_in.send_replace(true);
                             AuthEvent::Complete
                         }
@@ -387,6 +423,7 @@ impl Auth {
     /// `POST /v1/auth/logout` (best effort) and forget the session locally.
     pub async fn sign_out(&self) {
         self.cancel_poll();
+        self.revoke_replaced().await;
         if self.is_signed_in() {
             match self.authed(Method::POST, "/v1/auth/logout", None).await {
                 Ok(_) | Err(AuthError::NotSignedIn | AuthError::SessionExpired) => {}
@@ -397,16 +434,91 @@ impl Auth {
         self.drop_session(&mut s).await;
     }
 
-    /// The server revoked this session (`Goodbye { session_revoked }`, F-31): forget it here.
-    /// Unlike [`Self::sign_out`] no logout request is sent: the refresh family is already
-    /// revoked server-side (logout elsewhere, refresh-token reuse, role change, account
-    /// deletion), so using its tokens again could only fail.
-    pub async fn session_revoked(&self) {
+    /// The server revoked the session of `generation` (`Goodbye { session_revoked }`, F-31):
+    /// forget it here and return `true`. Unlike [`Self::sign_out`] no logout request is sent:
+    /// the refresh family is already revoked server-side (logout elsewhere, refresh-token
+    /// reuse, role change, account deletion), so using its tokens again could only fail.
+    ///
+    /// If a sign-in has replaced that session since (the revoked family is the replaced one,
+    /// e.g. by [`Self::revoke_replaced`]), the current session is kept and this returns `false`.
+    pub async fn session_revoked(&self, generation: u64) -> bool {
         let mut s = self.session.lock().await;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            tracing::info!("a replaced session was revoked; the current session stays");
+            return false;
+        }
         if s.refresh.is_some() || self.is_signed_in() {
             tracing::info!("session revoked by the server; signed out");
         }
         self.drop_session(&mut s).await;
+        true
+    }
+
+    /// Revoke on the server the session the last sign-in replaced (SEC-204 re-login), so its
+    /// refresh family does not stay usable until it expires. Best effort: a failure is logged
+    /// and the old family then expires on its own. Never touches the current session.
+    ///
+    /// `POST /v1/auth/logout` revokes the family of the bearer token, so it is called with the
+    /// old access token. When that is missing or about to expire, the old refresh token is
+    /// exchanged first; the rotated pair belongs to the old family and is discarded.
+    pub async fn revoke_replaced(&self) {
+        let old = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(old) = old else { return };
+        match self.revoke_session(old).await {
+            Ok(true) => tracing::info!("previous session revoked after a new sign-in"),
+            Ok(false) => tracing::info!("previous session had already ended on the server"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "could not revoke the previous session; it expires on its own"
+            ),
+        }
+    }
+
+    /// `Ok(false)`: the server no longer accepts the session (revoked or expired).
+    async fn revoke_session(&self, old: Session) -> Result<bool, AuthError> {
+        let access = match old.access {
+            Some((token, exp)) if exp - now_ms() > REFRESH_MARGIN_MS => token,
+            _ => {
+                let Some(refresh) = old.refresh else {
+                    return Ok(false);
+                };
+                let resp = self
+                    .http
+                    .post(self.url("/v1/auth/refresh"))
+                    .json(&RefreshRequest {
+                        refresh_token: refresh,
+                    })
+                    .send()
+                    .await
+                    .map_err(transport)?;
+                match resp.status() {
+                    StatusCode::UNAUTHORIZED => return Ok(false),
+                    st if st.is_success() => {
+                        resp.json::<TokenPair>()
+                            .await
+                            .map_err(|e| AuthError::Decode(e.to_string()))?
+                            .access_token
+                    }
+                    st => return Err(api_error(st, resp).await),
+                }
+            }
+        };
+        let resp = self
+            .http
+            .post(self.url("/v1/auth/logout"))
+            .bearer_auth(access)
+            .send()
+            .await
+            .map_err(transport)?;
+        match resp.status() {
+            st if st.is_success() => Ok(true),
+            StatusCode::UNAUTHORIZED => Ok(false),
+            st => Err(api_error(st, resp).await),
+        }
     }
 
     /// `GET /v1/me/export`: the account's data as JSON bytes.
@@ -524,6 +636,9 @@ pub(crate) mod tests {
         pub thumb_put: Mutex<Option<(String, Vec<u8>)>>,
         pub thumb_completed: AtomicU32,
         pub logouts: AtomicU32,
+        /// Bearer token of each logout, and the refresh token of each refresh (F-59 tests).
+        pub logout_bearers: std::sync::Mutex<Vec<String>>,
+        pub refresh_tokens: std::sync::Mutex<Vec<String>>,
         /// SEC-211 test: presign a storage URL that redirects to `/r2/thumb.jpg`.
         pub thumb_redirect: std::sync::atomic::AtomicBool,
     }
@@ -569,7 +684,8 @@ pub(crate) mod tests {
             .route(
                 "/v1/auth/refresh",
                 post(
-                    |State(api): State<Arc<FakeApi>>, Json(_r): Json<RefreshRequest>| async move {
+                    |State(api): State<Arc<FakeApi>>, Json(r): Json<RefreshRequest>| async move {
+                        api.refresh_tokens.lock().unwrap().push(r.refresh_token);
                         // Slow enough that concurrent callers overlap.
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         if api.reject_refresh.load(Ordering::SeqCst) {
@@ -663,10 +779,19 @@ pub(crate) mod tests {
             )
             .route(
                 "/v1/auth/logout",
-                post(|State(api): State<Arc<FakeApi>>| async move {
-                    api.logouts.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::NO_CONTENT
-                }),
+                post(
+                    |State(api): State<Arc<FakeApi>>, headers: HeaderMap| async move {
+                        api.logouts.fetch_add(1, Ordering::SeqCst);
+                        let bearer = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("Bearer "))
+                            .unwrap_or_default()
+                            .to_owned();
+                        api.logout_bearers.lock().unwrap().push(bearer);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
             )
             .route("/unused", delete(|| async { StatusCode::NO_CONTENT }))
             .with_state(api.clone());
@@ -758,7 +883,7 @@ pub(crate) mod tests {
         let mut rx = auth.subscribe();
         rx.borrow_and_update();
 
-        crate::realtime::SessionSource::revoked(auth.as_ref()).await;
+        assert!(crate::realtime::SessionSource::revoked(auth.as_ref(), 0).await);
         assert!(!auth.is_signed_in());
         assert!(rx.has_changed().unwrap());
         // No logout and no refresh with the revoked tokens; nothing left to resume from.
@@ -773,6 +898,65 @@ pub(crate) mod tests {
         auth.sign_out().await;
         assert!(!auth.is_signed_in());
         assert_eq!(api.logouts.load(Ordering::SeqCst), 1);
+    }
+
+    /// F-59: a sign-in that replaces a session (SEC-204 re-login) revokes the old refresh
+    /// family on the server with the old tokens, never with the new ones, and a revocation of
+    /// the replaced session does not sign the new one out.
+    #[tokio::test]
+    async fn relogin_revokes_the_replaced_session_on_the_server() {
+        let api = Arc::new(FakeApi::default());
+        let base = serve(api.clone()).await;
+        let store = MemoryStore::default();
+        store.save("old-family").unwrap();
+        let auth = Auth::new(http_client().unwrap(), &base, Box::new(store));
+        assert!(auth.is_signed_in());
+
+        // Nothing replaced yet: nothing to revoke.
+        auth.revoke_replaced().await;
+        assert_eq!(api.logouts.load(Ordering::SeqCst), 0);
+
+        // Re-login while the old session (refresh token only) is still stored.
+        let start = auth.start_device().await.unwrap();
+        assert_eq!(auth.poll_device(&start).await, AuthEvent::Complete);
+        assert!(auth.is_signed_in());
+        // The old access token is unknown, so the old refresh token is exchanged and the
+        // logout carries the old family's access token.
+        auth.revoke_replaced().await;
+        assert_eq!(*api.refresh_tokens.lock().unwrap(), vec!["old-family"]);
+        assert_eq!(*api.logout_bearers.lock().unwrap(), vec!["access-1"]);
+        // Done once.
+        auth.revoke_replaced().await;
+        assert_eq!(api.logouts.load(Ordering::SeqCst), 1);
+
+        // The new session is intact: its own refresh token is used next.
+        assert_eq!(auth.access_token().await.unwrap(), "access-2");
+        assert_eq!(
+            *api.refresh_tokens.lock().unwrap(),
+            vec!["old-family", "refresh-0"]
+        );
+        // The server closing the replaced session's socket does not sign out the new one.
+        assert!(!crate::realtime::SessionSource::revoked(auth.as_ref(), 0).await);
+        assert!(auth.is_signed_in());
+
+        // Second re-login while the old access token is still valid: logout with it directly.
+        let start = auth.start_device().await.unwrap();
+        assert_eq!(auth.poll_device(&start).await, AuthEvent::Complete);
+        auth.revoke_replaced().await;
+        assert_eq!(
+            *api.logout_bearers.lock().unwrap(),
+            vec!["access-1", "access-2"]
+        );
+        assert_eq!(
+            api.refresh_tokens.lock().unwrap().len(),
+            2,
+            "no extra refresh"
+        );
+        assert!(!crate::realtime::SessionSource::revoked(auth.as_ref(), 1).await);
+        assert!(auth.is_signed_in());
+        // A revocation of the current session still signs out.
+        assert!(crate::realtime::SessionSource::revoked(auth.as_ref(), 2).await);
+        assert!(!auth.is_signed_in());
     }
 
     #[tokio::test]
