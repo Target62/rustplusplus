@@ -423,3 +423,7 @@ None new. The T2.9 behaviour matched API.md in every checked respect.
 * Add an editor-role RBAC matrix to the e2e.
 * Add a logout-revocation case.
 * Add a verifier `error` case: delete an object from moto before the tick and expect state `error`.
+
+### F-39 addendum: merged state (ec47f12, includes 8b3d55c)
+* `security_round2.rs` (Agent 11, now owned by QA) compiles and passes alongside the F-39 changes: 6 passed, 0 failed, 1 ignored (SEC-206, a known open issue with an ignore reason).
+* `tools/qa/e2e.sh --strict` on the merged state: 1 passed, 0 failed in 65.5 s; findings reproduced: 0.
