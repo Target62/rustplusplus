@@ -16,7 +16,8 @@
 //! each chunk is bounded because packets larger than 1/8 of a chunk get their own exact
 //! allocation instead (usually large keyframes). Resident payload memory can therefore exceed
 //! the bytes the ring accounts for by about two chunks plus an unused tail of under 1/8 of
-//! every chunk.
+//! every chunk (at most 1/7 of the pooled payload bytes); the tail is never written. Measured on
+//! Linux in BENCHMARKS.md T2.81: 1.02-1.06x resident/payload.
 
 use bytes::{Bytes, BytesMut};
 
@@ -59,7 +60,8 @@ impl PacketArena {
         self.chunk / 8
     }
 
-    /// Number of chunks allocated so far (a fully released chunk is reused, not counted again).
+    /// Number of chunks allocated so far. Only the current chunk is reclaimed in place (when every
+    /// view carved from it has been dropped); older chunks are freed when their last view drops.
     pub fn chunks_allocated(&self) -> u64 {
         self.chunks_allocated
     }

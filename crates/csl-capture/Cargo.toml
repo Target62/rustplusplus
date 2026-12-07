@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-bytes = "1"
+bytes = "1.7" # BytesMut::try_reclaim (arena.rs) needs >= 1.7
 # Binary-only (`csl-recorder`): error context and stderr logging.
 anyhow = "1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
