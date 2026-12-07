@@ -238,6 +238,40 @@ async fn voice_track_declared_clean_is_flagged_not_rejected() {
     assert!(!c2.declared_understates);
 }
 
+/// R-01: a voice track whose handler type is not `soun` is still classified by its name, and
+/// layouts no recorder writes (second `moov`, audio only) are `malformed`, not "clean".
+#[tokio::test]
+async fn non_soun_handlers_and_odd_layouts_do_not_read_as_clean() {
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let mut meta = VOICE.to_vec();
+    for at in 0..meta.len() - 4 {
+        if &meta[at..at + 4] == b"soun" {
+            meta[at..at + 4].copy_from_slice(b"meta");
+        }
+    }
+    let moov_at = CLEAN.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let moov_len = u32::from_be_bytes(CLEAN[moov_at..moov_at + 4].try_into().unwrap()) as usize;
+    let two_moov = [CLEAN, &CLEAN[moov_at..moov_at + moov_len]].concat();
+    for (i, (bytes, outcome, private)) in [
+        (&meta[..], FileAudioCheckOutcome::Checked, Some(true)),
+        (&two_moov[..], FileAudioCheckOutcome::Malformed, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let user = app.login(P1 + 50 + i as u64).await;
+        let clip = upload_object(&app, &user, bytes, bytes.len() as u64, declared_clean()).await;
+        verify(&app).await;
+        let item = admin_item(&app, &admin, &clip).await;
+        assert_eq!(item.sha256_verification, Sha256Verification::Verified);
+        let check = item.file_audio_check.expect("recorded");
+        assert_eq!(check.outcome, outcome, "{i}");
+        assert_eq!(check.contains_private_audio, private, "{i}");
+        assert_eq!(check.declared_understates, private == Some(true), "{i}");
+    }
+}
+
 /// Top-level boxes of a fixture as `(kind, bytes)`.
 fn top_boxes(f: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = vec![];

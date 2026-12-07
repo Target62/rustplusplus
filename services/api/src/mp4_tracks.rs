@@ -29,6 +29,16 @@
 //! and every length is checked against its parent, so hostile input cannot cause unbounded
 //! work or memory.
 //!
+//! # Layouts that are `Malformed` (R-01)
+//!
+//! The recorder writes one `moov`, one `vide` track and `soun` tracks with one `mdia` and one
+//! `hdlr` each. Anything else is unreadable rather than "clean", because players and demuxers
+//! disagree on which duplicate counts: no track, no `vide` track, a `trak` without `hdlr`,
+//! more than one `mdia` per `trak` or `hdlr` per `mdia`, and a second top-level `moov`. The
+//! second `moov` is found while the walk continues to the end of the object (boxes are skipped
+//! by length, no extra I/O or memory: the SHA-256 stream reads the object anyway). Every track
+//! whose handler type is not `vide` is classified by name, whatever the handler type says.
+//!
 //! # Use
 //!
 //! The verifier taps the SHA-256 stream into an [`Mp4Scanner`] and turns the result into a
@@ -54,8 +64,11 @@ pub struct TrackHandler {
 }
 
 impl TrackHandler {
+    /// Whether the track may carry audio, so its name is classified. Every handler type other
+    /// than `vide` counts (R-01): players pick the codec from the sample entry, not from the
+    /// handler type, so a `meta` or `text` track named `Voice` can still play as audio.
     pub fn is_audio(&self) -> bool {
-        &self.kind == b"soun"
+        &self.kind != b"vide"
     }
 }
 
@@ -95,6 +108,9 @@ pub struct Mp4Scanner {
     hdr: Vec<u8>,
     skip: u64,
     moov: Option<MoovBuf>,
+    /// The layout of the first `moov`, kept while the walk continues to the end of the object to
+    /// look for a second one (R-01).
+    first: Option<Layout>,
     result: Option<Layout>,
 }
 
@@ -117,11 +133,28 @@ impl Mp4Scanner {
             hdr: Vec::with_capacity(16),
             skip: 0,
             moov: None,
+            first: None,
             result: None,
         }
     }
 
-    /// Whether the answer is known (stop feeding bytes).
+    /// The walk cannot continue (`r` says why). After a good `moov` this ends the scan with that
+    /// layout: only a second `moov` changes the answer, and nothing reachable is left to check.
+    fn stop(&mut self, r: Layout) {
+        self.result = Some(self.first.take().unwrap_or(r));
+    }
+
+    /// The first `moov` has been parsed. A readable layout is kept while the walk continues
+    /// (a second `moov` makes it malformed); anything else is final.
+    fn moov_parsed(&mut self, l: Layout) {
+        match l {
+            Layout::Tracks(_) => self.first = Some(l),
+            other => self.result = Some(other),
+        }
+    }
+
+    /// Whether the answer is known (stop feeding bytes). With a readable `moov` this is only
+    /// true at the end of the object, because a second `moov` could still follow.
     pub fn is_done(&self) -> bool {
         self.result.is_some()
     }
@@ -140,7 +173,7 @@ impl Mp4Scanner {
                 if m.need == 0 {
                     let data = std::mem::take(&mut m.data);
                     self.moov = None;
-                    self.result = Some(parse_moov(&data));
+                    self.moov_parsed(parse_moov(&data));
                 }
                 continue;
             }
@@ -154,7 +187,7 @@ impl Mp4Scanner {
                 continue;
             }
             if self.hdr.is_empty() && self.pos >= self.skip_limit {
-                self.result = Some(Layout::Unknown(UnknownReason::BeyondLimit));
+                self.stop(Layout::Unknown(UnknownReason::BeyondLimit));
                 break;
             }
             let want = header_len_for(&self.hdr);
@@ -184,8 +217,14 @@ impl Mp4Scanner {
         };
         self.hdr.clear();
         self.pos += header_len;
-        if total < header_len {
+        if &kind == b"moov" && self.first.is_some() {
+            // R-01: two `moov` boxes; demuxers disagree on which one counts.
+            self.first = None;
             self.result = Some(Layout::Unknown(UnknownReason::Malformed));
+            return;
+        }
+        if total < header_len {
+            self.stop(Layout::Unknown(UnknownReason::Malformed));
             return;
         }
         let start = self.pos - header_len;
@@ -193,22 +232,22 @@ impl Mp4Scanner {
         let payload = total - header_len;
         if size32 == 0 && &kind != b"moov" {
             // To end of file: nothing, in particular no `moov`, can follow.
-            self.result = Some(Layout::Unknown(UnknownReason::NoMoov));
+            self.stop(Layout::Unknown(UnknownReason::NoMoov));
             return;
         }
         if size32 == 0 || (&kind == b"moov" && payload > self.moov_cap) {
             // Size-0 moov (unknown length) or too big to buffer.
-            self.result = Some(Layout::Unknown(UnknownReason::BeyondLimit));
+            self.stop(Layout::Unknown(UnknownReason::BeyondLimit));
             return;
         }
         if end > self.skip_limit {
             // The box claims more bytes than the object has.
-            self.result = Some(Layout::Unknown(UnknownReason::Truncated));
+            self.stop(Layout::Unknown(UnknownReason::Truncated));
             return;
         }
         if &kind == b"moov" {
             if payload == 0 {
-                self.result = Some(parse_moov(&[]));
+                self.moov_parsed(parse_moov(&[]));
                 return;
             }
             self.moov = Some(MoovBuf {
@@ -222,7 +261,7 @@ impl Mp4Scanner {
 
     /// End of input.
     pub fn finish(self) -> Layout {
-        match self.result {
+        match self.result.or(self.first) {
             Some(l) => l,
             None if self.moov.is_some() || self.skip > 0 || !self.hdr.is_empty() => {
                 Layout::Unknown(UnknownReason::Truncated)
@@ -306,20 +345,28 @@ fn parse_moov(moov: &[u8]) -> Layout {
         let Some(trak_kids) = children(trak) else {
             return bad;
         };
-        let Some((_, mdia)) = trak_kids.into_iter().find(|(k, _)| k == b"mdia") else {
+        // R-01: exactly one `mdia` per track and one `hdlr` per `mdia`; demuxers disagree on
+        // which of several counts, and no recorder writes more than one.
+        let mut mdias = trak_kids.into_iter().filter(|(k, _)| k == b"mdia");
+        let (Some((_, mdia)), None) = (mdias.next(), mdias.next()) else {
             return bad;
         };
         let Some(mdia_kids) = children(mdia) else {
             return bad;
         };
-        let Some(handler) = mdia_kids
-            .into_iter()
-            .find(|(k, _)| k == b"hdlr")
-            .and_then(|(_, h)| parse_hdlr(h))
-        else {
+        let mut hdlrs = mdia_kids.into_iter().filter(|(k, _)| k == b"hdlr");
+        let (Some((_, hdlr)), None) = (hdlrs.next(), hdlrs.next()) else {
+            return bad;
+        };
+        let Some(handler) = parse_hdlr(hdlr) else {
             return bad;
         };
         tracks.push(handler);
+    }
+    // R-01: a recording always has a video track; none (including an empty `moov` or one that
+    // hides its tracks, e.g. `cmov`) is not "no audio", it is unreadable.
+    if !tracks.iter().any(|t| &t.kind == b"vide") {
+        return bad;
     }
     Layout::Tracks(tracks)
 }
@@ -416,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn works_byte_by_byte_and_stops_early() {
+    fn works_byte_by_byte_and_buffers_nothing_after_moov() {
         let f = file(true, 5000, LAYOUT);
         let mut s = Mp4Scanner::new(f.len() as u64, MAX_MOOV_BYTES);
         let mut fed = 0;
@@ -426,9 +473,10 @@ mod tests {
                 break;
             }
         }
-        // Done once moov ended; the mdat after it is never needed.
-        assert!(s.is_done());
-        assert!(fed < f.len() - 4000, "fed {fed} of {}", f.len());
+        // R-01: after moov the walk goes on (by length, no buffering) to see whether a second
+        // `moov` follows, so the scanner is done only at the end of the object.
+        assert_eq!(fed, f.len());
+        assert!(s.moov.is_none() && s.hdr.is_empty());
         assert_eq!(names(&s.finish()), ["Video", "Mix (Game)", "Game"]);
     }
 
@@ -504,7 +552,7 @@ mod tests {
         for b in &m {
             s.push(std::slice::from_ref(b));
         }
-        assert!(s.is_done());
+        assert!(s.moov.is_none() && s.hdr.is_empty());
         assert_eq!(names(&s.finish()), ["Video", "Mix (Game)", "Game"]);
     }
 
@@ -602,12 +650,18 @@ mod tests {
         assert_eq!(c.contains_private_audio, Some(false));
         assert!(!c.declared_understates);
         // An unrecognised audio handler fails closed and is counted.
-        let c = check(&file(true, 10, &[(b"soun", "SoundHandler")]), false);
+        let c = check(
+            &file(true, 10, &[(b"vide", "Video"), (b"soun", "SoundHandler")]),
+            false,
+        );
         assert_eq!(c.contains_private_audio, Some(true));
         assert_eq!(c.unrecognised_tracks, 1);
         // Names the writer never produces are unrecognised (exact matching), still private.
         for odd in ["Voice (Game)", "Game (none)", "mix (game)", "Mix "] {
-            let c = check(&file(true, 10, &[(b"soun", odd)]), false);
+            let c = check(
+                &file(true, 10, &[(b"vide", "Video"), (b"soun", odd)]),
+                false,
+            );
             assert_eq!(c.unrecognised_tracks, 1, "{odd:?}");
             assert_eq!(c.contains_private_audio, Some(true), "{odd:?}");
         }
@@ -645,5 +699,211 @@ mod tests {
             check(&no_mdia, false).outcome,
             FileAudioCheckOutcome::Malformed
         );
+    }
+
+    // ---- R-01: layouts that must not read as "clean" ----
+
+    const CLEAN_MP4: &[u8] = include_bytes!("../tests/fixtures/t235_clean.mp4");
+    const VOICE_MP4: &[u8] = include_bytes!("../tests/fixtures/t235_voice.mp4");
+
+    /// Boxes of `data` as `(kind, whole box bytes)`.
+    fn split(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut out = vec![];
+        let mut at = 0;
+        while at < data.len() {
+            let n = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            out.push((
+                data[at + 4..at + 8].try_into().unwrap(),
+                data[at..at + n].to_vec(),
+            ));
+            at += n;
+        }
+        out
+    }
+
+    fn payload(b: &[u8]) -> &[u8] {
+        &b[8..]
+    }
+
+    /// Rebuild a box from `kind` and whole child boxes.
+    fn join(kind: &[u8; 4], kids: &[Vec<u8>]) -> Vec<u8> {
+        bx(kind, &kids.concat())
+    }
+
+    fn top(f: &[u8], kind: &[u8; 4]) -> Vec<u8> {
+        split(f).into_iter().find(|(k, _)| k == kind).unwrap().1
+    }
+
+    fn with_moov(f: &[u8], moov: Vec<u8>) -> Vec<u8> {
+        split(f)
+            .into_iter()
+            .map(|(k, b)| if &k == b"moov" { moov.clone() } else { b })
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
+    /// The fixture with its second `trak` (index 1, an audio track) rebuilt by `edit`; `edit`
+    /// gets the child boxes of that `trak` and returns the new children.
+    fn edit_audio_trak(f: &[u8], edit: impl Fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>) -> Vec<u8> {
+        let moov = top(f, b"moov");
+        let mut n = 0;
+        let kids: Vec<Vec<u8>> = split(payload(&moov))
+            .into_iter()
+            .map(|(k, b)| {
+                if &k != b"trak" {
+                    return b;
+                }
+                n += 1;
+                if n != 2 {
+                    return b;
+                }
+                let inner = split(payload(&b)).into_iter().map(|(_, b)| b).collect();
+                join(b"trak", &edit(inner))
+            })
+            .collect();
+        with_moov(f, join(b"moov", &kids))
+    }
+
+    /// Same, but for the children of that track's `mdia`.
+    fn edit_audio_mdia(f: &[u8], edit: impl Fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>) -> Vec<u8> {
+        edit_audio_trak(f, |inner| {
+            inner
+                .into_iter()
+                .map(|b| {
+                    if &b[4..8] != b"mdia" {
+                        return b;
+                    }
+                    let mk = split(payload(&b)).into_iter().map(|(_, b)| b).collect();
+                    join(b"mdia", &edit(mk))
+                })
+                .collect()
+        })
+    }
+
+    fn hdlr_box(kind: &[u8; 4], name: &str) -> Vec<u8> {
+        let mut h = vec![0u8; 8];
+        h.extend_from_slice(kind);
+        h.extend_from_slice(&[0; 12]);
+        h.extend_from_slice(name.as_bytes());
+        h.push(0);
+        bx(b"hdlr", &h)
+    }
+
+    #[test]
+    fn fixtures_read_as_clean_and_voice() {
+        assert_eq!(check(CLEAN_MP4, false).contains_private_audio, Some(false));
+        let c = check(VOICE_MP4, false);
+        assert_eq!(c.contains_private_audio, Some(true));
+        assert!(c.declared_understates);
+    }
+
+    fn patch_handler(f: &[u8], to: &[u8; 4]) -> Vec<u8> {
+        let mut f = f.to_vec();
+        let mut patched = 0;
+        for at in 0..f.len() - 4 {
+            if &f[at..at + 4] == b"soun" {
+                f[at..at + 4].copy_from_slice(to);
+                patched += 1;
+            }
+        }
+        assert!(patched >= 2, "patched {patched}");
+        f
+    }
+
+    #[test]
+    fn audio_tracks_with_a_non_soun_handler_type_are_still_classified() {
+        // R-01 repro: every `soun` handler type patched; the names are untouched.
+        for to in [b"meta", b"text"] {
+            let c = check(&patch_handler(VOICE_MP4, to), false);
+            assert_eq!(c.outcome, FileAudioCheckOutcome::Checked);
+            assert_eq!(c.contains_private_audio, Some(true), "{to:?} {c:?}");
+            assert!(c.declared_understates);
+            // Clean names stay clean.
+            let c = check(&patch_handler(CLEAN_MP4, to), false);
+            assert_eq!(c.contains_private_audio, Some(false), "{to:?}");
+        }
+        // An unrecognised name on a non-`vide` track fails closed.
+        let g = file(true, 10, &[(b"vide", "Video"), (b"text", "Whatever")]);
+        let c = check(&g, false);
+        assert_eq!(
+            (c.contains_private_audio, c.unrecognised_tracks),
+            (Some(true), 1)
+        );
+    }
+
+    fn malformed(f: &[u8]) {
+        assert_eq!(
+            scan(f, f.len() as u64, MAX_MOOV_BYTES),
+            Layout::Unknown(UnknownReason::Malformed)
+        );
+        assert_eq!(check(f, false).outcome, FileAudioCheckOutcome::Malformed);
+        // Byte by byte gives the same answer.
+        let mut s = Mp4Scanner::new(f.len() as u64, MAX_MOOV_BYTES);
+        for b in f {
+            s.push(std::slice::from_ref(b));
+        }
+        assert_eq!(s.finish(), Layout::Unknown(UnknownReason::Malformed));
+    }
+
+    #[test]
+    fn zero_tracks_no_video_and_duplicate_boxes_are_malformed() {
+        // moov with no trak (e.g. `cmov`).
+        let m = bx(
+            b"moov",
+            &[bx(b"mvhd", &[0; 16]), bx(b"cmov", &[0; 8])].concat(),
+        );
+        malformed(&[bx(b"ftyp", b"isom"), m].concat());
+        // Audio only: no `vide` track. And no track at all.
+        malformed(&file(true, 10, &[(b"soun", "Mix (Game)")]));
+        malformed(&file(true, 10, &[]));
+        // A trak without hdlr.
+        malformed(&edit_audio_mdia(CLEAN_MP4, |kids| {
+            kids.into_iter().filter(|b| &b[4..8] != b"hdlr").collect()
+        }));
+        // Two hdlr in one mdia (the last one is "Voice").
+        malformed(&edit_audio_mdia(VOICE_MP4, |mut kids| {
+            kids.push(hdlr_box(b"soun", "Voice"));
+            kids
+        }));
+        // Two mdia in one trak.
+        malformed(&edit_audio_trak(CLEAN_MP4, |mut kids| {
+            let mdia = kids.iter().find(|b| &b[4..8] == b"mdia").unwrap().clone();
+            kids.push(mdia);
+            kids
+        }));
+    }
+
+    #[test]
+    fn a_second_top_level_moov_is_malformed_wherever_it_is() {
+        let (ftyp, moov, mdat) = (
+            top(CLEAN_MP4, b"ftyp"),
+            top(CLEAN_MP4, b"moov"),
+            top(CLEAN_MP4, b"mdat"),
+        );
+        malformed(&[ftyp.clone(), moov.clone(), moov.clone(), mdat.clone()].concat());
+        // moov, mdat, moov: the second one is found while the stream continues.
+        malformed(&[ftyp.clone(), moov.clone(), mdat.clone(), moov.clone()].concat());
+        // A second moov of unknown length, or an empty one.
+        let mut open = 0u32.to_be_bytes().to_vec();
+        open.extend_from_slice(b"moov");
+        malformed(&[ftyp.clone(), moov.clone(), open].concat());
+        malformed(&[ftyp.clone(), moov.clone(), bx(b"moov", &[]), mdat.clone()].concat());
+        // One moov followed by ordinary boxes or a trailing size-0 box is fine.
+        let mut tail = 0u32.to_be_bytes().to_vec();
+        tail.extend_from_slice(b"free");
+        tail.extend_from_slice(&[0; 9]);
+        let ok = [
+            ftyp.clone(),
+            moov.clone(),
+            mdat.clone(),
+            bx(b"free", &[1; 5]),
+            tail,
+        ]
+        .concat();
+        assert_eq!(check(&ok, false).outcome, FileAudioCheckOutcome::Checked);
+        // A truncated trailing box does not turn a readable moov into an error.
+        let mut cut = [ftyp, moov, mdat].concat();
+        cut.extend_from_slice(&[0, 0, 0, 40, b'f', b'r', b'e', b'e', 1]);
+        assert_eq!(check(&cut, false).outcome, FileAudioCheckOutcome::Checked);
     }
 }
