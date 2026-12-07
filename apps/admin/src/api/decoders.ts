@@ -194,6 +194,7 @@ export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   assigned_editor_name: opt(str),
   sha256_verification: opt(decodeSha256Verification),
   quarantined_at: opt(num),
+  contains_private_audio: boolDefault(false),
 });
 
 export const decodeQueuePage = page(decodeAdminClipItem);
@@ -230,6 +231,7 @@ export const decodeStorage: Decoder<StorageAnalytics> = obj<StorageAnalytics>({
   by_day: arr(obj({ day: str, clips: num, bytes: num })),
   sha256_pending: num0,
   sha256_oldest_pending_at: opt(num),
+  maintenance_job_panics: num0,
 });
 
 const engineCounters = {

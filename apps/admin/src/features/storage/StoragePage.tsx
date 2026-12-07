@@ -91,6 +91,12 @@ function StorageInner() {
                   : `oldest uploaded ${formatAge(now - q.data.sha256_oldest_pending_at)} ago`
               }
             />
+            <Tile
+              label="Maintenance errors"
+              value={(q.data.maintenance_job_panics ?? 0).toLocaleString('en-US')}
+              warn={(q.data.maintenance_job_panics ?? 0) > 0}
+              sub="job panics since API start"
+            />
           </div>
           {stale && q.data.sha256_oldest_pending_at != null ? (
             <div className="warning-box" role="alert">

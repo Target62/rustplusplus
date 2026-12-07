@@ -271,6 +271,11 @@ export interface AdminClipItem {
   sha256_verification?: Sha256Verification | null;
   /** Unix ms; present only when the clip was quarantined (`sha256_verification: mismatch`). */
   quarantined_at?: UnixMillis | null;
+  /**
+   * T2.17 (SEC-201, additive): a track may carry voice chat or microphone audio. Derived by the
+   * server from stored metadata; omitted when false and on older backends.
+   */
+  contains_private_audio?: boolean;
 }
 
 export interface ReviewRequest {
@@ -354,6 +359,8 @@ export interface StorageAnalytics {
   sha256_pending: number;
   /** `uploaded_at` (Unix ms) of the oldest of those clips; absent when there is none. */
   sha256_oldest_pending_at?: number | null;
+  /** Maintenance job panics since this API process started (T2.17). Missing = 0. Alert on increase. */
+  maintenance_job_panics?: number;
 }
 
 /** Highlight-engine ingest counters (T2.15, F-34). Missing fields read as 0. */

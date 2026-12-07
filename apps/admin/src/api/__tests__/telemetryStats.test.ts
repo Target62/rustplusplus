@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { DecodeError } from '../decode';
-import { decodeStorage, decodeTelemetryStats } from '../decoders';
+import { decodeAdminClipItem, decodeStorage, decodeTelemetryStats } from '../decoders';
+import adminItemJson from '../__fixtures__/contracts/api/admin_clip_item_verified.json';
 import storageJson from '../__fixtures__/admin/storage.json';
 
 const SERVER = '01920000-0000-7000-8000-0000000000e1';
@@ -90,6 +91,29 @@ describe('decodeStorage: sha256 backlog fields', () => {
   it('rejects wrong types', () => {
     expect(() => decodeStorage({ ...storageJson, sha256_pending: 'many' })).toThrow(DecodeError);
     expect(() => decodeStorage({ ...storageJson, sha256_oldest_pending_at: 'yesterday' })).toThrow(
+      DecodeError,
+    );
+  });
+});
+
+describe('T2.17 additive fields', () => {
+  it('admin item contains_private_audio defaults to false, decodes true, rejects non-bool', () => {
+    const base = adminItemJson as Record<string, unknown>;
+    expect(decodeAdminClipItem(base).contains_private_audio).toBe(false);
+    expect(
+      decodeAdminClipItem({ ...base, contains_private_audio: true }).contains_private_audio,
+    ).toBe(true);
+    expect(() => decodeAdminClipItem({ ...base, contains_private_audio: 'yes' })).toThrow(
+      DecodeError,
+    );
+  });
+
+  it('storage maintenance_job_panics defaults to 0 and rejects non-numbers', () => {
+    expect(decodeStorage(storageJson).maintenance_job_panics).toBe(0);
+    expect(
+      decodeStorage({ ...storageJson, maintenance_job_panics: 2 }).maintenance_job_panics,
+    ).toBe(2);
+    expect(() => decodeStorage({ ...storageJson, maintenance_job_panics: 'x' })).toThrow(
       DecodeError,
     );
   });

@@ -166,6 +166,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
             <StatusBadge status={item?.review_status} />
             {item ? <VerifiedBadge verified={item.verified} /> : null}
             {item ? <IntegrityBadge state={item.sha256_verification} /> : null}
+            {item?.contains_private_audio ? <VoiceBadge /> : null}
             {hl ? <KindChips kinds={hl.kinds} max={6} /> : null}
           </span>
         }

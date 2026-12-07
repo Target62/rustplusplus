@@ -27,6 +27,7 @@ import {
   IntegrityBadge,
   StatusBadge,
   VerifiedBadge,
+  VoiceBadge,
 } from '../../components/ui';
 import { formatWhen, formatWhenFull, STATUS_LABEL } from '../../lib/format';
 import { useShortcuts, type ShortcutAction } from '../../lib/shortcuts';
@@ -380,6 +381,7 @@ function ClipTable({
                   <span className="status-stack">
                     <StatusBadge status={item.review_status} />
                     <IntegrityBadge state={item.sha256_verification} compact />
+                    {item.contains_private_audio ? <VoiceBadge /> : null}
                   </span>
                 </td>
                 <td>{assignee ?? <span className="muted">Unassigned</span>}</td>
@@ -441,6 +443,7 @@ function ClipGrid({
               </span>
               <KindChips kinds={item.clip.highlight?.kinds ?? []} max={2} />
               <IntegrityBadge state={item.sha256_verification} />
+              {item.contains_private_audio ? <VoiceBadge /> : null}
               <div className="card-foot">
                 <StatusBadge status={item.review_status} />
                 <VerifiedBadge verified={item.verified} />
