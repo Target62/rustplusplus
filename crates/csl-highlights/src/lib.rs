@@ -52,6 +52,42 @@
 //! * **Windows**: `[first − pre_roll(len), last + post_roll]`, pre-roll growing with action
 //!   length, capped at `max_clip_ms`; overlapping/adjacent windows of a player merge; a
 //!   highlight finalizes only when nothing can extend it (see [`config::EngineConfig::extension_horizon_ms`]).
+//!
+//! ## State lifetime (P-H5)
+//!
+//! A long-running backend feeds one engine for weeks; everything it retains is bounded and
+//! [`HighlightEngine::state_counts`] reports it.
+//!
+//! * **A match ends** on `MatchEnded`, when a new `MatchStarted` on the same server
+//!   supersedes it (closed without a winner), or when it received no event for
+//!   `IngestConfig::match_idle_timeout_ms` (default 6 h) of frontier time (closed without a
+//!   winner, `EngineStats::expired_matches`). An ended match is dropped once its last
+//!   highlight is final; only each player's last clip end is carried to the server's next
+//!   match (clip floors, dropped once older than any pre-roll can reach). Later events
+//!   carrying its key are `OutsideMatch`, as before.
+//! * **Scrim sessions** (free-for-all) end the same way when idle. While active they drop
+//!   players whose state cannot influence a future highlight (see
+//!   `IngestConfig::scrim_compact_players`); a player unseen for the idle timeout leaves the
+//!   session, losing a streak or an unresolved down.
+//! * **Dedupe ring**: once a server holds no match, no scrim and nothing buffered, every
+//!   remembered event id is at or behind the frontier, so the ring is dropped. A repeat of
+//!   such an event is still rejected, as `Late` (or `ClockOutOfRange` when also older than
+//!   `max_event_age_ms`) instead of `Duplicate`; it never reaches match state.
+//! * **Per server** the engine keeps a small record for ever (frontier, clock-offset estimate,
+//!   up to 1024 backend `MatchId` bindings of matches it never saw start): the frontier is
+//!   what rejects replays of everything already processed, so it must not be forgotten.
+//!
+//! Detection is unchanged by all of this except for matches and scrim players idle past the
+//! timeout (`tests/state_bounds.rs`, `tests/snapshot_compat.rs`).
+//!
+//! ## Snapshots
+//!
+//! [`HighlightEngine::snapshot`] serializes the whole state, configuration included.
+//! [`HighlightEngine::from_snapshot`] restores it with the stored configuration;
+//! [`HighlightEngine::restore_with_config`] restores it under a configuration supplied by
+//! the caller (e.g. the deployment's), starting from [`EngineSnapshot::config`] to change
+//! single fields. Layout changes stay additive (new fields default), so every snapshot with
+//! `version == SNAPSHOT_VERSION` restores; `tests/fixtures/` pins one written before P-H5.
 
 pub mod config;
 mod engine;
@@ -68,7 +104,7 @@ pub mod title;
 pub mod sim;
 pub use config::{EngineConfig, FinisherCredit, ScoringConfig, ScrimPolicy};
 pub use engine::{EngineSnapshot, HighlightEngine, IngestMeta, SNAPSHOT_VERSION};
-pub use output::{DetectedHighlight, EngineOutput, EngineStats, IgnoreReason};
+pub use output::{DetectedHighlight, EngineOutput, EngineStateCounts, EngineStats, IgnoreReason};
 pub use score::{Importance, ScoreBreakdown, ScoreComponent};
 
 /// Invalid engine configuration.

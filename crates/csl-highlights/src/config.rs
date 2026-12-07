@@ -64,6 +64,13 @@ impl EngineConfig {
                 "max_event_age_ms must exceed reorder window + clock grace; skew >= 0",
             ));
         }
+        if i.match_idle_timeout_ms <= w.replay_budget_ms {
+            // Every pending highlight is final by `last event + replay budget`, so expiry
+            // never cuts a highlight short.
+            return Err(E::Invalid(
+                "match_idle_timeout_ms must exceed windows.replay_budget_ms",
+            ));
+        }
         self.scoring.validate()
     }
 
@@ -137,6 +144,23 @@ pub struct IngestConfig {
     pub clock_grace_ms: i64,
     /// Emit `EngineOutput::Provisional` updates for pending highlights.
     pub emit_provisional: bool,
+    /// A match (or free-for-all scrim session) that received no event for this long on the
+    /// server clock, measured against the processing frontier, counts as ended: it is closed
+    /// without a winner like a superseded match, its state is dropped once its highlights
+    /// are final, and later events carrying its key are `OutsideMatch`. Counted in
+    /// `EngineStats::expired_matches`. Only affects a match whose plugin never sent
+    /// `MatchEnded` (crash, server shut down mid-match) and that no new `MatchStarted`
+    /// superseded. Default 6 h: longer than any tournament pause, and the state of such a
+    /// match is a few KiB. Must exceed `windows.replay_budget_ms`, so expiry never cuts an
+    /// open highlight short (they are final by then).
+    pub match_idle_timeout_ms: i64,
+    /// A free-for-all scrim session never ends while kills keep coming, so it drops players
+    /// whose state no longer matters (no open highlight or unresolved down, no streak, last
+    /// clip older than any possible pre-roll) once it tracks at least this many players;
+    /// the next threshold is twice the players kept. A dropped player who reappears is
+    /// re-created exactly as the engine would have treated them (standing, streak 0), so
+    /// detection is unchanged; this only bounds memory and per-event cost.
+    pub scrim_compact_players: usize,
 }
 
 impl Default for IngestConfig {
@@ -150,6 +174,8 @@ impl Default for IngestConfig {
             max_event_age_ms: 10 * 60 * 1_000,
             clock_grace_ms: 5_000,
             emit_provisional: true,
+            match_idle_timeout_ms: 6 * 3_600 * 1_000,
+            scrim_compact_players: 64,
         }
     }
 }
@@ -472,6 +498,9 @@ mod tests {
         assert!(c.validate().is_err());
         let mut c = EngineConfig::default();
         c.windows.max_clip_ms = 5_000;
+        assert!(c.validate().is_err());
+        let mut c = EngineConfig::default();
+        c.ingest.match_idle_timeout_ms = c.windows.replay_budget_ms;
         assert!(c.validate().is_err());
     }
 

@@ -298,3 +298,116 @@ None. The score breakdown and server and match routing use local types (`Detecte
 - Decide on the replay-buffer size with Agent 07.
 - Add a fuzz target (`cargo fuzz`) on the ingest path.
 - Optionally move `DetectedHighlight`'s breakdown into contracts if the UI needs it.
+
+## 2026-12-07 — T2.18 P-H5 state pruning, `restore_with_config`
+
+Commits: 9435b76 (fixture), c2f30d7 (P-H5), a1d20db (restore API), plus this report. All in `crates/csl-highlights`. ADR-0014 still holds: highlights are server-authored. The golden, evaluation, scenario and property tests pass without changes.
+
+### Tasks completed
+- **P-H5: when a match counts as ended.** A match ends in any of three cases:
+  1. `MatchEnded` arrives.
+  2. A new `MatchStarted` on the same server supersedes it. It is closed without a winner (as before).
+  3. *New:* it gets no event for `IngestConfig::match_idle_timeout_ms` of frontier time. The default is 6 h. It is closed without a winner and counted in `EngineStats::expired_matches`.
+
+  An ended match is dropped once its last highlight is final (as before). Before this change, a match without `MatchEnded` that no new `MatchStarted` superseded was kept for ever. Validation requires the timeout to be larger than `replay_budget_ms`, so every highlight is already final when a match expires, and expiry emits nothing.
+- **Dedupe ring (the real H5 cause).** After a match, the per-server ring stayed full at 4096 ids, about 160 KB of JSON per server. It is now dropped once the server holds no match, no scrim and no buffered event. At that point every id is at or behind the frontier.
+  - What is dropped: a repeat of such an event is still rejected, but as `Late` instead of `Duplicate`, or as `ClockOutOfRange` if it is also older than `max_event_age_ms`.
+  - Idempotency is unchanged: a repeat never reaches match state. A test replays a whole match soon after and 3 h after it; nothing is processed or finalized twice. In production, csl-api already dedupes in SQL before the engine, so only the restore replay sends repeats.
+- **Free-for-all scrims** used to grow without bound: 2.8 MB after 5000 kills by distinct players. Now:
+  - An idle scrim session expires in the same way as a match.
+  - While active, it compacts. Players whose state cannot affect a future highlight are dropped, controlled by `IngestConfig::scrim_compact_players` (default 64, amortised doubling).
+  - A player unseen for the idle timeout leaves the session and loses any streak or unresolved down. This is the only change to detection, and it applies only to players idle for more than 6 h.
+  - Orphaned down credits older than the replay budget are pruned. Confirming one only ever counted `late_credits`, so pruning has no visible effect.
+- **Kept on purpose:** a small record per server (frontier, clock-offset estimate, up to 1024 `MatchId` bindings). The frontier is what rejects replays of events already processed, so it must not be forgotten.
+- **New API:**
+  - `HighlightEngine::state_counts() -> EngineStateCounts` reports servers, matches, ended_matches, scrims, players, pending, buffered, dedupe_ids, bound_match_ids and floors.
+  - `EngineStats::expired_matches`.
+  - New config fields `match_idle_timeout_ms` and `scrim_compact_players`.
+  - Crate docs have new sections "State lifetime (P-H5)" and "Snapshots".
+- **Restore with a caller-supplied config.** `HighlightEngine::restore_with_config(snapshot, config)` and `EngineSnapshot::config()`.
+  - `from_snapshot(s)` now equals `restore_with_config(s, s.config().clone())`.
+  - The config is validated. A smaller `dedupe_capacity` trims the ring to its newest ids.
+  - Snapshots stay backward compatible: `SNAPSHOT_VERSION` is still 1, and every new field has a serde default (`last_event_at`, `seen_at`, `compact_at`, the config fields and the stats counter).
+  - A pre-change fixture is pinned at `tests/fixtures/snapshot_v1_2026-12-07.json`. It was written by d427dda and is restored by the new code.
+
+### API for Agent 08 (replaces `override_max_event_age` in `services/api/src/highlights.rs`)
+```rust
+let snap: EngineSnapshot = serde_json::from_value(row_snapshot_json)?;
+// Option A — keep the stored config, environment wins for one field (today's semantics):
+let mut cfg = snap.config().clone();
+cfg.ingest.max_event_age_ms = self.cfg.ingest.max_event_age_ms;
+let engine = HighlightEngine::restore_with_config(snap, cfg)?;
+// Option B — the deployment's whole config wins (tuning changes apply after a restart):
+let engine = HighlightEngine::restore_with_config(snap, self.cfg.clone())?;
+```
+Option B is recommended. With A, a snapshot keeps the defaults it was taken with, so this release's new `match_idle_timeout_ms` / `scrim_compact_players` defaults reach old snapshots only through serde defaults, and later default changes never would. Either way, window, detection and scoring changes also apply to highlights that were open at snapshot time; see the rustdoc on `restore_with_config`. Errors are unchanged: `SnapshotError::{Version, Config}`.
+
+### Files
+- Created:
+  - `crates/csl-highlights/tests/snapshot_compat.rs` (6 tests + an ignored fixture writer)
+  - `crates/csl-highlights/tests/fixtures/snapshot_v1_2026-12-07.json`
+  - `crates/csl-highlights/tests/state_bounds.rs` (7 tests + 2 ignored measurements)
+- Modified: `crates/csl-highlights/src/{config,engine,lib,matchstate,output}.rs`.
+
+### Tests
+```
+cargo fmt --all --check                                   : clean
+cargo clippy --workspace --all-targets -- -D warnings     : clean (Finished, 0 warnings)
+cargo test -p csl-highlights                              : lib 16, evaluation 3, properties 6, scenarios 24,
+                                                            snapshot_compat 6 (+1 ignored), state_bounds 7 (+2 ignored),
+                                                            throughput 0 (+1 ignored), doc 1 — 0 failed
+cargo test --workspace (PG 16 csl_test, CSL_REQUIRE_S3 unset): 582 passed, 0 failed, 11 ignored
+cargo test -p csl-highlights --release --test throughput -- --ignored : ok (asserts 0 late/clock/unverified)
+```
+Key tests:
+- `old_snapshot_restores_and_continues_identically`: the pre-change snapshot, continued on the new engine, finalizes exactly the 13 highlights the old engine finalized.
+- `scrim_compaction_never_changes_detection`: across 12 seeded scrims, outputs and stats are identical with compaction at every frontier advance and with compaction off.
+- Mutation checks, temporary and reverted, against that equivalence test: dropping streak-1 players, not keeping downers, clearing clip floors, and an over-eager idle rule each make it fail. Removing the orphan-owner rule does not, because that rule is redundant with the downer rule.
+- `state_of_ended_matches_is_dropped_across_many_matches`: 4 servers × 30 back-to-back 8v8 matches. Peak and final counts are bounded; at the end only the 4 server records remain.
+
+### Measurements (for Agent 10 / BENCHMARKS.md, closes H5)
+Host: 4 vCPU Linux dev container under load (load average 5–8 during the runs). Release builds.
+
+1. `tools/perf` `highlights_bench mem 8v8 <rounds>`. Method unchanged: 1000 concurrent matches, fresh process per case, 60 % fed, then finished plus `tick(far future)`.
+
+| rounds to win | 3 | 13 | 50 |
+|---|---|---|---|
+| JSON snapshot after match end, before (BENCHMARKS §4) | 3.5 KiB | 15.9 KiB | 63.0 KiB |
+| JSON snapshot after match end, after | **0.2 KiB** | **0.2 KiB** | **0.2 KiB** |
+| RSS per live match, after (before: 16.4 / 27.2 / 63.9) | 17.1 KiB | 27.9 KiB | 64.7 KiB |
+| JSON mid-match, after (before: 7.2 / 14.8 / 43.2) | 7.2 KiB | 14.8 KiB | 43.2 KiB |
+
+   The per-match "after" figure is the engine-wide snapshot divided by 1000 servers: one server record plus the shared config and counters. Live state is unchanged within noise.
+
+2. `cargo test -p csl-highlights --release --test state_bounds -- --ignored --nocapture`. Method: 20 synthetic 8v8 matches back to back on one server, 60 s apart, tick every 500 ms; snapshot JSON size 30 s after each match ends.
+
+| rounds to win | before: first / max / last | after: first / max / last | peak dedupe ids while live (after) |
+|---|---|---|---|
+| 3 | 6,109 / 63,868 / 63,868 B | 2,875 / 2,992 / 2,992 B | 98 |
+| 13 | 21,362 / 162,663 / 162,596 B | 2,918 / 3,000 / 2,933 B | 524 |
+| 50 | 60,411 / 162,678 / 162,678 B | 2,889 / 3,015 / 3,015 B | 1,838 |
+
+   Two further cases from the same run:
+   - **Unended 8v8 match, then 24 h of silence:** before, the match was kept (1 match, 5,442 B); after, it expires at 6 h (0 matches, 2,597 B).
+   - **FFA scrim, 5000 kills by distinct players over about 21 h:** before, 2,845,358 B and growing linearly; after, 638,262 B, with players peaking at 2,878 (1,980 at the end). This is bounded by the players active within the idle timeout. At the end, about 160 KB of that is the dedupe ring of the still-active scrim.
+
+3. Ingest throughput (`tests/throughput.rs`, events/s on one thread, 8v8): before 212,988 and 200,312; after 246,540, 177,685, 195,635 and 213,918. There is no measurable change at this noise level. The pruning work runs at frontier advances and is O(1) unless something is pruned.
+
+### Outstanding issues
+- Duplicate classification after the reset: a repeat that arrives after an idle server dropped its ring is counted as `ignored_late` (or as `ignored_stale` if older than `max_event_age_ms`), not as `ignored_duplicate`. csl-api warns on `ignored_stale` growth. That can only happen for repeats more than 10 min old, which csl-api's SQL dedupe already removes before the engine. On restore replay, the stored `received_at` keeps them out of the stale range.
+- A scrim player idle for more than 6 h who returns loses their streak. This is documented and is the only change to detection.
+- `bind_match_id` bindings for matches the engine never sees start (for example a stale `MatchStarted`) are still capped at 1024 per server, not expired.
+- The per-server record is kept for ever, about 200 B JSON per server. csl-api's per-server engines stay as they are.
+- Clip-floor pruning inside a scrim cannot be observed in tests unless it is far too eager (clearing all floors is caught). The horizon is replay budget + pre-roll + clip, which is wider than the server-level rule.
+
+### Dependencies on other agents
+- **Agent 08:**
+  - Switch `EngineSink::restore` from `override_max_event_age` (JSON patch) to `HighlightEngine::restore_with_config`, as shown above, and delete the patch helper. Option B is recommended.
+  - Optionally export `EngineStats::expired_matches` and `HighlightEngine::state_counts()` via `GET /v1/admin/stats/telemetry`, and alert on `expired_matches` growth (plugins stopping mid-match).
+- **Agent 01:** if Agent 08 exports them, add additive fields to `csl_contracts::api::TelemetryEngineStats` (`expired_matches`; optionally state counts).
+- **Agent 10:** copy the measurement tables above into BENCHMARKS.md §4 and close H5 / P-H5.
+- **Agent 13:** optional env knobs for `match_idle_timeout_ms` if ops want them (the defaults are fine).
+
+### Recommended next steps
+- Agent 08 adopts `restore_with_config` (Option B). After that, `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` becomes an ordinary config field.
+- Expose `state_counts` as metrics, so engine memory per server shows up in production dashboards.
