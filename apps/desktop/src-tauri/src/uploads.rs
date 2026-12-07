@@ -1268,6 +1268,7 @@ mod tests {
             },
             waiting_for_capacity: true,
             failure: None,
+            next_retry_at: None,
         };
         let d = detail_for(&waiting, None, None);
         assert!(d.waiting_for_capacity && d.reason.is_none() && !d.retryable);
@@ -1285,7 +1286,9 @@ mod tests {
                 http_status: Some(429),
                 retry_after: Some(Duration::from_secs(90)),
                 retryable,
+                ..UploadFailure::default()
             }),
+            next_retry_at: None,
         };
         let cap = failed(ApiReason::DailyUploadCap, true);
         let first = detail_for(&cap, None, Some(1_000));
