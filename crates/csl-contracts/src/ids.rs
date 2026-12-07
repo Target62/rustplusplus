@@ -44,6 +44,8 @@ uuid_id!(/// A tournament (event/bracket) as known by the CSL Capture backend.
     TournamentId);
 uuid_id!(/// A team within a tournament.
     TeamId);
+uuid_id!(/// A read-only monitoring credential (ADR-0016; `csl_contracts::monitoring`).
+    MonitoringCredentialId);
 
 /// A 64-bit SteamID (SteamID64) of an **individual** account, serialized as a **string** to
 /// survive JavaScript number precision.

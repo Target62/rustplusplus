@@ -1,0 +1,11 @@
+{
+  "maintenance_job_panics": 0,
+  "sha256_oldest_pending_at": 1796515110000,
+  "sha256_pending": 2,
+  "total_bytes": 412316860416,
+  "total_clips": 1204,
+  "uploaded_clips": 1150,
+  "uploads_aborted": 17,
+  "uploads_in_progress": 3,
+  "verified_clips": 1098
+}
