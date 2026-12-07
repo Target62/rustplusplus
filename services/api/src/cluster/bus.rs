@@ -203,7 +203,8 @@ pub fn decode(payload: &str) -> Decoded {
             (Some(instance), Some(n)) => Message::Hb {
                 instance,
                 n,
-                catch_up: obj.get("c").and_then(Value::as_u64) == Some(1),
+                // Any `c >= 1` is the flag: a newer sender may carry more in it (R94-09).
+                catch_up: obj.get("c").and_then(Value::as_u64).is_some_and(|c| c >= 1),
             },
             _ => return Decoded::Malformed,
         },
@@ -448,14 +449,15 @@ impl Bus {
     {
         let mut conn = pool.acquire().await?;
         let notifier = match self {
-            Self::Postgres(b) => Notifier { bus: Some(b) },
-            Self::Local(_) => Notifier { bus: None },
+            Self::Postgres(b) => Notifier::new(Some(b)),
+            Self::Local(_) => Notifier::new(None),
         };
         let mut tx = conn.begin().await?;
         let out = body(&mut tx, &notifier).await?;
         match tx.commit().await {
             Ok(()) => Ok(out),
-            Err(e) if notifier.enabled() && is_queue_full(&e) => {
+            // Re-run only if a notification was sent: nothing else can fill the queue (R94-12).
+            Err(e) if notifier.sent() > 0 && is_queue_full(&e) => {
                 // INVARIANT: `enabled()` implies the PgBus.
                 let bus = notifier.bus.expect("enabled notifier has a bus");
                 bus.stats.full_queue_reruns.fetch_add(1, Ordering::Relaxed);
@@ -465,7 +467,7 @@ impl Bus {
                 );
                 // The failed commit rolled the first attempt back entirely.
                 let mut tx = conn.begin().await?;
-                let out = body(&mut tx, &Notifier { bus: None }).await?;
+                let out = body(&mut tx, &Notifier::new(None)).await?;
                 tx.commit().await?;
                 bus.flag_raise();
                 Ok(out)
@@ -479,9 +481,23 @@ impl Bus {
 /// mode and in the re-run after a `54000`, where [`Notifier::send`] does nothing.
 pub struct Notifier<'a> {
     bus: Option<&'a Arc<PgBus>>,
+    /// Notifications this body queued (attempted) in the transaction.
+    sent: AtomicU64,
 }
 
-impl Notifier<'_> {
+impl<'a> Notifier<'a> {
+    fn new(bus: Option<&'a Arc<PgBus>>) -> Self {
+        Self {
+            bus,
+            sent: AtomicU64::new(0),
+        }
+    }
+
+    /// How many notifications this body sent.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
     pub fn enabled(&self) -> bool {
         self.bus.is_some()
     }
@@ -498,7 +514,10 @@ impl Notifier<'_> {
             return self.send_rf(tx, families).await;
         }
         match self.bus {
-            Some(b) => b.send_on(tx, &Envelope::new(message)).await,
+            Some(b) => {
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                b.send_on(tx, &Envelope::new(message)).await
+            }
             None => Ok(()),
         }
     }
@@ -510,6 +529,7 @@ impl Notifier<'_> {
         families: &[Uuid],
     ) -> Result<(), sqlx::Error> {
         let Some(b) = self.bus else { return Ok(()) };
+        self.sent.fetch_add(1, Ordering::Relaxed);
         for m in Message::rf_chunks(families) {
             b.send_on(tx, &Envelope::new(m)).await?;
         }
@@ -598,6 +618,25 @@ mod tests {
         }
         assert_eq!(seen, all, "nothing lost, nothing reordered");
         assert!(Message::rf_chunks(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_decoder_accepts_any_catch_up_value_from_one() {
+        let (m, i) = (Uuid::new_v4(), Uuid::new_v4());
+        let flag = |c: &str| match decode(&format!(
+            r#"{{"v":1,"k":"hb","m":"{m}","i":"{i}","n":3{c}}}"#
+        )) {
+            Decoded::Message(Envelope {
+                message: Message::Hb { catch_up, .. },
+                ..
+            }) => catch_up,
+            other => panic!("not an hb: {other:?}"),
+        };
+        assert!(!flag(""));
+        assert!(!flag(r#","c":0"#));
+        assert!(flag(r#","c":1"#));
+        assert!(flag(r#","c":7"#));
+        assert!(!flag(r#","c":"x""#));
     }
 
     #[test]
