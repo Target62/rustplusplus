@@ -138,3 +138,21 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
   Clips that exhaust `CSL_MAINT_SHA256_MAX_ATTEMPTS` end in `error`; to retry them run
   `UPDATE clips SET sha256_verified='pending', sha256_attempts=0, sha256_next_attempt_at=0
   WHERE sha256_verified='error'`.
+
+### Monitoring and alert thresholds (F-58)
+
+There is no metrics stack (Prometheus etc.) in this service; the existing admin endpoints are the
+surface. Poll them with an admin session (or a service account with the admin role) every 60 s
+and alert on:
+
+| signal | source | recommended alert |
+|---|---|---|
+| verifier not running / backlog | `GET /v1/admin/storage` `sha256_oldest_pending_at` (age = now - value) | warn when age > 10 min, page when > 30 min (the verifier runs every 60 s; large clips take minutes). `sha256_pending` growing for 30 min while the age grows too confirms it |
+| maintenance job panics | `GET /v1/admin/storage` `maintenance_job_panics` (since process start; resets on restart) | warn on any increase (the job retries at its next interval; the cause is in the `error` log, message "maintenance job panicked"); page on 3 or more within 1 h |
+| dropped stale telemetry | `GET /v1/admin/stats/telemetry` `totals.ignored_stale` (and per `servers[]`) | warn on any increase (those highlights are lost; a dropped `match_started` loses the match); page when the 15-minute increase exceeds 1 % of `received` |
+| clock skew | same, `totals.ignored_clock` | warn on any sustained increase (a game server clock is wrong) |
+
+`ignored_*` counters are process-local (F-08d): with several API instances sum the per-instance
+values and treat a decrease as a restart. `contains_private_audio` on admin queue items is not an
+alert: it marks clips staff should review before publishing (ADR-0013); the same registrations
+are logged at warn ("audio tracks that may contain voice or microphone audio").
