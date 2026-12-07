@@ -116,6 +116,31 @@ pub struct AudioSourceStatus {
     pub connected: bool,
 }
 
+/// How the recorder captures the Game audio source (SEC-301, ADR-0013). Reported in
+/// [`RecorderStatus::game_audio_mode`] so the desktop can warn while the Game track may carry
+/// other apps' sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameAudioMode {
+    /// Per-process capture of the game's process tree (WASAPI process loopback, Windows 10
+    /// build 19041+). The Game track carries only the game. Also reported while waiting for the
+    /// game to start and while a transient activation error is being retried.
+    ProcessLoopback,
+    /// Process loopback is not supported on this PC and the user opted in to
+    /// `AudioSettings::allow_system_loopback_fallback`: the Game track records the whole
+    /// default output device, **including voice chat**. Game and Mix frames are labelled
+    /// `["game","voice"]`; the desktop must show a warning while this is reported.
+    SystemLoopback,
+    /// Process loopback is not supported on this PC and the fallback is off (the default): the
+    /// Game track records nothing (silence).
+    Unavailable,
+    /// A mode added by a newer recorder. Treat it like [`GameAudioMode::SystemLoopback`]
+    /// (warn). Unlike the other IPC enums this one has a catch-all, so a status frame is never
+    /// rejected because of it.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RecorderStatus {
     pub state: RecorderState,
@@ -143,6 +168,10 @@ pub struct RecorderStatus {
     /// Per-source audio meters (empty when audio is off or not reported).
     #[serde(default)]
     pub audio: Vec<AudioSourceStatus>,
+    /// How game audio is being captured (SEC-301). `None` when no Game source is running
+    /// (audio off, Game disabled, not buffering) or the recorder predates the field.
+    #[serde(default)]
+    pub game_audio_mode: Option<GameAudioMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,5 +360,32 @@ mod tests {
         assert_eq!(back.fps_actual, 0.0);
         assert_eq!(back.audio[0].level_db, crate::float::DB_FLOOR);
         assert_eq!(back.audio[0].drift_ppm, 0.0);
+        assert_eq!(back.game_audio_mode, None);
+    }
+
+    /// SEC-301: the Game capture mode is additive (absent = `None`), and a newer recorder's
+    /// unknown mode reads as `Unknown` instead of failing the whole status frame.
+    #[test]
+    fn game_audio_mode_wire_and_compat() {
+        for (mode, wire) in [
+            (GameAudioMode::ProcessLoopback, "process_loopback"),
+            (GameAudioMode::SystemLoopback, "system_loopback"),
+            (GameAudioMode::Unavailable, "unavailable"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), wire);
+            let st = RecorderStatus {
+                game_audio_mode: Some(mode),
+                ..RecorderStatus::default()
+            };
+            let back: RecorderStatus =
+                serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+            assert_eq!(back, st);
+        }
+        let st: RecorderStatus = serde_json::from_str(r#"{"state":"idle"}"#).unwrap();
+        assert_eq!(st.game_audio_mode, None);
+        let st: RecorderStatus =
+            serde_json::from_str(r#"{"state":"buffering","game_audio_mode":"virtual_cable"}"#)
+                .unwrap();
+        assert_eq!(st.game_audio_mode, Some(GameAudioMode::Unknown));
     }
 }

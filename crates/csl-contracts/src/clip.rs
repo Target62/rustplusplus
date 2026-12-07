@@ -86,11 +86,16 @@ pub struct AudioTrackInfo {
 impl AudioTrackInfo {
     /// Whether this track may carry audio of `source` (a capture role; `Mix` is never a
     /// source). Fail closed: a track without [`AudioTrackInfo::sources`] is assumed to carry
-    /// its own role and, for the Mix track, every source.
+    /// its own role and, for the Mix track, every source. A track always may carry its own
+    /// role, whatever `sources` says (SEC-313): a `voice` or `microphone` track declared
+    /// `sources: ["game"]` is still private.
     pub fn may_contain(&self, source: AudioRole) -> bool {
+        if self.role == source {
+            return true;
+        }
         match &self.sources {
             Some(list) => list.contains(&source),
-            None => self.role == AudioRole::Mix || self.role == source,
+            None => self.role == AudioRole::Mix,
         }
     }
 
@@ -188,6 +193,22 @@ mod tests {
                 .unwrap();
         assert_eq!(bad.sources, None);
         assert!(bad.may_contain_private_audio());
+        // SEC-313: a private role is private whatever its `sources` claim.
+        for role in [AudioRole::Voice, AudioRole::Microphone] {
+            for sources in [Some(vec![AudioRole::Game]), Some(vec![]), None] {
+                let t = track(role, sources.clone());
+                assert!(t.may_contain(role), "{role:?} {sources:?}");
+                assert!(t.may_contain_private_audio(), "{role:?} {sources:?}");
+                assert!(tracks_may_contain_private_audio(&[t]));
+            }
+        }
+        // SEC-301: a Game track captured with system loopback says it may carry voice.
+        let loopback = track(
+            AudioRole::Game,
+            Some(vec![AudioRole::Game, AudioRole::Voice]),
+        );
+        assert!(loopback.may_contain_private_audio());
+        assert!(!track(AudioRole::Game, Some(vec![])).may_contain_private_audio());
         // Explicit null reads as unknown too; `None` is omitted on write.
         let null: AudioTrackInfo =
             serde_json::from_str(&format!(r#"{MIX_NO_SOURCES},"sources":null}}"#)).unwrap();

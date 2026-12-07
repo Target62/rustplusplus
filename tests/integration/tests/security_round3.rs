@@ -351,13 +351,12 @@ fn sec3_ok_201_source_lists_fail_closed() {
     assert!(!tracks_may_contain_private_audio(&[silent_mix]));
 }
 
-/// SEC-313 (Info, open): a separate Voice/Microphone track whose `sources` omit its own role
-/// (e.g. `role: voice, sources: ["game"]`, from a buggy or modified client) is treated as
-/// carrying no private audio, so the server's `contains_private_audio` flag is false while the
-/// admin SPA's per-track badge (`apps/admin/src/lib/audio.ts`) still says "voice". A track's
-/// own private role should always count, whatever `sources` says (Agent 01).
+/// SEC-313 (fixed in T2.23): a separate Voice/Microphone track whose `sources` omit its own
+/// role (e.g. `role: voice, sources: ["game"]`, from a buggy or modified client) used to be
+/// treated as carrying no private audio, so the server's `contains_private_audio` flag was
+/// false while the admin SPA's per-track badge (`apps/admin/src/lib/audio.ts`) still said
+/// "voice". A track's own private role always counts, whatever `sources` says.
 #[test]
-#[ignore = "SEC-313 open: AudioTrackInfo::may_contain ignores a private role when sources omit it"]
 fn sec3_313_voice_role_track_is_private_whatever_its_sources_say() {
     for role in [AudioRole::Voice, AudioRole::Microphone] {
         let t = track(role, Some(vec![AudioRole::Game]));

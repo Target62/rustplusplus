@@ -1,5 +1,6 @@
 {
   "audio": {
+    "allow_system_loopback_fallback": true,
     "bitrate_kbps": 192,
     "game": {
       "device_id": "{0.0.0.00000000}.{abc}",

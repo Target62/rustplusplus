@@ -1,0 +1,25 @@
+{
+  "allow_system_loopback_fallback": true,
+  "bitrate_kbps": 160,
+  "game": {
+    "device_id": null,
+    "enabled": true,
+    "volume": 1.0
+  },
+  "include_voice_in_mix": false,
+  "microphone": {
+    "device_id": null,
+    "enabled": false,
+    "volume": 1.0
+  },
+  "sample_rate": 48000,
+  "separate_tracks": true,
+  "voice": {
+    "device_id": null,
+    "enabled": false,
+    "volume": 1.0
+  },
+  "voice_process_names": [
+    "Discord.exe"
+  ]
+}
