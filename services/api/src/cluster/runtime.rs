@@ -1314,6 +1314,8 @@ impl ClusterStatus {
         tokio::select! {
             biased;
             () = super::stopped(stop) => {
+                self.leader_connected.store(false, Ordering::Relaxed);
+                *self.leader_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 self.leader_closed(conn, true).await;
                 return SessionEnd::Stopped;
             }

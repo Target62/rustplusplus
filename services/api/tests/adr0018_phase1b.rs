@@ -1835,8 +1835,12 @@ async fn the_outage_task_sends_the_goodbye_by_itself() {
     // window and the peer's lead).
     assert!(
         t.elapsed() >= Duration::from_millis(800),
-        "{:?}",
-        t.elapsed()
+        "{:?} losses {} unechoed {:?} down {:?} echoes {}",
+        t.elapsed(),
+        p.a.status.listener_losses(),
+        p.a.status.unechoed_since().map(|x| x.elapsed()),
+        p.a.status.listener_down_since().map(|x| x.elapsed()),
+        p.a.status.echoes()
     );
     p.finish().await;
 }
