@@ -10,6 +10,7 @@ import { Shell } from '../../components/Shell';
 import { ToastProvider } from '../../components/Toasts';
 import { StoragePage } from '../../features/storage/StoragePage';
 import { UsersPage } from '../../features/admin/UsersPage';
+import { TelemetryPage } from '../../features/admin/TelemetryPage';
 import { jsonResponse, makeFetch, memoryStorage, meFor, renderSignedIn } from '../../test/harness';
 import { AuthProvider } from '../AuthProvider';
 import { RoleGate } from '../RoleGate';
@@ -95,6 +96,7 @@ describe('role gate', () => {
     expect(screen.getByRole('link', { name: /Highlights/ })).toBeInTheDocument();
     expect(screen.queryByRole('navigation', { name: 'Administration' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Storage/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Engine health/ })).not.toBeInTheDocument();
   });
 
   it('admins see the administration navigation', async () => {
@@ -102,6 +104,7 @@ describe('role gate', () => {
     expect(await screen.findByText('QUEUE PAGE')).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: 'Administration' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Game servers/ })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Engine health/ })).toBeInTheDocument();
   });
 
   it('a role set with only admin still counts as staff', async () => {
@@ -130,6 +133,15 @@ describe('admin-only pages', () => {
     });
     expect(await screen.findByRole('heading', { name: 'Admin role required' })).toBeInTheDocument();
     expect(calls.some((c) => c.path === '/v1/admin/storage')).toBe(false);
+  });
+
+  it('engine health is gated and never calls the telemetry stats endpoint for editors', async () => {
+    const { calls } = renderSignedIn(<TelemetryPage />, {
+      roles: ['player', 'editor'],
+      handler: () => undefined,
+    });
+    expect(await screen.findByRole('heading', { name: 'Admin role required' })).toBeInTheDocument();
+    expect(calls.some((c) => c.path.startsWith('/v1/admin/stats'))).toBe(false);
   });
 
   it('users & roles is gated the same way', async () => {

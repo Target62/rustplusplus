@@ -9,6 +9,7 @@ import { CollectionsPage } from './features/collections/CollectionsPage';
 import { ServersPage } from './features/admin/ServersPage';
 import { TournamentsPage } from './features/admin/TournamentsPage';
 import { UsersPage } from './features/admin/UsersPage';
+import { TelemetryPage } from './features/admin/TelemetryPage';
 import { QueuePage } from './features/queue/QueuePage';
 import { StoragePage } from './features/storage/StoragePage';
 
@@ -31,6 +32,7 @@ export function App() {
         <Route path="storage" element={<StoragePage />} />
         <Route path="users" element={<UsersPage />} />
         <Route path="servers" element={<ServersPage />} />
+        <Route path="telemetry" element={<TelemetryPage />} />
         <Route
           path="*"
           element={

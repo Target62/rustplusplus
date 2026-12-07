@@ -13,6 +13,7 @@ import type {
   GameServerInfo,
   ReviewStatus,
   StorageAnalytics,
+  TelemetryEngineStats,
   TeamFormat,
 } from '../api/contracts';
 
@@ -365,6 +366,36 @@ export function buildWorld(now = Date.now()): FixtureWorld {
   };
 }
 
+/** Dev-only fixture for `GET /v1/admin/stats/telemetry` (compiled out of release builds). */
+export function buildTelemetryStats(w: FixtureWorld): TelemetryEngineStats {
+  const servers = w.servers.slice(0, 3).map((s, i) => ({
+    server_id: s.server_id,
+    received: 48_210 - i * 9_000,
+    accepted: 47_950 - i * 9_000,
+    ignored_clock: i === 1 ? 4 : 0,
+    ignored_stale: i === 1 ? 17 : 0,
+    ignored_late: 12 + i,
+    ignored_duplicate: 240 - i * 60,
+    ignored_outside_match: 6,
+    pending: 3 + i,
+  }));
+  const sum = (k: keyof TelemetryEngineStats['totals']) => servers.reduce((a, s) => a + s[k], 0);
+  return {
+    max_event_age_ms: 600_000,
+    totals: {
+      received: sum('received'),
+      accepted: sum('accepted'),
+      ignored_clock: sum('ignored_clock'),
+      ignored_stale: sum('ignored_stale'),
+      ignored_late: sum('ignored_late'),
+      ignored_duplicate: sum('ignored_duplicate'),
+      ignored_outside_match: sum('ignored_outside_match'),
+      pending: sum('pending'),
+    },
+    servers,
+  };
+}
+
 export function buildStorage(w: FixtureWorld): StorageAnalytics {
   const r = rng(11);
   const days = Array.from({ length: 24 }, (_, i) => {
@@ -406,5 +437,7 @@ export function buildStorage(w: FixtureWorld): StorageAnalytics {
     by_review_status: (['pending', 'approved', 'needs_edit', 'rejected'] as ReviewStatus[]).map(by),
     top_users: [...perUser.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 8),
     by_day: days,
+    sha256_pending: 3,
+    sha256_oldest_pending_at: w.now - 12 * 60_000,
   };
 }
