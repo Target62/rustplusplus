@@ -132,3 +132,57 @@ Test-side change (outside my paths, minimal, env-gated): `services/api/tests/r2_
 ### Recommended next steps
 Push and watch the first run (Windows desktop steps first); land T2.13c so `security` turns green;
 add the MinIO leg.
+
+## 2026-12-07 - T2.26 R-DEV, CSL_UPLOAD_HOSTS, F-58 alerting, F-61 installer inputs
+
+### Tasks completed
+* R-DEV: `docs/release/dev-loopback.md` (how to run `pnpm tauri dev --features dev-loopback`).
+  New `.github/scripts/check-release-features.sh` (job `lint-meta`): fails on `dev-loopback` or
+  `--all-features` in release.yml/update-channels.yml, on ci.yml lines that combine them with a
+  bundle/release build, on `default` features enabling it, and on tauri.conf.json build hooks.
+  New `.github/scripts/assert-release-guard.sh` (job `desktop-check`, Linux): requires
+  `cargo check --release --features dev-loopback` to fail with the guard message.
+* CSL_UPLOAD_HOSTS: `docs/release/upload-hosts.md`; `release.yml` passes repository variable
+  `vars.CSL_UPLOAD_HOSTS` to the tauri-action build and a `Check CSL_UPLOAD_HOSTS` step emits a
+  warning (not a failure) when empty. SEC-304 residual documented.
+* F-58: `docs/release/ops-alerting.md` runbook (thresholds, actions, credential caveat, cron and
+  Fly examples) and `infra/deploy/poll-admin-alerts.sh` (curl + jq, placeholders only; token via
+  env, passed to curl on stdin not argv).
+* F-61: `docs/release/installer-open-inputs.md` (legal entity, signing certificate, SEC-311
+  written CSL confirmation; no values invented); four new unchecked items in
+  `release-checklist.md` section 0; pointer in `docs/release/ci.md`.
+
+### Files
+Created: `.github/scripts/{check-release-features,assert-release-guard}.sh`,
+`infra/deploy/poll-admin-alerts.sh`, `docs/release/{dev-loopback,upload-hosts,ops-alerting,installer-open-inputs}.md`.
+Modified: `.github/workflows/{ci,release}.yml`, `docs/release/{ci,release-checklist}.md`, this file.
+
+### Tests performed
+* `actionlint`: clean. `shellcheck .github/scripts/*.sh infra/deploy/*.sh`: clean.
+* `check-release-features.sh`: `OK` on the repo; negative cases (dev-loopback line appended to
+  release.yml; `cargo tauri build --all-features` appended to ci.yml) each exit 1 with the expected error.
+* `assert-release-guard.sh` run locally (webkit present; temporary dist/ and sidecar placeholder,
+  throw-away CARGO_TARGET_DIR, all removed): `OK (release build with dev-loopback is rejected by the guard)`.
+* `poll-admin-alerts.sh` against a local mock server: healthy -> `OK`, rc 0; 2000 s backlog + 50
+  stale -> `PAGE`/`WARN` lines, rc 2; bad token -> `PAGE: cannot poll`, rc 3.
+* Not run: the workflows on GitHub; the release.yml variable wiring (Windows runner).
+
+### Outstanding issues
+1. SEC-304 residual stays: `url_policy.rs` always allows `*.r2.cloudflarestorage.com`, so an
+   explicit `CSL_UPLOAD_HOSTS` adds hosts but does not remove the wildcard.
+2. The poller needs an admin token. Access tokens last 15 min; there is no service account today.
+3. F-61 inputs are human decisions (see installer-open-inputs.md).
+
+### Dependencies on other agents
+* **07 / 05 (desktop, csl-uploader)**: when `CSL_UPLOAD_HOSTS` is non-empty at compile time, drop the
+  R2 wildcard from `host_allowed` (desktop `url_policy.rs`) and the uploader policy, to close the
+  SEC-304 residual. Apply the legal entity name to `bundle.copyright`/`publisher` once known.
+* **08 (backend)**: a long-lived, admin-scoped, read-only monitoring credential (or documented
+  refresh flow); correct the README line "service account with the admin role" and point
+  "Monitoring and alert thresholds" at `docs/release/ops-alerting.md`.
+* **Lead**: mark R-DEV, F-58 (alert wiring), and the doc part of F-61 done in TASKS.md (F-61 human
+  inputs remain open); set the repository variable `CSL_UPLOAD_HOSTS` before the first release.
+
+### Recommended next steps
+Push and watch `desktop-check` (the guard-proof step adds one `cargo check --release` of the
+desktop crate; it fails fast at the guard) and `lint-meta`.

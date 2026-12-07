@@ -21,6 +21,13 @@ section 5 are the unresolved P4 gates of PROGRESS.md.
       and `CSL_PUBLIC_BASE_URL` matches the URL compiled into the desktop app.
 - [ ] CSL authorisation for the telemetry plugin on their servers; plugin staged first.
 - [ ] Privacy notice / ToS text reviewed (clips, voice audio, telemetry, crash uploads).
+- [ ] **Written CSL partner confirmation on file** (SEC-311): the installer says "Official CSL
+      partner". Record a reference to the written agreement; without it, invited testers only or
+      remove the partner wording. Not an EAC/Facepunch claim (`installer-open-inputs.md`).
+- [ ] Legal entity name set in `bundle.copyright`/`publisher` (`installer-open-inputs.md`).
+- [ ] Repository variable `CSL_UPLOAD_HOSTS` set to the production bucket host and the release log
+      shows no "CSL_UPLOAD_HOSTS empty" warning (`upload-hosts.md`, SEC-211/304).
+- [ ] Alert poller running against production (`ops-alerting.md`, F-58).
 
 ## 1. Prepare
 
