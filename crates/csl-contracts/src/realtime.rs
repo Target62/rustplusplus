@@ -1,5 +1,6 @@
 //! Backend -> desktop WebSocket protocol (`GET /v1/realtime`, bearer auth via
-//! `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` or `?access_token=`).
+//! `Sec-WebSocket-Protocol: csl.v1, bearer.<token>`; a token in the query string is refused
+//! since SEC-013).
 //! JSON text frames, one message per frame.
 //!
 //! Forward compatibility (ADR-0011, C-4/C-13): both directions have an `Unknown` catch-all
@@ -53,10 +54,10 @@ pub struct LiveTeam {
     pub team_key: String,
     pub name: String,
     pub score: u32,
-    /// Players currently alive. **Withheld (`None`, field omitted) from players while a round is
-    /// live** (ADR-0012 / SEC-003: the alive count of the opposing team is a ghosting oracle).
-    /// Only privileged/delayed views (admin, spectator feed with delay) may carry `Some`.
-    /// Before ADR-0011 this was a required `u32`.
+    /// Players currently alive. **Withheld (`None`, field omitted) from every subscriber, staff
+    /// included** (ADR-0012 / SEC-003, ADR-0012a / SEC-202: the alive count of the opposing
+    /// team is a ghosting oracle). Reserved for a future delayed caster view that CSL would have
+    /// to define first. Before ADR-0011 this was a required `u32`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alive: Option<u32>,
     pub size: u32,

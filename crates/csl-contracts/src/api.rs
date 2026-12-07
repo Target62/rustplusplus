@@ -736,14 +736,18 @@ pub const MAX_THUMBNAIL_BYTES: u64 = 524_288;
 pub struct ThumbnailUploadRequest {
     /// Must be [`THUMBNAIL_CONTENT_TYPE`].
     pub content_type: String,
-    /// `1..=MAX_THUMBNAIL_BYTES`.
+    /// `128..=MAX_THUMBNAIL_BYTES` (since SEC-209 the backend refuses smaller files, and the
+    /// stored bytes must start with a JPEG SOI + JFIF/Exif header).
     pub size_bytes: u64,
 }
 
 /// `GET /v1/me/export` — everything the backend stores about the caller (GDPR Art. 15/20).
+///
+/// SEC-208 (additive, ADR-0011): `format_version` 2 adds `clip_states`, `audit`, `matches` and
+/// `telemetry_events_count`; all four default to empty / `0` when read from a version-1 file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountExport {
-    /// Export schema version (currently 1).
+    /// Export schema version (currently 2).
     pub format_version: u32,
     pub exported_at: UnixMillis,
     pub profile: AccountProfile,
@@ -753,6 +757,91 @@ pub struct AccountExport {
     pub sessions: Vec<AccountSession>,
     /// Server-detected highlights for the caller's SteamID.
     pub highlights: Vec<Highlight>,
+    /// Server-side state of each clip in `clips` (review, thumbnail, integrity check), which
+    /// `ClipMetadata` does not carry. Same order as `clips`.
+    #[serde(default)]
+    pub clip_states: Vec<AccountClipState>,
+    /// Audit-log entries about the caller, oldest first: the caller's own actions (with the
+    /// IP address recorded for them) and actions other users took on the caller's account
+    /// (without the other user's id or IP).
+    #[serde(default)]
+    pub audit: Vec<AccountAuditEntry>,
+    /// Tournament matches whose roster lists the caller's SteamID, newest first.
+    #[serde(default)]
+    pub matches: Vec<AccountMatch>,
+    /// Number of stored raw telemetry events that name the caller's SteamID (kept for at most
+    /// the telemetry retention period; the events also name other players, so they are not
+    /// exported verbatim).
+    #[serde(default)]
+    pub telemetry_events_count: u64,
+}
+
+/// Server-side state of one of the caller's clips ([`AccountExport::clip_states`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountClipState {
+    pub clip_id: ClipId,
+    pub review_status: ReviewStatus,
+    /// The editor's note to the player, if any.
+    #[serde(default)]
+    pub review_note: Option<String>,
+    #[serde(default)]
+    pub reviewed_at: Option<UnixMillis>,
+    /// Whether a thumbnail (`thumbs/{user_id}/{clip_id}.jpg`) is stored.
+    #[serde(default)]
+    pub has_thumbnail: bool,
+    #[serde(default)]
+    pub sha256_verification: Sha256Verification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<UnixMillis>,
+}
+
+/// One audit-log entry about the caller ([`AccountExport::audit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAuditEntry {
+    pub at: UnixMillis,
+    /// E.g. `auth.login`, `clip.delete`, `user.set_roles`.
+    pub action: String,
+    #[serde(default)]
+    pub target_type: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    /// `true`: the caller performed the action; `false`: another user acted on the caller's
+    /// account (their identity is not exported).
+    pub by_me: bool,
+    /// Client IP recorded for the caller's own actions; always `None` when `by_me` is false.
+    #[serde(default)]
+    pub ip: Option<String>,
+}
+
+/// A match the caller was rostered on ([`AccountExport::matches`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountMatch {
+    pub match_id: crate::ids::MatchId,
+    /// The caller's team.
+    pub team_key: String,
+    #[serde(default)]
+    pub tournament_name: Option<String>,
+    #[serde(default)]
+    pub map: Option<String>,
+    pub started_at: UnixMillis,
+    #[serde(default)]
+    pub ended_at: Option<UnixMillis>,
+    #[serde(default)]
+    pub winner_team_key: Option<String>,
+    /// Teams with names and final (or current) scores.
+    #[serde(default)]
+    pub teams: Vec<AdminMatchTeam>,
+    /// Round results, ascending.
+    #[serde(default)]
+    pub rounds: Vec<AccountRoundResult>,
+}
+
+/// One round of an [`AccountMatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRoundResult {
+    pub round: u32,
+    #[serde(default)]
+    pub winner_team_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1022,5 +1111,44 @@ mod tests {
                 want
             );
         }
+    }
+
+    /// SEC-208: the version-2 export fields are additive; a version-1 export still decodes.
+    #[test]
+    fn account_export_v2_fields_default_for_v1_files() {
+        let v1 = serde_json::json!({
+            "format_version": 1,
+            "exported_at": 1,
+            "profile": {
+                "user_id": UserId::new(),
+                "steam_id": "76561198000000001",
+                "display_name": "p",
+                "roles": ["player"],
+                "created_at": 1,
+                "last_login_at": 1
+            },
+            "clips": [],
+            "sessions": [],
+            "highlights": []
+        });
+        let e: AccountExport = serde_json::from_value(v1).unwrap();
+        assert!(e.clip_states.is_empty() && e.audit.is_empty() && e.matches.is_empty());
+        assert_eq!(e.telemetry_events_count, 0);
+        let state = AccountClipState {
+            clip_id: ClipId::new(),
+            review_status: ReviewStatus::NeedsEdit,
+            review_note: Some("trim".into()),
+            reviewed_at: Some(2),
+            has_thumbnail: true,
+            sha256_verification: Sha256Verification::Verified,
+            quarantined_at: None,
+        };
+        let v = serde_json::to_value(&state).unwrap();
+        assert_eq!(v["review_status"], "needs_edit");
+        assert!(v.get("quarantined_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<AccountClipState>(v).unwrap(),
+            state
+        );
     }
 }
