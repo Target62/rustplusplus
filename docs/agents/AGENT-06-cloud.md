@@ -221,3 +221,37 @@ cd apps/desktop/src-tauri && cargo check --tests: 3 x E0063 in src/uploads.rs te
 
 ### Recommended next steps
 Type `used_bytes` too if the UI wants "x of y used"; consider a persisted failure kind on `UploadItem` (contracts/desktop literal change) to replace the text match.
+
+## 2026-12-07 — T2.29 F-63 / SEC-304(b) R2 wildcard, SEC-302 owner field
+
+### Tasks completed
+- **F-63 / SEC-304(b)** (`crates/csl-uploader/src/url_policy.rs`): `UrlPolicy::for_api(api_base, extra_hosts)` with a non-empty list (blank entries ignored) now accepts exactly the API host plus those hosts; `.suffix` entries still allow sub-domains; the `*.r2.cloudflarestorage.com` wildcard is dropped. Empty list and `UrlPolicy::default()` keep the wildcard. New `UrlPolicy::uses_r2_wildcard()` tells callers whether the wildcard default is active. Semantics are in the module docs. `Default` is now a manual impl (wildcard on).
+- Tests: `explicit_list_drops_the_r2_wildcard` (other account rejected), `empty_list_keeps_the_wildcard`, `suffix_entry_works_without_wildcard`; `allows_api_r2_and_configured_hosts_over_https` split so R2 hosts are checked against an empty-list policy. e2e_f50 (moto, dev-loopback) unchanged and passing.
+- **SEC-302 owner field (done, additive)**: `UploadItem.owner: Option<String>` (`#[serde(default)]`; old persisted items load with `None`). New `Uploader::enqueue_for(clip, owner)` (`enqueue` = `enqueue_for(clip, None)`) and `Uploader::auth_restored_for(owner: Option<&str>)`. With `Some(o)` only items whose owner equals `o` are re-queued; other accounts' items and owner-less items stay failed. `auth_restored()` is unchanged (= `auth_restored_for(None)`, no filter), so the desktop call site `uploads.rs:907` keeps compiling. Test `auth_restored_for_requeues_only_the_signed_in_owner`.
+
+### Files modified
+`crates/csl-uploader/src/{url_policy,state,worker}.rs`, `crates/csl-uploader/tests/e2e_f50.rs`, this report.
+
+### Tests performed
+- `cargo fmt --all --check`: clean.
+- `cargo clippy --workspace --all-targets -- -D warnings`: `Finished`, 0 warnings.
+- `cargo test -p csl-uploader -p csl-storage`: all `test result: ok` (csl-uploader lib 26 passed incl. 3 new url_policy tests; e2e_f50 10 passed incl. the new owner test).
+- `cargo test --workspace` (Postgres 16, own moto on 127.0.0.1:5192, then stopped): 61 `test result: ok`, 0 failed.
+- `(cd apps/desktop/src-tauri && cargo check --tests)`: **fails as expected** with one error, `E0063 missing field owner in initializer of UploadItem` at `src/uploads.rs:350` (the lib; the test literal below was not reached). I did not touch apps/*.
+
+### Lead must apply (apps/desktop/src-tauri/src/uploads.rs)
+- `:350` in `out.push(UploadItem { ... })`: add `owner: None,` after `completed_parts,` (or map the desktop's own owner column once it stores one).
+- `:1479` in test helper `fn item(c: ClipMetadata) -> UploadItem`: add `owner: None,` after `completed_parts: Vec::new(),`.
+- I could not confirm that nothing else in the desktop fails after those two, because my attempt to apply them temporarily was blocked; re-run `cargo check --tests` after applying.
+
+### Outstanding issues
+- `ClipMetadata.owner` (contracts) is server-filled `UserId`; `UploadItem.owner` is deliberately a separate caller-chosen string.
+- Desktop still has its own owner table (SEC-302 flow); switching to `enqueue_for` / `auth_restored_for` is optional and later.
+- `target/` deleted at the end.
+
+### Dependencies on other agents
+- Agent 07: the two literal fixes above; build the policy as `UrlPolicy::for_api(base, parse_host_list(option_env!("CSL_UPLOAD_HOSTS")))` and, in release, refuse or warn when `uses_r2_wildcard()` is true. Its own `url_policy.rs` must mirror "non-empty list drops the wildcard".
+- Lead / Agent 13: `docs/release/upload-hosts.md` "SEC-304 residual" says the wildcard stays regardless of `CSL_UPLOAD_HOSTS`; once the desktop adopts this, update it (outside my paths).
+
+### Recommended next steps
+Desktop adopts the shared uploader policy and `auth_restored_for(Some(account))` after sign-in; add a `compile_error!` for dev-loopback in release (SEC-304 c) if wanted.

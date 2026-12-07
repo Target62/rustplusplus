@@ -7,7 +7,17 @@
 //! Anything else fails closed with a typed [`UrlPolicyError`] (surfaced as
 //! `UploadError::UrlPolicy`, never retried).
 //!
-//! The default policy ([`UrlPolicy::default`]) allows R2 only. `http` is never accepted, except
+//! # R2 wildcard semantics (SEC-304 b, F-63)
+//!
+//! `*.r2.cloudflarestorage.com` matches the bucket host of **any** Cloudflare account, so it is
+//! only a fallback:
+//! * [`UrlPolicy::for_api`] with a **non-empty** extra list accepts exactly the API host plus
+//!   those hosts (`.suffix` entries still allow sub-domains). The wildcard is not included, so a
+//!   release build that pins `<account>.r2.cloudflarestorage.com` rejects other accounts.
+//! * With an **empty** list (dev, tests, unconfigured beta builds) the wildcard stays on.
+//!   [`UrlPolicy::uses_r2_wildcard`] reports this so callers can warn or refuse in release.
+//!
+//! The default policy ([`UrlPolicy::default`]) allows R2 only (wildcard). `http` is never accepted, except
 //! for loopback hosts after the explicit, feature-gated [`UrlPolicy::allow_loopback_http`]
 //! (cargo feature `dev-loopback`, for local backends and the moto/in-memory tests); that method
 //! does not exist in builds without the feature, so there is no production bypass.
@@ -35,12 +45,26 @@ pub enum UrlPolicyError {
 }
 
 /// Which hosts presigned storage URLs may point at. Cheap to clone.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlPolicy {
     api_host: Option<String>,
     extra_hosts: Vec<String>,
+    /// Accept any `*.r2.cloudflarestorage.com` host (only when no explicit list was given).
+    r2_wildcard: bool,
     #[cfg(any(test, feature = "dev-loopback"))]
     loopback_http: bool,
+}
+
+impl Default for UrlPolicy {
+    fn default() -> Self {
+        Self {
+            api_host: None,
+            extra_hosts: Vec::new(),
+            r2_wildcard: true,
+            #[cfg(any(test, feature = "dev-loopback"))]
+            loopback_http: false,
+        }
+    }
 }
 
 /// Split a comma-separated host list such as `CSL_UPLOAD_HOSTS` (blank entries dropped).
@@ -54,24 +78,33 @@ pub fn parse_host_list(list: &str) -> Vec<String> {
 
 impl UrlPolicy {
     /// Policy for an API at `api_base` plus `extra_hosts` (exact host names, or `.suffix` for
-    /// every sub-domain). An unparseable `api_base` simply contributes no host (fail closed).
+    /// every sub-domain). A non-empty list means exactly the API host plus those hosts (no R2
+    /// wildcard); an empty list keeps the `*.r2.cloudflarestorage.com` default. An unparseable `api_base` simply contributes no host (fail closed).
     pub fn for_api<I, S>(api_base: &str, extra_hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let extra_hosts: Vec<String> = extra_hosts
+            .into_iter()
+            .map(|h| h.as_ref().trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
         Self {
             api_host: Url::parse(api_base)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
-            extra_hosts: extra_hosts
-                .into_iter()
-                .map(|h| h.as_ref().trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
-                .collect(),
+            r2_wildcard: extra_hosts.is_empty(),
+            extra_hosts,
             #[cfg(any(test, feature = "dev-loopback"))]
             loopback_http: false,
         }
+    }
+
+    /// True when any Cloudflare account's R2 host is accepted (no explicit host list given).
+    /// Release builds should treat this as "unpinned".
+    pub fn uses_r2_wildcard(&self) -> bool {
+        self.r2_wildcard
     }
 
     /// DEV/TEST ONLY (cargo feature `dev-loopback`): also accept `http` URLs whose host is
@@ -109,7 +142,7 @@ impl UrlPolicy {
         if self.api_host.as_deref() == Some(host.as_str()) {
             return true;
         }
-        if host.ends_with(R2_SUFFIX) && host.len() > R2_SUFFIX.len() {
+        if self.r2_wildcard && host.ends_with(R2_SUFFIX) && host.len() > R2_SUFFIX.len() {
             return true;
         }
         self.extra_hosts
@@ -145,13 +178,19 @@ mod tests {
     fn allows_api_r2_and_configured_hosts_over_https() {
         let p = policy();
         for ok in [
-            "https://acc123.r2.cloudflarestorage.com/csl-clips/x?X-Amz-Signature=1",
-            "https://ACC123.R2.cloudflarestorage.com:443/x",
             "https://api.csl.example/storage/x",
             "https://a.files.example/x",
             "https://bucket.example/x",
         ] {
             assert_eq!(p.check(ok), Ok(()), "{ok}");
+        }
+        // The R2 wildcard applies only with an empty list.
+        let w = UrlPolicy::for_api("https://api.csl.example", Vec::<String>::new());
+        for ok in [
+            "https://acc123.r2.cloudflarestorage.com/csl-clips/x?X-Amz-Signature=1",
+            "https://ACC123.R2.cloudflarestorage.com:443/x",
+        ] {
+            assert_eq!(w.check(ok), Ok(()), "{ok}");
         }
     }
 
@@ -214,6 +253,36 @@ mod tests {
             dev.check("http://acc.r2.cloudflarestorage.com/x"),
             Err(UrlPolicyError::NotHttps)
         );
+    }
+
+    #[test]
+    fn explicit_list_drops_the_r2_wildcard() {
+        let p = UrlPolicy::for_api("https://api.csl.example", ["ours.r2.cloudflarestorage.com"]);
+        assert!(!p.uses_r2_wildcard());
+        assert!(p.check("https://ours.r2.cloudflarestorage.com/x").is_ok());
+        assert!(p.check("https://api.csl.example/x").is_ok());
+        assert!(matches!(
+            p.check("https://other.r2.cloudflarestorage.com/x"),
+            Err(UrlPolicyError::HostNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn empty_list_keeps_the_wildcard() {
+        let p = UrlPolicy::for_api("https://api.csl.example", Vec::<String>::new());
+        assert!(p.uses_r2_wildcard());
+        assert!(p.check("https://other.r2.cloudflarestorage.com/x").is_ok());
+        assert!(UrlPolicy::default().uses_r2_wildcard());
+        // Blank entries do not count as an explicit list.
+        assert!(UrlPolicy::for_api("https://a.example", ["", " "]).uses_r2_wildcard());
+    }
+
+    #[test]
+    fn suffix_entry_works_without_wildcard() {
+        let p = UrlPolicy::for_api("https://api.csl.example", [".media.example.com"]);
+        assert!(p.check("https://a.media.example.com/x").is_ok());
+        assert!(p.check("https://media.example.com/x").is_err());
+        assert!(p.check("https://acc.r2.cloudflarestorage.com/x").is_err());
     }
 
     #[test]
