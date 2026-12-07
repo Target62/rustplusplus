@@ -1734,3 +1734,43 @@ In-place fixes are marked "(T2.103)". The header names T2.103.
    Agent 13 doc items above, ideally together with the phase-3 deploy docs.
 2. Once Agent 10 measures the revocation p99, replace "target, not yet measured" in API.md §3
    with the figure.
+
+## 2026-12-07 — T2.116: `csl-contracts` doc comments describe ADR-0018 cluster mode
+
+### Tasks completed
+* Fixed the stale ADR-0018 statements found in T2.112 (doc comments only; no type, field,
+  serde or wire change):
+  * `MonitoringStorageHealth::maintenance_job_panics` (was "(process-local)") and
+    `StorageAnalytics::maintenance_job_panics` (was "Process-local"): `single` mode is the
+    process's own count since start, reset on restart; `postgres` mode is the sum over live
+    instances (`api_instances` rows seen within 60 s, ADR-0018 Decision 7). A decrease means a
+    restart in both modes.
+  * `HighlightEngineCounters` (was "process-local … (F-08d)"): `single` mode serves this
+    process's engine, 60–75 s old; `postgres` mode serves the engine leader's stats row on every
+    instance, 60–85 s old, the empty result for 60 s after a leader change, and the R105-10
+    leaderless gap (about 45 s per failover on a direct connection). Counters can come out low,
+    never high (SEC-307 unchanged).
+  * `TelemetryEngineStats`: one added sentence that points to `HighlightEngineCounters` for the
+    per-mode source and age.
+* Grepped the crate for other `process-local`, `F-08d` and process-scoped statements: none
+  left (the remaining "per-process" hits are WASAPI process loopback, unrelated).
+
+### Files modified
+* `crates/csl-contracts/src/api.rs`
+* `crates/csl-contracts/src/monitoring.rs`
+
+### Tests performed
+* `cargo fmt --all --check`: clean.
+* `cargo clippy -p csl-contracts --all-targets -- -D warnings`: clean.
+* `cargo test -p csl-contracts`: `test result: ok. 59 passed; 0 failed`.
+* `RUSTDOCFLAGS="-D warnings" cargo doc -p csl-contracts --no-deps`: no warnings.
+* Golden fixtures (`csl-integration-tests`): `contract_fixtures` `ok. 15 passed`,
+  `contract_props` `ok. 20 passed`, `known_contract_issues` `ok. 7 passed`. No fixture changed.
+* `git diff` contains only `///` lines.
+
+### Outstanding issues / dependencies on other agents
+* None new. The T2.112 requests to Agent 08 (`services/api` README and module docs), Agent 13
+  (`infra/deploy`, `docs/release/ops-alerting.md`) and the lead still stand.
+
+### Recommended next steps
+* Lead: merge; this closes the `csl-contracts` item of T2.112's list.

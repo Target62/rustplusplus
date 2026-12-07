@@ -255,7 +255,12 @@ pub struct MonitoringStorageHealth {
     /// `uploaded_at` (Unix ms) of the oldest of those; absent when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256_oldest_pending_at: Option<UnixMillis>,
-    /// Maintenance job runs that panicked since this API process started (process-local).
+    /// Maintenance job runs that panicked, the same value as
+    /// `StorageAnalytics.maintenance_job_panics`. In the default `single` cluster mode: this
+    /// process's own count since it started, reset on restart. In `CSL_CLUSTER_MODE=postgres`
+    /// (ADR-0018 Decision 7): the sum over live instances (`api_instances` rows seen within
+    /// 60 s), so a restarted or departed instance's count drops out. In both modes a decrease
+    /// means a restart, not a recovery; any increase is worth an alert.
     pub maintenance_job_panics: u64,
     /// Cluster health (ADR-0018 Decision 7), the same object as `StorageAnalytics.cluster`:
     /// aggregate only. Present only in `CSL_CLUSTER_MODE=postgres`; absent in `single` mode,
