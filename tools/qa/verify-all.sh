@@ -10,6 +10,8 @@
 #     --output FILE     also write the summary to FILE (default tools/.cache/verify/summary.md)
 #     -h, --help
 #
+# Isolation: database csl_qa_verify_<pid>_<epoch>_<rnd> and a free moto port per run (override the
+# port with CSL_QA_S3_PORT; an existing moto there is reused, not stopped). CSL_QA_KEEP_DB=1 keeps the DB.
 # Exit status: 0 if no check FAILED (skips are fine), 1 otherwise.
 # Logs: tools/.cache/verify/<step>.log
 set -uo pipefail
@@ -30,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     --skip-windows) WINDOWS=0; shift ;;
     --quick) QUICK=1; shift ;;
     --output) OUTPUT="${2:?}"; shift 2 ;;
-    -h | --help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1" 2 ;;
   esac
 done
@@ -42,6 +44,8 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 ROWS=()
 FAILED=0
 STARTED_S3=0
+VERIFY_DB=""
+S3_PORT=""
 
 add_row() { # id title result seconds notes
   ROWS+=("| $1 | $2 | $3 | $4 | $5 |")
@@ -84,7 +88,11 @@ run() { # id title notes-extractor(optional "tests") -- command...
 }
 
 cleanup() {
-  if [[ "$STARTED_S3" -eq 1 ]]; then "$QA_DIR/s3-emulator.sh" stop >/dev/null 2>&1 || true; fi
+  if [[ "$STARTED_S3" -eq 1 ]]; then "$QA_DIR/s3-emulator.sh" stop "$S3_PORT" >/dev/null 2>&1 || true; fi
+  [[ -z "$S3_PORT" || -n "${CSL_QA_S3_PORT:-}" ]] || qa_release_port "$S3_PORT"
+  if [[ -n "$VERIFY_DB" && "${CSL_QA_KEEP_DB:-0}" != "1" ]]; then
+    "$QA_DIR/pg.sh" drop "$VERIFY_DB" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -92,16 +100,24 @@ trap cleanup EXIT
 SERVICE_NOTE=""
 if [[ "$SERVICES" -eq 1 ]]; then
   if have psql && "$QA_DIR/pg.sh" up >/dev/null 2>&1; then
-    if url="$("$QA_DIR/pg.sh" reset csl_qa_verify 2>/dev/null)"; then
+    "$QA_DIR/pg.sh" prune verify 6 >/dev/null 2>&1 || true
+    VERIFY_DB="$(qa_unique_db verify)"
+    if url="$("$QA_DIR/pg.sh" reset "$VERIFY_DB" 2>/dev/null)"; then
       export CSL_QA_DATABASE_URL="$url" DATABASE_URL="$url" CSL_TEST_DATABASE_URL="$url"
-      SERVICE_NOTE="postgres csl_qa_verify"
+      SERVICE_NOTE="postgres $VERIFY_DB"
     fi
   fi
   if [[ -x "$VENV_DIR/bin/moto_server" ]] || have python3; then
-    if ! "$QA_DIR/s3-emulator.sh" status >/dev/null 2>&1; then STARTED_S3=1; fi
-    if exports="$("$QA_DIR/s3-emulator.sh" start 2>/dev/null)"; then
+    S3_PORT="${CSL_QA_S3_PORT:-}"
+    if [[ -z "$S3_PORT" ]]; then
+      S3_PORT="$(qa_claim_port)" || S3_PORT=""
+      [[ -z "$S3_PORT" ]] || STARTED_S3=1
+    elif ! "$QA_DIR/s3-emulator.sh" status "$S3_PORT" >/dev/null 2>&1; then
+      STARTED_S3=1
+    fi
+    if [[ -n "$S3_PORT" ]] && exports="$("$QA_DIR/s3-emulator.sh" start "$S3_PORT" 2>/dev/null)"; then
       eval "$(grep '^export ' <<<"$exports")"
-      SERVICE_NOTE="${SERVICE_NOTE:+$SERVICE_NOTE, }s3 emulator :5102"
+      SERVICE_NOTE="${SERVICE_NOTE:+$SERVICE_NOTE, }s3 emulator :$S3_PORT"
     else
       STARTED_S3=0
     fi
