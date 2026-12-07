@@ -33,6 +33,36 @@ download of a quarantined clip).
 T2.15 (m-25): the `reason` vocabulary is the shared enum `csl_contracts::api::ApiReason` (decode
 it next to `ApiError` with `ApiErrorReason`); unknown strings decode as `unknown`, so adding a
 reason is additive. The server emits reasons only through that enum.
+
+**Deployment modes (ADR-0018; phases 0–2 implemented).** `CSL_CLUSTER_MODE` decides how
+`services/api` shares state between processes. The wire is the same in both modes:
+`PROTOCOL_VERSION` is unchanged, and the only additions are the `postgres`-only fields marked
+below (additive, ADR-0003).
+* `single` (the default): one process. Realtime pushes (`goodbye{session_revoked}`,
+  `highlight_detected`, `clip_quarantined`, the match fan-out) go through the in-process hub, the
+  highlight engine and the maintenance jobs run in that process, and every counter is the
+  process's own.
+* `postgres` (starts since phase 2): revocations, highlights, quarantine notices and the match
+  fan-out reach every instance through a PostgreSQL `LISTEN/NOTIFY` bus (internal to
+  `services/api`, not a contract; a lost notification is recovered by catch-up, §3). The
+  highlight engine runs on one elected engine leader and the maintenance jobs on one maintenance
+  leader. The telemetry stats and `maintenance_job_panics` are cluster-wide, and
+  `/health/ready`, `GET /v1/admin/storage` and `GET /v1/monitor/storage` gain the
+  `postgres`-only behaviour their rows describe. `CSL_WS_REVALIDATE_S` above 60 is a startup
+  error.
+* **Exactly one instance until ADR-0018 phase 3, in either mode.** The deploy files run one
+  machine. More than one instance is unsupported until phase 3 is done: the two-instance test
+  suite in CI, Agent 10's measurements, Agent 11's reviews, the alerts and the documented
+  deployment prerequisites. The mode is changed only while one instance runs.
+* **Rate limits and socket caps are per instance in both modes.** Every `429` budget in this
+  file (the `CSL_RL_*` classes, the realtime upgrade limits, the socket caps, the
+  monitoring-credential limit) is counted by the instance that serves the request. With N
+  instances, a client whose requests reach all of them gets up to N × each budget. That is the
+  accepted bound for N ≤ 3 (ADR-0018 Decision 3), and an honest client is unaffected. The
+  upload capacity cap and the storage quotas are enforced in the database and are cluster-wide.
+  The ADR-0017 refresh retry window is per instance too (Decision 6): a retry that reaches
+  another instance counts as reuse.
+
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
@@ -118,9 +148,10 @@ fixtures are `api/monitoring_*`.
 * **Token:** `csl_mon_<id: 32 lowercase hex>.<secret: 43 base64url>`, 84 characters, shown once.
   The server stores SHA-256 of the secret only. Send it as `Authorization: Bearer <token>`.
 * **Limits:** 30 requests per credential per minute on `/v1/monitor/*`
-  (`CSL_RL_MONITOR_PER_MIN`; 429 with `Retry-After`). Failed credential authentications count
-  against the per-IP auth limit (429 once over it); a `monitoring_credential.rejected` audit row
-  (at most once per credential per hour) carries `details.reason`. Responses to a credential carry
+  (`CSL_RL_MONITOR_PER_MIN`; 429 with `Retry-After`; per instance, see "Deployment modes" in
+  §1). Failed credential authentications count against the per-IP auth limit (429 once over
+  it); a `monitoring_credential.rejected` audit row (at most once per credential per hour)
+  carries `details.reason`. Responses to a credential carry
   `X-CSL-Credential-Expires-At`.
 * **Where it works:** it is accepted only by `GET /v1/monitor/storage` and
   `GET /v1/monitor/telemetry` (above). Every other bearer route and the realtime upgrade answer
@@ -149,8 +180,8 @@ Admin (`editor` or `admin` role):
 | `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate; 404 unknown or quarantined clip) |
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
-| `GET /v1/admin/storage` | admin | → `StorageAnalytics` (T2.15, additive: `sha256_pending` = uploaded clips awaiting sha256 verification, `sha256_oldest_pending_at` = the oldest one's `uploaded_at`, Unix ms, omitted when none; F-58: `maintenance_job_panics` = maintenance job runs that panicked since the process started, process-local). Optional `cluster` object (`ClusterHealth`, ADR-0018 Decision 7, T2.101): **postgres mode only (ADR-0018 phase 2), absent in single mode** (`single`-mode payloads are byte-identical to before; additive, ADR-0003). Aggregate only, every value cluster-wide on the database clock: `live_instances` (u32, `api_instances` rows seen within 60 s), `engine_leader_present` / `maintenance_leader_present` (bool, a live row lists the role and its `leader_pid` holds the role's lock; a squatter does not count), `oldest_job_age_s` (u64 s, oldest enabled maintenance-leader job since its last success, or the leader's tenure for a job without a row; omitted when no enabled job has an age), `stale_jobs` (u32, enabled jobs older than 3 × their own interval), `disabled_jobs` (u32, interval 0), `engine_stats_age_s` (u64 s since the engine stats row was written; omitted when there is none), `notify_queue_ppm` (u32, `pg_notification_queue_usage()` in parts per million, rounded up; server-wide: PostgreSQL's single notification queue is shared by every database on the server, so other databases' traffic counts too, ADR-0018 T2.110), `config_mismatch` (bool, `config_fp` or `key_check` differs between live instances) |
-| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`); T2.21, additive and optional: `expired_matches` (matches and scrim sessions closed after `match_idle_timeout_ms` without an event, summed over engines) and `state` (retained engine state summed over engines: `servers`, `matches`, `ended_matches`, `scrims`, `players`, `pending`, `buffered`, `dedupe_ids`, `bound_match_ids`, `floors`; unbounded growth with no traffic means a leak). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local in the default `single` mode (F-08d). In `CSL_CLUSTER_MODE=postgres` every instance serves the engine leader's counters from the database (ADR-0018 Decision 7): 60–85 s old for a steady poller, the empty result for the first 60 s after a leader change, and events that arrive while no engine leader exists are not counted (at most about 45 s of a server's ingest per failover on a direct connection; T2.110). 404 when no engine is attached |
+| `GET /v1/admin/storage` | admin | → `StorageAnalytics` (T2.15, additive: `sha256_pending` = uploaded clips awaiting sha256 verification, `sha256_oldest_pending_at` = the oldest one's `uploaded_at`, Unix ms, omitted when none; F-58: `maintenance_job_panics` = maintenance job runs that panicked since the process started: in `single` mode this process's count; in `postgres` mode the sum over live instances (`api_instances` rows seen within 60 s, ADR-0018 Decision 7), so a restarted or departed instance's count drops out. In both modes treat a decrease as a restart, not a recovery). Optional `cluster` object (`ClusterHealth`, ADR-0018 Decision 7, T2.101): **postgres mode only (ADR-0018 phase 2), absent in single mode** (`single`-mode payloads are byte-identical to before; additive, ADR-0003). Aggregate only, every value cluster-wide on the database clock: `live_instances` (u32, `api_instances` rows seen within 60 s), `engine_leader_present` / `maintenance_leader_present` (bool, a live row lists the role and its `leader_pid` holds the role's lock; a squatter does not count), `oldest_job_age_s` (u64 s, oldest enabled maintenance-leader job since its last success, or the leader's tenure for a job without a row; omitted when no enabled job has an age), `stale_jobs` (u32, enabled jobs older than 3 × their own interval), `disabled_jobs` (u32, interval 0), `engine_stats_age_s` (u64 s since the engine stats row was written; omitted when there is none), `notify_queue_ppm` (u32, `pg_notification_queue_usage()` in parts per million, rounded up; server-wide: PostgreSQL's single notification queue is shared by every database on the server, so other databases' traffic counts too, ADR-0018 T2.110), `config_mismatch` (bool, `config_fp` or `key_check` differs between live instances) |
+| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`); T2.21, additive and optional: `expired_matches` (matches and scrim sessions closed after `match_idle_timeout_ms` without an event, summed over engines) and `state` (retained engine state summed over engines: `servers`, `matches`, `ended_matches`, `scrims`, `players`, `pending`, `buffered`, `dedupe_ids`, `bound_match_ids`, `floors`; unbounded growth with no traffic means a leak). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. In the default `single` mode the counters come from the process's own engine and are 60–75 s old for a steady poller. In `CSL_CLUSTER_MODE=postgres` every instance serves the engine leader's counters from the database (ADR-0018 Decision 7): 60–85 s old for a steady poller, the empty result for the first 60 s after a leader change, and events that arrive while no engine leader exists are not counted (at most about 45 s of a server's ingest per failover on a direct connection; T2.110). 404 when no engine is attached |
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
@@ -174,7 +205,10 @@ partly or fully replayed is **200** with those events counted in `duplicates`; u
 Unknown event kinds are not stored and are counted in `ignored`. The highlight engine additionally ignores
 (but ingest still stores) events older than `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (default 10 min) at
 receive time, e.g. a plugin replaying spilled telemetry after a long outage; see
-`GET /v1/admin/stats/telemetry` (F-34). Match identity is
+`GET /v1/admin/stats/telemetry` (F-34). In `CSL_CLUSTER_MODE=postgres` (ADR-0018 Decision 4) the
+ack is returned once the ingest transaction has committed (events, outbox row, notification);
+ingest no longer calls the highlight engine (the engine leader feeds it from the outbox), so the
+ack never waits for highlight detection. Match identity is
 `(server_id, match_key)`; plugins should use globally unique keys (UUIDs recommended).
 
 ## 3. Realtime WebSocket
@@ -191,7 +225,8 @@ Limits (SEC-021): upgrades per client IP bucket (IPv4 /32, IPv6 /64) and minute
 (`CSL_RL_WS_UPGRADE_USER_PER_MIN`, 30); concurrent sockets per user (`CSL_WS_MAX_PER_USER`, 8)
 and per IP bucket (`CSL_WS_MAX_PER_IP`, 64). Over a limit the handshake gets `429
 rate_limited` with `Retry-After` (30 s for the socket caps); a closed socket frees its slot.
-Process-local like the hub (F-08d).
+These limits are per instance in both cluster modes (§1, "Deployment modes"): with N instances a
+client can hold up to N × each, the accepted bound for N ≤ 3 (ADR-0018 Decision 3).
 Server sends `Hello` first. Client pings
 every 10 s for time sync (NTP-style; offset = server - (t0+t3)/2 over min-RTT samples).
 Server → client: `hello`, `pong`, `match_update`, `match_ended`, `round_ended`,
@@ -200,20 +235,45 @@ stays open), `goodbye{reason}` (sent right before the server closes: `session_re
 `token_expired`, `idle_timeout`, `protocol_violation`, `server_shutdown`, `other`),
 `clip_quarantined{clip_id, reason}` (T2.9, F-27: one of the user's clips failed the sha256 check;
 its object was deleted; `reason` today only `sha256_mismatch`).
-Session revocation (T2.9, F-31): logout, refresh-token reuse, a role change and `DELETE /v1/me`
-push `goodbye{session_revoked}` to the affected sockets immediately (tested: < 1 s) and close
-them (code 1008). The push goes through the in-process hub, so it reaches only sockets on the
-instance that performed the revocation (F-08d); every socket also re-checks its session every
-`CSL_WS_REVALIDATE_S` (default 60 s, 1..=3600) as the backstop for revocations on another
-instance and for session expiry. A socket whose session was revoked between the upgrade and its
-registration is closed right after `hello`.
+Session revocation (T2.9, F-31; ADR-0018 Decision 2): logout, refresh-token reuse, a role change
+and `DELETE /v1/me` push `goodbye{session_revoked}` to the affected sockets and close them (code
+1008).
+* `single` mode: the push goes through the in-process hub and reaches every affected socket at
+  once (tested: < 1 s).
+* `postgres` mode: after the revocation commits, the revoking instance closes its own affected
+  sockets directly, at once. The other instances learn of it through the bus (the notification
+  is sent inside the revoking transaction). Target with a healthy bus: p99 ≤ 1 s, not yet
+  measured (Agent 10, BENCHMARKS.md). If an instance misses the notification, or the
+  notification queue is full, catch-up closes the sockets within about 15 s.
+* Backstops in both modes: every socket re-checks its session every `CSL_WS_REVALIDATE_S`
+  (default 60 s; `1..=3600` in `single` mode, at most 60 in `postgres` mode) for session expiry
+  and, in `postgres` mode, for any revocation the bus did not deliver. An instance that cannot
+  reach the database keeps its sockets until the access-token timer below closes them.
+A socket whose session was revoked between the upgrade and its registration is closed right
+after `hello`.
+Other pushes in `postgres` mode (ADR-0018 Decisions 2 and 4): `highlight_detected`,
+`clip_quarantined` and the match fan-out (`match_update`, `round_ended`, `match_ended`,
+`feed_event`) reach the user's sockets on whichever instance they are connected to. The
+originating instance delivers through the bus too, which costs one database round trip.
+Highlights come from the engine leader. During an engine failover they finalize late (target
+≤ 40 s on a direct database connection, plus the restore), and one whose window has left the
+player's replay buffer by then is lost, as after a restart in `single` mode. Catch-up recovers a
+missed notification for revocations, highlights of the last 5 min and the match fan-out (from
+the outbox, whose rows are kept 10 min). It can repeat a `highlight_detected` (clients drop
+highlight ids they have seen), a `match_update` or a `feed_event`; these are state updates.
+`clip_quarantined` has no catch-up: the server state stays authoritative, and the next upload of
+that clip gets 409 `reason: quarantined`, as for an owner who was offline at quarantine time.
 Access-token expiry (T2.15, F-45): a socket lives no longer than the access token it was opened
 with (15 min, `CSL_ACCESS_TTL_S`). A per-socket timer sends `goodbye{token_expired}` at the
 token's `expires_at` and closes with code 1008; the desktop refreshes its token and reconnects
 at once (no backoff). The session (refresh family) is unaffected.
 Graceful shutdown (T2.15, m-5): on SIGTERM/Ctrl-C the server sends `goodbye{server_shutdown}`
 to every open socket and closes it with code 1001 (going away) before draining HTTP requests;
-clients reconnect with backoff (to another instance behind the load balancer).
+clients reconnect with backoff (to another instance behind the load balancer, once more than one
+is supported). In `postgres` mode an instance whose own cluster bus is down sends the same
+`goodbye{server_shutdown}` (code 1001) once per outage, after `/health/ready` has answered 503
+for 15 s while its database answers. It keeps serving and accepts new upgrades, so its clients
+reconnect to a ready instance (ADR-0018 Decision 2, "Listener outage").
 Unknown message types on either side deserialize to `unknown` and are ignored.
 ADR-0012 / ADR-0012a (SEC-202, T2.13a): **every** subscriber, staff included, gets the player view:
 no `LiveTeam.alive` ever, `match_update` only on match/round boundaries, and `feed_event`s only

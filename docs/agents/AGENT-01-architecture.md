@@ -1637,3 +1637,100 @@ In-place fixes are marked "(T2.103)". The header names T2.103.
 1. Agent 08: the R105-08 swap with the remaining phase-3 code items (R94-08 remainder, R102-10,
    R105-11 head-of-line).
 2. Agent 01: an API.md/ARCHITECTURE.md §8 pass for the `postgres`-mode realtime notes.
+
+## 2026-12-07 — T2.112: API.md and ARCHITECTURE.md describe ADR-0018 cluster mode
+
+### Tasks completed
+* API.md, docs only, no wire change. ADR-0018 "Consequences" asked for these updates:
+  * §1: a new "Deployment modes" paragraph covering `single` (one process, in-process push) and
+    `postgres` (revocations, highlights, quarantine notices and the match fan-out over the bus;
+    engine and maintenance on their leaders; cluster-wide stats; `CSL_WS_REVALIDATE_S` ≤ 60).
+    It keeps "exactly one instance until phase 3" visible and says that every 429 budget and
+    socket cap is per instance (N × per client, the accepted bound for N ≤ 3, Decision 3). It
+    also notes that the upload capacity cap and the quotas are cluster-wide, and that the
+    ADR-0017 window is per instance.
+  * `GET /v1/admin/storage`: `maintenance_job_panics` is the process's own count in `single`
+    mode and the sum over live instances in `postgres` mode; a decrease means a restart.
+  * `GET /v1/admin/stats/telemetry`: "Process-local (F-08d)" is replaced by the `single`-mode
+    statement (own engine, 60–75 s old). The `postgres` text was already there.
+  * Monitoring-credential limit: per instance.
+  * §2 telemetry ingest: in `postgres` mode the ack follows the ingest commit and never waits
+    for the engine (Decision 4).
+  * §3 realtime: the limits are per instance (replaces "Process-local like the hub (F-08d)").
+    Revocation is described per mode: the origin closes its own sockets at once, other
+    instances get the push through the bus (target p99 ≤ 1 s, not measured yet), catch-up takes
+    about 15 s after a loss or a full queue, and the backstops are revalidation (≤ 60 s in
+    `postgres` mode) and the F-45 timer. A new "Other pushes in `postgres` mode" paragraph
+    covers delivery through the bus, highlights from the engine leader with failover lateness,
+    what catch-up recovers and repeats, and `clip_quarantined` without catch-up (T2.96 item 14).
+    The outage `goodbye{server_shutdown}` (Decision 2, "Listener outage") is described next to
+    graceful shutdown.
+* ARCHITECTURE.md:
+  * §6: the highlight push comes from the engine leader in `postgres` mode.
+  * §8: a new "Deployment model" bullet covers exactly one instance until phase 3, the phase-3
+    gate, both modes, what stays per instance, and the mode-switch and rollback rule.
+  * §8: the ADR-0017 and ADR-0016 bullets now say "implemented" (T2.55, T2.46). They were
+    still listed as "Planned".
+
+### Files modified
+* `API.md`, `ARCHITECTURE.md`, `docs/agents/AGENT-01-architecture.md`.
+
+### Tests performed
+* Docs only. No code or contract changed, so no cargo or pnpm run was needed. I checked every
+  statement against DECISIONS.md ADR-0018 (Decisions 1–7, Consequences, the T2.96, T2.99 and
+  T2.110 amendments) and the code: `cluster/health.rs` `summed_job_panics`,
+  `highlights.rs` `stats()`, `hub.rs` `goodbye_all_keep_serving` (close code 1001, hub stays
+  open), and `config.rs` `MAX_WS_REVALIDATE_S_POSTGRES = 60`.
+* `grep -n "F-08d\|process-local" API.md ARCHITECTURE.md` returns nothing. Added prose lines
+  are ≤ 100 columns.
+
+### Outstanding issues
+* Stale "process-local"/F-08d/single-instance statements remain outside the two files. They are
+  listed for the lead below. Three are in my own crate (`csl-contracts` doc comments), and I
+  left them out because this task is docs-file only:
+  * `crates/csl-contracts/src/monitoring.rs:258`: `maintenance_job_panics` "(process-local)".
+  * `crates/csl-contracts/src/api.rs:794`: the same field, "Process-local".
+  * `crates/csl-contracts/src/api.rs:860-861`: `HighlightEngineCounters`, "process-local …
+    with several API instances each would report … (F-08d)" for `single` mode.
+  These are comment-only fixes with no wire effect. I can do them as a separate
+  `contracts:` commit if the lead agrees.
+
+### Dependencies on other agents
+* **Agent 08** (`services/api`):
+  * `services/api/README.md:127-130`: "Single instance assumption … Path to several instances
+    (F-08d): see `src/hub.rs` (… shared rate limiter …)". ADR-0018 supersedes this, and it
+    rejected the shared limiter.
+  * `services/api/README.md:193`: "`ignored_*` counters are process-local (F-08d) … sum the
+    per-instance values". In `postgres` mode every instance serves the leader's row.
+  * `services/api/README.md:186-188`: "60 to 75 s" is the `single`-mode figure; `postgres` mode
+    gives 60–85 s.
+  * `services/api/README.md:178`: `maintenance_job_panics` "since process start; resets on
+    restart". In `postgres` mode it is summed over live instances.
+  * `services/api/README.md:95`: "revocations on the same instance are pushed at once". In
+    `postgres` mode they reach every instance through the bus.
+  * `services/api/README.md:83`: "per process, like every limit" is still correct; "per
+    instance, ADR-0018 Decision 3" would be clearer (optional).
+  * Module docs: `src/hub.rs:4-34` ("Scaling … (F-08d, documented, not implemented)", a plan
+    ADR-0018 replaced) and `:261` (`revoke_families` "Process-local (F-08d)"),
+    `src/ratelimit.rs:1-2` ("a multi-instance deployment needs a shared (Redis) limiter",
+    contradicting Decision 3), `src/realtime.rs:24`, `src/verifier.rs:64`, `src/admin.rs:910`.
+* **Agent 13** (`infra/`, `docs/release`):
+  * `infra/deploy/fly.toml.example:12`: "keeps rate limits and the realtime hub in process: run
+    exactly ONE machine until a shared limiter / pub-sub exists". The rule stands, but the
+    reason should now be "until ADR-0018 phase 3".
+  * `infra/deploy/README.md:16` ("Exactly one instance: rate limits and the realtime hub are
+    in-process") has the same issue.
+  * `docs/release/ops-alerting.md:15-19`: `maintenance_job_panics` "resets on restart",
+    telemetry "60–75 s delayed", "Counters are per process (F-08d)". In `postgres` mode they are
+    cluster-wide and 60–85 s.
+* **Agent 11 / lead** (SECURITY.md): line 74 "SEC-021 (caps per process, F-08d)". It is still
+  true, but it could cite ADR-0018 Decision 3 (the accepted per-instance bound for N ≤ 3).
+* **Lead** (shared files): `PROGRESS.md:24` ("ADR-0018 … accepted; not implemented (F-82)") and
+  `TASKS.md:74` ("single-instance, see F-08d") are out of date. There is no root README.md, so
+  no deployment-model statement exists there.
+
+### Recommended next steps
+1. Lead: approve the `csl-contracts` doc-comment fix (Agent 01) and route the Agent 08 and
+   Agent 13 doc items above, ideally together with the phase-3 deploy docs.
+2. Once Agent 10 measures the revocation p99, replace "target, not yet measured" in API.md §3
+   with the figure.

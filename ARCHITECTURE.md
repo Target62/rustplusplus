@@ -134,7 +134,8 @@ KillStreak, Clutch, TeamWipe, RoundWin, MatchWin, Headshot, LongShot, scores the
 window dynamically (pre-roll scales with action length), merges overlapping windows per
 player, and debounces (highlights finalize only after post-roll elapses so a triple kill
 produces one clip, not three). The backend pushes `HighlightDetected` to the player's
-desktop, which converts server time to capture time (`ClockMapping`) and saves.
+desktop (in `postgres` cluster mode from the one engine leader, through the bus, §8), which
+converts server time to capture time (`ClockMapping`) and saves.
 Manual hotkey clips are always available locally. No computer vision is required for the
 core product; any future CV must run off the game process and never read game memory.
 
@@ -158,14 +159,45 @@ core product; any future CV must run off the game process and never read game me
 * Auth: Steam OpenID 2.0 (verified server-side with `check_authentication`), desktop uses a
   device-code flow; short-lived access tokens (15 min, opaque, hashed at rest) + rotating
   refresh tokens. Roles: player, editor, admin.
-  Planned:
-  * ADR-0017 (amended after the Agent 11 review): an idempotent retry window (30..=120 s, off
-    by default until a deployment's client-IP resolution is verified) on refresh rotation for
+  * ADR-0017 (implemented in T2.55, off by default): an idempotent retry window (30..=120 s,
+    enabled once a deployment's client-IP resolution is verified) on refresh rotation for
     lost responses. Reuse detection is kept. Successor tokens are HMAC-derived under an
-    ephemeral in-memory key ring (never persisted), so the server stores hashes only and a
-    restart or another instance falls back to today's reuse behaviour.
-  * ADR-0016: read-only monitoring credentials (`csl_mon_…`, not users) for alert pollers,
-    accepted only on `/v1/monitor/*`.
+    ephemeral in-memory key ring (never persisted, never shared between instances), so the
+    server stores hashes only and a restart or another instance falls back to today's reuse
+    behaviour.
+  * ADR-0016 (implemented in T2.46): read-only monitoring credentials (`csl_mon_…`, not users)
+    for alert pollers, accepted only on `/v1/monitor/*`.
+* **Deployment model (ADR-0018; phases 0–2 implemented).** `services/api` runs as **exactly
+  one instance until ADR-0018 phase 3**: the deploy files run one machine (Fly) or one `api`
+  service (compose). Phase 3 allows N = 2, and N = 3 after a load test at N = 3. Its gate is the
+  two-instance CI suite, Agent 10's measured budget, Agent 11's implementation reviews, the
+  leader, job, queue and disk alerts, and the documented deployment prerequisites (a dedicated
+  database role, `CONNECT` revoked from `PUBLIC`, a direct session endpoint).
+  `CSL_CLUSTER_MODE` picks one of two modes. The wire is the same in both (ADR-0003), apart from
+  the additive `cluster` health object, which only `postgres` mode sends.
+  * `single` (the default): one process holds all realtime and engine state. Pushes go through
+    the in-process hub (`services/api/src/hub.rs`), the highlight engine and the maintenance
+    loop run in the process, and the health counters are the process's own. A guard connection
+    holds the session advisory lock `CSLSINGL`, plus the engine and maintenance role locks, and
+    logs `error` every 60 s while another `single` instance uses the same database.
+  * `postgres` (starts since phase 2): instances share state through PostgreSQL only (ADR-0008;
+    no Redis). Revocations, highlights, quarantine notices and the match fan-out reach every
+    instance through `LISTEN/NOTIFY` on `csl_cluster_v1`. Payloads are ids-only hints, ingest
+    writes an outbox row, and catch-up recovers lost notifications. Each instance holds a
+    listener and a leader session on a session-capable URL (`CSL_DATABASE_SESSION_URL`), that
+    is, two connections more than its pool. The highlight engine runs on the engine leader and
+    the maintenance jobs on the maintenance leader. Each leader is elected by a session advisory
+    lock, and engine writes are fenced by an ownership check inside the statement. Telemetry
+    stats and job-panic counters are cluster-wide. The optional `cluster` health object reports
+    live instances, leader presence, job ages, notification-queue usage and configuration
+    mismatches. `/health/ready` answers 503 when only this instance's bus has failed, and after
+    15 s of 503 its sockets get `Goodbye{server_shutdown}`. `CSL_WS_REVALIDATE_S` is capped at
+    60 s; it is the backstop for a revocation the bus did not deliver.
+  * Per instance in both modes: the rate limits and the realtime socket caps, so N × each per
+    client (ADR-0018 Decision 3; the accepted bound for N ≤ 3), and the ADR-0017 key ring, so
+    the retry window covers about 1/N of lost responses.
+  * The mode is changed only while one instance runs. Rollout: deploy in `single`, switch to
+    `postgres`, then scale. Rollback: scale to one instance, then switch to `single`.
 * Uploads: desktop registers clip → backend `CreateMultipartUpload` on R2 → desktop requests
   presigned `UploadPart` URLs (≤15 min TTL, scoped to one object/part) → PUTs parts directly
   to R2 → backend `CompleteMultipartUpload` and verifies size. **The desktop never holds R2
