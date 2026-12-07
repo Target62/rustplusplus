@@ -485,13 +485,16 @@ counters, delayed engine counters and the credential's own expiry, nothing else.
   `audit_log` actions `monitoring_credential.use` and `.rejected` for unknown IPs.
 * Add a secret-scanning custom pattern: `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`.
 
-## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted (amended after Agent 11 review T2.45; lead approved for implementation 2026-12-07) · 2026-12-07
+## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted (amended after Agent 11 reviews T2.45 and T2.51; lead approved for implementation 2026-12-07) · 2026-12-07
 
 Lead note: the derived refresh tokens amend ADR-0010. Agent 11 reviewed the first version
 (`docs/reviews/adr-0017-design-review-2026-12-07.md`, findings D17-01..D17-11) and approved it with
 required changes RC-1..RC-10. The lead accepted all ten on 2026-12-07; this text includes them.
 The derivation key is ephemeral and held in process memory only (RC-1). "Supersede" stays
-documented below as the rejected alternative.
+documented below as the rejected alternative. Agent 11's follow-up review of the amended text
+(T2.51, same file, section "T2.51 follow-up") approved the lock order with required edits
+RE-1..RE-3 and implementation notes RE-4; the lead approved them and this text includes them
+(T2.54).
 Context (code at `280d7da`; Agent 11 reviewed at `371f22d`):
 * **Current behaviour.** `auth::rotate_refresh` locks the presented token's row
   (`FOR UPDATE OF t`). An unused token is marked used and a new random pair is issued. A token
@@ -575,7 +578,8 @@ Decision:
      is reuse with reason `key_unavailable`. An erased nonce or any mismatch is reuse too.
    * **Erasure (RC-4).** `successor_nonce`, `successor_key_epoch` and `used_ip_mac` are set to
      `NULL` synchronously: on the predecessor in the transaction that rotates `R1`, and on every
-     token of a family in `revoke_family`, `revoke_user_families` and the reuse branch.
+     token of a family in `revoke_family`, `revoke_user_families`, the reuse branch and the (d)
+     branch (RE-2).
      Maintenance `prune` stays as the backstop for rows those writes skip (see 6). Independently
      of erasure, once the epoch key is dropped (≤ 2G) nothing (not the database, its backups,
      WAL or replicas, nor `CSL_SECRET_KEY`) can turn an old `R0` into its successor.
@@ -623,13 +627,20 @@ Decision:
      requires `expires_at > now` on the access token. It takes no lock: a first use of `A1`
      committed in the same milliseconds is the accepted race (Threats).
    * Erasures that would lock against this order (the predecessor's columns when rotating `R1`;
-     the family's tokens in `revoke_family`, `revoke_user_families` and the reuse branch)
-     select their rows `FOR UPDATE SKIP LOCKED`. A row held by a concurrent refresh is skipped;
-     that refresh then fails (b) or (d), its row is erased by a later revocation or `prune`,
-     and its epoch key is gone after 2G in any case.
+     the family's tokens in `revoke_family`, `revoke_user_families`, the reuse branch and the
+     (d) branch; maintenance `prune`, RE-1) select their rows `FOR UPDATE SKIP LOCKED`. A row
+     held by a concurrent refresh is skipped; that refresh then fails (b) and takes the reuse
+     branch, or fails (d); both run the family-wide erasure before committing, so its rows are
+     erased when its locks are released. `prune` is the backstop. The epoch key is gone after
+     2G in any case (RE-2).
    * Outcome: a rotation of `R1` concurrent with a replay of `R0` ends with either a replay
      before the rotation, or `successor_used`. It never returns a pair whose `R1` is already
      used.
+   * Cascading deletes of `token_families` (prune's expired-family delete, account deletion)
+     lock the family before its tokens and can deadlock with a refresh of that family. They
+     touch only families expired for more than 24 h or already revoked, where every refresh
+     answer is 401, so PostgreSQL's deadlock abort (40P01) costs one retry and no security
+     decision. This is pre-existing (RE-3).
 7. **Audit, counters and headers (RC-6).**
    * `auth.refresh_grace` is written **once per token**, when `replayed_at` is set, with
      `{seconds_since_use}` and the IP in the audit row's IP column (as for
@@ -769,9 +780,28 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
      `used_ip_mac` on its predecessor (`WHERE successor_id = R1.id`, `SKIP LOCKED`). Do the same
      for every token of the family in `revoke_family`, `revoke_user_families` and the reuse
      branch.
+   * PostgreSQL's `UPDATE` has no `SKIP LOCKED` clause; every erasure uses the
+     `WHERE id IN (SELECT id … FOR UPDATE SKIP LOCKED)` form (RE-1).
+   * In the (d) branch (family revoked or expired, or token expired: 401 without revocation),
+     run the family-wide erasure (the same `SKIP LOCKED` statement as `revoke_family`) and
+     commit instead of rolling back. Nothing else is written (RE-2).
    * `authenticate_token` selects `first_used_at`; when it is NULL it runs
      `UPDATE access_tokens SET first_used_at = $now WHERE token_hash = $1 AND first_used_at IS NULL`
      (one write per access token; the realtime upgrade goes through the same path).
+   * Implementation notes (RE-4; Agent 11 checks them in the PR review):
+     * a. The (f) read of the predecessor's `replayed_at` is a plain read with **no** lock
+       (locking it would wait for a predecessor while holding `R0`). It is sound: a successful
+       replay of the predecessor holds `R0 FOR SHARE` until it commits.
+     * b. `authenticate_token`'s `first_used_at` write completes **before** the request is
+       served, and an error fails the request closed. Never spawned or fire-and-forget.
+     * c. A used row with `successor_id IS NULL` (used before the migration) evaluates (b) as
+       vacuously true and is reuse with reason `not_armed`, never "successor unused".
+     * d. `used_ip_mac` is compared with `subtle::ConstantTimeEq`. `vouched_ip` folds
+       IPv4-mapped IPv6 to IPv4 before the address-class test (as `ip_bucket` does), so
+       `::ffff:10.0.0.5` is not vouched, and treats Teredo `2001::/32` as not vouched.
+     * e. The epoch ring redraws an epoch id equal to the previous key's.
+     * f. `clamp_staff_family` on the refresh path uses `fetch_optional`: a family deleted under
+       the refresh (cascade) is `Invalid` (401), not a 500.
 4. Audit and counters as in Decision 7: `auth.refresh_grace` once per token with
    `{seconds_since_use}`; `auth.refresh_reuse` with `{reason}`; counters logged every
    maintenance tick. Never put tokens, nonces, hashes, MACs, keys or epoch ids in audit rows or
@@ -779,9 +809,14 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 5. Config: `CSL_REFRESH_GRACE_S` default 0, else 30..=120 and below `CSL_ACCESS_TTL_S`
    (startup error otherwise). `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` default false, `warn!` when
    set. Document both in `.env.example` comments with the runbook gate.
-6. `prune` (backstop): `UPDATE refresh_tokens SET successor_nonce = NULL,
-   successor_key_epoch = NULL, used_ip_mac = NULL WHERE successor_nonce IS NOT NULL AND
-   used_at < now - G`.
+6. `prune` (backstop, RE-1):
+   ```sql
+   UPDATE refresh_tokens
+      SET successor_nonce = NULL, successor_key_epoch = NULL, used_ip_mac = NULL
+    WHERE id IN (SELECT id FROM refresh_tokens
+                  WHERE successor_nonce IS NOT NULL AND used_at < $1   -- now - G
+                  FOR UPDATE SKIP LOCKED);
+   ```
 7. `Cache-Control: no-store` on token responses (present-day fix, T2.48).
 8. API.md and README notes: request them from Agent 01.
 9. Tests that must exist:
@@ -791,19 +826,23 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
    * **Concurrency:** two concurrent refreshes with one token, before any use of `A1`, both get
      200 with identical pairs.
    * **Race:** a rotation of `R1` concurrent with a replay of `R0` ends with either a replay
-     before the rotation, or `successor_used`; never a pair whose `R1` is already used. No
-     deadlock (run both orders repeatedly).
+     before the rotation, or `successor_used`; never a pair whose `R1` is already used. Run the
+     matrix rotate × replay × logout × revoke-all × prune (the nonce erasure of 6), in both
+     orders, repeatedly, and assert no 40P01 among them (RE-3).
    * Revoke with each reason: `outside_window` (G = 30, clock advanced), `successor_used`
-     (`R0`→`R1`→`R2`, then `R0`), `not_armed` (first use from 10.0.0.5 without the override),
-     `no_nonce` (nonce erased by hand inside the window), `key_unavailable` (clear the ring
-     between rotation and replay), `ip_mismatch`, `consecutive_replay` (replay `R0`, rotate
-     `R1`, then replay `R1` inside its window), `derivation_mismatch` (corrupt
-     `successor_nonce`) and `access_used` (one `GET /v1/me` with `A1`, then replay `R0`). Each
-     revokes the family, closes its sockets and writes a reuse audit row with that reason.
+     (`R0`→`R1`→`R2`, then `R0`), `not_armed` (first use from 10.0.0.5 without the override;
+     and a used row with `successor_id IS NULL`, RE-4c), `no_nonce` (nonce erased by hand
+     inside the window), `key_unavailable` (clear the ring between rotation and replay),
+     `ip_mismatch`, `consecutive_replay` (replay `R0`, rotate `R1`, then replay `R1` inside its
+     window), `derivation_mismatch` (corrupt `successor_nonce`) and `access_used` (one
+     `GET /v1/me` with `A1`, then replay `R0`). Each revokes the family, closes its sockets and
+     writes a reuse audit row with that reason.
    * A replay into a revoked family gets 401 and does not revive it (including a revocation
      committed while the replay waited on the row lock).
    * Erasure: after rotating `R1`, and after a revocation, the nonce, epoch and MAC columns are
-     NULL. `auth.refresh_grace` is written once for repeated replays of one token.
+     NULL. A replay that holds `R0` (and `R1` share-locked) while a logout commits ends with
+     401, and afterwards no token of the family has a nonce, epoch or MAC (RE-2).
+     `auth.refresh_grace` is written once for repeated replays of one token.
    * G = 0 (the default) reproduces today's `refresh_rotates_and_detects_reuse`.
    * Config: 1..=29, 121 and a value ≥ `CSL_ACCESS_TTL_S` are startup errors.
    * Lifetimes, `last_refreshed_at` and the staff clamp are unchanged by a replay.

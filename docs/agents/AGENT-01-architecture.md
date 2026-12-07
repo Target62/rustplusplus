@@ -615,3 +615,49 @@ export interface MonitoringStorageHealth {
 2. Agent 11 skims Decision 6 and the reason order; then Agent 08 implements the window behind
    `CSL_REFRESH_GRACE_S=0`, together with Agent 07/09 client rules.
 3. Agent 13 writes the runbook gate before any deployment turns G on.
+
+## 2026-12-07 — T2.54: ADR-0017 follow-up review edits RE-1..RE-4
+
+### Tasks completed
+Applied the lead-approved edits from the "T2.51 follow-up" section of
+`docs/reviews/adr-0017-design-review-2026-12-07.md` to ADR-0017 in `DECISIONS.md`:
+* **RE-1:** `prune` added to Decision 6's `FOR UPDATE SKIP LOCKED` erasures; checklist 6 is
+  now the `UPDATE … WHERE id IN (SELECT id … FOR UPDATE SKIP LOCKED)` statement; checklist 3
+  notes that PostgreSQL's `UPDATE` has no `SKIP LOCKED` clause, so every erasure uses the
+  subselect form.
+* **RE-2:** the (d) branch (401 without revocation) runs the family-wide `SKIP LOCKED` erasure
+  and commits instead of rolling back (checklist 3; Decision 3's Erasure bullet lists the (d)
+  branch too). Decision 6's "erased by a later revocation or `prune`" replaced with the
+  review's text (holder-side erasure, `prune` as backstop). Checklist 9 Erasure test gains the
+  logout-during-replay case.
+* **RE-3:** Decision 6 gains the pre-existing cascade-delete deadlock paragraph (prune family
+  delete / account deletion; only revoked or >24 h expired families; 40P01 costs a retry).
+  Checklist 9 Race test is now the rotate × replay × logout × revoke-all × prune matrix, both
+  orders, no 40P01 (prune here meaning the nonce erasure of checklist 6).
+* **RE-4:** notes a–f folded into checklist 3 as a sub-list; RE-4c also added to the
+  `not_armed` reason test.
+* Header status and lead note mention the T2.51 review and T2.54.
+
+### Commits
+* `5be3624` docs: apply ADR-0017 follow-up review edits RE-1..RE-4 (T2.54)
+* (this report) docs: T2.54 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0017 only), `docs/agents/AGENT-01-architecture.md`.
+* `API.md` and `ARCHITECTURE.md` checked: they say nothing about erasure, locking or prune, so
+  nothing became wrong; unchanged.
+
+### Tests
+* `cargo fmt --all --check`: clean (no output). Docs-only change.
+
+### Outstanding issues
+* None. The race-matrix wording scopes "no 40P01" to prune's nonce erasure, because the
+  cascade family delete is the accepted RE-3 exception; Agent 11 may confirm in the PR review.
+
+### Dependencies on other agents
+* **Agent 08:** implement per the updated checklist (3, 6, 9), including RE-4 a–f.
+* **Agent 11:** check RE-4 in the implementation PR review.
+* **Lead:** TASKS/PROGRESS/CHANGELOG entries for T2.54.
+
+### Recommended next steps
+1. Agent 08 starts the window implementation behind `CSL_REFRESH_GRACE_S=0`.
