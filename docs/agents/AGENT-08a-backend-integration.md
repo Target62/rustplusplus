@@ -1908,3 +1908,36 @@ none has flaked. Recommended if one does: same `global_logs()` approach keyed on
 Verification: fmt and clippy (workspace, all targets, -D warnings) clean; `--test
 adr0018_phase2b_fenced` 10/10 runs ok (8 passed each); full-run results below.
 Full `CSL_REQUIRE_S3=1 cargo test -p csl-api` x2 (own moto): 444 passed, 0 failed, 40 binaries, both runs.
+
+## 2026-12-07 — T2.113 (R105-08, R102-10, ADR-0018 docs alignment)
+
+**Completed**
+* R105-08: `check_lease` now bumps `demote_tx` before `demote_all`. A tick between the two steps
+  either still sees the roles held (no election) or, once they are cleared, already sees
+  `has_changed` and aborts its election. Debug-only hook `test_pause_check_lease` (field
+  `check_lease_pause`, pause point `check_lease_pause_point`, every use site under
+  `cfg(debug_assertions)`) pauses between the two steps. Test
+  `r105_08_no_reacquisition_between_the_signal_and_the_demotion` (slow `hb` so an election is in
+  flight; asserts `role_acquisitions` unchanged when the new session starts). I did not run the old
+  ordering against the new test (the hook sits after the bump, so it does not apply to it).
+* R102-10: fixed. While the leader task connects and during the bounded wait for the listener in
+  session setup, queued fenced writes are answered at once with `NotLeader("any (no leader
+  session)")` (`reject_op`); the backoff phase already did this. Not covered: the few short
+  statements (pid, `SET`/`SHOW`) of session setup, which are bounded by `op_timeout`. Test
+  `r102_10_a_write_during_session_setup_fails_fast` (a TCP socket that accepts and never
+  answers; answer < 1 s with `connect_timeout` 4 s).
+* Docs (separate commit, comments/README only): `services/api/README.md`, `src/hub.rs`,
+  `src/ratelimit.rs`, `src/realtime.rs`, `src/verifier.rs`, `src/admin.rs` aligned with API.md §1
+  "Deployment modes" and ADR-0018 (bus in postgres mode, per-instance limiter and caps, stats
+  60-75 s single / 60-85 s postgres, panics and `ignored_*` counters per mode, exactly one instance
+  until phase 3). No `F-08d` references remain outside `cluster.rs` (its own ADR-0018 header).
+
+**Files**: `services/api/src/cluster/runtime.rs`, `services/api/tests/adr0018_review_t2102.rs`,
+the doc files above.
+
+**Tests** (PG16, own moto on :5187, stopped afterwards): `cargo fmt --all --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo check --release --locked -p
+csl-api --all-targets` ok; `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=... cargo test -p csl-api` all
+pass; `adr0018_phase2a` + `adr0018_review_t2102` looped 5x, all pass (t2102: 9 passed each).
+
+**Outstanding**: none for these items. **Dependencies on other agents**: none.

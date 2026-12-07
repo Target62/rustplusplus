@@ -374,3 +374,75 @@ async fn r102_01_a_panicked_leader_task_demotes_and_the_restarted_task_competes_
     );
     a.stop().await;
 }
+
+// ================================================================== R105-08
+
+/// R105-08 (nit). `check_lease` used to demote and only then bump the demotion signal; a tick
+/// in between could elect on the session that was just demoted. The signal now comes first. The
+/// test pauses `check_lease` between the signal and `demote_all` (debug-only hook), lets the
+/// loop react to the signal meanwhile, releases it and proves that no role was acquired on the
+/// demoted session, with slow `hb` transactions so a tick's election is in flight.
+#[tokio::test]
+async fn r105_08_no_reacquisition_between_the_signal_and_the_demotion() {
+    let app = pg_app().await;
+    let ms = Arc::new(AtomicU64::new(0));
+    slow_hb(&app.state.bus, ms.clone());
+    let a = Node::plain(&app.state, fast(&app)).await;
+    holds_both(&a.status).await;
+    let s = a.status.clone();
+    ms.store(300, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (acq0, sess0) = (s.role_acquisitions(), s.leader_sessions());
+    s.test_advance_clock(Duration::from_secs(9));
+    let release = s.test_pause_check_lease();
+    let s2 = s.clone();
+    let h = tokio::task::spawn_blocking(move || s2.check_lease(Role::Engine));
+    // Shorter than a new session needs for its first (slow) election; the old session's in-flight
+    // tick reaches its election while `check_lease` is paused.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    release.send(()).unwrap();
+    assert!(h.await.unwrap().is_err(), "the stale lease demotes");
+    assert!(!s.roles().any());
+    // The new session's first election comes only after its own slow `hb`: every acquisition
+    // counted when it starts was made by the old (demoted) session.
+    wait_for("a new leader session", async || s.leader_sessions() > sess0).await;
+    assert_eq!(
+        s.role_acquisitions(),
+        acq0,
+        "a role was re-acquired on the session that had just been demoted"
+    );
+    ms.store(0, Ordering::SeqCst);
+    a.stop().await;
+}
+
+// ================================================================== R102-10
+
+/// R102-10 (nit). A fenced write that reaches the leader task while the session is being set
+/// up (here: a server that accepts the TCP connection and never answers the handshake) is
+/// answered at once with a retryable `NotLeader`, not after the connect timeout.
+#[tokio::test]
+async fn r102_10_a_write_during_session_setup_fails_fast() {
+    let app = pg_app().await;
+    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = fast(&app);
+    cfg.connect_timeout = Duration::from_secs(4);
+    cfg.leader_url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/none",
+        sock.local_addr().unwrap().port()
+    );
+    let a = Node::plain(&app.state, cfg).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    let r = a.status.test_leader_sql("SELECT 1").await;
+    assert!(
+        matches!(r, Err(csl_api::cluster::leader::LeaderError::NotLeader(_))),
+        "{r:?}"
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "answered after {:?}",
+        t.elapsed()
+    );
+    a.stop().await;
+    drop(sock);
+}
