@@ -167,3 +167,17 @@ After T2.28 merge + lead 7165aba (behavioural pins for SEC-304(b)/SEC-310):
 - Admin `Tests 244 passed (244)`, build OK.
 - Desktop typecheck, lint OK; `Test Files 21 passed (21)`, `Tests 370 passed (370)`; build OK (no dev fixtures); a11y no serious/critical.
 - Desktop core fmt/clippy clean; `cargo test` 88 passed + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` advisories/bans/licenses/sources ok; updater config OK; `security_round2` 8 passed; `security_round3` 16 passed, 0 ignored.
+
+## 2026-12-07 — lead verification T2.32-T2.39 (SEC-305 wiring F-65/F-66/F-67, P-H4, SEC-304c, F-56)
+
+After merging T2.32 (contracts), T2.33 (storage tap, uploader guard), F-56, T2.35 (backend file audio check), T2.37 (admin), T2.38 (desktop):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 671 passed, 0 failed, 11 ignored; e2e --strict 1 passed, `findings reproduced: 0`.
+- Admin `Tests 272 passed (272)`, build OK; desktop `Tests 389 passed (389)`, build, a11y OK; core 88 + 2 passed; audit/deny/updater OK; `security_round2` 8, `security_round3` 16 passed.
+- `.github/scripts/assert-release-guard.sh`: OK (release builds of csl-uploader and the desktop with `dev-loopback` are both rejected).
+
+After merging T2.36 (capture vocabulary + latency histogram) and T2.39 (non-faststart scan, recheck CLI) + lead sec3_301 rewrite:
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 688 passed, 0 failed, 12 ignored; Windows-target check for csl-capture/csl-audio OK; e2e --strict 1 passed, `findings reproduced: 0`.
+- `cargo test -p csl-capture --features dev-synthetic`: 74 passed (2 ignored), 1, 6 passed.
+- Admin `Tests 272 passed (272)`, build OK. Desktop typecheck, lint OK; `Tests 389 passed (389)`; build OK (no dev fixtures); a11y no serious/critical; core 88 + 2 passed; updater config OK; `security_round2` 8, `security_round3` 16 passed, 0 ignored.
+- `cargo audit` (desktop) flagged RUSTSEC-2026-0649 (serde_json RawValue, published 2026-12-06). Lead bumped serde_json 1.0.155/1.0.156 → 1.0.157 in the root, desktop and tools/perf locks; then `cargo audit` root and desktop: 0 vulnerabilities; desktop `cargo deny`: all ok; root `cargo deny check`: all ok; desktop core `cargo test` 88 passed; contracts + integration tests 146 passed.
+- Known: `cargo check --target x86_64-pc-windows-msvc -p csl-telemetry` (and `-p csl-uploader`) cannot build `aws-lc-sys` in the Linux container (no Windows C toolchain) → F-69.
