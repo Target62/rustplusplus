@@ -143,11 +143,12 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 
 ### Monitoring and alert thresholds (F-58)
 
-There is no metrics stack (Prometheus etc.) in this service; the existing admin endpoints are the
-surface. There is **no service account**: access tokens last 15 min (`CSL_ACCESS_TTL_S`) and
-refresh tokens rotate, so a poller signs in as a staff account and refreshes before each poll.
-`docs/release/ops-alerting.md` has the poller, the credential options and the alert actions. Poll
-every 60 s and alert on:
+There is no metrics stack (Prometheus etc.) in this service; the monitor endpoints are the
+surface. A poller uses a **read-only monitoring credential** (ADR-0016, T2.46): an admin creates
+one (`POST /v1/admin/monitoring-credentials`), and it can read only `GET /v1/monitor/storage` and
+`GET /v1/monitor/telemetry` (aggregate data, no personal data; 30 requests per minute).
+`docs/release/ops-alerting.md` has the poller (`infra/deploy/poll-admin-alerts.sh`), credential
+creation, rotation and leak response, and the alert actions. Poll every 60 s and alert on:
 
 | signal | source | recommended alert |
 |---|---|---|
