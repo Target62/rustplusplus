@@ -1,4 +1,5 @@
 import type {
+  AudioRole,
   AudioTrackInfo,
   ClipMetadata,
   HighlightKind,
@@ -225,14 +226,22 @@ export function splitEncoder(label: string): { name: string; vendor: string | nu
 }
 
 /**
- * SEC-201: what a Mix track may carry. `null` for separate tracks and a game-only mix.
- * A Mix without `sources` comes from an older recorder and may contain voice.
+ * SEC-201 / SEC-301: what a track may carry beyond its own role, for the clip details.
+ * * Mix: voice or microphone in its `sources`; a Mix without `sources` comes from an older
+ *   recorder and may contain voice.
+ * * Game: `sources` naming voice means the opt-in fallback recorded the whole PC (the
+ *   `Game (system loopback)` track).
+ * `null` for a game-only Mix and for separate tracks that carry only their own role.
  */
-export function mixVoiceNote(t: AudioTrackInfo): string | null {
+export function trackVoiceNote(t: AudioTrackInfo): string | null {
+  const carries = (role: AudioRole) => t.sources?.includes(role) ?? false;
+  if (t.role === 'game') {
+    return carries('voice') || carries('microphone')
+      ? 'Recorded from the whole PC (may include voice chat)'
+      : null;
+  }
   if (t.role !== 'mix') return null;
   if (t.sources === undefined || t.sources === null) return 'Unknown mix content (older clip)';
-  if (t.sources.includes('voice') || t.sources.includes('microphone')) {
-    return 'Voice is in the game-audio mix';
-  }
+  if (carries('voice') || carries('microphone')) return 'Voice is in the game-audio mix';
   return null;
 }

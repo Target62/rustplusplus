@@ -9,13 +9,13 @@ import {
   formatKbps,
   formatRelative,
   kindLabel,
-  mixVoiceNote,
+  trackVoiceNote,
   scoreTier,
   splitEncoder,
 } from './format';
 import type { AudioTrackInfo } from './contracts';
 
-describe('mixVoiceNote (SEC-201)', () => {
+describe('trackVoiceNote (SEC-201, SEC-301)', () => {
   const t = (role: AudioTrackInfo['role'], sources?: AudioTrackInfo['sources']) => ({
     index: 0,
     role,
@@ -26,12 +26,22 @@ describe('mixVoiceNote (SEC-201)', () => {
     ...(sources ? { sources } : {}),
   });
   it('flags voice in the mix and mixes of unknown content only', () => {
-    expect(mixVoiceNote(t('mix', ['game']))).toBeNull();
-    expect(mixVoiceNote(t('mix', ['game', 'voice']))).toBe('Voice is in the game-audio mix');
-    expect(mixVoiceNote(t('mix', ['microphone']))).toBe('Voice is in the game-audio mix');
-    expect(mixVoiceNote(t('mix'))).toBe('Unknown mix content (older clip)');
-    expect(mixVoiceNote(t('voice', ['voice']))).toBeNull();
-    expect(mixVoiceNote(t('game'))).toBeNull();
+    expect(trackVoiceNote(t('mix', ['game']))).toBeNull();
+    expect(trackVoiceNote(t('mix', ['game', 'voice']))).toBe('Voice is in the game-audio mix');
+    expect(trackVoiceNote(t('mix', ['microphone']))).toBe('Voice is in the game-audio mix');
+    expect(trackVoiceNote(t('mix'))).toBe('Unknown mix content (older clip)');
+    expect(trackVoiceNote(t('voice', ['voice']))).toBeNull();
+    expect(trackVoiceNote(t('game'))).toBeNull();
+  });
+  it('flags a Game track recorded from the whole PC (system-loopback fallback)', () => {
+    const note = 'Recorded from the whole PC (may include voice chat)';
+    expect(trackVoiceNote(t('game', ['game', 'voice']))).toBe(note);
+    expect(trackVoiceNote(t('game', ['game', 'microphone']))).toBe(note);
+    expect(trackVoiceNote(t('game', ['game']))).toBeNull();
+    // No `sources`: read by role, as the contract's `may_contain` does.
+    expect(trackVoiceNote(t('game'))).toBeNull();
+    // Voice and Microphone are private by role; they need no extra note.
+    expect(trackVoiceNote(t('voice', ['game', 'voice']))).toBeNull();
   });
 });
 
