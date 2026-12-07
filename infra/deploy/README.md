@@ -96,6 +96,19 @@ belong in the platform secret store, never in the image or repo.
 server. Losing it means re-registering every server (`POST /v1/admin/servers/{id}/rotate`).
 Back it up in a password manager / secret manager that is separate from the database backups.
 
+## Connection sizing (ADR-0018)
+
+PostgreSQL `max_connections` must cover, per API instance: the sqlx pool (`CSL_DB_MAX_CONNECTIONS`
+in `env.example`) plus the cluster guard session. ADR-0018 phase 0 adds **+1 idle session
+connection per instance** (it holds the advisory locks `CSLSINGL`, `CSLLDENG`, `CSLLDMNT` and
+checks them every 60 s). Later phases add a LISTEN connection and a leader session per instance;
+size for phase 0 as `instances * (pool + 1)` plus headroom for backups, `psql` and migrations.
+
+`CSL_DATABASE_SESSION_URL` (defaults to `CSL_DATABASE_URL`) must be a **direct connection or a
+session-mode pooler**. Never point it at a transaction-mode pooler (PgBouncer `pool_mode =
+transaction`, Supabase port 6543): advisory locks are session state and would be lost or leaked
+between clients. The ordinary pool URL may stay behind a transaction pooler.
+
 ## Migrations
 
 The binary applies the embedded migrations (`sqlx::migrate!`, forward-only) at startup, before it
@@ -121,6 +134,15 @@ needs a small backend change (proposed below); today there is no CLI mode.
 Rollback of a release = redeploy the previous image tag. Database rollback is by restoring a
 backup, which is why rule 2 matters and why a backup is taken right before every release that
 contains a migration (`backup-postgres.sh` one-shot).
+
+### Upgrade checklist: migration 20261219100001 (ADR-0018 phase 0)
+
+Creates `realtime_outbox`, `api_instances` (UNLOGGED), `engine_stats_snapshots`,
+`maintenance_runs` and one index. Expand-only (new tables, nothing existing is altered), so no
+downtime and the previous binary keeps working on the migrated schema. Before upgrading: take the
+usual pre-release backup, raise `max_connections` by +1 per instance (see "Connection sizing"),
+and make sure only one API instance runs. After upgrading: confirm no "another csl-api instance in
+single mode" error appears (`docs/release/ops-alerting.md`, "Cluster guard").
 
 ## Backups and restore
 

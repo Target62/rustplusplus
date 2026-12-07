@@ -368,3 +368,21 @@ None new. Lead: add the WER/`crash-*.dmp` rotation check to the P-WIN checklist.
 
 ### Recommended next steps
 Verify on a Windows per-machine install with more than 5 in-process dumps.
+
+## 2026-12-07 - T2.88 ADR-0018 phase-0 guard ops docs
+
+### Tasks completed
+* `infra/deploy/README.md`: new "Connection sizing (ADR-0018)" (+1 idle session connection per
+  instance in phase 0, later phases add LISTEN + leader session; session URL must be direct or
+  session-mode pooler, never transaction mode) and an upgrade checklist for migration
+  20261219100001 (expand-only, no downtime).
+* `docs/release/ops-alerting.md`: new "Cluster guard" section with the exact error text
+  (`SINGLE_CONFLICT_MESSAGE`) and the reconnect warn text, operator actions.
+### Tests performed
+`check-env-reference.sh`: exit 0.
+### Outstanding issues
+The README had no existing pool-size text; `CSL_DB_MAX_CONNECTIONS` is referenced by name, verify it matches env.example.
+### Dependencies on other agents
+None.
+### Recommended next steps
+Update the sizing note when ADR-0018 phases 1-2 add LISTEN and leader connections.
