@@ -83,6 +83,10 @@ it again is refused (409 `reason: quarantined`; delete and re-register), an audi
 `clip.quarantine` records the declared and actual hashes, and the owner's open sockets get
 `clip_quarantined{clip_id, reason:"sha256_mismatch"}`. Consumers must not treat `sha256` as
 proof of content unless `sha256_verification` is `verified`.
+Verifier liveness (T2.15, m-3/m-4): a claimed clip's lease accounts for its place in the batch;
+a panicking run is logged and retried at the next interval; `GET /v1/admin/storage` reports the
+backlog (`sha256_pending`, `sha256_oldest_pending_at`) so a verifier that is not running is
+visible (alert when the oldest pending clip is more than a few minutes old).
 
 Admin (`editor` or `admin` role):
 
@@ -100,7 +104,7 @@ Admin (`editor` or `admin` role):
 | `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate; 404 unknown or quarantined clip) |
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
-| `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
+| `GET /v1/admin/storage` | admin | → `StorageAnalytics` (T2.15, additive: `sha256_pending` = uploaded clips awaiting sha256 verification, `sha256_oldest_pending_at` = the oldest one's `uploaded_at`, Unix ms, omitted when none) |
 | `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local (F-08d); 404 when no engine is attached |
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |

@@ -13,10 +13,21 @@
 //! them on several API instances at once is safe (just redundant). The sha256 verifier runs in
 //! its own task (a run can take minutes on multi-GB clips and must not delay the other jobs);
 //! it claims work with `FOR UPDATE SKIP LOCKED` + a lease, so instances share the queue.
+//!
+//! Supervision (T2.15, m-4): every run is wrapped in [`supervised`], so a panicking job is
+//! logged at `error`, counted ([`job_panics`]) and retried at its next interval instead of
+//! silently stopping until a restart. On shutdown, [`Maintenance::shutdown`] stops new runs and
+//! gives a run in progress a grace period. A verifier that is not running anyway (disabled,
+//! or every instance down) shows as a growing `sha256_oldest_pending_at` in
+//! `GET /v1/admin/storage`.
 
 use crate::state::{AppState, now_ms};
 use anyhow::bail;
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,14 +192,61 @@ pub async fn run_sha256_verifier(
     crate::verifier::run_once(state).await
 }
 
+/// Run one job, containing a panic (T2.15, m-4): a panicking run is logged at `error` and
+/// counted ([`job_panics`]), and the job runs again at its next interval instead of stopping
+/// for good until a restart. `AssertUnwindSafe` is sound here: every job is a fresh,
+/// idempotent run over the database and the object store, and the only in-process shared
+/// state it touches (the hub) recovers poisoned locks.
+async fn supervised<T>(job: &'static str, fut: impl Future<Output = T>) -> Option<T> {
+    match AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(v) => Some(v),
+        Err(panic) => {
+            JOB_PANICS.fetch_add(1, Ordering::Relaxed);
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::error!(
+                job,
+                panic = %msg,
+                "maintenance job panicked; it runs again at its next interval"
+            );
+            None
+        }
+    }
+}
+
+static JOB_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// Maintenance job runs that panicked since the process started (all jobs; m-4).
+pub fn job_panics() -> u64 {
+    JOB_PANICS.load(Ordering::Relaxed)
+}
+
+/// Resolves once [`Maintenance::shutdown`] asked the loops to stop. A dropped handle never
+/// stops them (they then run until the process exits, as before m-4).
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The sha256 verifier's own loop (see the module docs).
-fn spawn_verifier(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_verifier(
+    state: AppState,
+    mut stop: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let mut t = ticker(state.cfg.maintenance.sha256.every)?;
     Some(tokio::spawn(async move {
         loop {
-            t.tick().await;
-            match run_sha256_verifier(&state).await {
-                Ok(r) if r.claimed > 0 => tracing::info!(
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop) => return,
+                _ = t.tick() => {}
+            }
+            match supervised("sha256_verifier", run_sha256_verifier(&state)).await {
+                Some(Ok(r)) if r.claimed > 0 => tracing::info!(
                     claimed = r.claimed,
                     verified = r.verified,
                     mismatched = r.mismatched,
@@ -196,18 +254,53 @@ fn spawn_verifier(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
                     failed = r.failed,
                     "sha256 verification run"
                 ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "sha256 verification run failed"),
+                Some(Ok(_)) | None => {}
+                Some(Err(e)) => tracing::warn!(error = %e, "sha256 verification run failed"),
             }
         }
     }))
 }
 
-/// Start the maintenance tasks (they run until the process exits). The handle is the main
-/// job loop; the sha256 verifier loop is detached.
-pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
-    let _verifier = spawn_verifier(state.clone());
-    tokio::spawn(async move {
+/// The running maintenance tasks ([`spawn`]). Dropping the handle leaves them running (like a
+/// `JoinHandle`); stop them with [`Maintenance::shutdown`] (graceful) or
+/// [`Maintenance::abort`].
+pub struct Maintenance {
+    stop: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Maintenance {
+    /// Graceful stop (m-4): no new run starts; a run in progress may finish within `grace`,
+    /// after which it is aborted. Aborting is safe: every job is idempotent, and a claimed
+    /// sha256 verification is retried once its lease ends.
+    pub async fn shutdown(self, grace: Duration) {
+        let _ = self.stop.send(true);
+        let deadline = Instant::now() + grace;
+        for mut task in self.tasks {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                tracing::warn!("maintenance run still busy at shutdown; aborting it");
+                task.abort();
+            }
+        }
+    }
+
+    /// Stop at once (tests).
+    pub fn abort(&self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Start the maintenance tasks: the main job loop and the sha256 verifier loop. Each run is
+/// supervised ([`supervised`]): a panic is logged and counted, and the loop goes on.
+pub fn spawn(state: AppState) -> Maintenance {
+    let (stop_tx, stop) = watch::channel(false);
+    let mut tasks: Vec<_> = spawn_verifier(state.clone(), stop.clone())
+        .into_iter()
+        .collect();
+    let mut stop_main = stop;
+    tasks.push(tokio::spawn(async move {
         let m = state.cfg.maintenance.clone();
         tracing::info!(
             prune_s = m.prune_every.map(|d| d.as_secs()),
@@ -223,28 +316,34 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
         );
         loop {
             tokio::select! {
-                () = tick(&mut prune_t) => match prune(&state).await {
-                    Ok(n) if n > 0 => tracing::info!(rows = n, "pruned expired rows"),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "prune failed"),
+                biased;
+                () = stopped(&mut stop_main) => return,
+                () = tick(&mut prune_t) => match supervised("prune", prune(&state)).await {
+                    Some(Ok(n)) if n > 0 => tracing::info!(rows = n, "pruned expired rows"),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => tracing::warn!(error = %e, "prune failed"),
                 },
-                () = tick(&mut del_t) => match run_pending_deletions(&state).await {
-                    Ok(n) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "pending object deletions failed"),
+                () = tick(&mut del_t) => match supervised("pending_deletions", run_pending_deletions(&state)).await {
+                    Some(Ok(n)) if n > 0 => tracing::info!(objects = n, "processed pending object deletions"),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => tracing::warn!(error = %e, "pending object deletions failed"),
                 },
-                () = tick(&mut ret_t) => match run_retention(&state).await {
-                    Ok(r) if r != crate::account::RetentionReport::default() => tracing::info!(
+                () = tick(&mut ret_t) => match supervised("retention", run_retention(&state)).await {
+                    Some(Ok(r)) if r != crate::account::RetentionReport::default() => tracing::info!(
                         audit_rows = r.audit_rows,
                         telemetry_rows = r.telemetry_rows,
                         highlight_rows = r.highlight_rows,
                         expired_clips = r.expired_clips,
                         "retention applied"
                     ),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "retention failed"),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => tracing::warn!(error = %e, "retention failed"),
                 },
             }
         }
-    })
+    }));
+    Maintenance {
+        stop: stop_tx,
+        tasks,
+    }
 }

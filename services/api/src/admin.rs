@@ -906,7 +906,11 @@ pub async fn storage(
         "SELECT count(*) AS total,
                 count(*) FILTER (WHERE upload_status = 'uploaded') AS uploaded,
                 COALESCE(sum(size_bytes) FILTER (WHERE upload_status = 'uploaded'), 0)::bigint AS bytes,
-                count(*) FILTER (WHERE upload_status = 'uploaded' AND verified) AS verified
+                count(*) FILTER (WHERE upload_status = 'uploaded' AND verified) AS verified,
+                count(*) FILTER (WHERE upload_status = 'uploaded' AND sha256_verified = 'pending')
+                    AS sha_pending,
+                min(uploaded_at) FILTER (WHERE upload_status = 'uploaded'
+                                         AND sha256_verified = 'pending') AS sha_oldest
          FROM clips",
     )
     .fetch_one(&state.db)
@@ -979,6 +983,8 @@ pub async fn storage(
                 })
             })
             .collect::<ApiResult<_>>()?,
+        sha256_pending: u(totals.try_get("sha_pending")?),
+        sha256_oldest_pending_at: totals.try_get("sha_oldest")?,
     }))
 }
 

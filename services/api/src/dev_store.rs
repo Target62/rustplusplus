@@ -75,6 +75,8 @@ pub struct MemStore {
     pub fail_complete: AtomicBool,
     /// Make `hash_object` fail with a transport error (F-27 retry tests).
     pub fail_hash: AtomicBool,
+    /// Make `hash_object` panic (maintenance supervision tests, m-4).
+    pub panic_hash: AtomicBool,
     /// Delay of `create_multipart` in milliseconds (a slow provider; M-1 tests).
     pub create_delay_ms: std::sync::atomic::AtomicU64,
     /// Make `create_multipart` fail with a backend error (after the delay).
@@ -140,6 +142,10 @@ impl MemStore {
         key: &str,
         max_bytes: u64,
     ) -> Result<Option<csl_api::store::ObjectDigest>, StorageError> {
+        assert!(
+            !self.panic_hash.load(Ordering::Relaxed),
+            "injected hash_object panic"
+        );
         let (size, head, forced) = {
             let mut g = self.lock();
             g.calls.push(format!("hash:{key}"));

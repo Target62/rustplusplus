@@ -601,3 +601,80 @@ async fn verifier_leases_account_for_queueing_inside_the_batch() {
         );
     }
 }
+
+// ------------------------------------------------------------------ m-4
+
+async fn sha_state(app: &TestApp, id: uuid::Uuid) -> String {
+    sqlx::query_scalar("SELECT sha256_verified FROM clips WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+async fn storage(app: &TestApp, admin: &Session) -> csl_contracts::api::StorageAnalytics {
+    let r = app.get(admin, "/v1/admin/storage").await;
+    assert_eq!(r.status(), 200);
+    r.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn maintenance_survives_a_panicking_run_and_stops_on_shutdown() {
+    const MIB: u64 = 1024 * 1024;
+    let app = TestApp::spawn_with(|c| {
+        c.maintenance.sha256.every = Some(Duration::from_millis(100));
+    })
+    .await;
+    let p1 = app.login(P1).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let s = storage(&app, &admin).await;
+    assert_eq!((s.sha256_pending, s.sha256_oldest_pending_at), (0, None));
+
+    let mut clip = sample_clip(0, 5 * MIB);
+    clip.sha256 = Some(mem_store::synthetic_sha256(clip.size_bytes));
+    register_clip(&app, &p1, &clip).await;
+    upload_clip(&app, &p1, &clip).await;
+    // The backlog is visible to admins (the verifier is not running yet).
+    let s = storage(&app, &admin).await;
+    assert_eq!(s.sha256_pending, 1);
+    assert!(s.sha256_oldest_pending_at.is_some_and(|t| t > 0));
+
+    app.store
+        .panic_hash
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let panics = csl_api::maintenance::job_panics();
+    let m = csl_api::maintenance::spawn(app.state.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while csl_api::maintenance::job_panics() == panics {
+        assert!(Instant::now() < deadline, "the verifier run did not panic");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The loop survived: once the store works and the claim's lease is over, the clip is
+    // verified by the same task.
+    app.store
+        .panic_hash
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    sqlx::query("UPDATE clips SET sha256_next_attempt_at = 0 WHERE id = $1")
+        .bind(clip.id.0)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sha_state(&app, clip.id.0).await != "verified" {
+        assert!(Instant::now() < deadline, "verifier stopped after a panic");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s = storage(&app, &admin).await;
+    assert_eq!((s.sha256_pending, s.sha256_oldest_pending_at), (0, None));
+
+    // Graceful shutdown: returns promptly, and no run starts afterwards.
+    let t = Instant::now();
+    m.shutdown(Duration::from_secs(5)).await;
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let mut later = sample_clip(1, 5 * MIB + 1);
+    later.sha256 = Some(mem_store::synthetic_sha256(later.size_bytes));
+    register_clip(&app, &p1, &later).await;
+    upload_clip(&app, &p1, &later).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sha_state(&app, later.id.0).await, "pending");
+}

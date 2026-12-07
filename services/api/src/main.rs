@@ -121,13 +121,17 @@ async fn serve_api() -> anyhow::Result<()> {
     {
         csl_api::highlights::publish_all(&state, server, std::slice::from_ref(&h)).await;
     }
-    let _maintenance = csl_api::maintenance::spawn(state.clone());
+    let maintenance = csl_api::maintenance::spawn(state.clone());
     let _highlights = csl_api::highlights::spawn_background(state.clone());
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
     tracing::info!(addr = %bind, version = VERSION, "csl-api listening");
     csl_api::serve(state, listener, shutdown_signal()).await?;
+    // m-4: no new maintenance run; one in progress gets a few seconds to finish.
+    maintenance
+        .shutdown(std::time::Duration::from_secs(10))
+        .await;
     sink.flush().await;
     tracing::info!("csl-api stopped");
     Ok(())
