@@ -3,7 +3,8 @@
  * types (`cargo run --example gen_fixtures`; `tests/fixtures_up_to_date.rs` fails when they are
  * stale). Here every fixture is validated against a strict schema whose TypeScript type must be
  * identical to the hand-mirrored type in `contracts.ts`, so a serde rename, a new field or a new
- * enum variant on either side fails CI.
+ * enum variant on either side fails CI. The schemas live in `src/test/contractSchemas.ts`;
+ * `goldenContracts.node.test.ts` validates the repository's golden fixtures against them too.
  */
 import { describe, expect, it } from 'vitest';
 import appInfo from './__fixtures__/app_info.json';
@@ -27,288 +28,67 @@ import me from './__fixtures__/me.json';
 import notices from './__fixtures__/notices.json';
 import recorderHealth from './__fixtures__/recorder_health.json';
 import uploadProgress from './__fixtures__/upload_progress.json';
+import uploadDetails from './__fixtures__/upload_details.json';
 import type * as C from './contracts';
+import type {
+  apiErrorS,
+  audioSettingsS,
+  audioTrackS,
+  captureTargetS,
+  clientMessageS,
+  clipConflictS,
+  clipMetadata,
+  clipSettingsS,
+  cslAccountS,
+  deleteClipRequestS,
+  deviceTokenResponseS,
+  fieldErrorS,
+  healthS,
+  highlightKind,
+  highlightSource,
+  hotkeySettingsS,
+  matchContextS,
+  pageQueryS,
+  rateControlS,
+  registerClipRequestS,
+  replaySettingsS,
+  resolutionS,
+  serverMessageS,
+  timeWindow,
+  tokenPairS,
+  updateClipRequestS,
+  uploadSettingsS,
+  videoSettingsS,
+  videoInfoS,
+  apiErrorCode,
+  audioSource,
+  goodbyeReason,
+} from '../test/contractSchemas';
 import {
-  arr,
-  bool,
-  int,
-  lit,
-  nullable,
-  num,
-  obj,
-  opt,
-  str,
-  tagged,
-  taggedOn,
-  type Infer,
-  type Same,
-} from '../test/schema';
-
-// ---------------------------------------------------------------- schemas
-
-const teamFormat = lit('1v1', '2v2', '5v5', '8v8', 'other');
-const region = lit('na', 'eu', 'other');
-const videoCodec = lit('h264', 'hevc', 'av1');
-const audioRole = lit('mix', 'game', 'voice', 'microphone');
-
-const highlightKind = tagged({
-  kill: {},
-  multi_kill: { count: int },
-  kill_streak: { count: int },
-  clutch: { opponents: int },
-  team_wipe: { team_size: int },
-  round_win: {},
-  match_win: {},
-  headshot: {},
-  long_shot: { distance_m: num },
-  manual: {},
-  unknown: {},
-});
-
-const highlightS = obj({
-  id: str,
-  player: str,
-  kinds: arr(highlightKind),
-  score: num,
-  window: obj({ start_ms: int, end_ms: int }),
-  peak_ms: int,
-  event_ids: arr(str),
-  match_id: nullable(str),
-  round: nullable(int),
-  source: tagged({ telemetry: { verified: bool }, manual: {} }),
-  title: str,
-});
-
-const uploadStatus = tagged({
-  not_uploaded: {},
-  queued: {},
-  uploading: { bytes_sent: int, bytes_total: int },
-  paused: {},
-  uploaded: { uploaded_at: int },
-  failed: { error: str, retryable: bool },
-});
-
-const clipMetadata = obj({
-  id: str,
-  owner: nullable(str),
-  created_at: int,
-  title: str,
-  duration_ms: int,
-  video: obj({
-    codec: videoCodec,
-    width: int,
-    height: int,
-    fps: num,
-    bitrate_kbps: int,
-    encoder: nullable(str),
-  }),
-  audio_tracks: arr(
-    obj({
-      index: int,
-      role: audioRole,
-      codec: lit('aac', 'opus'),
-      sample_rate: int,
-      channels: int,
-      bitrate_kbps: int,
-    }),
-  ),
-  size_bytes: int,
-  sha256: nullable(str),
-  highlight: nullable(highlightS),
-  match_context: nullable(
-    obj({
-      match_id: str,
-      tournament_id: nullable(str),
-      tournament_name: nullable(str),
-      format: teamFormat,
-      region,
-      round: nullable(int),
-      teams: arr(str),
-      map: opt(nullable(str)),
-    }),
-  ),
-  local_path: opt(str),
-  upload: uploadStatus,
-  favorite: bool,
-  tags: arr(str),
-});
-
-const liveMatchS = obj({
-  match_id: str,
-  format: teamFormat,
-  region,
-  tournament_name: nullable(str),
-  // ADR-0012: `alive` is withheld from players during live rounds (absent in fixtures).
-  teams: arr(obj({ team_key: str, name: str, score: int, alive: opt(int), size: int })),
-  round: nullable(int),
-  started_at: int,
-  own_team_key: nullable(str),
-  map: opt(nullable(str)),
-});
-
-const appStatus = obj({
-  recorder: obj({
-    state: lit('idle', 'waiting_for_target', 'buffering', 'error'),
-    encoder: nullable(str),
-    capture_width: int,
-    capture_height: int,
-    fps_actual: num,
-    frames_dropped: int,
-    buffered_ms: int,
-    buffered_bytes: int,
-    encode_latency_us: int,
-    target_process: nullable(str),
-    audio: arr(
-      obj({ role: audioRole, level_db: num, peak_db: num, drift_ppm: num, connected: bool }),
-    ),
-  }),
-  recorder_connected: bool,
-  signed_in: bool,
-  realtime_connected: bool,
-  live_match: nullable(liveMatchS),
-  uploads_active: int,
-  uploads_queued: int,
-});
-
-const audioSource = obj({ enabled: bool, volume: num, device_id: nullable(str) });
-
-const appSettingsS = obj({
-  video: obj({
-    fps: int,
-    resolution: tagged({ native: {}, fit: { width: int, height: int } }),
-    codec: videoCodec,
-    encoder: lit('auto', 'nvidia', 'amd', 'intel', 'software'),
-    rate_control: tagged({
-      cbr: { kbps: int },
-      vbr: { target_kbps: int, max_kbps: int },
-      cqp: { qp: int },
-    }),
-    keyframe_interval_ms: int,
-    capture_target: tagged({ game_window: { exe_name: str }, monitor: { index: int } }),
-    capture_cursor: bool,
-  }),
-  audio: obj({
-    game: audioSource,
-    voice: audioSource,
-    voice_process_names: arr(str),
-    microphone: audioSource,
-    separate_tracks: bool,
-    include_voice_in_mix: bool,
-    sample_rate: int,
-    bitrate_kbps: int,
-  }),
-  replay: obj({ enabled: bool, buffer_seconds: int, max_memory_mb: int }),
-  clips: obj({
-    auto_clip: bool,
-    min_score: num,
-    pre_roll_ms: int,
-    post_roll_ms: int,
-    manual_clip_seconds: int,
-    output_dir: nullable(str),
-  }),
-  upload: obj({
-    auto_upload: bool,
-    max_upload_kbps: int,
-    throttle_during_match: bool,
-    in_match_max_upload_kbps: int,
-    upload_voice_tracks: bool,
-  }),
-  hotkeys: obj({ save_clip: str, toggle_buffer: str }),
-  launch_on_startup: bool,
-  start_minimized: bool,
-});
-
-const meS = obj({
-  user_id: str,
-  steam_id: str,
-  display_name: str,
-  avatar_url: nullable(str),
-  roles: arr(lit('player', 'editor', 'admin')),
-  csl_account: nullable(
-    obj({ csl_player_id: str, display_name: str, team_name: nullable(str), linked_at: int }),
-  ),
-});
-
-const clipQueryS = obj({
-  search: nullable(str),
-  favorites_only: bool,
-  match_only: bool,
-  min_score: nullable(num),
-  sort: lit('newest', 'oldest', 'score', 'size'),
-  limit: int,
-  offset: int,
-});
-
-const commandErrorS = obj({
-  code: lit(
-    'recorder_unavailable',
-    'recorder_error',
-    'not_integrated',
-    'not_signed_in',
-    'not_found',
-    'validation_failed',
-    'network',
-    'io',
-    'internal',
-  ),
-  message: str,
-  fields: opt(arr(obj({ field: str, message: str }))),
-});
-
-const clipListS = obj({ items: arr(clipMetadata), total: int });
-const clipSavedS = obj({ clip: clipMetadata });
-const uploadProgressS = obj({
-  clip_id: str,
-  bytes_sent: int,
-  bytes_total: int,
-  bytes_per_sec: num,
-});
-const noticeS = obj({ level: lit('info', 'success', 'warning', 'error'), title: str, body: str });
-const deviceAuthS = obj({
-  device_code: str,
-  user_code: str,
-  verification_url: str,
-  expires_in_s: int,
-  poll_interval_s: int,
-});
-const audioDeviceS = obj({ id: str, name: str, kind: lit('input', 'output'), is_default: bool });
-const encoderS = obj({
-  id: str,
-  name: str,
-  vendor: lit('nvidia', 'amd', 'intel', 'microsoft', 'other'),
-  codecs: arr(videoCodec),
-  hardware: bool,
-});
-const appInfoS = obj({
-  name: str,
-  version: str,
-  identifier: str,
-  tauri_version: str,
-  protocol_version: int,
-  config_dir: str,
-  data_dir: str,
-  logs_dir: str,
-  clips_dir: str,
-  api_base_url: nullable(str),
-});
-const feedItemS = obj({ event_id: str, text: str, occurred_at: int });
-const recorderHealthS = obj({
-  state: lit('starting', 'running', 'restarting', 'stopped'),
-  crash_count: int,
-  last_error: nullable(str),
-  build: nullable(str),
-  pid: nullable(int),
-  restart_in_ms: nullable(int),
-});
-const authEventS = taggedOn('state', {
-  pending: { user_code: str },
-  complete: {},
-  denied: {},
-  expired: {},
-  failed: { message: str },
-});
-const firstRunS = obj({ privacy_acknowledged: bool });
-const exportResultS = obj({ path: str, bytes: int });
+  appInfoS,
+  appSettingsS,
+  appStatus,
+  audioDeviceS,
+  authEventS,
+  clipListS,
+  clipQueryS,
+  clipSavedS,
+  commandErrorS,
+  deviceAuthS,
+  encoderS,
+  exportResultS,
+  feedItemS,
+  firstRunS,
+  highlightS,
+  liveMatchS,
+  meS,
+  noticeS,
+  recorderHealthS,
+  uploadDetailS,
+  uploadProgressS,
+  uploadStatus,
+} from '../test/contractSchemas';
+import { arr, int, obj, opt, str, lit, type Infer, type Same } from '../test/schema';
 
 // ---------------------------------------------------------------- compile-time: schema ≡ contract
 
@@ -336,7 +116,69 @@ const typeChecks: [
   Same<Infer<typeof authEventS>, C.AuthEvent>,
   Same<Infer<typeof firstRunS>, C.FirstRunState>,
   Same<Infer<typeof exportResultS>, C.ExportResult>,
+  Same<Infer<typeof uploadDetailS>, C.UploadDetail>,
+  Same<Infer<typeof serverMessageS>, C.ServerMessage>,
+  Same<Infer<typeof clientMessageS>, C.ClientMessage>,
+  Same<Infer<typeof goodbyeReason>, C.GoodbyeReason>,
+  Same<Infer<typeof apiErrorCode>, C.ApiErrorCode>,
+  Same<Infer<typeof apiErrorS>, C.ApiError>,
+  Same<Infer<typeof clipConflictS>, C.ClipConflict>,
+  Same<Infer<typeof tokenPairS>, C.TokenPair>,
+  Same<Infer<typeof deviceTokenResponseS>, C.DeviceTokenResponse>,
+  Same<Infer<typeof pageQueryS>, C.PageQuery>,
+  Same<Infer<typeof healthS>, C.Health>,
+  Same<Infer<typeof cslAccountS>, C.CslAccountLink>,
+  Same<Infer<typeof registerClipRequestS>, C.RegisterClipRequest>,
+  Same<Infer<typeof updateClipRequestS>, C.UpdateClipRequest>,
+  Same<Infer<typeof deleteClipRequestS>, C.DeleteClipRequest>,
+  Same<Infer<typeof fieldErrorS>, C.FieldError>,
+  Same<Infer<typeof videoInfoS>, C.VideoInfo>,
+  Same<Infer<typeof audioTrackS>, C.AudioTrackInfo>,
+  Same<Infer<typeof matchContextS>, C.MatchContext>,
+  Same<Infer<typeof timeWindow>, C.TimeWindow>,
+  Same<Infer<typeof highlightSource>, C.HighlightSource>,
+  Same<Infer<typeof videoSettingsS>, C.VideoSettings>,
+  Same<Infer<typeof audioSettingsS>, C.AudioSettings>,
+  Same<Infer<typeof audioSource>, C.AudioSourceSettings>,
+  Same<Infer<typeof replaySettingsS>, C.ReplaySettings>,
+  Same<Infer<typeof clipSettingsS>, C.ClipSettings>,
+  Same<Infer<typeof uploadSettingsS>, C.UploadSettings>,
+  Same<Infer<typeof hotkeySettingsS>, C.HotkeySettings>,
+  Same<Infer<typeof resolutionS>, C.Resolution>,
+  Same<Infer<typeof rateControlS>, C.RateControl>,
+  Same<Infer<typeof captureTargetS>, C.CaptureTarget>,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -396,6 +238,7 @@ const FIXTURES: [string, unknown, { validate: (v: unknown, p: string) => string[
   ['me', me, meS],
   ['notices', notices, arr(noticeS)],
   ['recorder_health', recorderHealth, arr(recorderHealthS)],
+  ['upload_details', uploadDetails, arr(uploadDetailS)],
   ['upload_progress', uploadProgress, arr(uploadProgressS)],
 ];
 
