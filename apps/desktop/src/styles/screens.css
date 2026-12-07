@@ -85,6 +85,16 @@
   margin-top: var(--s-8);
 }
 
+/* SEC-301 game-audio note: above the meter, on the hero's own layer. */
+.hero__note {
+  position: relative;
+  margin-top: var(--s-6);
+}
+
+.hero__note + .hero__meter {
+  margin-top: var(--s-6);
+}
+
 .hero__meter-head {
   display: flex;
   align-items: baseline;
@@ -1496,7 +1506,8 @@
   border-top: 1px solid var(--line-1);
 }
 
-.audio-src.is-off .audio-src__controls {
+/* Dim the graphics of a source that is off, not its text (captions stay readable, WCAG 1.4.3). */
+.audio-src.is-off .audio-src__controls .seg-meter {
   opacity: 0.5;
 }
 
@@ -1540,6 +1551,28 @@
 
 .audio-src__vol .slider {
   min-width: 0;
+}
+
+/* SEC-301: the opt-in whole-PC fallback sits under the Game source it belongs to. */
+.audio-src__fallback {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  margin-top: var(--s-4);
+  padding: var(--s-3) 0 0 var(--s-4);
+  border-left: 2px solid var(--line-2);
+}
+
+.audio-src__fallback .toggle-row {
+  align-items: flex-start;
+}
+
+.audio-src__fallback .toggle-row__desc {
+  max-width: 72ch;
+}
+
+.about-note {
+  margin: 0 var(--s-5) var(--s-4);
 }
 
 .about {

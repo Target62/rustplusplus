@@ -15,6 +15,7 @@ import { useState } from 'react';
 import { ClipCard } from '../components/ClipCard';
 import { SaveClipButton } from '../components/Sidebar';
 import { FeedList } from '../components/FeedList';
+import { GameAudioNotice } from '../components/GameAudioNotice';
 import { LiveScore } from '../components/LiveScore';
 import {
   Badge,
@@ -142,6 +143,8 @@ function BufferHero() {
           </Button>
         </div>
       </div>
+
+      <GameAudioNotice settingsLink className="hero__note" />
 
       <div className="hero__meter">
         <div className="hero__meter-head">

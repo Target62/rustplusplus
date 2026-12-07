@@ -28,6 +28,8 @@ const QUARANTINED_CLIP = '0193a5f0-0000-7005-8000-00000000000c';
 /** @type {{name: string, scenario?: string, query?: Record<string, string>, hash: string, act?: (page: import('playwright').Page) => Promise<void>}[]} */
 const SHOTS = [
   { name: '01-home-live', hash: '/' },
+  // SEC-301: game audio recorded from the whole PC (opt-in fallback in use).
+  { name: '01b-home-whole-pc', query: { game_audio: 'system_loopback' }, hash: '/' },
   { name: '02-home-disconnected', scenario: 'disconnected', hash: '/' },
   { name: '03-clips', hash: '/clips' },
   {
@@ -75,6 +77,11 @@ const SHOTS = [
   { name: '11-uploads', hash: '/uploads' },
   { name: '12-settings-video', hash: '/settings/video' },
   { name: '13-settings-audio', hash: '/settings/audio' },
+  {
+    name: '13b-settings-audio-unavailable',
+    query: { game_audio: 'unavailable' },
+    hash: '/settings/audio',
+  },
   { name: '14-settings-audio-disconnected', scenario: 'disconnected', hash: '/settings/audio' },
   { name: '15-settings-replay', hash: '/settings/replay' },
   { name: '16-settings-clips', hash: '/settings/clips' },

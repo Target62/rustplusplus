@@ -19,6 +19,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { Crown } from '../components/brand/Crown';
 import { PARTNER_DESCRIPTOR } from '../components/brand/partner';
 import { Dialog } from '../components/Dialog';
+import { GameAudioNotice } from '../components/GameAudioNotice';
 import { useSteamSignIn } from '../components/SteamSignIn';
 import { Wordmark } from '../components/Logo';
 import { HotkeyInput } from '../components/HotkeyInput';
@@ -51,6 +52,7 @@ import type {
   VideoCodec,
 } from '../lib/contracts';
 import { formatBytes, formatDuration, formatKbps } from '../lib/format';
+import { FALLBACK_HELP, FALLBACK_LABEL, gameAudioModeLabel } from '../lib/gameAudio';
 import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
 import { navigate } from '../router';
 import {
@@ -557,7 +559,7 @@ const SOURCES = [
   {
     key: 'game',
     label: 'Game audio',
-    desc: 'Only RustClient.exe — never your music or browser.',
+    desc: 'Only RustClient.exe — never your music or browser, unless the whole-PC fallback below is in use.',
     kind: 'output',
   },
   {
@@ -683,6 +685,23 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
               {errors[`audio.${src.key}.volume`] && (
                 <p className="field__error">{errors[`audio.${src.key}.volume`]}</p>
               )}
+              {src.key === 'game' && (
+                <div className="audio-src__fallback">
+                  <Toggle
+                    label={FALLBACK_LABEL}
+                    description={FALLBACK_HELP}
+                    checked={s.audio.allow_system_loopback_fallback}
+                    disabled={!cfg.enabled}
+                    onChange={(allow_system_loopback_fallback) =>
+                      patch((d) => ({
+                        ...d,
+                        audio: { ...d.audio, allow_system_loopback_fallback },
+                      }))
+                    }
+                  />
+                  <GameAudioNotice />
+                </div>
+              )}
             </div>
           );
         })}
@@ -739,7 +758,7 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
         </Row>
         <Row
           label="Voice in the mix"
-          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms. On: while “Upload voice tracks” is off, clips whose only audio is that mix are not uploaded."
+          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip doesn't carry your comms (the whole-PC fallback above is the exception: it records everything your PC plays). On: while “Upload voice tracks” is off, clips whose only audio is that mix are not uploaded."
         >
           {({ id }) => (
             <Toggle
@@ -1418,6 +1437,7 @@ const LICENSES = [
 function AboutSection() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const health = useStore(recorderHealthStore);
+  const status = useStore(statusStore);
   useEffect(() => {
     api.getAppInfo().then(setInfo, () => setInfo(null));
   }, []);
@@ -1479,6 +1499,14 @@ function AboutSection() {
             <dt>Crashes</dt>
             <dd className="tabular">{health?.crash_count ?? 0} since the app started</dd>
           </div>
+          <div>
+            <dt>Game audio</dt>
+            <dd>
+              {gameAudioModeLabel(
+                status?.recorder_connected ? status.recorder.game_audio_mode : null,
+              )}
+            </dd>
+          </div>
           {health?.last_error && (
             <div>
               <dt>Last error</dt>
@@ -1486,6 +1514,7 @@ function AboutSection() {
             </div>
           )}
         </dl>
+        <GameAudioNotice settingsLink className="about-note" />
       </Group>
       <Group title="Folders">
         {(
