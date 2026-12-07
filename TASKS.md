@@ -46,7 +46,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
 - ✅ (T2.61 triage: verified in code) F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
 - ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
-- ☐ F-03d Capture multiple voice apps (currently first running of `voice_process_names`)
+- ▶ F-03d Capture multiple voice apps (currently first running of `voice_process_names`) — T2.90 (Agent 03)
 - ✅ (T2.61 triage: verified in code) F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
 - ✅ F-04a (done; confirmed by T3.3 review) Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
@@ -63,7 +63,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
 - ✅ F-21 Medal.tv: keep CSL Capture separate (owner decision 2026-12-06, ADR-0015)
 - ☐ F-22 Recorder: clip spanning an audio-device restart has audio only from restart; WER LocalDumps for fastfail/abort (Agent 02)
-- ☐ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13)
+- ✅ F-23 Docs: crash folder name `crashes` vs `crashdumps` in docs/release/crash-reporting.md (Agent 13) — done (crash-reporting.md, installer hooks and privacy inventory all say `crashes`)
 - ✅ F-24 Desktop supervisor uses `csl_capture::crash::classify_exit` for restart policy (exit 0/1/2/3/0xC…) (Agent 07)
 - ✅ F-25 (T2.8 merged; sha256 verify → F-27) Backend: startup `ratelimit::validate_proxy_env()` + `quota::validate_env()`; schedule `account::process_pending_deletions` + `retention_tick`; `ApiErrorCode::ReauthRequired`; HSTS; upload content hash/MP4 sniff; global in-flight byte cap (Agent 08a/08b)
 - ☐ F-26 ADR: sqlx 0.9 (MSRV 1.94) to drop rusqlite 0.32 from root lockfile (SEC-022 residual) (Agent 01)
