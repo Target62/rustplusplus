@@ -21,7 +21,7 @@
 //! database lookup, and lets secret scanners find leaked tokens
 //! (`csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`). The server stores only SHA-256 of the secret.
 
-use crate::api::StorageAnalytics;
+use crate::api::{ClusterHealth, StorageAnalytics};
 use crate::ids::{MonitoringCredentialId, UserId};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,11 @@ pub struct MonitoringStorageHealth {
     pub sha256_oldest_pending_at: Option<UnixMillis>,
     /// Maintenance job runs that panicked since this API process started (process-local).
     pub maintenance_job_panics: u64,
+    /// Cluster health (ADR-0018 Decision 7), the same object as `StorageAnalytics.cluster`:
+    /// aggregate only. Present only in `CSL_CLUSTER_MODE=postgres`; absent in `single` mode,
+    /// where the payload is byte-identical to the one before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterHealth>,
 }
 
 impl From<&StorageAnalytics> for MonitoringStorageHealth {
@@ -271,6 +276,7 @@ impl From<&StorageAnalytics> for MonitoringStorageHealth {
             sha256_pending: s.sha256_pending,
             sha256_oldest_pending_at: s.sha256_oldest_pending_at,
             maintenance_job_panics: s.maintenance_job_panics,
+            cluster: s.cluster.clone(),
         }
     }
 }
@@ -414,6 +420,7 @@ mod tests {
             sha256_pending: 4,
             sha256_oldest_pending_at: Some(5),
             maintenance_job_panics: 6,
+            cluster: None,
         };
         let h = MonitoringStorageHealth::from(&s);
         assert_eq!(
@@ -429,6 +436,177 @@ mod tests {
             "by_day",
         ] {
             assert!(!json.contains(leak), "{leak} in {json}");
+        }
+    }
+
+    // ---------------------------------------------------------------- cluster (T2.101)
+
+    fn cluster_full() -> ClusterHealth {
+        ClusterHealth {
+            live_instances: 2,
+            engine_leader_present: true,
+            maintenance_leader_present: true,
+            oldest_job_age_s: Some(1_800),
+            stale_jobs: 0,
+            disabled_jobs: 1,
+            engine_stats_age_s: Some(4),
+            notify_queue_ppm: 977,
+            config_mismatch: false,
+        }
+    }
+
+    /// No leader yet, no stats row, every job without an age: the optional fields are absent.
+    fn cluster_minimal() -> ClusterHealth {
+        ClusterHealth {
+            live_instances: 1,
+            engine_leader_present: false,
+            maintenance_leader_present: false,
+            oldest_job_age_s: None,
+            stale_jobs: 0,
+            disabled_jobs: 0,
+            engine_stats_age_s: None,
+            notify_queue_ppm: 0,
+            config_mismatch: true,
+        }
+    }
+
+    fn health(cluster: Option<ClusterHealth>) -> MonitoringStorageHealth {
+        MonitoringStorageHealth {
+            total_clips: 10,
+            uploaded_clips: 9,
+            total_bytes: 1_000,
+            verified_clips: 3,
+            uploads_in_progress: 1,
+            uploads_aborted: 2,
+            sha256_pending: 0,
+            sha256_oldest_pending_at: None,
+            maintenance_job_panics: 0,
+            cluster,
+        }
+    }
+
+    fn analytics(cluster: Option<ClusterHealth>) -> StorageAnalytics {
+        StorageAnalytics {
+            total_clips: 10,
+            uploaded_clips: 9,
+            total_bytes: 1_000,
+            verified_clips: 3,
+            uploads_in_progress: 1,
+            uploads_aborted: 2,
+            by_review_status: vec![],
+            top_users: vec![],
+            by_day: vec![],
+            sha256_pending: 0,
+            sha256_oldest_pending_at: None,
+            maintenance_job_panics: 0,
+            cluster,
+        }
+    }
+
+    // The exact bytes both types serialised to before `cluster` existed.
+    const HEALTH_BEFORE: &str = r#"{"total_clips":10,"uploaded_clips":9,"total_bytes":1000,"verified_clips":3,"uploads_in_progress":1,"uploads_aborted":2,"sha256_pending":0,"maintenance_job_panics":0}"#;
+    const ANALYTICS_BEFORE: &str = r#"{"total_clips":10,"uploaded_clips":9,"total_bytes":1000,"verified_clips":3,"uploads_in_progress":1,"uploads_aborted":2,"by_review_status":[],"top_users":[],"by_day":[],"sha256_pending":0,"maintenance_job_panics":0}"#;
+
+    #[test]
+    fn single_mode_payloads_are_byte_identical_without_cluster() {
+        assert_eq!(serde_json::to_string(&health(None)).unwrap(), HEALTH_BEFORE);
+        assert_eq!(
+            serde_json::to_string(&analytics(None)).unwrap(),
+            ANALYTICS_BEFORE
+        );
+    }
+
+    #[test]
+    fn old_payloads_without_cluster_parse_as_absent() {
+        let h: MonitoringStorageHealth = serde_json::from_str(HEALTH_BEFORE).unwrap();
+        assert_eq!(h, health(None));
+        let a: StorageAnalytics = serde_json::from_str(ANALYTICS_BEFORE).unwrap();
+        assert_eq!(a, analytics(None));
+        // `null` (e.g. from a producer that does not skip `None`) also reads as absent.
+        let mut v: serde_json::Value = serde_json::from_str(HEALTH_BEFORE).unwrap();
+        v["cluster"] = serde_json::Value::Null;
+        let h: MonitoringStorageHealth = serde_json::from_value(v).unwrap();
+        assert_eq!(h.cluster, None);
+    }
+
+    #[test]
+    fn cluster_round_trips_in_both_types() {
+        for c in [cluster_full(), cluster_minimal()] {
+            let h = health(Some(c.clone()));
+            let back: MonitoringStorageHealth =
+                serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+            assert_eq!(back, h);
+            let a = analytics(Some(c));
+            let back: StorageAnalytics =
+                serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+            assert_eq!(back, a);
+        }
+    }
+
+    #[test]
+    fn cluster_wire_names_are_pinned() {
+        let v = serde_json::to_value(cluster_full()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "live_instances": 2,
+                "engine_leader_present": true,
+                "maintenance_leader_present": true,
+                "oldest_job_age_s": 1800,
+                "stale_jobs": 0,
+                "disabled_jobs": 1,
+                "engine_stats_age_s": 4,
+                "notify_queue_ppm": 977,
+                "config_mismatch": false
+            })
+        );
+        // Optional ages are omitted, not `null`, when unknown.
+        let v = serde_json::to_value(cluster_minimal()).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(!keys.contains(&"oldest_job_age_s"), "{v}");
+        assert!(!keys.contains(&"engine_stats_age_s"), "{v}");
+        assert_eq!(keys.len(), 7, "{v}");
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_at_both_levels() {
+        let mut v = serde_json::to_value(health(Some(cluster_full()))).unwrap();
+        v["some_future_counter"] = serde_json::json!(5);
+        v["cluster"]["some_future_flag"] = serde_json::json!(true);
+        let h: MonitoringStorageHealth = serde_json::from_value(v).unwrap();
+        assert_eq!(h, health(Some(cluster_full())));
+
+        let mut v = serde_json::to_value(analytics(Some(cluster_minimal()))).unwrap();
+        v["cluster"]["some_future_age_s"] = serde_json::json!(1);
+        let a: StorageAnalytics = serde_json::from_value(v).unwrap();
+        assert_eq!(a, analytics(Some(cluster_minimal())));
+    }
+
+    #[test]
+    fn a_cluster_object_without_a_required_field_is_rejected() {
+        for field in [
+            "live_instances",
+            "engine_leader_present",
+            "maintenance_leader_present",
+            "stale_jobs",
+            "disabled_jobs",
+            "notify_queue_ppm",
+            "config_mismatch",
+        ] {
+            let mut v = serde_json::to_value(health(Some(cluster_full()))).unwrap();
+            v["cluster"].as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<MonitoringStorageHealth>(v).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_view_carries_the_cluster_object_unchanged() {
+        for c in [None, Some(cluster_full()), Some(cluster_minimal())] {
+            let h = MonitoringStorageHealth::from(&analytics(c.clone()));
+            assert_eq!(h.cluster, c);
         }
     }
 }

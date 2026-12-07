@@ -1686,6 +1686,7 @@ pub fn all_cases() -> Vec<Case> {
             sha256_pending: 2,
             sha256_oldest_pending_at: Some(T0 - 90_000),
             maintenance_job_panics: 0,
+            cluster: None,
         },
     ));
     c.push(case(
@@ -1700,6 +1701,58 @@ pub fn all_cases() -> Vec<Case> {
             sha256_pending: 0,
             sha256_oldest_pending_at: None,
             maintenance_job_panics: 0,
+            cluster: None,
+        },
+    ));
+    // ADR-0018 Decision 7 (T2.101): `cluster` only in `postgres` mode.
+    c.push(case(
+        "api/monitoring_storage_health_cluster",
+        MonitoringStorageHealth {
+            total_clips: 1_204,
+            uploaded_clips: 1_150,
+            total_bytes: 412_316_860_416,
+            verified_clips: 1_098,
+            uploads_in_progress: 3,
+            uploads_aborted: 17,
+            sha256_pending: 0,
+            sha256_oldest_pending_at: None,
+            maintenance_job_panics: 0,
+            cluster: Some(ClusterHealth {
+                live_instances: 2,
+                engine_leader_present: true,
+                maintenance_leader_present: true,
+                oldest_job_age_s: Some(1_800),
+                stale_jobs: 0,
+                disabled_jobs: 1,
+                engine_stats_age_s: Some(4),
+                notify_queue_ppm: 977,
+                config_mismatch: false,
+            }),
+        },
+    ));
+    c.push(case(
+        "api/monitoring_storage_health_cluster_no_leaders",
+        MonitoringStorageHealth {
+            total_clips: 0,
+            uploaded_clips: 0,
+            total_bytes: 0,
+            verified_clips: 0,
+            uploads_in_progress: 0,
+            uploads_aborted: 0,
+            sha256_pending: 0,
+            sha256_oldest_pending_at: None,
+            maintenance_job_panics: 0,
+            cluster: Some(ClusterHealth {
+                live_instances: 1,
+                engine_leader_present: false,
+                maintenance_leader_present: false,
+                oldest_job_age_s: None,
+                stale_jobs: 0,
+                disabled_jobs: 0,
+                engine_stats_age_s: None,
+                notify_queue_ppm: 0,
+                config_mismatch: true,
+            }),
         },
     ));
 
