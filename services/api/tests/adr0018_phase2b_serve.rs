@@ -85,6 +85,8 @@ fn spawn_serve(app: &TestApp, name: &str) -> Proc {
         ("CSL_R2_ACCESS_KEY_ID", "unused"),
         ("CSL_R2_SECRET_ACCESS_KEY", "unused"),
         ("RUST_LOG", "info,sqlx=warn"),
+        // Names the pool's connections in `pg_stat_activity` (the dedicated ones set their own).
+        ("PGAPPNAME", &format!("csl-serve-{name}")),
     ] {
         c.env(k, v);
     }
@@ -245,6 +247,31 @@ async fn the_real_serve_path_in_postgres_mode_runs_one_leader_per_role_and_share
     .await
     .unwrap();
     assert_eq!(dedicated, 4, "a listener and a leader session per instance");
+    // R105-05: at most pool + 2 connections per instance (pool max 3, plus the listener and
+    // the leader session). The pool's connections carry the process's PGAPPNAME.
+    for name in ["a", "b"] {
+        let pool_conns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND application_name = $1",
+        )
+        .bind(format!("csl-serve-{name}"))
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(
+            (1..=3).contains(&pool_conns),
+            "instance {name}: {pool_conns} pool connections (max 3)"
+        );
+    }
+    // Readiness is installed (RE-10): 200 on both, and the body is the readiness answer.
+    for p in [&a, &b] {
+        let r = client
+            .get(format!("{}/health/ready", p.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "readiness of {}", p.base);
+    }
 
     // A revocation on A closes a socket on B (not the 60 s revalidation: the bus carries it).
     let owner = app.login(76561198000000001).await;
@@ -269,7 +296,37 @@ async fn the_real_serve_path_in_postgres_mode_runs_one_leader_per_role_and_share
         b.logs()
     );
 
-    // A graceful stop of A hands both roles to B, A exits cleanly.
+    // Both leader sessions die: the supervised tasks reconnect, the roles are re-acquired
+    // (one holder each) and readiness is 200 on both again. (Readiness does not depend on the
+    // leader session alone, so no 503 is required in between.)
+    let killed: i64 = sqlx::query_scalar(
+        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name LIKE 'csl-api-leader%'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(killed, 2, "both leader sessions terminated");
+    wait_for(
+        "both ready after the leader sessions are back",
+        async || ready(&client, &a).await && ready(&client, &b).await,
+    )
+    .await;
+    wait_for("each role has one holder again", async || {
+        lock_holders(&app).await.len() == 2
+    })
+    .await;
+
+    // A graceful stop of A hands both roles to B, A exits cleanly. A graceful stop is told
+    // from a crash by the orderly teardown: A's `api_instances` row is deleted before the
+    // process exits (a `kill -9` leaves it until it ages out) and the handover is bounded by
+    // one heartbeat plus one election tick (5 s each in production) with a margin.
+    let rows_before: i64 = sqlx::query_scalar("SELECT count(*) FROM api_instances")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(rows_before, 2, "one row per instance");
+    let stop_at = Instant::now();
     a.sigterm();
     wait_for("A exits", async || a.child_status().is_some()).await;
     assert!(
@@ -283,6 +340,19 @@ async fn the_real_serve_path_in_postgres_mode_runs_one_leader_per_role_and_share
         locks.len() == 2 && locks[0].1 == locks[1].1 && rows.0 >= 1 && rows.1 >= 1
     })
     .await;
+    let handover = stop_at.elapsed();
+    assert!(
+        handover < Duration::from_secs(20),
+        "graceful handover took {handover:?} (bound: 20 s)"
+    );
+    let rows_after: i64 = sqlx::query_scalar("SELECT count(*) FROM api_instances")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_after, 1,
+        "A removed its instance row on the way out (an orderly stop, not a crash)"
+    );
     assert!(ready(&client, &b).await);
     assert!(a.logs().contains("csl-api stopped"), "{}", a.logs());
     drop(b);
