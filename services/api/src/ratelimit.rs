@@ -283,6 +283,12 @@ pub struct IpNet {
     prefix: u8,
 }
 
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 impl IpNet {
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
@@ -382,6 +388,11 @@ static PROXY: LazyLock<ProxyConfig> = LazyLock::new(|| {
         ProxyConfig::default()
     })
 });
+
+/// The process-wide proxy configuration (ADR-0018: part of the configuration fingerprint).
+pub fn proxy_config() -> &'static ProxyConfig {
+    &PROXY
+}
 
 /// Validate `CSL_TRUSTED_PROXIES` / `CSL_CLIENT_IP_HEADER` (for the binary's startup checks).
 pub fn validate_proxy_env() -> Result<(), String> {

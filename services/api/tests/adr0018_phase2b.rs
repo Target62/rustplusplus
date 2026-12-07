@@ -551,3 +551,411 @@ async fn two_concurrent_reaper_runs_reap_each_upload_once() {
         6
     );
 }
+
+// ================================================================== task 16: instance row and health
+
+async fn storage_json(app: &TestApp, admin: &Session, path: &str) -> serde_json::Value {
+    let r = app.get(admin, path).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    r.json().await.unwrap()
+}
+
+async fn cluster_obj(app: &TestApp, admin: &Session) -> serde_json::Value {
+    storage_json(app, admin, "/v1/admin/storage").await["cluster"].clone()
+}
+
+/// A forged live row for another instance.
+async fn fake_instance(
+    db: &PgPool,
+    seen_ago_s: f64,
+    roles: &[&str],
+    panics: i64,
+    pid: Option<i32>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO api_instances (id, started_at, last_seen_at, version, roles, job_panics, leader_pid)
+         VALUES ($1, now(), clock_timestamp() - make_interval(secs => $2::float8), 'test', $3::text[], $4, $5)",
+    )
+    .bind(id)
+    .bind(seen_ago_s)
+    .bind(roles)
+    .bind(panics)
+    .bind(pid)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+type InstanceRow = (
+    Vec<String>,
+    Option<f64>,
+    Option<i32>,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+async fn instance_row(db: &PgPool, id: Uuid) -> Option<InstanceRow> {
+    sqlx::query_as(
+        "SELECT roles, extract(epoch FROM maintenance_since)::float8, leader_pid, job_panics,
+                config_fp, key_check FROM api_instances WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+/// The instance row (the single writer) lists the roles held, `maintenance_since` is the
+/// acquisition time (database time) and survives the 15 s upserts, a demotion clears both, and
+/// the next acquisition writes a later `maintenance_since`.
+#[tokio::test]
+async fn the_instance_row_carries_roles_and_maintenance_since() {
+    let app = pg_app().await;
+    let b_state = second_state(&app);
+    let a = Node::up(&app.state, fast(&app)).await;
+    a.wait_roles().await;
+    let b = Node::up(&b_state, fast(&app)).await;
+    let (ia, ib) = (a.status.bus().instance(), b.status.bus().instance());
+    wait_for("A's row lists both roles", async || {
+        instance_row(&app.db, ia)
+            .await
+            .is_some_and(|r| r.0 == ["engine", "maintenance"] && r.1.is_some())
+    })
+    .await;
+    let row_b = instance_row(&app.db, ib).await.unwrap();
+    assert!(row_b.0.is_empty() && row_b.1.is_none(), "{row_b:?}");
+    let since1 = instance_row(&app.db, ia).await.unwrap().1.unwrap();
+    let mem = a.status.maintenance_since().unwrap() as f64 / 1e6;
+    assert!(
+        (mem - since1).abs() < 1e-3,
+        "the row has the in-memory acquisition time"
+    );
+    // Several upserts later `maintenance_since` is the same.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(instance_row(&app.db, ia).await.unwrap().1.unwrap(), since1);
+    // Kill A's leader session: A demotes (its row stops listing the roles at once). Either A
+    // (reconnecting) or B takes the roles; the holder's row has a later `maintenance_since`
+    // and the other row lists nothing.
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(a.status.leader_pid().unwrap())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let (sa, sb) = (a.status.clone(), b.status.clone());
+    wait_for("a later tenure is recorded", async || {
+        let holder = if sa.holds(Role::Maintenance) && sa.demotions() >= 1 {
+            Some(ia)
+        } else if sb.holds(Role::Maintenance) {
+            Some(ib)
+        } else {
+            None
+        };
+        match holder {
+            Some(h) => instance_row(&app.db, h)
+                .await
+                .is_some_and(|r| r.0.len() == 2 && r.1.is_some_and(|t| t > since1)),
+            None => false,
+        }
+    })
+    .await;
+    let holder_is_a = a.status.holds(Role::Maintenance);
+    let (holder, other) = if holder_is_a { (ia, ib) } else { (ib, ia) };
+    let row_h = instance_row(&app.db, holder).await.unwrap();
+    assert_eq!(row_h.0, ["engine", "maintenance"]);
+    let row_o = instance_row(&app.db, other).await.unwrap();
+    assert!(row_o.0.is_empty() && row_o.1.is_none(), "{row_o:?}");
+    a.stop().await;
+    b.stop().await;
+    // Shutdown removes the row.
+    assert!(instance_row(&app.db, ia).await.is_none());
+}
+
+/// The summed counter: this process's own counter plus the other rows seen within 60 s. A row
+/// last seen 100 s ago does not count.
+#[tokio::test]
+async fn the_panic_counter_is_summed_over_live_rows() {
+    let app = pg_app().await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    let a = Node::up(&app.state, fast(&app)).await;
+    let own = csl_api::maintenance::job_panics() as i64;
+    let mut seen = None;
+    fake_instance(&app.db, 5.0, &[], 3, None).await;
+    fake_instance(&app.db, 50.0, &[], 4, None).await;
+    fake_instance(&app.db, 100.0, &[], 1000, None).await;
+    for path in ["/v1/admin/storage", "/v1/monitor/storage"] {
+        let v = storage_json(&app, &admin, path).await;
+        let n = v["maintenance_job_panics"].as_i64().unwrap();
+        assert_eq!(n, own + 7, "{path}");
+        seen = Some(v);
+    }
+    assert!(seen.unwrap()["cluster"].is_object());
+    a.stop().await;
+}
+
+/// `single` mode: no `cluster` object at all, and the panic counter is the local one.
+#[tokio::test]
+async fn single_mode_has_no_cluster_object() {
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    sqlx::query("INSERT INTO api_instances (id, started_at, last_seen_at, version, job_panics) VALUES ($1, now(), now(), 't', 99)")
+        .bind(Uuid::new_v4())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    for path in ["/v1/admin/storage", "/v1/monitor/storage"] {
+        let v = storage_json(&app, &admin, path).await;
+        assert!(v.get("cluster").is_none(), "{path}: {v}");
+        assert_eq!(
+            v["maintenance_job_panics"].as_u64().unwrap(),
+            csl_api::maintenance::job_panics()
+        );
+    }
+}
+
+/// The values of the `cluster` object: live instances (60 s), leader presence by lock holder,
+/// stats age, queue usage, and the same object on both endpoints.
+#[tokio::test]
+async fn the_cluster_object_reports_the_cluster() {
+    let app = pg_app().await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    let a = Node::up(&app.state, fast(&app)).await;
+    a.wait_roles().await;
+    let ia = a.status.bus().instance();
+    wait_for("A's row lists the roles", async || {
+        instance_row(&app.db, ia)
+            .await
+            .is_some_and(|r| r.0.len() == 2)
+    })
+    .await;
+    fake_instance(&app.db, 50.0, &[], 0, None).await; // live (50 s)
+    fake_instance(&app.db, 70.0, &[], 0, None).await; // not live (70 s)
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(c["live_instances"], 2, "{c}");
+    assert_eq!(c["engine_leader_present"], true);
+    assert_eq!(c["maintenance_leader_present"], true);
+    assert_eq!(c["config_mismatch"], false);
+    assert_eq!(c["notify_queue_ppm"], 0);
+    assert!(
+        c.get("engine_stats_age_s").is_none(),
+        "no stats row yet: {c}"
+    );
+    // A stats row 30 s old.
+    sqlx::query(
+        "INSERT INTO engine_stats_snapshots (id, stats, written_at)
+         VALUES (1, '{}', clock_timestamp() - interval '30 seconds')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let c = cluster_obj(&app, &admin).await;
+    let age = c["engine_stats_age_s"].as_u64().unwrap();
+    assert!((30..40).contains(&age), "{c}");
+    // Both endpoints serve the same object.
+    let m = storage_json(&app, &admin, "/v1/monitor/storage").await;
+    assert_eq!(m["cluster"]["live_instances"], 2);
+    assert_eq!(m["cluster"]["engine_leader_present"], true);
+    a.stop().await;
+    // A stopped instance deleted its row; no leader remains.
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(c["engine_leader_present"], false);
+    assert_eq!(c["maintenance_leader_present"], false);
+}
+
+/// RE-16: a lock held by a squatter, or a row whose pid does not hold the lock, is not a leader.
+#[tokio::test]
+async fn a_squatter_is_not_a_present_leader() {
+    let app = pg_app().await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    // A foreign session holds the engine lock before any instance starts.
+    let mut squatter = raw_conn(&app, "squatter").await;
+    let spid = backend_pid(&mut squatter).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+            .bind(LOCK_ENGINE)
+            .fetch_one(&mut squatter)
+            .await
+            .unwrap()
+    );
+    let a = Node::up(&app.state, fast(&app)).await;
+    let s = a.status.clone();
+    wait_for("A holds maintenance only", async || {
+        s.holds(Role::Maintenance)
+    })
+    .await;
+    assert!(!a.status.holds(Role::Engine));
+    wait_for("the row lists maintenance", async || {
+        instance_row(&app.db, a.status.bus().instance())
+            .await
+            .is_some_and(|r| r.0 == ["maintenance"])
+    })
+    .await;
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(c["engine_leader_present"], false, "a squatter: {c}");
+    assert_eq!(c["maintenance_leader_present"], true);
+    // A row that lists the engine role with a pid that does not hold the lock.
+    let other_pid = a.status.leader_pid().unwrap();
+    fake_instance(&app.db, 1.0, &["engine"], 0, Some(other_pid)).await;
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(
+        c["engine_leader_present"], false,
+        "pid holds no engine lock: {c}"
+    );
+    // A row that lists no role does not make a leader even with the lock holder's pid.
+    fake_instance(&app.db, 1.0, &[], 0, Some(spid)).await;
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(c["engine_leader_present"], false);
+    a.stop().await;
+    drop(squatter);
+}
+
+/// Job ages (Decision 5): a job without a row has the leader's tenure as its age and is stale
+/// after 3 x its interval; a job with a row has its own age; interval 0 is disabled; with no
+/// maintenance leader and no rows there is no age.
+#[tokio::test]
+async fn job_ages_follow_the_leader_tenure_and_the_rows() {
+    let app = TestApp::spawn_with(|c| {
+        c.cluster_mode = ClusterMode::Postgres;
+        c.maintenance.prune_every = Some(Duration::from_secs(10));
+        c.maintenance.deletions_every = Some(Duration::from_secs(20));
+        c.maintenance.retention_every = None;
+        c.maintenance.upload_reaper_every = None;
+    })
+    .await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    // No maintenance leader, no rows: no age, nothing stale, two disabled jobs.
+    let c = cluster_obj(&app, &admin).await;
+    assert!(c.get("oldest_job_age_s").is_none(), "{c}");
+    assert_eq!(
+        (c["stale_jobs"].as_u64(), c["disabled_jobs"].as_u64()),
+        (Some(0), Some(2))
+    );
+
+    let mut cfg = fast(&app);
+    cfg.instance_upsert = Duration::from_secs(3600); // the manual edits below stay
+    let a = Node::up(&app.state, cfg).await;
+    a.wait_roles().await;
+    let ia = a.status.bus().instance();
+    wait_for("the row lists maintenance", async || {
+        instance_row(&app.db, ia)
+            .await
+            .is_some_and(|r| r.0.len() == 2 && r.1.is_some())
+    })
+    .await;
+    let set_tenure = async |secs: i64| {
+        sqlx::query(
+            "UPDATE api_instances SET maintenance_since = clock_timestamp() - make_interval(secs => $2::float8)
+              WHERE id = $1",
+        )
+        .bind(ia)
+        .bind(secs as f64)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    };
+    // Tenure 5 s: prune (10 s) and pending deletions (20 s) have no row, none is stale.
+    set_tenure(5).await;
+    let c = cluster_obj(&app, &admin).await;
+    assert!(
+        (5..8).contains(&c["oldest_job_age_s"].as_u64().unwrap()),
+        "{c}"
+    );
+    assert_eq!(c["stale_jobs"], 0);
+    // Tenure 31 s: prune is stale (31 > 3 x 10), deletions are not (31 <= 60).
+    set_tenure(31).await;
+    let c = cluster_obj(&app, &admin).await;
+    assert!(
+        (31..35).contains(&c["oldest_job_age_s"].as_u64().unwrap()),
+        "{c}"
+    );
+    assert_eq!(c["stale_jobs"], 1);
+    // A row for prune a minute ago: prune uses it (60 s, stale); deletions keep the tenure.
+    sqlx::query(
+        "INSERT INTO maintenance_runs (job, last_success_at, instance_id)
+         VALUES ('prune', clock_timestamp() - interval '60 seconds', $1)",
+    )
+    .bind(ia)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let c = cluster_obj(&app, &admin).await;
+    assert!(
+        (60..65).contains(&c["oldest_job_age_s"].as_u64().unwrap()),
+        "{c}"
+    );
+    assert_eq!(c["stale_jobs"], 1);
+    assert_eq!(c["disabled_jobs"], 2);
+    // A fresh success: prune is healthy again, deletions (tenure 31 s) are within 60 s.
+    sqlx::query(
+        "UPDATE maintenance_runs SET last_success_at = clock_timestamp() WHERE job = 'prune'",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let c = cluster_obj(&app, &admin).await;
+    assert_eq!(c["stale_jobs"], 0, "{c}");
+    a.stop().await;
+}
+
+/// A different configuration, or a different `CSL_SECRET_KEY`, on a second instance logs the
+/// mismatch at `error`, names which check differs, and sets `config_mismatch`.
+#[tokio::test]
+async fn a_configuration_or_key_mismatch_is_logged_and_reported() {
+    use csl_api::cluster::health::Identity;
+    use csl_api::ratelimit::{IpNet, ProxyConfig};
+    let (logs, _g) = capture_logs();
+    let app = pg_app().await;
+    let admin = app.login_as(P1, &[csl_contracts::api::Role::Admin]).await;
+    let retention = csl_api::account::RetentionPolicy::default();
+    let base = Identity::from_parts(&app.cfg, &ProxyConfig::default(), &retention);
+    let cfg = |id: Identity| {
+        let mut c = fast(&app);
+        c.identity = Some(id);
+        c.identity_check_interval = Duration::from_millis(150);
+        c
+    };
+
+    // Same identity on two instances: quiet.
+    let b_state = second_state(&app);
+    let a = Node::up(&app.state, cfg(base.clone())).await;
+    let b = Node::up(&b_state, cfg(base.clone())).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.status.identity_mismatch_logs(), 0);
+    assert_eq!(cluster_obj(&app, &admin).await["config_mismatch"], false);
+    b.stop().await;
+
+    // A different CSL_TRUSTED_PROXIES: config_fp differs.
+    let proxies = ProxyConfig {
+        trusted: vec![IpNet::parse("10.0.0.0/8").unwrap()],
+        client_ip_header: None,
+    };
+    let other = Identity::from_parts(&app.cfg, &proxies, &retention);
+    let c_state = second_state(&app);
+    let c = Node::up(&c_state, cfg(other)).await;
+    let s = a.status.clone();
+    wait_for("A logs the configuration mismatch", async || {
+        s.identity_mismatch_logs() >= 1
+    })
+    .await;
+    assert!(logs.text().contains("config_fp"), "{}", logs.text());
+    assert!(!logs.text().contains("key_check"), "{}", logs.text());
+    assert_eq!(cluster_obj(&app, &admin).await["config_mismatch"], true);
+    c.stop().await;
+
+    // A different CSL_SECRET_KEY: key_check differs, config_fp does not.
+    let mut other_cfg = app.cfg.clone();
+    other_cfg.secret_key = [9u8; 32];
+    let keyed = Identity::from_parts(&other_cfg, &ProxyConfig::default(), &retention);
+    assert_eq!(keyed.config_fp, base.config_fp);
+    let d_state = second_state(&app);
+    let d = Node::up(&d_state, cfg(keyed)).await;
+    wait_for("A logs the key mismatch", async || {
+        logs.text().contains("key_check")
+    })
+    .await;
+    assert_eq!(cluster_obj(&app, &admin).await["config_mismatch"], true);
+    d.stop().await;
+    a.stop().await;
+}

@@ -1036,8 +1036,8 @@ pub async fn storage(
             .collect::<ApiResult<_>>()?,
         sha256_pending: c.sha256_pending,
         sha256_oldest_pending_at: c.sha256_oldest_pending_at,
-        maintenance_job_panics: crate::maintenance::job_panics(),
-        cluster: None,
+        maintenance_job_panics: crate::cluster::health::summed_job_panics(&state).await?,
+        cluster: crate::cluster::health::cluster_health(&state).await?,
     }))
 }
 

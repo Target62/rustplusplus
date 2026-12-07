@@ -35,6 +35,7 @@
 
 pub mod bus;
 pub mod handlers;
+pub mod health;
 pub mod leader;
 pub mod runtime;
 pub mod txn;

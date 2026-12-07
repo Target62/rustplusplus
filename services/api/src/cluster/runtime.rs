@@ -136,6 +136,12 @@ pub struct ClusterConfig {
     pub squatter_grace: Duration,
     /// An `api_instances` row seen within this is live (60 s, [`INSTANCE_LIVE`]).
     pub instance_live: Duration,
+    /// What this instance publishes in `api_instances` so that the others can tell it runs the
+    /// same configuration (`config_fp`, `key_check`). `None`: nothing is published (tests that
+    /// do not care); [`ClusterConfig::from_config`] sets it.
+    pub identity: Option<super::health::Identity>,
+    /// How often the identity of the other live instances is compared with this one's (60 s).
+    pub identity_check_interval: Duration,
     /// DEV/TEST ONLY: SQL run on the leader session right after connecting and before the
     /// `SHOW` read-back (a test provokes a mismatch). Compiled out of release builds.
     #[cfg(debug_assertions)]
@@ -171,13 +177,17 @@ impl ClusterConfig {
             squatter_interval: Duration::from_secs(60),
             squatter_grace: Duration::from_secs(10),
             instance_live: INSTANCE_LIVE,
+            identity: None,
+            identity_check_interval: Duration::from_secs(60),
             #[cfg(debug_assertions)]
             leader_after_connect_sql: None,
         }
     }
 
     pub fn from_config(cfg: &crate::config::Config) -> Self {
-        Self::new(cfg.session_url())
+        let mut c = Self::new(cfg.session_url());
+        c.identity = Some(super::health::Identity::from_config(cfg));
+        c
     }
 }
 
@@ -326,8 +336,13 @@ pub struct ClusterStatus {
     ops_tx: mpsc::Sender<LeaderOp>,
     /// Bumped to make the leader-session loop demote and close (a lease check made outside it).
     demote_tx: watch::Sender<u64>,
-    /// The instance row should be written now (a new leader pid).
+    /// The instance row should be written now (a new leader pid, a role change).
     instance_wake: Notify,
+    /// Database time (microseconds) of the lease statement of the tick that acquired the
+    /// maintenance role; `None` while this instance is not the maintenance leader. It is
+    /// `api_instances.maintenance_since` (Decision 5).
+    maintenance_since_us: Mutex<Option<i64>>,
+    identity_mismatch_logs: AtomicU64,
     hb_seq: AtomicU64,
     listening_gen: AtomicU64,
     demotions: AtomicU64,
@@ -547,6 +562,19 @@ impl ClusterStatus {
     /// The value goes empty (demotion) **before** the leader session is closed.
     pub fn subscribe_roles(&self) -> watch::Receiver<Roles> {
         self.roles.subscribe()
+    }
+    /// `maintenance_since`: database time (microseconds since the epoch) at which this
+    /// instance acquired the maintenance role, `None` while it does not hold it.
+    pub fn maintenance_since(&self) -> Option<i64> {
+        *self
+            .maintenance_since_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+    /// How many times the identity mismatch `error` (a different configuration or
+    /// `CSL_SECRET_KEY` on another live instance) was logged.
+    pub fn identity_mismatch_logs(&self) -> u64 {
+        self.identity_mismatch_logs.load(Ordering::Relaxed)
     }
     /// Times this instance lost a role it held (demotions), any reason.
     pub fn demotions(&self) -> u64 {
@@ -1123,7 +1151,12 @@ impl ClusterStatus {
     /// without flushing it.
     fn demote_all(&self, why: &str) {
         let had = self.roles.send_replace(Roles::default());
+        *self
+            .maintenance_since_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         if had.any() {
+            self.instance_wake.notify_one();
             self.demotions.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 engine = had.engine,
@@ -1451,8 +1484,16 @@ impl ClusterStatus {
             }
             match timed(op, leader::try_lock(&mut *conn, role)).await {
                 Ok(true) => {
+                    if role == Role::Maintenance {
+                        *self
+                            .maintenance_since_us
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(t);
+                    }
                     self.roles.send_modify(|r| *r = r.with(role, true));
                     self.role_acquisitions.fetch_add(1, Ordering::Relaxed);
+                    // The row lists the role now, not at the next 15 s upsert.
+                    self.instance_wake.notify_one();
                     tracing::info!(role = role.name(), "cluster role acquired");
                 }
                 Ok(false) => {}
@@ -1777,6 +1818,7 @@ impl ClusterStatus {
     async fn instance_task(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut t = tokio::time::interval(self.cfg.instance_upsert);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_identity_check: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
@@ -1787,25 +1829,83 @@ impl ClusterStatus {
             if let Err(e) = self.upsert_instance().await {
                 tracing::warn!(error = %e, "cluster instance row upsert failed");
             }
+            if last_identity_check.is_none_or(|t| t.elapsed() >= self.cfg.identity_check_interval) {
+                last_identity_check = Some(Instant::now());
+                self.check_identity().await;
+            }
         }
     }
 
+    /// The one writer of this instance's `api_instances` row (phase 1 wrote the minimal row;
+    /// task 16 extends this statement and adds no second writer): liveness, the leader pid,
+    /// `echo_at`, the roles held, `maintenance_since` (database time of the acquisition), the
+    /// process's job-panic counter and the identity (`config_fp`, `key_check`).
     async fn upsert_instance(&self) -> Result<(), sqlx::Error> {
+        let roles: Vec<&str> = Role::ALL
+            .iter()
+            .filter(|r| self.holds(**r))
+            .map(|r| r.name())
+            .collect();
+        let (fp, kc) = match &self.cfg.identity {
+            Some(i) => (Some(i.config_fp.clone()), Some(i.key_check.clone())),
+            None => (None, None),
+        };
         sqlx::query(
-            "INSERT INTO api_instances (id, started_at, last_seen_at, version, leader_pid, echo_at)
-             VALUES ($1, clock_timestamp(), clock_timestamp(), $2, $3,
-                     to_timestamp($4::bigint::float8 / 1000000.0))
+            "INSERT INTO api_instances (id, started_at, last_seen_at, version, roles, job_panics,
+                                        leader_pid, maintenance_since, echo_at, config_fp,
+                                        key_check)
+             VALUES ($1, clock_timestamp(), clock_timestamp(), $2, $3::text[], $4, $5,
+                     to_timestamp($6::bigint::float8 / 1000000.0),
+                     to_timestamp($7::bigint::float8 / 1000000.0), $8, $9)
              ON CONFLICT (id) DO UPDATE SET last_seen_at = clock_timestamp(),
-                 version = EXCLUDED.version, leader_pid = EXCLUDED.leader_pid,
-                 echo_at = EXCLUDED.echo_at",
+                 version = EXCLUDED.version, roles = EXCLUDED.roles,
+                 job_panics = EXCLUDED.job_panics, leader_pid = EXCLUDED.leader_pid,
+                 maintenance_since = EXCLUDED.maintenance_since, echo_at = EXCLUDED.echo_at,
+                 config_fp = EXCLUDED.config_fp, key_check = EXCLUDED.key_check",
         )
         .bind(self.bus.instance())
         .bind(env!("CARGO_PKG_VERSION"))
+        .bind(roles)
+        .bind(i64::try_from(crate::maintenance::job_panics()).unwrap_or(i64::MAX))
         .bind(self.leader_pid())
+        .bind(self.maintenance_since())
         .bind(self.echo_at())
+        .bind(fp)
+        .bind(kc)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Decision 7: another live instance with a different `config_fp` or `key_check` is an
+    /// `error` log, naming which check differs. Never a secret: only the names of the checks.
+    async fn check_identity(&self) {
+        let Some(own) = &self.cfg.identity else {
+            return;
+        };
+        match super::health::identity_mismatch(&self.pool, self.bus.instance(), own).await {
+            Ok((cfg_differs, key_differs)) => {
+                if cfg_differs {
+                    self.identity_mismatch_logs.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        check = "config_fp",
+                        "another live csl-api instance runs a different security-relevant \
+                         configuration (proxy trust, token lifetimes, socket limits, retention, \
+                         refresh grace or cluster mode); every instance must use the same \
+                         settings; see ADR-0018"
+                    );
+                }
+                if key_differs {
+                    self.identity_mismatch_logs.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        check = "key_check",
+                        "another live csl-api instance uses a different CSL_SECRET_KEY; game-server \
+                         secrets and CSRF tokens will not work across instances; see ADR-0018"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cluster identity check failed"),
+        }
     }
 
     // ------------------------------------------------------------------ readiness
@@ -2191,6 +2291,8 @@ impl Cluster {
             ops_tx,
             demote_tx: watch::channel(0).0,
             instance_wake: Notify::new(),
+            maintenance_since_us: Mutex::new(None),
+            identity_mismatch_logs: AtomicU64::new(0),
             hb_seq: AtomicU64::new(0),
             listening_gen: AtomicU64::new(0),
             demotions: AtomicU64::new(0),
