@@ -443,3 +443,56 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Land T2.24 (the toggle and warning together).
 2. Run Windows checklist steps 28-35 on hardware with EAC before the pilot.
 3. Fix SEC-304(b) and SEC-310. Both are small.
+
+## 2026-12-07 — T2.45 ADR-0017 design review (refresh retry window)
+
+### Tasks completed
+* Design review of ADR-0017 (derived successor tokens, the six window conditions, concurrency,
+  interaction with reuse detection, audit, the same-network residual), against the code at
+  `371f22d` (read-only). **Verdict: approve with required changes RC-1 … RC-10.** "Supersede"
+  stays the fallback if the lead rejects RC-1.
+* Main findings:
+  * **D17-01, Medium.** The persistent `CSL_SECRET_KEY`-derived key, together with database
+    history (WAL, replica, backups) and one old token, lets an attacker follow a family's chain
+    silently. Fix RC-1: an ephemeral in-memory epoch key.
+  * **D17-02, Medium.** Condition (c) is vacuous when proxy trust is misconfigured. Fix RC-3: arm
+    the window only on a global unicast address outside the trusted proxies. RC-9: a runbook gate.
+  * **D17-03, Low.** New condition (g): `A1` was never used. It shrinks the same-network residual
+    to a millisecond race and makes the thief-first case revoke at once.
+  * **D17-04, Low.** PostgreSQL's FOR UPDATE re-check returns a stale joined family row
+    (reproduced on PostgreSQL 16 in a scratch database), and the successor is read without a
+    lock. Fix RC-5.
+  * **D17-05 … D17-11.** Erasure timing, audit volume, derivation encoding, bucketing realities,
+    408 retries, BroadcastChannel keying, `no-store`.
+
+### Files created/modified
+* `docs/reviews/adr-0017-design-review-2026-12-07.md` (new).
+* `SECURITY.md`: three threat-model rows for the planned window (residual, derivation secret,
+  client IP).
+
+### Tests performed + results
+* PostgreSQL 16, scratch database `adr17_scratch` (dropped afterwards). Session A updated `t`
+  and revoked `f` in one transaction and held it for 2 s. Session B ran
+  `SELECT … FROM t JOIN f … FOR UPDATE OF t`. After the wait, B saw `used_at=1, nonce=42`
+  (new `t`) and `revoked_at = NULL` (stale `f`). This confirms D17-04(i).
+* `cargo fmt --all --check`: exit 0. This task changed only documentation. No code was changed,
+  so clippy, the test suites and the Windows check were not run.
+
+### Outstanding issues
+* The SECURITY.md rows describe a **planned** control. Re-verify them against the implementation
+  in the next audit round.
+
+### Dependencies on other agents
+* **Lead / Agent 01:** apply RC-1 … RC-10 to ADR-0017 in DECISIONS.md, or choose "supersede" with
+  RC-2/3/5/6/9. Update the API.md row with the 30..=120 s range and the 408 retry.
+* **Agent 08:** implement per the amended checklist, including the new tests (`access_used`,
+  `not_armed`, `key_unavailable`, synchronous erasure, concurrent rotation/replay, audit once).
+* **Agent 07 / Agent 09:** add 408 to the retry set. Agent 09 also keys the `BroadcastChannel` by
+  SHA-256 of the refresh token and adds Web Locks, if the duplicated-tab case is to be covered.
+* **Agent 13:** runbook gate for `CSL_REFRESH_GRACE_S` and the Cloudflare trusted-range
+  configuration (RC-9).
+
+### Recommended next steps
+1. Lead decision on RC-1 (in-memory key ring, versus supersede).
+2. Agent 08 implementation, then an Agent 11 code review of the PR against §7 of the review.
+3. Separate ADR later: proof-of-possession refresh on the desktop (CNG/TPM key).
