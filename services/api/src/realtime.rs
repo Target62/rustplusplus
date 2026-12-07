@@ -7,8 +7,10 @@
 //! `Hello` first, answers `Ping` with `Pong`, pushes `MatchUpdate` / `MatchEnded` /
 //! `FeedEvent` / `HighlightDetected`, and processes `HighlightAck`. It pings every
 //! `ws_heartbeat`, closes after `ws_idle_timeout` without any inbound frame, and closes when the
-//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends; each of these
-//! deliberate closes is preceded by `Goodbye { reason }`.
+//! token family is revoked (logout, refresh-reuse) or its refresh lifetime ends, and (F-45) when
+//! the access token presented at the upgrade expires (`Goodbye { token_expired }`, a per-socket
+//! timer; the desktop refreshes and reconnects); each of these deliberate closes is preceded by
+//! `Goodbye { reason }`.
 //!
 //! SEC-021: upgrades are rate limited per client IP bucket (before the token is looked up) and
 //! per user, and the number of concurrent sockets is capped per user and per IP bucket
@@ -29,6 +31,7 @@
 use crate::auth::{AuthUser, authenticate_token, bearer_from_headers};
 use crate::error::{ApiErr, ApiResult};
 use crate::hub::{CapExceeded, SocketCaps, SocketPermit};
+use crate::ratelimit::Limit;
 use crate::state::{AppState, ClientIp, now_ms};
 use crate::telemetry::IngestOutcome;
 use axum::Json;
@@ -91,18 +94,12 @@ pub async fn ws_handler(
     }
     let bucket = ip_bucket(&ip);
     // SEC-021: counted before the token lookup, so unauthenticated floods are limited too.
-    state.check_rate(
-        &format!("ws_upgrade_ip:{bucket}"),
-        state.cfg.rl_ws_upgrade_ip_per_min,
-    )?;
+    state.limit(Limit::WsUpgradeIp, &bucket)?;
     let token = token_from_subprotocol(&headers)
         .or_else(|| bearer_from_headers(&headers))
         .ok_or_else(|| ApiErr::unauthorized("missing bearer token"))?;
     let user = authenticate_token(&state, &token).await?;
-    state.check_rate(
-        &format!("ws_upgrade_user:{}", user.user_id),
-        state.cfg.rl_ws_upgrade_user_per_min,
-    )?;
+    state.limit(Limit::WsUpgradeUser, user.user_id)?;
     let caps = SocketCaps {
         per_user: state.cfg.ws_max_per_user,
         per_ip: state.cfg.ws_max_per_ip,
@@ -224,6 +221,11 @@ async fn run_session(
     let mut revalidate = tokio::time::interval(state.cfg.ws_revalidate);
     revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revalidate.tick().await;
+    // F-45: the socket lives no longer than the access token it was opened with. A per-socket
+    // timer (no polling); a token that expired between the upgrade and here fires at once.
+    let token_left = u64::try_from(user.access_expires_at - now_ms()).unwrap_or(0);
+    let token_expiry = tokio::time::sleep(std::time::Duration::from_millis(token_left));
+    tokio::pin!(token_expiry);
     let mut last_inbound = tokio::time::Instant::now();
     let mut bad_frames = 0u32;
     // `false` once the hub dropped the revocation sender (slow consumer, handled below).
@@ -234,12 +236,21 @@ async fn run_session(
             // Revocation first: once signalled, nothing else is delivered.
             biased;
             r = &mut *revoked, if revocable => match r {
+                Ok(GoodbyeReason::ServerShutdown) => {
+                    // m-5: 1001 "going away", not a policy close: the client just reconnects.
+                    goodbye(socket, GoodbyeReason::ServerShutdown, 1001, "server shutting down").await;
+                    return;
+                }
                 Ok(reason) => {
                     goodbye(socket, reason, 1008, "session revoked").await;
                     return;
                 }
                 Err(_) => revocable = false,
             },
+            () = &mut token_expiry => {
+                goodbye(socket, GoodbyeReason::TokenExpired, 1008, "access token expired").await;
+                return;
+            }
             inbound = socket.recv() => {
                 let Some(Ok(msg)) = inbound else { return };
                 last_inbound = tokio::time::Instant::now();
@@ -658,6 +669,7 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
     }
     let names = display_names(state, &steam_ids).await?;
 
+    let mut ended_rounds: HashMap<(Uuid, i32), bool> = HashMap::new();
     // Kills in this batch are never sent live. A kill of a round that had already ended before
     // this batch (late delivery) is sent now; kills of a round ending in this batch go out with
     // its dump below; everything else waits for its `RoundEnded`.
@@ -680,13 +692,21 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         let Some(r) = round.and_then(|r| i32::try_from(r).ok()) else {
             continue; // unknown round: withhold (never leak)
         };
-        let ended: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rounds WHERE match_id = $1 AND round = $2 AND ended_at IS NOT NULL)",
-        )
-        .bind(mid)
-        .bind(r)
-        .fetch_one(&state.db)
-        .await?;
+        // m-6: one lookup per (match, round) of the batch, not one per kill.
+        let ended = match ended_rounds.get(&(*mid, r)) {
+            Some(e) => *e,
+            None => {
+                let e: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM rounds WHERE match_id = $1 AND round = $2 AND ended_at IS NOT NULL)",
+                )
+                .bind(mid)
+                .bind(r)
+                .fetch_one(&state.db)
+                .await?;
+                ended_rounds.insert((*mid, r), e);
+                e
+            }
+        };
         if ended {
             for rc in rs {
                 rc.send(state, &msg);

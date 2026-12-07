@@ -116,6 +116,7 @@ pub fn router(state: AppState) -> Router {
             delete(admin::collection_remove_item),
         )
         .route("/v1/admin/storage", get(admin::storage))
+        .route("/v1/admin/stats/telemetry", get(admin::telemetry_stats))
         .route(
             "/v1/admin/servers",
             get(admin::servers_list).post(admin::servers_register),

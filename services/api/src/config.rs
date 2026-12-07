@@ -1,9 +1,51 @@
 //! Runtime configuration, read from environment variables and validated at startup.
 
-use anyhow::{Context, bail};
 use base64::Engine;
 use std::net::SocketAddr;
 use std::time::Duration;
+
+/// Invalid or missing configuration (T2.15, m-12: a typed library error; only the binary uses
+/// `anyhow`). The message names the variable and what is wrong with it; it never contains a
+/// secret value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(pub String);
+
+pub type ConfigResult<T> = Result<T, ConfigError>;
+
+/// `format!` into a [`ConfigError`].
+macro_rules! config_err {
+    ($($arg:tt)*) => { $crate::config::ConfigError(format!($($arg)*)) };
+}
+/// Return early with a [`ConfigError`].
+macro_rules! bail {
+    ($($arg:tt)*) => { return Err($crate::config::config_err!($($arg)*)) };
+}
+pub(crate) use {bail, config_err};
+
+/// `anyhow::Context`-like helper for [`ConfigError`]: the message, then the underlying error.
+pub(crate) trait Context<T> {
+    fn context(self, msg: &str) -> ConfigResult<T>;
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T>;
+}
+
+impl<T, E: std::fmt::Display> Context<T> for Result<T, E> {
+    fn context(self, msg: &str) -> ConfigResult<T> {
+        self.map_err(|e| ConfigError(format!("{msg}: {e}")))
+    }
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T> {
+        self.map_err(|e| ConfigError(format!("{}: {e}", msg().into())))
+    }
+}
+
+impl<T> Context<T> for Option<T> {
+    fn context(self, msg: &str) -> ConfigResult<T> {
+        self.ok_or_else(|| ConfigError(msg.to_owned()))
+    }
+    fn with_context<M: Into<String>>(self, msg: impl FnOnce() -> M) -> ConfigResult<T> {
+        self.ok_or_else(|| ConfigError(msg().into()))
+    }
+}
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
@@ -13,6 +55,10 @@ pub const MIN_PART_SIZE: u64 = 5 * MIB;
 pub const MAX_PARTS: u64 = 10_000;
 /// Presigned part URLs live at most this long (SECURITY.md).
 pub const MAX_PRESIGN_TTL_S: u64 = 900;
+/// Bounds of `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (F-34): at least a minute (the engine also needs
+/// more than its reorder window + clock grace), at most the 72 h ingest age limit.
+const MIN_EVENT_AGE_MS: i64 = 60_000;
+const MAX_EVENT_AGE_MS: i64 = 72 * 3_600_000;
 
 /// Object-storage settings (`CSL_R2_*`). Maps 1:1 onto `csl_storage::R2Config`.
 #[derive(Clone)]
@@ -83,6 +129,11 @@ pub struct Config {
     pub highlight_tick: Duration,
     /// How often dirty highlight-engine snapshots are persisted (`CSL_HIGHLIGHT_SNAPSHOT_S`).
     pub highlight_snapshot_every: Duration,
+    /// F-34: the highlight engine ignores events older than this at receive time
+    /// (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`, default 600000 = 10 min, 60000..=259200000; the upper
+    /// bound is the 72 h age limit of telemetry ingest itself). Counted in
+    /// `ignored_stale` (`GET /v1/admin/stats/telemetry`).
+    pub highlight_max_event_age_ms: i64,
     /// Trust the last `X-Forwarded-For` entry as the client IP (only behind a proxy you control).
     pub trust_proxy: bool,
     /// TLS is terminated by a proxy/edge in front of the API (`CSL_TLS_TERMINATED_UPSTREAM`,
@@ -98,6 +149,10 @@ pub struct Config {
     /// Active uploads created longer ago than this no longer count towards the cap (abandoned;
     /// the bucket lifecycle aborts them) (`CSL_UPLOAD_INFLIGHT_STALE_S`, default 12 h).
     pub upload_inflight_stale: Duration,
+    /// m-8: how long `DELETE /v1/me` spends deleting the account's objects before it answers;
+    /// what is left stays queued for the maintenance job. Below the 30 s request timeout so a
+    /// slow store never turns an erasure into a 504. Not an environment variable (tests).
+    pub account_delete_inline_budget: Duration,
 
     pub access_ttl_s: u64,
     pub refresh_ttl_s: u64,
@@ -176,11 +231,15 @@ impl Config {
             auto_migrate: true,
             highlight_tick: Duration::from_millis(500),
             highlight_snapshot_every: Duration::from_secs(5),
+            highlight_max_event_age_ms: csl_highlights::EngineConfig::default()
+                .ingest
+                .max_event_age_ms,
             trust_proxy: false,
             tls_terminated_upstream: false,
             maintenance: crate::maintenance::MaintenanceConfig::default(),
             upload_inflight_max_bytes: 256 * GIB,
             upload_inflight_stale: Duration::from_secs(12 * 3600),
+            account_delete_inline_budget: Duration::from_secs(10),
             access_ttl_s: 15 * 60,
             refresh_ttl_s: 60 * 24 * 3600,
             device_code_ttl_s: 600,
@@ -207,12 +266,20 @@ impl Config {
         }
     }
 
-    pub fn from_env() -> anyhow::Result<Self> {
+    /// The highlight engine configuration: library defaults plus the `CSL_HIGHLIGHT_*`
+    /// overrides (F-34).
+    pub fn highlight_engine_config(&self) -> csl_highlights::EngineConfig {
+        let mut e = csl_highlights::EngineConfig::default();
+        e.ingest.max_event_age_ms = self.highlight_max_event_age_ms;
+        e
+    }
+
+    pub fn from_env() -> ConfigResult<Self> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
     /// Build from any key lookup (env in production, a map in tests).
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> ConfigResult<Self> {
         let req = |k: &str| {
             get(k)
                 .filter(|v| !v.trim().is_empty())
@@ -223,12 +290,12 @@ impl Config {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
-        fn num<T: std::str::FromStr>(k: &str, v: Option<String>, default: T) -> anyhow::Result<T> {
+        fn num<T: std::str::FromStr>(k: &str, v: Option<String>, default: T) -> ConfigResult<T> {
             match v {
                 None => Ok(default),
                 Some(s) => s
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid value for {k}: {s:?}")),
+                    .map_err(|_| config_err!("invalid value for {k}: {s:?}")),
             }
         }
 
@@ -269,7 +336,7 @@ impl Config {
                         format!("invalid steam id {s:?} in CSL_BOOTSTRAP_ADMIN_STEAM_IDS")
                     })
                 })
-                .collect::<anyhow::Result<_>>()?;
+                .collect::<ConfigResult<_>>()?;
         }
         c.r2 = parse_r2(&opt)?;
         if let Some(v) = opt("CSL_ADMIN_DIR") {
@@ -294,6 +361,11 @@ impl Config {
             opt("CSL_HIGHLIGHT_SNAPSHOT_S"),
             5,
         )?);
+        c.highlight_max_event_age_ms = num(
+            "CSL_HIGHLIGHT_MAX_EVENT_AGE_MS",
+            opt("CSL_HIGHLIGHT_MAX_EVENT_AGE_MS"),
+            c.highlight_max_event_age_ms,
+        )?;
         c.trust_proxy = matches!(opt("CSL_TRUST_PROXY").as_deref(), Some("1" | "true"));
         if let Some(v) = opt("CSL_TLS_TERMINATED_UPSTREAM") {
             c.tls_terminated_upstream = parse_bool("CSL_TLS_TERMINATED_UPSTREAM", &v)?;
@@ -390,7 +462,7 @@ impl Config {
         Ok(c)
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> ConfigResult<()> {
         let url = url::Url::parse(&self.public_base_url)
             .with_context(|| "CSL_PUBLIC_BASE_URL is not a valid URL")?;
         let host = url.host_str().context("CSL_PUBLIC_BASE_URL has no host")?;
@@ -403,8 +475,8 @@ impl Config {
         if url.path() != "/" && !url.path().is_empty() {
             bail!("CSL_PUBLIC_BASE_URL must not contain a path");
         }
-        if self.default_part_size < MIN_PART_SIZE {
-            bail!("CSL_PART_SIZE_BYTES must be at least 5 MiB");
+        if self.default_part_size < MIN_PART_SIZE || self.default_part_size > 5 * GIB {
+            bail!("CSL_PART_SIZE_BYTES must be 5 MiB..=5 GiB (the S3/R2 part size limits)");
         }
         if self.presign_ttl_s == 0 || self.presign_ttl_s > MAX_PRESIGN_TTL_S {
             bail!("CSL_PRESIGN_TTL_S must be 1..=900");
@@ -429,6 +501,15 @@ impl Config {
                  browsers ignore HSTS on plain http"
             );
         }
+        if !(MIN_EVENT_AGE_MS..=MAX_EVENT_AGE_MS).contains(&self.highlight_max_event_age_ms) {
+            bail!(
+                "CSL_HIGHLIGHT_MAX_EVENT_AGE_MS must be {MIN_EVENT_AGE_MS}..={MAX_EVENT_AGE_MS} \
+                 (1 min .. 72 h)"
+            );
+        }
+        self.highlight_engine_config()
+            .validate()
+            .map_err(|e| config_err!("invalid highlight engine configuration: {e}"))?;
         if self.access_ttl_s == 0 || self.refresh_ttl_s <= self.access_ttl_s {
             bail!("token TTLs invalid: refresh must outlive access");
         }
@@ -442,7 +523,7 @@ impl Config {
     }
 }
 
-fn parse_bool(name: &str, v: &str) -> anyhow::Result<bool> {
+fn parse_bool(name: &str, v: &str) -> ConfigResult<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
@@ -452,7 +533,7 @@ fn parse_bool(name: &str, v: &str) -> anyhow::Result<bool> {
 
 /// `CSL_R2_*`: nothing set -> `None`; anything set -> everything required must be set, with a
 /// message naming each missing variable (fail fast at startup, never a half-configured store).
-fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<R2Config>> {
+fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> ConfigResult<Option<R2Config>> {
     const ALL: [&str; 7] = [
         "CSL_R2_ACCOUNT_ID",
         "CSL_R2_ENDPOINT",
@@ -518,10 +599,10 @@ fn parse_r2(opt: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<R2Co
 }
 
 /// 32 bytes as 64 hex chars or base64 (standard or URL-safe, padded or not).
-pub fn parse_secret_key(s: &str) -> anyhow::Result<[u8; 32]> {
+pub fn parse_secret_key(s: &str) -> ConfigResult<[u8; 32]> {
     let s = s.trim();
     let bytes = if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(s)?
+        hex::decode(s).context("CSL_SECRET_KEY is not valid hex")?
     } else {
         let t = s.trim_end_matches('=');
         base64::engine::general_purpose::STANDARD_NO_PAD
@@ -531,7 +612,7 @@ pub fn parse_secret_key(s: &str) -> anyhow::Result<[u8; 32]> {
     };
     bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("CSL_SECRET_KEY must decode to exactly 32 bytes"))
+        .map_err(|_| config_err!("CSL_SECRET_KEY must decode to exactly 32 bytes"))
 }
 
 #[cfg(test)]

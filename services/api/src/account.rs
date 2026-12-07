@@ -37,6 +37,7 @@ use crate::audit;
 use crate::auth::{AuthUser, require_recent_login, revoke_user_families};
 use crate::clips::{CLIP_COLS, clip_from_row};
 use crate::error::{ApiErr, ApiResult};
+use crate::ratelimit::Limit;
 use crate::state::{AppState, now_ms};
 use axum::Json;
 use axum::extract::State;
@@ -63,7 +64,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// `GET /v1/me/export`
 pub async fn export(State(state): State<AppState>, user: AuthUser) -> ApiResult<Response> {
-    state.check_rate(&format!("account_export:{}", user.user_id), 2)?;
+    state.limit(Limit::AccountExportUser, user.user_id)?;
     let u = sqlx::query(
         "SELECT steam_id, display_name, avatar_url, created_at, last_login_at FROM users WHERE id = $1",
     )
@@ -296,7 +297,7 @@ async fn export_matches(state: &AppState, steam: i64) -> Result<Vec<AccountMatch
 
 /// `DELETE /v1/me` — `204`. See the module docs for the stages.
 pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
-    state.check_rate(&format!("account_delete:{}", user.user_id), 3)?;
+    state.limit(Limit::AccountDeleteUser, user.user_id)?;
     // SEC-204: irreversible, so a stolen (still valid) access token alone is not enough.
     require_recent_login(&user)?;
     let uid = user.user_id;
@@ -382,8 +383,31 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<
         .await?;
     tx.commit().await?;
 
-    // Stage 3: delete the objects now; leftovers are retried by the maintenance hook.
-    let left = delete_queued(&state, &keys).await?;
+    // Stage 3: delete the objects now, within a time budget (m-8: a user with many clips or
+    // a slow store must not hit the request timeout after the account is already gone);
+    // leftovers stay queued and are retried by the maintenance hook. Cancelling mid-way is
+    // safe: a key's queue row is removed only after its object is gone.
+    let left = match tokio::time::timeout(
+        state.cfg.account_delete_inline_budget,
+        delete_queued(&state, &keys),
+    )
+    .await
+    {
+        Ok(left) => left?,
+        Err(_) => {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pending_object_deletions WHERE object_key = ANY($1)",
+            )
+            .bind(&keys)
+            .fetch_one(&state.db)
+            .await?;
+            tracing::info!(
+                objects_pending = left,
+                "account deletion: object deletion continues in the background job"
+            );
+            usize::try_from(left).unwrap_or(0)
+        }
+    };
     audit::record(
         &state,
         None,

@@ -30,6 +30,9 @@ cap), `not_mp4` (400 on upload complete). With `CSL_TLS_TERMINATED_UPSTREAM=true
 carries `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 T2.9 (F-27) `reason: quarantined` (409 on `POST /v1/clips/{id}/upload` and on the admin
 download of a quarantined clip).
+T2.15 (m-25): the `reason` vocabulary is the shared enum `csl_contracts::api::ApiReason` (decode
+it next to `ApiError` with `ApiErrorReason`); unknown strings decode as `unknown`, so adding a
+reason is additive. The server emits reasons only through that enum.
 Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page<T>`.
 
 | Method & path | Auth | Request → Response |
@@ -46,7 +49,7 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `POST /v1/auth/logout` | user | 204, revokes the refresh family (its open sockets get `Goodbye{session_revoked}` at once, F-31) |
 | `GET /v1/me` | user | → `Me` |
 | `GET /v1/me/export` | user, 2/min | → `AccountExport` (`format_version` 2; profile, clips, sessions, highlights; SEC-208, additive: `clip_states` (review status/note/time, `has_thumbnail`, `sha256_verification`, `quarantined_at` per clip), `audit` (own actions with their IP; actions others took on the account, `by_me: false`, without actor or IP; ≤ 10 000), `matches` (rosters naming the caller's SteamID: own team, teams and scores, round winners; ≤ 5 000), `telemetry_events_count`; `Content-Disposition: attachment`) |
-| `DELETE /v1/me` | user, **recent login** (session ≤ 10 min old, else 403 `reauth_required`, SEC-204) | 204: revokes sessions (open sockets get `Goodbye{session_revoked}` at once, F-31), deletes clips/objects/rows and the highlights detected for the SteamID (SEC-207), anonymises audit (actor, IP, `steam_id`/`owner`/`editor` details; SEC-009/207); tournament telemetry and match rosters are kept (see SECURITY.md); 409 for the last admin |
+| `DELETE /v1/me` | user, **recent login** (session ≤ 10 min old, else 403 `reauth_required`, SEC-204) | 204: revokes sessions (open sockets get `Goodbye{session_revoked}` at once, F-31), deletes clips/objects/rows and the highlights detected for the SteamID (SEC-207), anonymises audit (actor, IP, `steam_id`/`owner`/`editor` details; SEC-009/207); tournament telemetry and match rosters are kept (see SECURITY.md); object deletion runs for at most 10 s inside the request (T2.15, m-8), the rest is finished by the maintenance job (the account and its rows are gone either way); 409 for the last admin |
 | `POST /v1/clips` | user | `RegisterClipRequest` → 201 `ClipMetadata` / 200 (same id, same owner) / 409 `ClipConflict` (`duplicate_clip`, same sha256 among the owner's clips whose hash is not disproven: pending, verified or error count, `mismatch` does not, F-27) / 409 `ApiError` `conflict` (id owned by another user) / 400 (manual highlight with non-manual kinds). `match_context` is rebuilt from the server's match row (roster members only), incl. `map` (F-19; absent when the server did not report one; a client-sent `map` is discarded) |
 | `GET /v1/clips?cursor=&limit=` | user | → `Page<ClipMetadata>` (own clips) |
 | `GET /v1/clips/{id}` | owner/editor | → `ClipMetadata` |
@@ -55,8 +58,8 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 | `POST /v1/clips/{id}/thumbnail/complete` | owner | 204 (HEAD: present, `image/jpeg`, 128 B..512 KiB; SEC-209: a ranged read of the first 16 bytes must be a JPEG SOI + JFIF (APP0) or Exif (APP1) header → `has_thumbnail`); 409 not uploaded or quarantined; 400 wrong object (deleted) |
 | `POST /v1/clips/{id}/upload` | owner, per-user limited | `CreateUploadRequest` → `CreateUploadResponse` (409 `reason: quarantined` for a quarantined clip, F-27; resumes an active upload; `completed_parts` lists only parts stored with the planned size). Quota tiers (SEC-007): player 5 GiB stored / 5 GiB per 24 h, rostered (on a CSL match roster) 50 GiB / 20 GiB, staff unlimited → 413 / 429. Global cap on the declared bytes of all active uploads (`CSL_UPLOAD_INFLIGHT_MAX_BYTES`, F-25) → 429 `rate_limited`, `reason: upload_capacity`, `Retry-After: 60` (a resume is never refused). T2.13a (M-1): two-phase; the checks reserve the upload (`uploads.state = 'creating'`, counted by every cap) in a short transaction, the provider session is created with no lock or connection held, then recorded; a provider failure releases the reservation (502 `storage_error`); a clip deleted meanwhile → 409; orphaned reservations are aborted by the maintenance prune after 10 min |
 | `POST /v1/uploads/{id}/parts` | owner, per-user limited | `PresignPartsRequest` → `PresignPartsResponse` (each URL signs `content-length` = planned part size: all parts `part_size` ≥ 5 MiB, the last the remainder) |
-| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`). F-25: `HEAD` size must equal `size_bytes`, then a ranged read of the first KiB must be an MP4 (`ftyp` with an MP4 brand + a plausible next box); otherwise the object is deleted, the upload aborted and 400 `validation_failed` `reason: not_mp4`. `sha256` is **not** hashed here: it stays client-declared until the asynchronous verifier (F-27, see "Upload integrity" below) checks it |
-| `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent) |
+| `POST /v1/uploads/{id}/complete` | owner, per-user limited | `CompleteUploadRequest` → `ClipMetadata` (idempotent, also after a provider-side completion; part sizes/ETags checked against `ListParts` first, 400 + `part_number` on a mismatch; resolves a pending `highlight_id`). F-25: `HEAD` size must equal `size_bytes`, then a ranged read of the first KiB must be an MP4 (`ftyp` with an MP4 brand + a plausible next box); otherwise the object is deleted, the upload aborted and 400 `validation_failed` `reason: not_mp4`. 409 `conflict` if the upload was aborted (also by a concurrent abort, m-2). `sha256` is **not** hashed here: it stays client-declared until the asynchronous verifier (F-27, see "Upload integrity" below) checks it |
+| `DELETE /v1/uploads/{id}` | owner | 204 abort (idempotent); 409 once completed. T2.15 (m-2): complete and abort race safely: each only changes an upload that is still active, so whichever commits first wins and the other gets 409 (complete of an aborted upload) or 409 (abort of a completed one) |
 | `GET /v1/realtime` | user (WS) | `ClientMessage` ⇄ `ServerMessage` [realtime]; token in `Sec-WebSocket-Protocol: csl.v1, bearer.<token>` (or `Authorization: Bearer`); **`?access_token=` is refused with 400** (SEC-013). 429 `rate_limited` + `Retry-After` over the upgrade rate or socket caps (SEC-021, §3) |
 | `GET /v1/matches/live` | user | → `Option<LiveMatch>` (`null` when the caller is on no live roster, staff included; `LiveTeam.alive` always omitted, ADR-0012/0012a; `map` when the server reported one, F-19) |
 | `POST /v1/telemetry/batch` | HMAC (server) | `TelemetryBatch` [telemetry] → `TelemetryAck {accepted, duplicates, ignored}` (≤ 1 MiB). `match_started.map` (F-19) optional; when present it must satisfy `is_valid_map_name` (1–64 printable chars) else 400; stored on the match, a later start without `map` keeps it |
@@ -83,6 +86,10 @@ it again is refused (409 `reason: quarantined`; delete and re-register), an audi
 `clip.quarantine` records the declared and actual hashes, and the owner's open sockets get
 `clip_quarantined{clip_id, reason:"sha256_mismatch"}`. Consumers must not treat `sha256` as
 proof of content unless `sha256_verification` is `verified`.
+Verifier liveness (T2.15, m-3/m-4): a claimed clip's lease accounts for its place in the batch;
+a panicking run is logged and retried at the next interval; `GET /v1/admin/storage` reports the
+backlog (`sha256_pending`, `sha256_oldest_pending_at`) so a verifier that is not running is
+visible (alert when the oldest pending clip is more than a few minutes old).
 
 Admin (`editor` or `admin` role):
 
@@ -100,7 +107,8 @@ Admin (`editor` or `admin` role):
 | `POST /v1/admin/collections/{id}/items` | editor | `AddCollectionItemRequest` → 201 `Collection` (409 duplicate; 404 unknown or quarantined clip) |
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
-| `GET /v1/admin/storage` | admin | → `StorageAnalytics` |
+| `GET /v1/admin/storage` | admin | → `StorageAnalytics` (T2.15, additive: `sha256_pending` = uploaded clips awaiting sha256 verification, `sha256_oldest_pending_at` = the oldest one's `uploaded_at`, Unix ms, omitted when none) |
+| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local (F-08d); 404 when no engine is attached |
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |
@@ -118,7 +126,10 @@ header's secret is used, so a forged header fails with 401). Replay semantics (A
 events are deduplicated by `event_id` and by `(server_id, secret epoch, seq)`; a batch that is
 partly or fully replayed is **200** with those events counted in `duplicates`; unseen lower
 `seq` values are accepted (reordering/retries), bounded guards use `REPLAY_WINDOW` (1024).
-Unknown event kinds are not stored and are counted in `ignored`. Match identity is
+Unknown event kinds are not stored and are counted in `ignored`. The highlight engine additionally ignores
+(but ingest still stores) events older than `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (default 10 min) at
+receive time, e.g. a plugin replaying spilled telemetry after a long outage; see
+`GET /v1/admin/stats/telemetry` (F-34). Match identity is
 `(server_id, match_key)`; plugins should use globally unique keys (UUIDs recommended).
 
 ## 3. Realtime WebSocket
@@ -151,6 +162,13 @@ instance that performed the revocation (F-08d); every socket also re-checks its 
 `CSL_WS_REVALIDATE_S` (default 60 s, 1..=3600) as the backstop for revocations on another
 instance and for session expiry. A socket whose session was revoked between the upgrade and its
 registration is closed right after `hello`.
+Access-token expiry (T2.15, F-45): a socket lives no longer than the access token it was opened
+with (15 min, `CSL_ACCESS_TTL_S`). A per-socket timer sends `goodbye{token_expired}` at the
+token's `expires_at` and closes with code 1008; the desktop refreshes its token and reconnects
+at once (no backoff). The session (refresh family) is unaffected.
+Graceful shutdown (T2.15, m-5): on SIGTERM/Ctrl-C the server sends `goodbye{server_shutdown}`
+to every open socket and closes it with code 1001 (going away) before draining HTTP requests;
+clients reconnect with backoff (to another instance behind the load balancer).
 Unknown message types on either side deserialize to `unknown` and are ignored.
 ADR-0012 / ADR-0012a (SEC-202, T2.13a): **every** subscriber, staff included, gets the player view:
 no `LiveTeam.alive` ever, `match_update` only on match/round boundaries, and `feed_event`s only
