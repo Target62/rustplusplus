@@ -556,3 +556,63 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Lead applies RE-1..RE-3; Agent 08 implements.
 2. Agent 11 reviews the implementation PR against RC-1..RC-10 and RE-1..RE-4, and re-verifies the
    SECURITY.md rows.
+
+## 2026-12-07 — T2.57 ADR-0017 implementation review (Agent 08, T2.55)
+
+### Tasks completed
+* Merged `worktree-agent-acd8f6cfb064fc2a5` (`0de94dd`..`10f940a`) `--no-ff` onto the
+  integration branch at `337d94a` (merge `da46929`, no conflicts). Reviewed it against ADR-0017
+  (amended, RE-1..RE-4) and my §7 checklist.
+* **Verdict: approve to merge.** No fix is required before merge. Conformance table, findings
+  I-01..I-06 and the mutation results are in the review section.
+  * I-01 (Low, test adequacy): the RC-5 (b) share lock has no deterministic test.
+  * I-02 (Info): the key lifetime can reach about 3G in an idle process, not 2G.
+  * I-03..I-06 (Info): the clamp committed in the (d) branch, zeroization of temporaries,
+    counters only on the prune tick, and origin reachability under legacy proxy trust.
+* SECURITY.md: the three ADR-0017 rows now say "implemented (T2.55), default off", re-verified
+  against the code.
+
+### Files created/modified
+* `docs/reviews/adr-0017-design-review-2026-12-07.md`: new section "T2.57 implementation review".
+* `SECURITY.md`: the three ADR-0017 rows.
+* This report.
+
+### Tests performed + results
+* `cargo test -p csl-api --test t255_refresh_window`: `test result: ok. 29 passed; 0 failed`.
+* `cargo test -p csl-api` (all targets, PostgreSQL 16, no S3 emulator): 261 passed, 0 failed,
+  1 ignored.
+* `cargo fmt --all --check` exit 0. `cargo clippy -p csl-api --all-targets -- -D warnings` clean.
+  `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`.
+* Throwaway tests (not committed), 9 passed. They cover:
+  * replay after logout and after revoke-all;
+  * a replay from another bucket, then from the right one;
+  * v4-mapped addresses, public and private;
+  * a deterministic rotation-vs-replay order;
+  * 12 concurrent replays;
+  * a forged epoch after a restart;
+  * concurrent first use from two buckets;
+  * the key ring's hold time.
+* Mutations M1, M2, M3, M6, M7, M8, M9: all caught. M1 is caught only incidentally by the
+  agent's suite (I-01).
+* Not run: the Windows check and the pnpm suites (no desktop, admin or capture code changed),
+  and the S3-emulator tests.
+
+### Outstanding issues
+* I-01: no deterministic test for the RC-5 (b) share lock.
+* I-02: the key-lifetime text says 2G; the worst case is about 3G.
+
+### Dependencies on other agents
+* **Agent 08:** add the deterministic T1/T2 rotation-vs-replay test (I-01, sketch in the review).
+  Optionally tighten the key ring (I-02).
+* **Lead / Agent 01:** optionally amend ADR-0017 Decision 3 ("gone after 2G" to "about 3G when
+  idle") unless I-02 is fixed. Apply Agent 08's API.md text, and note there that with the window
+  off every reuse is `outside_window`.
+* **Agent 13:** runbook gate (Agent 08's text) plus two items:
+  * the API port must be reachable only through the proxy (Caddy and Fly too, I-06);
+  * prune must stay enabled while the window is on (I-05).
+
+### Recommended next steps
+1. Lead merges `worktree-agent-acd8f6cfb064fc2a5` and this branch (or this branch alone: it
+   contains that merge).
+2. Agent 08 adds the I-01 test in its next backend task.
+3. Keep `CSL_REFRESH_GRACE_S=0` until Agent 13's gate has passed for the deployment.
