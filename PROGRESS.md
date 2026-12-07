@@ -17,15 +17,23 @@ round 3 has been closing the round-3 items and building the operational pieces a
   ADR-0017 idempotent retry window implemented (T2.55), reviewed (T2.57: approve) and merged,
   **default off**; follow-ups F-73/F-74 done; enabling it is gated by the runbook in
   `infra/deploy/README.md` (verified client-IP resolution, API reachable only through the proxy).
+* Operations: stuck-upload reaper (F-77), every API variable documented in `env.example` (the CI
+  reference check was failing and now passes), one `crashes` folder with an "Open crash folder"
+  action in the desktop, replay-memory guidance per profile (P-H6, estimate until Windows data).
+* ADR-0018 (running more than one API instance) designed, reviewed three times by Agent 11 and
+  accepted; not implemented (F-82). The pilot runs one instance, which is the default.
+* Code-review minors closed: m-15, m-19, m-20, m-22, n-1 (new `crates/csl-clock`); TASKS.md was
+  re-triaged against the code (T2.61: 16 stale entries confirmed done).
+* Benchmarks H1/H2/H8 re-run three times each on a quiet host: all reproduce (T2.71).
 * Release guards: `dev-loopback` refused in any release-profile build (uploader and desktop);
   `serde_json` 1.0.157 (RUSTSEC-2026-0649).
 
 ## Verified state (lead re-runs, 2026-12-07; details in TESTING.md)
-* `CSL_REQUIRE_S3=1 cargo test --workspace` (PostgreSQL 16 + moto): 755 passed, 0 failed,
-  12 ignored (csl-api 264 after T2.58); fmt and clippy `-D warnings` clean; Windows-target check for csl-capture/csl-audio OK.
+* `CSL_REQUIRE_S3=1 cargo test --workspace` (PostgreSQL 16 + moto): 765 passed, 0 failed,
+  8 ignored (full run at 35fbc5f; later merges re-verified per crate); fmt and clippy `-D warnings` clean; Windows-target check for csl-capture/csl-audio OK.
 * `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0` (now safe to run concurrently).
-* apps/admin: 306 tests, build OK, a11y 0 violations on every page. apps/desktop: 390 tests,
-  build OK (no dev fixtures in the bundle), a11y no serious/critical; desktop core 94 tests;
+* apps/admin: 315 tests, build OK, a11y 0 violations on every page. apps/desktop: 405 tests,
+  build OK (no dev fixtures in the bundle), a11y no serious/critical; desktop core 97 tests;
   `cargo audit` 0 vulnerabilities and `cargo deny` all ok for the desktop lock.
 * Not verifiable here: all Windows runtime paths (WGC, MF encoders, WASAPI), Windows builds of
   crates using `aws-lc-sys` (F-69), the C# plugin compile, live R2, live Steam OpenID, GitHub
@@ -35,7 +43,8 @@ round 3 has been closing the round-3 items and building the operational pieces a
 Round 3 (2026-12-07): open items are Info-level and tracked (SEC-304..313 mostly closed since).
 Review 2026-12-07 of T2.32-T2.39: 0 critical, 0 high, 2 medium (fixed), 6 low (fixed or
 documented), 7 nit. ADR-0017 design reviews T2.45 and T2.51: approved with required changes, all
-applied to the ADR.
+applied to the ADR. ADR-0017 implementation review T2.57: approve. ADR-0018 design reviews
+T2.68/T2.70/T2.73: approved with required changes, all applied (T2.69/T2.72/T2.74).
 
 ## Environment facts (dev container)
 * Linux x86_64, 4 vCPU, 15 GB RAM. Rust stable + `x86_64-pc-windows-msvc` std (type-check only;
