@@ -37,6 +37,12 @@ hardware (see PROGRESS.md).
 - Recorder audio: the Voice track captures every running voice app listed in
   `audio.voice_process_names` (up to 4, mixed with a −1 dBFS limiter); apps starting or quitting
   mid-recording are added or removed without restarting the track.
+- API: ADR-0018 phase 1a, inactive in the default `single` mode: cross-instance bus over
+  PostgreSQL `NOTIFY` with a re-run on a full notification queue, listener with heartbeat and
+  readiness (`/health/ready` 503 "cluster bus unavailable" only in `postgres` mode), catch-up.
+- Desktop: the voice apps setting explains that up to 4 apps are recorded and a game launcher
+  never is. Recorder: the "audio feed stopped" log line carries wake-ups/s, emission lateness,
+  limiter counts and voice input counts.
 
 ### Changed
 - One handler-name vocabulary (`csl_contracts::audio_names`) shared by the recorder and backend.
