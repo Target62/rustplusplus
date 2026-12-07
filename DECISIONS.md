@@ -895,9 +895,11 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Proposed (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; needs lead approval) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73) · 2026-12-07
 
 Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74.
+
+Lead decision (2026-12-07): accepted. I checked the T2.74 text of RE-18, RE-19 and RE-20 against addendum B.6 of the review; it matches. The default stays `CSL_CLUSTER_MODE=single` and the deploy files keep exactly one instance until phase 3, whose gate is review §12 items 1-16 plus an Agent 11 implementation review of each phase. Open point carried into the phase-2 implementation review (not a condition): a flagged `hb` delayed more than about 55 s after the queue drains can let catch-up steps 2-3 miss an un-notified `hl`/`in` (T2.74 report); `rf` is unaffected. Agent 08 should either make the receiver use a `t_lost` no later than the sender's first un-notified commit, or Agent 11 accepts the backstops in that review.
 
 Review note: Agent 11 reviewed the first version
 (`docs/reviews/adr-0018-design-review-2026-12-07.md`, findings D18-01..D18-15, code read at
