@@ -1842,3 +1842,105 @@ cargo test                        lib: ok. 88 passed; fixtures_up_to_date: ok. 2
 ### Recommended next steps
 - Once Agent 02 reports real values, Agent 10 can cross-check the About row against the perf
   tool's p95/p99 for BENCHMARKS H4.
+
+## 2026-12-07 — T2.49: D17-09 rotated tokens survive a credential-store failure; 408 refresh handling
+
+### Tasks completed
+- **Bug fixed (D17-09).** `Auth::set_tokens` used to return an error and keep the old refresh
+  token in memory when the OS credential store write failed; the next refresh then presented the
+  spent token (reuse, the whole family revoked, signed out everywhere). Now a pair received
+  from the server replaces the in-memory pair unconditionally (`set_tokens` is infallible):
+  - the failure is logged with the store's error only (never a token value): `warn` on the
+    first failure, `debug` while it keeps failing;
+  - the spent token still in the store is removed (`clear`), so a restart cannot present it
+    (a restart then simply needs a new sign-in instead of tripping reuse detection);
+  - `Auth::subscribe_unsaved()` (watch channel) flips to `true`; the core shows one warning
+    toast per failure episode, "Couldn't save your sign-in" / "You're still signed in, but
+    Windows couldn't store your sign-in. CSL Capture keeps trying; if it can't, you may need to
+    sign in again after restarting." (`core::sign_in_not_saved_notice`, delivered through the
+    round gate like other non-urgent notices);
+  - the write is retried on the next token request at least `PERSIST_RETRY` (30 s) later, and
+    on every rotation; success logs at `info` and resets the state; sign-out resets it.
+  - The device-code sign-in (also single use) now completes when the store fails, with the
+    same warning, instead of reporting `Failed` and losing the issued pair.
+  - `AuthError::Store` is gone (no longer produced).
+- **408 / transient refresh failures.** Transport errors, 408, 425, 429 and 5xx from
+  `POST /v1/auth/refresh` are transient (`AuthError::is_transient`, same set as the uploader's
+  retry set): no sign-out, and **no automatic retry with the same token**, because a 408 (the
+  server's `TimeoutLayer`) or a lost response may follow a committed rotation, and under today's
+  server rules the same token again is reuse. The failure is stored as a 5 s backoff
+  (`REFRESH_BACKOFF`): every caller queued on the single flight, and every caller within the
+  backoff, gets the same error without a new request; a still valid access token (inside the
+  60 s refresh margin) keeps being handed out meanwhile. The next token request after the
+  backoff decides whether to refresh again. Documented in the `auth.rs` module docs; ADR-0017's
+  retry window will change this (an immediate same-token retry becomes safe).
+  - Bug found on the way: the uploader's token provider mapped any non-transport refresh
+    failure (503, 429, …) to `BackendError::Auth`, which pauses items as "sign in again". It now
+    maps transient statuses to a retryable `BackendError::api(status, …)` (`uploader_error`).
+- **Single flight.** Already enforced: the session mutex is held for the whole refresh, and the
+  existing test covered 8 concurrent successful callers. Missing was the failure case (queued
+  callers would each have sent their own refresh with the same token after a failure); now
+  covered by the backoff and a test. Also, `authed()` now invalidates the access token only if
+  it is still the one that got the 401 (`invalidate_access_if`), so a concurrent 401 cannot
+  discard a token another caller just refreshed and force a second rotation.
+
+### Files modified
+- `apps/desktop/src-tauri/src/auth.rs` — fix, backoff, `is_transient`, `uploader_error`,
+  `invalidate_access_if`, module docs; FakeApi gained reuse detection, a configurable refresh
+  status (optionally committing first) and `me` bearer recording; 5 new tests.
+- `apps/desktop/src-tauri/src/core.rs` — `sign_in_not_saved_notice`, subscription to
+  `subscribe_unsaved`, 1 new test.
+- `apps/desktop/src-tauri/src/token_store.rs` — test-only `FlakyStore` (shared state, writes can
+  fail).
+- `apps/desktop/src/components/Toaster.test.tsx` — the warning arrives over
+  `app://notification` and renders as a warning toast.
+
+### Tests performed
+New Rust tests: `store_failure_after_rotation_keeps_the_new_tokens` (new access token used for
+the next request, next refresh presents R1 not R0, fake server's reuse detection never fires,
+warning reported once, store cleared, throttled retry then success, captured logs at TRACE
+contain no token value), `device_sign_in_completes_when_the_store_fails`,
+`refresh_408_is_transient_and_not_retried_with_the_same_token` (8 concurrent callers → 1
+request, no request during backoff, uploader maps 408 to retryable/non-auth, valid access token
+used meanwhile, refresh again after the backoff), `refresh_408_after_a_committed_rotation_is_
+reuse_on_the_next_refresh` (documents today's limit), `concurrent_callers_share_a_failed_refresh`
+(503 and transport), `core::unsaved_sign_in_is_reported_as_a_warning`.
+```
+src-tauri: cargo fmt --check                        clean
+cargo clippy --all-targets -- -D warnings           Finished `dev` profile (no warnings)
+cargo test                                          lib: ok. 94 passed; 0 failed
+                                                    fixtures_up_to_date: ok. 2 passed
+pnpm install --frozen-lockfile                      Done
+pnpm typecheck                                      tsc -b --noEmit (clean)
+pnpm lint                                           exit 0; All matched files use Prettier code style!
+pnpm test                                           Test Files 21 passed (21)  Tests 390 passed (390)
+pnpm build                                          OK: no dev fixture data in the production bundle.
+```
+
+### Commits
+| Commit | Summary |
+|---|---|
+| 0dfc058 | desktop: keep rotated tokens when the credential store fails (D17-09) |
+| 11d1f8a | desktop: test the sign-in-not-saved warning toast |
+
+### Outstanding issues
+- A 408 (or lost response) after a committed rotation still ends in reuse on the next refresh
+  (test `refresh_408_after_a_committed_rotation_is_reuse_on_the_next_refresh`). Only the
+  ADR-0017 retry window fixes that; the client side then needs: retry once immediately with the
+  same token within the window, keep the 5 s shared backoff for everything else.
+- If the credential store stays broken, the session lasts only as long as the process.
+- The `keyring` error text is logged as is; it carries no secret, but it is OS text.
+- Not run: `cargo check --target x86_64-pc-windows-msvc` for the desktop crate (not in the
+  task's verification list; the Windows-only `CredentialManagerStore` was not changed).
+
+### Dependencies on other agents
+- Agent 09 (admin): RC-10 asks for 408 in its refresh retry set too; the same caution applies
+  (no same-token retry before ADR-0017 ships).
+- Lead/API: when the ADR-0017 window lands, tell Agent 07 the grace period G so the client can
+  retry within it.
+
+### Recommended next steps
+- After ADR-0017 is implemented: one immediate same-token retry on 408/transport/5xx inside
+  the window, with a test against the server's real behaviour.
+- Consider a persistent status flag (not only a toast) for "sign-in not saved" if the lead wants
+  it on the Account screen; that needs an `AppStatus` field in `csl-contracts` (ADR).
