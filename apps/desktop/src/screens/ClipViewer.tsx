@@ -34,6 +34,7 @@ import {
   formatLabel,
   isManual,
   kindLabel,
+  mixVoiceNote,
   peakOffsetSeconds,
   hubLabel,
   uploadLabel,
@@ -405,16 +406,20 @@ export function ClipViewer({ id }: { id: string }) {
               <p className="eyebrow">Audio tracks</p>
               {clip.audio_tracks.length > 0 ? (
                 <ul className="tracks">
-                  {clip.audio_tracks.map((t) => (
-                    <li key={t.index}>
-                      <span className="tracks__idx tabular">{t.index + 1}</span>
-                      <span className="tracks__role">{ROLE_LABEL[t.role]}</span>
-                      <span className="subtle tabular">
-                        {t.codec.toUpperCase()} · {t.channels === 1 ? 'Mono' : 'Stereo'} ·{' '}
-                        {t.bitrate_kbps} kbps
-                      </span>
-                    </li>
-                  ))}
+                  {clip.audio_tracks.map((t) => {
+                    const note = mixVoiceNote(t);
+                    return (
+                      <li key={t.index}>
+                        <span className="tracks__idx tabular">{t.index + 1}</span>
+                        <span className="tracks__role">{ROLE_LABEL[t.role]}</span>
+                        <span className="subtle tabular">
+                          {t.codec.toUpperCase()} · {t.channels === 1 ? 'Mono' : 'Stereo'} ·{' '}
+                          {t.bitrate_kbps} kbps
+                        </span>
+                        {note && <span className="tracks__note">{note}</span>}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : (
                 <p className="side-card__hint">No audio was recorded.</p>

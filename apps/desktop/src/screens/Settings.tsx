@@ -737,7 +737,7 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
         </Row>
         <Row
           label="Voice in the mix"
-          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms."
+          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms. On: while “Upload voice tracks” is off, clips whose only audio is that mix are not uploaded."
         >
           {({ id }) => (
             <Toggle
@@ -1129,7 +1129,7 @@ function UploadsSection({
       </Row>
       <Row
         label="Upload voice tracks"
-        description="Off: voice chat and microphone tracks are removed from the copy that is uploaded; your local clip keeps them. On: anyone who can watch the clip online can hear your comms."
+        description="Off: voice chat and microphone are removed from the copy that is uploaded, including a game-audio mix that contains them; a clip whose only audio has voice in it is not uploaded. Your local clip keeps everything. On: anyone who can watch the clip online can hear your comms."
       >
         {({ id }) => (
           <Toggle

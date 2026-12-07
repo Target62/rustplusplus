@@ -23,10 +23,12 @@ use crate::contracts_ext::{
 };
 use crate::hub::{StatusHub, UiSink, notice};
 use crate::library::Library;
-use crate::media::{MediaTools, PRIVATE_ROLES};
+use crate::media::{AudioTrackLayout, MediaTools, PRIVATE_ROLES};
 use async_trait::async_trait;
 use csl_contracts::api::CompletedPart;
-use csl_contracts::clip::{ClipMetadata, UploadStatus};
+use csl_contracts::clip::{
+    AudioCodec, AudioTrackInfo, ClipMetadata, UploadStatus, tracks_may_contain_private_audio,
+};
 use csl_contracts::desktop::NoticeLevel;
 use csl_contracts::ids::{ClipId, UploadId};
 use csl_contracts::settings::UploadSettings;
@@ -297,21 +299,76 @@ impl UploadStateStore for LocalDbStateStore {
     }
 }
 
-/// The copy of `clip` that may leave the PC (ADR-0013). `Ok(None)`: upload the original.
+/// Whether the clip's recorded audio may carry Voice/Microphone (ADR-0013, SEC-201): a
+/// separate Voice/Mic track, or a Mix whose sources include them or are unknown (older clip).
 pub fn private_tracks(clip: &ClipMetadata) -> bool {
-    clip.audio_tracks
-        .iter()
-        .any(|t| PRIVATE_ROLES.contains(&t.role))
+    tracks_may_contain_private_audio(&clip.audio_tracks)
 }
 
-/// Remove Voice/Mic tracks into `staging` when needed. Blocking.
+/// SEC-201: why a clip whose audio may carry voice cannot be uploaded while "Upload voice
+/// tracks" is off. Shown as is in the UI.
+pub const VOICE_IN_MIX_REFUSED: &str = "This clip was not uploaded: its game-audio mix contains \
+     voice chat or your microphone (\"Voice in the mix\" was on when it was recorded), and \
+     \"Upload voice tracks\" is off. Turn on \"Upload voice tracks\" in Settings → Uploads to \
+     upload it with voices.";
+pub const UNKNOWN_MIX_REFUSED: &str = "This clip was not uploaded: it was recorded by an older \
+     version of CSL Capture, which did not record whether its game-audio mix contains voice \
+     chat, and \"Upload voice tracks\" is off. Turn on \"Upload voice tracks\" in Settings → \
+     Uploads to upload it anyway.";
+pub const VOICE_NOT_REMOVED: &str =
+    "Voice could not be removed from this clip, so it was not uploaded.";
+
+fn layout_may_contain_voice(tracks: &[AudioTrackLayout]) -> bool {
+    tracks
+        .iter()
+        .any(AudioTrackLayout::may_contain_private_audio)
+}
+
+/// Metadata of the audio tracks actually in a file: role, sources and order from `layout`,
+/// codec details from the original track of the same role. Unidentified tracks are not
+/// listed (they never survive the strip; when voice uploads are on they are uploaded as is).
+fn tracks_from_layout(
+    layout: &[AudioTrackLayout],
+    original: &[AudioTrackInfo],
+) -> Vec<AudioTrackInfo> {
+    layout
+        .iter()
+        .filter_map(|t| t.role.map(|role| (role, t.sources.clone())))
+        .enumerate()
+        .map(|(index, (role, sources))| {
+            let like = original
+                .iter()
+                .find(|o| o.role == role)
+                .or_else(|| original.first());
+            AudioTrackInfo {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                role,
+                codec: like.map_or(AudioCodec::Aac, |o| o.codec),
+                sample_rate: like.map_or(48_000, |o| o.sample_rate),
+                channels: like.map_or(2, |o| o.channels),
+                bitrate_kbps: like.map_or(0, |o| o.bitrate_kbps),
+                sources,
+            }
+        })
+        .collect()
+}
+
+/// The copy of `clip` that may leave the PC (ADR-0013, SEC-201). Decided from the **file**,
+/// not from the stored metadata:
+/// * "Upload voice tracks" on: the original is uploaded.
+/// * Otherwise the file's audio tracks are probed. Without any track that may carry voice the
+///   original is uploaded. Else every track that may carry Voice/Mic (separate tracks, a Mix
+///   with voice or of unknown content, unidentified tracks) is removed into `staging_dir`.
+/// * Fail closed: if a kept track may still carry voice, or the strip would leave a clip that
+///   had audio with none (the voice was only in the Mix), the upload is refused with a
+///   message. Blocking.
 pub fn prepare_for_upload(
     clip: &ClipMetadata,
     upload_voice_tracks: bool,
     media: &dyn MediaTools,
     staging_dir: &Path,
 ) -> Result<ClipMetadata, CommandError> {
-    if upload_voice_tracks || !private_tracks(clip) {
+    if upload_voice_tracks {
         return Ok(clip.clone());
     }
     let src = clip
@@ -319,20 +376,36 @@ pub fn prepare_for_upload(
         .as_deref()
         .map(PathBuf::from)
         .ok_or_else(|| CommandError::not_found("The clip file"))?;
+    let layout = media.probe_audio_tracks(&src)?;
+    if !layout_may_contain_voice(&layout) {
+        let mut same = clip.clone();
+        same.audio_tracks = tracks_from_layout(&layout, &clip.audio_tracks);
+        return Ok(same);
+    }
     std::fs::create_dir_all(staging_dir)
         .map_err(|e| CommandError::io("Could not prepare the upload", &e))?;
     let dst = staging_dir.join(format!("{}.mp4", clip.id));
     let out = media.remux_without_roles(&src, &dst, &PRIVATE_ROLES)?;
-    // Fail closed: never upload a file that still carries a private track.
-    if out.audio_roles.iter().any(|r| PRIVATE_ROLES.contains(r)) {
+    let refuse = |message: &str| {
         let _ = std::fs::remove_file(&dst);
-        return Err(CommandError::internal(
-            "Voice tracks could not be removed from this clip, so it was not uploaded.",
-        ));
+        Err(CommandError::new(ErrorCode::ValidationFailed, message))
+    };
+    // Defence in depth: never upload a file that still may carry voice.
+    if layout_may_contain_voice(&out.audio_tracks) {
+        return refuse(VOICE_NOT_REMOVED);
+    }
+    // The voice was in the only audio there was (the Mix): refuse rather than silently
+    // uploading a clip without sound.
+    if out.audio_tracks.is_empty() {
+        let unknown = layout.iter().any(|t| t.sources.is_none());
+        return refuse(if unknown {
+            UNKNOWN_MIX_REFUSED
+        } else {
+            VOICE_IN_MIX_REFUSED
+        });
     }
     let mut copy = clip.clone();
-    copy.audio_tracks
-        .retain(|t| !PRIVATE_ROLES.contains(&t.role));
+    copy.audio_tracks = tracks_from_layout(&out.audio_tracks, &clip.audio_tracks);
     copy.size_bytes = out.size_bytes;
     copy.sha256 = None;
     copy.local_path = Some(dst.display().to_string());
@@ -815,8 +888,9 @@ mod tests {
     use super::*;
     use crate::library::tests::clip;
     use crate::media::Remuxed;
-    use csl_contracts::clip::{AudioCodec, AudioRole, AudioTrackInfo};
+    use csl_contracts::clip::AudioRole;
 
+    /// A track as the recorder writes it with ADR-0013 defaults (Mix = game only).
     fn track(role: AudioRole) -> AudioTrackInfo {
         AudioTrackInfo {
             index: 0,
@@ -825,7 +899,11 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 160,
-            sources: Some(vec![role]),
+            sources: Some(vec![if role == AudioRole::Mix {
+                AudioRole::Game
+            } else {
+                role
+            }]),
         }
     }
 
@@ -920,7 +998,31 @@ mod tests {
         assert!(db.upload_item(c.id).unwrap().is_none());
     }
 
-    struct FakeMedia;
+    /// A clip file whose audio tracks are `layout`. The remux follows the rules of
+    /// `csl_capture::mux::remux_without_roles` (drop every track that may carry a dropped role
+    /// and every unidentified track) unless `broken` is set (then it keeps everything).
+    struct FakeMedia {
+        layout: Vec<AudioTrackLayout>,
+        broken: bool,
+    }
+
+    fn media(layout: Vec<AudioTrackLayout>) -> FakeMedia {
+        FakeMedia {
+            layout,
+            broken: false,
+        }
+    }
+
+    /// `layout(Mix, Some(&[Game]))`; `sources = None` means unknown (legacy / unidentified).
+    fn layout(role: Option<AudioRole>, sources: Option<&[AudioRole]>) -> AudioTrackLayout {
+        AudioTrackLayout {
+            track_id: 2,
+            role,
+            sources: sources.map(<[AudioRole]>::to_vec),
+            handler_name: String::new(),
+        }
+    }
+
     impl MediaTools for FakeMedia {
         fn list_encoders(&self) -> Result<Vec<crate::contracts_ext::EncoderInfo>, CommandError> {
             Ok(vec![])
@@ -930,6 +1032,9 @@ mod tests {
         ) -> Result<Vec<crate::contracts_ext::AudioDeviceInfo>, CommandError> {
             Ok(vec![])
         }
+        fn probe_audio_tracks(&self, _: &Path) -> Result<Vec<AudioTrackLayout>, CommandError> {
+            Ok(self.layout.clone())
+        }
         fn remux_without_roles(
             &self,
             src: &Path,
@@ -938,32 +1043,61 @@ mod tests {
         ) -> Result<Remuxed, CommandError> {
             assert_eq!(drop, PRIVATE_ROLES);
             std::fs::copy(src, dst).unwrap();
+            let kept = self
+                .layout
+                .iter()
+                .filter(|t| {
+                    self.broken
+                        || (t.role.is_some()
+                            && !t.role.is_some_and(|r| drop.contains(&r))
+                            && !drop.iter().any(|r| t.may_contain(*r)))
+                })
+                .cloned()
+                .collect();
             Ok(Remuxed {
                 size_bytes: 7,
-                audio_roles: vec![AudioRole::Mix],
+                audio_tracks: kept,
             })
         }
     }
 
-    #[test]
-    fn voice_tracks_are_stripped_unless_opted_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("c.mp4");
+    fn clip_file(dir: &Path, tracks: Vec<AudioTrackInfo>) -> ClipMetadata {
+        let src = dir.join("c.mp4");
         std::fs::write(&src, b"mp4").unwrap();
         let mut c = clip("v", 1);
         c.local_path = Some(src.display().to_string());
         c.sha256 = Some("x".into());
-        c.audio_tracks = vec![
-            track(AudioRole::Mix),
-            track(AudioRole::Voice),
-            track(AudioRole::Microphone),
-        ];
+        c.audio_tracks = tracks;
+        c
+    }
+
+    const GAME: &[AudioRole] = &[AudioRole::Game];
+    const VOICE: &[AudioRole] = &[AudioRole::Voice];
+    const MIC: &[AudioRole] = &[AudioRole::Microphone];
+    const GAME_VOICE: &[AudioRole] = &[AudioRole::Game, AudioRole::Voice];
+
+    #[test]
+    fn voice_tracks_are_stripped_unless_opted_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clip_file(
+            dir.path(),
+            vec![
+                track(AudioRole::Mix),
+                track(AudioRole::Voice),
+                track(AudioRole::Microphone),
+            ],
+        );
+        let file = media(vec![
+            layout(Some(AudioRole::Mix), Some(GAME)),
+            layout(Some(AudioRole::Voice), Some(VOICE)),
+            layout(Some(AudioRole::Microphone), Some(MIC)),
+        ]);
         let staging = dir.path().join("staging");
 
-        let same = prepare_for_upload(&c, true, &FakeMedia, &staging).unwrap();
+        let same = prepare_for_upload(&c, true, &file, &staging).unwrap();
         assert_eq!(same, c);
 
-        let out = prepare_for_upload(&c, false, &FakeMedia, &staging).unwrap();
+        let out = prepare_for_upload(&c, false, &file, &staging).unwrap();
         assert_eq!(out.audio_tracks, vec![track(AudioRole::Mix)]);
         assert_eq!(out.size_bytes, 7);
         assert_eq!(out.sha256, None);
@@ -973,17 +1107,102 @@ mod tests {
                 .starts_with(&*staging.display().to_string())
         );
 
-        // No private tracks: nothing to do.
-        c.audio_tracks = vec![track(AudioRole::Game)];
+        // No private tracks in the file: the original is uploaded.
+        let c = clip_file(dir.path(), vec![track(AudioRole::Game)]);
+        let file = media(vec![layout(Some(AudioRole::Game), Some(GAME))]);
+        assert_eq!(prepare_for_upload(&c, false, &file, &staging).unwrap(), c);
+
+        // Fail closed when the file cannot be read (not an MP4 written by our muxer).
+        let c = clip_file(dir.path(), vec![track(AudioRole::Voice)]);
+        let err = prepare_for_upload(&c, false, &crate::media::NativeMedia, &staging).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+    }
+
+    /// SEC-201 / m-18: voice mixed into the Mix must not reach an upload while "Upload voice
+    /// tracks" is off; the decision comes from the file, not the stored roles.
+    #[test]
+    fn sec_201_voice_in_the_mix_is_never_uploaded_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let mut voice_mix = track(AudioRole::Mix);
+        voice_mix.sources = Some(GAME_VOICE.to_vec());
+
+        // `separate_tracks = false`: the Mix is the only audio and carries voice → refused,
+        // with the reason; nothing is left in staging.
+        let c = clip_file(dir.path(), vec![voice_mix.clone()]);
+        assert!(private_tracks(&c));
+        let file = media(vec![layout(Some(AudioRole::Mix), Some(GAME_VOICE))]);
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert_eq!(err.message, VOICE_IN_MIX_REFUSED);
+        assert!(!staging.join(format!("{}.mp4", c.id)).exists());
+        // Opted in: the original goes up unchanged.
+        assert_eq!(prepare_for_upload(&c, true, &file, &staging).unwrap(), c);
+
+        // Stored metadata says "game only" but the file says otherwise: the file wins.
+        let c = clip_file(dir.path(), vec![track(AudioRole::Mix)]);
+        assert!(!private_tracks(&c));
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, VOICE_IN_MIX_REFUSED);
+
+        // Separate tracks + voice in the Mix: Mix, Voice and Mic are dropped, Game is kept, and
+        // the metadata lists only what the uploaded file has.
+        let c = clip_file(
+            dir.path(),
+            vec![
+                voice_mix,
+                track(AudioRole::Game),
+                track(AudioRole::Voice),
+                track(AudioRole::Microphone),
+            ],
+        );
+        let file = media(vec![
+            layout(Some(AudioRole::Mix), Some(GAME_VOICE)),
+            layout(Some(AudioRole::Game), Some(GAME)),
+            layout(Some(AudioRole::Voice), Some(VOICE)),
+            layout(Some(AudioRole::Microphone), Some(MIC)),
+        ]);
+        let out = prepare_for_upload(&c, false, &file, &staging).unwrap();
+        assert_eq!(out.audio_tracks, vec![track(AudioRole::Game)]);
+        assert!(!private_tracks(&out));
+
+        // Older clip, Mix of unknown content and nothing else: refused (unknown = may carry voice).
+        let mut legacy = track(AudioRole::Mix);
+        legacy.sources = None;
+        let c = clip_file(dir.path(), vec![legacy]);
+        assert!(private_tracks(&c));
+        let file = media(vec![layout(Some(AudioRole::Mix), None)]);
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, UNKNOWN_MIX_REFUSED);
+
+        // An unidentified audio track is not uploaded either.
+        let c = clip_file(dir.path(), vec![track(AudioRole::Game)]);
+        let file = media(vec![
+            layout(Some(AudioRole::Game), Some(GAME)),
+            layout(None, None),
+        ]);
+        let out = prepare_for_upload(&c, false, &file, &staging).unwrap();
+        assert_eq!(out.audio_tracks, vec![track(AudioRole::Game)]);
+
+        // Defence in depth: a remux that kept a voice-carrying track is refused.
+        let c = clip_file(dir.path(), vec![track(AudioRole::Game)]);
+        let file = FakeMedia {
+            layout: vec![
+                layout(Some(AudioRole::Game), Some(GAME)),
+                layout(Some(AudioRole::Voice), Some(VOICE)),
+            ],
+            broken: true,
+        };
+        let err = prepare_for_upload(&c, false, &file, &staging).unwrap_err();
+        assert_eq!(err.message, VOICE_NOT_REMOVED);
+        assert!(!staging.join(format!("{}.mp4", c.id)).exists());
+
+        // A clip without any audio is uploaded as it is.
+        let c = clip_file(dir.path(), vec![]);
         assert_eq!(
-            prepare_for_upload(&c, false, &FakeMedia, &staging).unwrap(),
+            prepare_for_upload(&c, false, &media(vec![]), &staging).unwrap(),
             c
         );
-
-        // Fail closed when the file cannot be remuxed (not an MP4 written by our muxer).
-        c.audio_tracks = vec![track(AudioRole::Voice)];
-        let err = prepare_for_upload(&c, false, &crate::media::NativeMedia, &staging).unwrap_err();
-        assert_eq!(err.code, crate::contracts_ext::ErrorCode::Internal);
     }
 
     #[test]

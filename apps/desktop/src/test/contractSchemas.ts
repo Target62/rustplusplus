@@ -102,6 +102,7 @@ export const audioTrackS = obj({
   sample_rate: int,
   channels: int,
   bitrate_kbps: int,
+  sources: opt(arr(audioRole)),
 });
 
 export const matchContextS = obj({

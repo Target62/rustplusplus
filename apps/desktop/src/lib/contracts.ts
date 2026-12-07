@@ -99,6 +99,11 @@ export interface AudioTrackInfo {
   sample_rate: number;
   channels: number;
   bitrate_kbps: number;
+  /**
+   * SEC-201: capture sources the track carries (never `mix`). Omitted = unknown: a Mix of
+   * unknown content (older clip) may carry voice; a separate track carries its own role.
+   */
+  sources?: AudioRole[];
 }
 
 export interface MatchContext {

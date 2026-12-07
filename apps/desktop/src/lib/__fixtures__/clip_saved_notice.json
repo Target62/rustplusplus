@@ -7,7 +7,10 @@
         "codec": "aac",
         "index": 0,
         "role": "mix",
-        "sample_rate": 48000
+        "sample_rate": 48000,
+        "sources": [
+          "game"
+        ]
       },
       {
         "bitrate_kbps": 160,
@@ -15,7 +18,10 @@
         "codec": "aac",
         "index": 1,
         "role": "game",
-        "sample_rate": 48000
+        "sample_rate": 48000,
+        "sources": [
+          "game"
+        ]
       },
       {
         "bitrate_kbps": 160,
@@ -23,7 +29,10 @@
         "codec": "aac",
         "index": 2,
         "role": "voice",
-        "sample_rate": 48000
+        "sample_rate": 48000,
+        "sources": [
+          "voice"
+        ]
       },
       {
         "bitrate_kbps": 160,
@@ -31,7 +40,10 @@
         "codec": "aac",
         "index": 3,
         "role": "microphone",
-        "sample_rate": 48000
+        "sample_rate": 48000,
+        "sources": [
+          "microphone"
+        ]
       }
     ],
     "created_at": 1796582220000,

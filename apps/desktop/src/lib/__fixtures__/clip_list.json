@@ -8,7 +8,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -16,7 +19,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -24,7 +30,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -32,7 +41,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796582220000,
@@ -113,7 +125,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -121,7 +136,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -129,7 +147,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -137,7 +158,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796581860000,
@@ -214,7 +238,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -222,7 +249,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -230,7 +260,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -238,7 +271,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796581560000,
@@ -313,7 +349,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -321,7 +360,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -329,7 +371,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -337,7 +382,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796581140000,
@@ -404,7 +452,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -412,7 +463,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -420,7 +474,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -428,7 +485,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796580840000,
@@ -507,7 +567,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -515,7 +578,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -523,7 +589,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -531,7 +600,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796580120000,
@@ -603,7 +675,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -611,7 +686,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -619,7 +697,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -627,7 +708,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796579760000,
@@ -702,7 +786,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -710,7 +797,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -718,7 +808,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -726,7 +819,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796571600000,
@@ -806,7 +902,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -814,7 +913,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -822,7 +924,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -830,7 +935,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796570640000,
@@ -904,7 +1012,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -912,7 +1023,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -920,7 +1034,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -928,7 +1045,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796570100000,
@@ -1004,7 +1124,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1012,7 +1135,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1020,7 +1146,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1028,7 +1157,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796569080000,
@@ -1108,7 +1240,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1116,7 +1251,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1124,7 +1262,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1132,7 +1273,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796568000000,
@@ -1207,7 +1351,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1215,7 +1362,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1223,7 +1373,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1231,7 +1384,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796494800000,
@@ -1307,7 +1463,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1315,7 +1474,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1323,7 +1485,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1331,7 +1496,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796493000000,
@@ -1406,7 +1574,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1414,7 +1585,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1422,7 +1596,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1430,7 +1607,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796491200000,
@@ -1506,7 +1686,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1514,7 +1697,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1522,7 +1708,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1530,7 +1719,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796408400000,
@@ -1588,7 +1780,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1596,7 +1791,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1604,7 +1802,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1612,7 +1813,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796404800000,
@@ -1647,7 +1851,10 @@
           "codec": "aac",
           "index": 0,
           "role": "mix",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1655,7 +1862,10 @@
           "codec": "aac",
           "index": 1,
           "role": "game",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "game"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1663,7 +1873,10 @@
           "codec": "aac",
           "index": 2,
           "role": "voice",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "voice"
+          ]
         },
         {
           "bitrate_kbps": 160,
@@ -1671,7 +1884,10 @@
           "codec": "aac",
           "index": 3,
           "role": "microphone",
-          "sample_rate": 48000
+          "sample_rate": 48000,
+          "sources": [
+            "microphone"
+          ]
         }
       ],
       "created_at": 1796318400000,
