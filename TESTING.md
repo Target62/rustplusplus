@@ -230,3 +230,5 @@ After merging T2.82 (desktop replay factor 1.02-1.12x, installed-RAM check): des
 After merging T2.83 (env reference scans linked crates) and T2.85 (ObjectHead.last_modified, reaper stale-object rule): `check-env-reference.sh` in sync (75 variables, 5 source roots); installer branding tests 4 passed; security_round3 16 passed; fmt/clippy clean; `cargo test -p csl-storage -p csl-api` (moto 5121) **326 passed, 0 failed, 1 ignored**.
 
 After merging T2.84 (audio wake granularity, emission-lateness stats, stop tests 500 ms; agent: 10/10 loop runs of the csl-audio suite passed): fmt/clippy clean; `cargo test -p csl-audio -p csl-capture` 152 passed, 0 failed, 3 ignored; Windows-target check OK; desktop `cargo check` OK.
+
+After merging T2.86 (ADR-0018 phase 0) and T2.88 (ops docs): `check-env-reference.sh` in sync (77 variables); fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test -p csl-api` (PG16, moto 5121) **294 passed, 0 failed, 1 ignored** (11 new `adr0018_phase0` integration tests, 1 CLI test, 2 unit tests). Agent: `tools/qa/e2e.sh --strict` findings reproduced: 0.
