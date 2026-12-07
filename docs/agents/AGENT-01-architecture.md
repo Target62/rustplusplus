@@ -1228,3 +1228,106 @@ position (T2.94 §4, R94-xx) the text takes it and says so.
 1. Agent 08: R94-01..R94-05 and R94-09, then phase 2 against the amended text.
 2. Agent 01 with phase 2: the optional `cluster` health object in `csl-contracts`, and API.md /
    ARCHITECTURE.md §8 with the implementation.
+
+## 2026-12-07 — T2.99: ADR-0018 amended with the T2.97 findings (R97-03, R97-04, R97-05, R97-07)
+
+### Tasks completed
+Added the "Amendment (2026-12-07, from T2.97; Agent 01, T2.99)" section after the lead decision
+on T2.96. It has items 1–7, and the in-place fixes are marked "(T2.99)". The header and the
+review-status line now name T2.97/T2.99.
+* **R97-03 (items 1–4, new task 20).** I chose option (c): answer 503 under condition 2, and
+  send the `Goodbye` only while readiness answers 503.
+  * Condition 1 gains (b): the listener has not been listening for more than 15 s without
+    interruption. It does not depend on an `hb` send, so RE-10 still holds: a full queue or a
+    flood leaves the listener listening. A down leader session with a listening listener still
+    stays at 200.
+  * I rejected (a), accepting the gap, because those clients stay degraded with no bound. I
+    rejected (b) on its own, a `Goodbye` gated on 503, because readiness never turns 503 in
+    this case, so the `Goodbye` would never go out.
+* **Condition 2 tightened (item 2). I found this while checking R97-03 against R94-02.**
+  * *Why it was needed.* With 1(b), a cluster-wide session-endpoint outage would make every
+    instance answer 503 for up to 15 s. Every peer's `echo_at` stays "< 30 s old" until up to
+    30 s after the fault. The same transient already exists for 1(a) when every listener goes
+    half-open at once. The phase-1 test `no_goodbye_when_every_instances_listener_is_down`
+    avoids it only by shortening the peer window to 1.5 s.
+  * *New rule.* A peer counts only if its `echo_at` is fresh **and** at least 10 s later than
+    this instance's own in-memory `echo_at`.
+  * *Proof.* The instance with the latest echo can never satisfy condition 2, because no stored
+    `echo_at` exceeds its instance's in-memory value. So the "no instance ready" failure mode is
+    impossible by construction. The 10 s lead also keeps every instance at 200 when one fault
+    hits all of them at once.
+  * *Cost.* A local fault turns 503 at 15–30 s, not 15 s, because of the peer's 15 s upsert.
+* **R97-04 (item 3).** An outage begins when condition 1 first holds and ends **only at an
+  echo**. A `LISTEN` without an echo does not end it. Condition 1(a)'s clock is reset only by an
+  echo. The `Goodbye` goes out once per outage, after 15 s of 503 at the 1 s poll, while the
+  pool answers. That is ≥ 30 s after the failure, and up to about 45 s. This replaces "30–31 s"
+  (T2.96 item 13). The load balancer's `/health/ready` interval must be ≤ 10 s with N > 1
+  (Agent 13 task 2).
+* **R97-05 / R94-11 (item 5, new task 21).** A delivered-here set of (highlight id, local
+  connection id), 6 min, dropped when the connection closes. Step 3 and the `hl` handler send
+  only to connections without a pair, and run the `delivered` update only when they sent. It is
+  keyed per connection so that sockets which reconnect or move still get the highlight. The
+  repeats are not accepted (about 13 pushes per highlight per listener-only outage, and a
+  spoofed `c = 600`).
+* **R97-07 (item 6).** "Exactly as today" now explicitly means observable behaviour, not the
+  PostgreSQL wire (Constraints, in place). Accepted: extended-protocol `BEGIN`/`COMMIT`/
+  `ROLLBACK`; the verifier's no-op `COMMIT` (T2.96 item 4 extended to the verifier); a
+  `rotate_refresh` `COMMIT` failure that gives 500 instead of 401. Log fix for Agent 08:
+  `quarantine_from` logs `delivery = "bus"` in `postgres` mode.
+* **Item 7.** R97-01, R97-02 and R97-06 are code fixes with no ADR decision. Decision 2 now
+  states three helper rules in place: cancel safety (close the connection if the helper is
+  dropped mid-transaction or the `COMMIT` outcome is unknown); no re-run without a sent
+  notification (R94-12, both entry points); and the encode-error flag raised only after the
+  commit.
+* In-place updates:
+  * Decision 2: Readiness, Listener outage, catch-up step 3, the `hl` row and the helper bullets.
+  * Failure modes: the listener row, a new "session endpoint unreachable from one instance"
+    row, and the cluster-wide row.
+  * Security considerations: the spoofed `hl` and `c = 600` lines.
+  * Tasks: task 6's test timing and the task 17 note; the new tasks 20 and 21; Agent 13
+    task 2; Agent 12 test 12.
+* API.md: the `/health/ready` row now gives the amended 503 conditions (additive, `postgres`
+  mode only).
+
+### Files modified
+* `DECISIONS.md` (ADR-0018 only), `API.md` (`/health/ready` row), this report. No code, no
+  `csl-contracts`, no shared tracking files.
+
+### Tests
+* `cargo fmt --all --check`: clean (FMT_OK). This is a docs-only change, so clippy, the
+  tests, the Windows check and pnpm are unaffected and were not run.
+* The added prose lines in DECISIONS.md are ≤ 100 columns (checked with a script over the
+  diff). Table rows and the pre-existing heading and review-status lines are excepted.
+
+### Outstanding issues
+* None in the docs. The code is Agent 08's: R97-01 (release blocker), R97-02, R97-06, the
+  R97-07 log line, and tasks 20 and 21.
+
+### Dependencies on other agents
+* **Agent 08:**
+  * R97-01 before the next `services/api` release, and the R97-07 log fix with it.
+  * R97-02 and R97-06 before phase 2 lifts the `serve` refusal.
+  * Task 20 (readiness 1(b), condition 2 with the 10 s lead as a `ClusterConfig` field, and the
+    outage rule driven by readiness and the echo) with phase 2, before phase 3 at the latest.
+  * Task 21 (the delivered-here set) before phase 3.
+* **Agent 11:** check tasks 20 and 21 in the phase-2 review, and confirm the condition-2
+  ordering argument (item 2).
+* **Agent 12:** test 12 gains the session-endpoint-cut cases (one instance, and all instances),
+  and the `Goodbye` timing "after at least 15 s of 503".
+* **Agent 13:** phase-3 deploy docs: `/health/ready` checked at most every 10 s with N > 1
+  (Caddy `health_interval`, Fly check `interval`).
+
+### Decisions needed from the lead
+1. R97-03: option (c), readiness 1(b) plus a `Goodbye` only after 15 s of 503, instead of
+   accepting a best-effort `Goodbye`.
+2. Condition 2's ordering rule with the 10 s lead (item 2). It changes accepted phase-1
+   behaviour: a local fault turns 503 within 30 s instead of 15 s. In exchange, the "no
+   instance ready" transient becomes impossible, also for the existing condition 1(a).
+3. R97-05: build the delivered-here set (task 21) instead of accepting the repeats.
+4. R97-07: accept the three benign differences and the reading of "exactly as today" as
+   observable behaviour.
+
+### Recommended next steps
+1. Agent 08: R97-01 now (single-mode release blocker), then R97-02 and R97-06, then phase 2
+   with tasks 20 and 21.
+2. Agent 01 with phase 2: the optional `cluster` health object, and API.md / ARCHITECTURE.md §8.
