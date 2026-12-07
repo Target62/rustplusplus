@@ -381,7 +381,10 @@ async fn admin_queue_never_lists_a_quarantined_clip() {
     let app = TestApp::spawn().await;
     let p1 = app.login(P1).await;
     let admin = app.login_as(ADMIN, &[Role::Admin]).await;
-    let (a, b) = (sample_clip(1, 6 * 1024 * 1024), sample_clip(2, 6 * 1024 * 1024));
+    let (a, b) = (
+        sample_clip(1, 6 * 1024 * 1024),
+        sample_clip(2, 6 * 1024 * 1024),
+    );
     for c in [&a, &b] {
         register_clip(&app, &p1, c).await;
         upload_clip(&app, &p1, c).await;
