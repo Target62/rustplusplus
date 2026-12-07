@@ -266,7 +266,6 @@ async fn r105_02_one_servers_outbox_ids_commit_in_order_across_a_secret_rotation
 ///
 /// Here the first snapshot of a server is rejected (a test trigger, SQLSTATE 22023), the
 /// trigger is then removed, and no further event arrives: the next flushes never write it.
-#[ignore = "R105-03: a skipped snapshot row is not retried at the next flush"]
 #[tokio::test]
 async fn r105_03_a_skipped_snapshot_row_is_retried_at_the_next_flush() {
     let (app, sink) = engine_app().await;

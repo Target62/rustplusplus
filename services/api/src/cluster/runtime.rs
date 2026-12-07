@@ -286,6 +286,9 @@ pub(crate) enum OpKind {
 #[derive(Debug)]
 pub(crate) enum OpOutput {
     Rows(u64),
+    /// A snapshot batch retried row by row: rows written, and the servers whose row was
+    /// skipped as a row error (R105-03: the engine driver re-marks them dirty).
+    SnapshotsPartial(u64, Vec<Uuid>),
     Highlight(HighlightOutcome),
     /// Only the debug-only `TestSql` hook produces it.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -1240,15 +1243,25 @@ impl ClusterStatus {
     /// although `rows` is not empty means the session does not own the role: the instance
     /// demotes and the error is [`LeaderError::Fenced`]. Returns the rows written.
     pub async fn fenced_snapshots(&self, rows: Vec<SnapshotRow>) -> Result<u64, LeaderError> {
+        self.fenced_snapshots_skipped(rows).await.map(|(n, _)| n)
+    }
+
+    /// [`Self::fenced_snapshots`] that also returns the servers whose row was skipped as a row
+    /// error (R105-03), so the caller can retry them at the next flush.
+    pub async fn fenced_snapshots_skipped(
+        &self,
+        rows: Vec<SnapshotRow>,
+    ) -> Result<(u64, Vec<Uuid>), LeaderError> {
         if rows.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         if !self.holds(Role::Engine) {
             return Err(LeaderError::NotLeader(Role::Engine.name()));
         }
         match self.submit(OpKind::Snapshots(rows)).await? {
-            OpOutput::Rows(n) => Ok(n),
-            _ => Ok(0),
+            OpOutput::Rows(n) => Ok((n, Vec::new())),
+            OpOutput::SnapshotsPartial(n, skipped) => Ok((n, skipped)),
+            _ => Ok((0, Vec::new())),
         }
     }
 
@@ -1724,7 +1737,7 @@ impl ClusterStatus {
             OpKind::TestSql(_) => Ok(OpOutput::Done),
         };
         match &result {
-            Ok(OpOutput::Rows(_)) => {
+            Ok(OpOutput::Rows(_) | OpOutput::SnapshotsPartial(..)) => {
                 self.fenced_writes.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(result);
                 None
@@ -1813,6 +1826,7 @@ impl ClusterStatus {
         }
         // No transaction is open (one autocommit statement): retry row by row.
         let mut written = 0;
+        let mut skipped: Vec<Uuid> = Vec::new();
         for row in rows {
             match timed(
                 op,
@@ -1827,6 +1841,7 @@ impl ClusterStatus {
                         return Err(LeaderError::Database(e.to_string()));
                     };
                     self.fenced_row_errors.fetch_add(1, Ordering::Relaxed);
+                    skipped.push(row.server_id);
                     let log = {
                         let now = Instant::now();
                         let mut m = self
@@ -1847,7 +1862,7 @@ impl ClusterStatus {
                 Err(e) => return Err(LeaderError::Database(e.to_string())),
             }
         }
-        Ok(OpOutput::Rows(written))
+        Ok(OpOutput::SnapshotsPartial(written, skipped))
     }
 
     /// The fenced highlight transaction (Decision 4, "Fencing"): `BEGIN`, the fenced insert,

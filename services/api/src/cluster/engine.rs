@@ -376,8 +376,14 @@ impl EngineDriver {
             return true;
         }
         let servers: Vec<Uuid> = rows.iter().map(|r| r.server_id).collect();
-        match self.status.fenced_snapshots(rows).await {
-            Ok(_) => true,
+        match self.status.fenced_snapshots_skipped(rows).await {
+            Ok((_, skipped)) => {
+                // R105-03: a row skipped as a row error is retried at the next flush.
+                if !skipped.is_empty() {
+                    self.sink.mark_dirty(&skipped);
+                }
+                true
+            }
             Err(e) => {
                 self.sink.mark_dirty(&servers);
                 tracing::warn!(error = %e, "engine leader: snapshot write failed");
