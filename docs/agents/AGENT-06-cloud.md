@@ -255,3 +255,36 @@ Type `used_bytes` too if the UI wants "x of y used"; consider a persisted failur
 
 ### Recommended next steps
 Desktop adopts the shared uploader policy and `auth_restored_for(Some(account))` after sign-in; add a `compile_error!` for dev-loopback in release (SEC-304 c) if wanted.
+
+## 2026-12-07 — T2.33 (SEC-305 chunk tap, SEC-304c uploader release guard)
+
+### Tasks completed
+1. `csl-storage`: `streaming_sha256_with(url, max_bytes, on_chunk: &mut (dyn FnMut(&[u8]) + Send))`. `streaming_sha256` is now a thin wrapper (callers unchanged). The callback sees every body byte exactly once, in order, from the same single `GET`; it never sees the one sentinel byte (`max_bytes + 1`) that is hashed only so `ObjectDigest::exceeded` works. 404 and non-200 return before any callback; a mid-stream transport error returns `Err` after the callback saw the bytes received so far. The future is `Send` (pinned by a test). Re-exported from `csl_storage`.
+2. `csl-uploader`: `#[cfg(all(feature = "dev-loopback", not(debug_assertions)))] compile_error!(...)` in `src/lib.rs`, mirroring the desktop guard (SEC-211).
+
+### Files
+Modified: `crates/csl-storage/src/fetch.rs`, `crates/csl-storage/src/lib.rs`, `crates/csl-uploader/src/lib.rs`. Commits: 36862bd (storage), 4779ca2 (uploader).
+
+### Tests
+* New fetch tests: tap sees all bytes in order (200 KB body); nothing past `max_bytes` (and exact-length case not exceeded); 404, 403, connection-refused and truncated-body paths; `Send` assertion. `cargo test -p csl-storage fetch`: 10 passed. Existing tests unchanged (moto S3 tests are not affected: no S3 code touched, so moto was not needed).
+* `cargo build --release -p csl-uploader`: Finished (dev-dependency self-feature is not built for a plain build).
+* `cargo build --release -p csl-uploader --features dev-loopback` fails: `error: the `dev-loopback` feature of csl-uploader is dev only (http loopback upload storage); never build a release with it` (`crates/csl-uploader/src/lib.rs:19`).
+* `cargo test -p csl-uploader` (debug, self dev-dependency enables the feature): ok (26 + 8 + 10 passed in the first three result lines).
+* fmt / clippy / workspace test results: see the summary in the hand-back.
+
+### dev-loopback usages across the repo (not edited)
+* `apps/desktop/src-tauri/Cargo.toml:25`: `dev-loopback = ["csl-uploader/dev-loopback"]`, already guarded by the desktop's own `compile_error!`; with this change the uploader also refuses it, so the guard now holds at both levels.
+* `crates/csl-uploader/Cargo.toml:32`: self dev-dependency enabling the feature. Consequence: `cargo test --release -p csl-uploader` (and `--workspace`) now fails to compile. No CI job does this (the only release test is `-p csl-audio`), but nobody should run uploader tests with `--release`.
+* `tests/integration/tests/security_round3.rs` greps manifests for the feature and the desktop guard text; it does not require anything of csl-uploader, and still passes.
+* Optional for Agent 13: extend `.github/scripts/assert-release-guard.sh` with `cargo check --release -p csl-uploader --features dev-loopback` (grep for `feature of csl-uploader is dev only`).
+
+### Outstanding
+None for this task.
+
+### Dependencies on other agents
+* Agent 08 (backend, `services/api`): `Store` lives in `services/api/src/store.rs`, so only the csl-storage piece is done. Exact change: import `streaming_sha256_with` alongside `streaming_sha256` and add to the `Store` trait a defaulted
+  `fn hash_object_with<'a>(&'a self, key: &'a str, max_bytes: u64, on_chunk: &'a mut (dyn FnMut(&[u8]) + Send)) -> BoxFuture<'a, StoreResult<Option<ObjectDigest>>>`
+  whose body is the current `hash_object` body with `streaming_sha256_with(&url, max_bytes, on_chunk)` (keep the 403 -> `head` disambiguation; the callback is only invoked on a 200, so a retried call after 403 is not double-fed). Then make the default `hash_object` call `hash_object_with(key, max_bytes, &mut |_| {})`. `DevStore::hash_object` (dev_store.rs:426) needs a matching `hash_object_with` that feeds the in-memory object bytes (up to `max_bytes`) to `on_chunk`, otherwise the default (presigned GET) is used. In `verifier.rs:230` feed an `Mp4Scanner` from the callback. Note: the callback must be reset/ignored if the verifier retries `hash_object` after a transport error (a retry restarts the stream from byte 0), so create the scanner inside each attempt.
+
+### Recommended next steps
+Agent 08 wires the hook as above; Agent 13 adds the uploader guard to the release-guard script.
