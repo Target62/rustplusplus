@@ -1028,3 +1028,79 @@ changed only one integration test file and docs). `target/` was deleted afterwar
    runs of `adr0018_phase1a`. I re-check those fixes before phase 2 removes the `serve` refusal.
 2. Phase 1b proceeds in parallel, with R94-06 in its first producer.
 3. Phase-2 review: §12 items 3, 5, 8 (demotion), 10 and 15 (call sites), and open point 8.
+
+## 2026-12-07 — T2.97 ADR-0018 phase 1b implementation review (T2.93) and the R94 fixes (T2.95)
+
+### Tasks completed
+* Reviewed phase 1b against the code at `a02e5f9`, not against the reports:
+  * `cluster/txn.rs`;
+  * the producers: `revoke_family`, `revoke_user_families`, the refresh-reuse branch, the
+    verifier quarantine transaction, and `persist_batch`/`ingest` with the outbox row and `in`;
+  * the `rf`/`cq`/`hl`/`in` handlers;
+  * migration `20261220100001`;
+  * the listener-outage `Goodbye`;
+  * `tests/adr0018_phase1b.rs`.
+* Reviewed the T2.95 fixes for R94-01..05, 09, 10, 12 and 14, and judged whether their tests
+  guard the fixes by reverting each fix locally (never committed).
+* Report: `docs/reviews/review-2026-12-07-adr0018-phase1b.md`, with findings R97-01..R97-07, the
+  R94 status table, the §12 checklist for phase 1 and the verdict.
+* Verdict:
+  * Phase 1b is accepted with one blocker. R97-01: `Bus::transact_owned` is not cancel-safe; a
+    request cut by the timeout or a disconnect leaks its open transaction into the pool. This
+    is `single` mode too, on `main`.
+  * Every R94 major is closed. R94-12 is only partially closed (R97-02).
+  * Phase 1 is functionally complete. Phase 2 may start. R97-01 must be fixed before the next
+    release. Lifting the `serve` refusal must wait for R97-01 and R97-02.
+
+### Files created/modified
+* Created: `docs/reviews/review-2026-12-07-adr0018-phase1b.md`.
+* Created: `services/api/tests/adr0018_review_t297.rs`, with:
+  * `r97_01_a_cancelled_transact_owned_body_never_commits` (`#[ignore]`, R97-01);
+  * `r97_01_a_logout_cut_by_the_request_timeout_leaves_no_open_transaction` (`#[ignore]`,
+    R97-01);
+  * `r97_02_transact_owned_does_not_rerun_a_body_that_sent_nothing` (`#[ignore]`, R97-02);
+  * the passing guard `r94_10_stale_registrations_do_not_kill_the_fresh_listener`.
+* Modified: this file. No production code was changed.
+
+### Tests performed
+* `cargo test -p csl-api --test adr0018_phase1b`, 5 runs: `ok. 23 passed; 0 failed` each.
+* `cargo test -p csl-api --test adr0018_review_t294`, 3 runs: `ok. 5 passed; 0 failed` each
+  (about 66.7 s).
+* `cargo test -p csl-api --test adr0018_phase1a`, 5 runs: `ok. 29 passed; 0 failed` each.
+* `cargo test -p csl-api --test adr0018_review_t297`, 3 runs: `ok. 1 passed; 0 failed; 3 ignored`.
+  With `--include-ignored`: `1 passed; 3 failed`. This is expected: the demonstrations fail at
+  their requirement assertions, and the `pool.begin()` control inside R97-01 passes.
+* Reverts (local only):
+  * R94-01: the scaled test failed 2 of 2.
+  * R94-03: its test failed 2 of 3, so it guards the fix only probabilistically.
+  * R94-04: its test failed ("0 runs in 3 s").
+  * R94-10: my guard failed 3 of 3, and passed 3 of 3 on the reviewed code.
+* `cargo fmt --all --check`: clean. `cargo clippy -p csl-api --tests -- -D warnings`: clean.
+* PostgreSQL 16 local. No S3 emulator was needed. The Windows check and pnpm were not run: no
+  desktop, admin or Windows-crate code changed.
+
+### Outstanding issues
+* R97-01 (blocker), R97-02 (minor), R97-03 (minor, ADR), R97-04..R97-07 (nits).
+* Still open from T2.94: R94-07 (phase 2), R94-08, R94-11 (more frequent now, R97-05) and R94-13.
+* SECURITY.md "Revoked sessions" row: nothing changes while `serve` refuses `postgres`. I carry
+  the Decision 2 bound into it at the phase-2 review, when `postgres` can start.
+
+### Dependencies on other agents
+* **Agent 08:**
+  * R97-01 now, in `cluster/txn.rs`: close the connection when a `BusTx` is dropped with its
+    transaction open, or use sqlx's transaction manager. Un-ignore both R97-01 tests.
+  * R97-02 with it: count the sends in `BusTx` and re-run only after a send.
+  * R97-04..R97-07 before phase 3 or optional, as marked.
+  * Optional: make the R94-03 test deterministic.
+* **Agent 01:** R97-03. When the listener has been down for longer than the readiness window,
+  should condition 1 hold even if the `hb` send fails, given that condition 2 holds and the
+  pool answers? Otherwise state that the outage `Goodbye` is best-effort in that case. Also
+  R97-04 ("30–31 s after detection") and R97-07 (the verifier's no-op path also `COMMIT`s, like
+  amendment item 4).
+* **Lead:** gate the next `services/api` release on R97-01. Gate lifting the `serve` refusal of
+  `postgres` on R97-01 and R97-02.
+
+### Recommended next steps
+1. Agent 08 fixes R97-01 and R97-02. I re-check them together with the start of phase 2.
+2. Phase-2 review: §12 items 3, 5, 8 (demotion, `hl` producer), 10, task 19 (item 15 of the
+   T2.96 amendment), R94-07, and the SECURITY.md revocation bound.
