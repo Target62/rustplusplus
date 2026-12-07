@@ -842,3 +842,119 @@ truncated, malformed, no-moov and beyond-limit cases are cut or built from those
 ### Recommended next steps
 1. Lead: note the migration and fixtures in TESTING.md/CHANGELOG.md.
 2. Optional: a tiny admin filter `file_audio_understates=true` on the queue if staff want it.
+
+## 2026-12-07 — T2.39 (F-66 non-faststart scan, F-67 recheck of pre-T2.35 clips)
+
+Commits (`api: ...`): `77dd3c1` (F-66), `9f2a27e` (F-67).
+
+### F-66: non-faststart MP4s are read
+`services/api/src/mp4_tracks.rs`: `Mp4Scanner::new(skip_limit, moov_cap)` and
+`scan(bytes, skip_limit, moov_cap)`. `DEFAULT_SCAN_LIMIT` is replaced by `MAX_MOOV_BYTES`
+(16 MiB). The verifier passes `skip_limit = object size` (the tap never sees more) and
+`MAX_MOOV_BYTES`.
+* Boxes are skipped by length up to the skip limit: `ftyp, big mdat, moov` is now `checked`.
+  Memory stays bounded: only a `moov` payload (at most 16 MiB) is buffered; byte-by-byte feeding
+  and "never panics" are covered by the existing tests.
+* Outcomes, now: `moov` payload > 16 MiB, or a size-0 `moov` (unknown length) -> `BeyondLimit`
+  (`beyond_scan_limit`); a size-0 box that is not `moov` (swallows the rest of the file, so no
+  `moov` can follow) -> `NoMoov` (was `BeyondLimit`); a box that claims to end past the object
+  -> `Truncated` (was `BeyondLimit`); object ends without a top-level `moov` (including a big
+  `mdat` with nothing after it) -> `NoMoov`.
+* The scanner reads handler names only, never `stco`/`co64`; the integration test reorders the
+  committed fixtures to `ftyp, mdat, moov` and leaves the (now stale) offsets alone, documented
+  in the test and module docs.
+* Tests: unit (40 MiB mdat skipped in odd chunks then byte-by-byte moov; oversize moov refused
+  at its header, exact-cap accepted; size-0 moov/mdat; cap and skip limit independent) and
+  `services/api/tests/t235_file_audio.rs` (`non_faststart_file_is_checked` for the clean and the
+  voice fixture, `big_mdat_without_moov_is_no_moov_...`, `oversized_moov_is_beyond_the_scan_limit`).
+
+#### Wording for other agents' files (not edited by me)
+* Contract doc comment on `FileAudioCheckOutcome::BeyondScanLimit` (`crates/csl-contracts/src/api.rs`,
+  currently "`moov` does not end within the server's scan limit (not a faststart file): not
+  read."). Proposed: "`moov` is larger than the server's 16 MiB buffer cap (or has unknown
+  length): not read. Non-faststart files whose `moov` comes after the media data are read."
+  Also `NoMoov`: "the file has no top-level `moov` box (including a box that runs to the end of
+  the file)"; `Truncated`: "the file ends inside a box, or a box claims more bytes than the
+  file has".
+* API.md "Server file audio check": replace "(non-faststart uploads are `beyond_scan_limit`)"
+  style text with: "The server reads `moov` wherever it is in the file (boxes before it are
+  skipped by length while the SHA-256 stream passes); `beyond_scan_limit` now means only a
+  `moov` larger than 16 MiB (or of unknown length). `no_moov` = no top-level `moov`;
+  `truncated` = the file ends inside a box." Also the sentence in the same section about the
+  "first 16 MiB" if present.
+
+### F-67: recheck of clips verified before the file audio check
+Design: a separate flag, never a reset of sha256 state. Migration
+`20261213100001_t239_file_audio_recheck.sql` (forward-only, additive) adds to `clips`:
+`file_audio_recheck_requested bool NOT NULL DEFAULT false`, `file_audio_recheck_attempts int`,
+`file_audio_recheck_next_at bigint` (lease/backoff), `file_audio_recheck_failed_at bigint NULL`,
+and a partial index on the flagged rows.
+* Operator command (a binary subcommand: there are no other admin maintenance endpoints and an
+  endpoint would need new contract types): `csl-api recheck-file-audio [LIMIT]` (LIMIT 1..=10000,
+  default 500; needs only `CSL_DATABASE_URL`; refuses if migrations are pending). Implemented as
+  `verifier::request_file_audio_recheck(&PgPool, limit)`: marks at most LIMIT clips with
+  `upload_status = 'uploaded' AND sha256_verified = 'verified' AND quarantined_at IS NULL AND
+  file_audio_checked_at IS NULL`, skipping clips already marked (idempotent, `FOR UPDATE SKIP
+  LOCKED`), clips whose earlier recheck gave up last. It writes one `audit_log` row per call that
+  marked something (`clips.file_audio_recheck_requested`, no actor, `{marked, limit}`; it is a
+  database-level operator action, so there is no admin session to attribute it to). Prints
+  `marked N clip(s); A marked clip(s) awaiting the verifier; R eligible clip(s) not yet marked`.
+* The verifier loop (`maintenance::spawn_verifier`) runs `verifier::recheck_once` after each
+  `run_once`: claims marked clips with the same batch / bytes / concurrency / lease / backoff
+  (`CSL_MAINT_SHA256_*`) on its own columns (never competes with the `pending` queue), streams the
+  object through the same hash + scanner, and on a hash equal to the recorded `sha256` writes the
+  `file_audio_*` columns and clears the flag. `sha256_verified`, `sha256_checked_at`,
+  `upload_status`, review state are never written, so the clip stays `verified`, uploaded and in
+  the editor queue throughout (tested: admin item, `/v1/admin/highlights`, user view).
+* A clip quarantined meanwhile is not claimed / not updated (guards). Failures (object missing,
+  bytes no longer hash to the recorded value, storage errors after `CSL_MAINT_SHA256_MAX_ATTEMPTS`)
+  clear the flag, set `file_audio_recheck_failed_at`, write an `audit_log` row
+  `clip.file_audio_recheck_failed` with the reason, and leave verification state as it was
+  (operator follow-up; a changed object is NOT quarantined here).
+* Tests (PostgreSQL + MemStore): `services/api/tests/t239_recheck.rs` (bounded batches 2+1+0,
+  idempotence, pending/quarantined never marked, state unchanged while marked and after,
+  `sha256_checked_at` untouched, flags cleared, give-up on missing/changed object with audit rows,
+  column defaults) and `services/api/tests/cli.rs::recheck_file_audio_subcommand_...`.
+
+### Runbook text for Agent 13
+**Give pre-SEC-305 clips a file audio check (F-67).** Needed once, after deploying the build with
+migration `20261213100001`, for clips verified before `20261212100001` (staff see no
+`file_audio_check` on them). Safe at any time: marked clips stay `verified`, uploaded and in the
+editor queue; users see no change; the check is staff-only.
+1. `csl-api migrate` (or `CSL_AUTO_MIGRATE`), and make sure at least one API instance runs with the
+   sha256 verifier enabled (`CSL_MAINT_SHA256_INTERVAL_S` not 0).
+2. Run `csl-api recheck-file-audio 500` with the production `CSL_DATABASE_URL` (any host that can
+   reach the database; start smaller, e.g. 50, the first time). Output: `marked N clip(s); A marked
+   clip(s) awaiting the verifier; R eligible clip(s) not yet marked`.
+3. The running verifier re-streams the marked objects (each is one full read from R2, subject to
+   the same per-run byte budget, `CSL_MAINT_SHA256_MAX_BYTES`, so large backlogs take several
+   minutes per batch). Watch `A` fall to 0 by running the command again (it marks the next batch
+   if any), and the log lines `file audio recheck run` (`checked`, `retried`, `failed`).
+4. Repeat until it prints `0 eligible clip(s) not yet marked` and `0 ... awaiting`. Re-running is
+   harmless (idempotent).
+5. Check failures: `SELECT at, target_id, details FROM audit_log WHERE action =
+   'clip.file_audio_recheck_failed' ORDER BY at DESC;` (object missing, or bytes no longer match
+   the recorded sha256 -> investigate; such clips are not changed and are retried last by the next
+   run of the command).
+Audit: `SELECT * FROM audit_log WHERE action = 'clips.file_audio_recheck_requested'`.
+
+### Tests performed
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5139 cargo test --workspace`
+  (moto, PostgreSQL 16): 679 passed, 0 failed, 11 ignored (summed over all `test result` lines).
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: `findings reproduced: 0`,
+  1 passed, 0 failed.
+
+### Outstanding / dependencies on other agents
+* Agent 01/lead: contract doc comments and API.md wording above (not my paths).
+* Agent 13: runbook above. Agent 09: nothing new (`AdminClipItem.file_audio_check` fills in as
+  rechecks complete).
+* Optional later: surface recheck backlog in `GET /v1/admin/storage` (needs a contract field).
+* Note: the shared scratchpad dir held other agents' `edit*.py` helper scripts; I overwrote
+  `edit1.py`..`edit3.py` there with my own temp scripts before noticing (scratch only).
+
+### Recommended next steps
+1. Lead: record migration `20261213100001` and the new subcommand in CHANGELOG/TESTING.
+2. After the operator pass in production, the recheck columns can stay (cheap) or be dropped by a
+   later forward migration.

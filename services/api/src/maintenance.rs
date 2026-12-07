@@ -257,6 +257,18 @@ fn spawn_verifier(
                 Some(Ok(_)) | None => {}
                 Some(Err(e)) => tracing::warn!(error = %e, "sha256 verification run failed"),
             }
+            // F-67: clips an operator marked for a file audio check (cheap when none are).
+            match supervised("file_audio_recheck", crate::verifier::recheck_once(&state)).await {
+                Some(Ok(r)) if r.claimed > 0 => tracing::info!(
+                    claimed = r.claimed,
+                    checked = r.checked,
+                    retried = r.retried,
+                    failed = r.failed,
+                    "file audio recheck run"
+                ),
+                Some(Ok(_)) | None => {}
+                Some(Err(e)) => tracing::warn!(error = %e, "file audio recheck run failed"),
+            }
         }
     }))
 }

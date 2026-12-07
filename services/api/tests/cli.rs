@@ -183,3 +183,38 @@ fn serve_fails_fast_on_invalid_policy_environment() {
         assert!(!t.contains("database connection failed"), "{k}: {t}");
     }
 }
+
+/// F-67: `recheck-file-audio [LIMIT]` needs only the database, validates LIMIT, and is
+/// idempotent (nothing eligible on a fresh database).
+#[tokio::test]
+async fn recheck_file_audio_subcommand_marks_in_bounded_batches() {
+    let (name, url) = fresh_db().await;
+    let o = bin()
+        .arg("migrate")
+        .env("CSL_DATABASE_URL", &url)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    for args in [&["recheck-file-audio"][..], &["recheck-file-audio", "25"]] {
+        let o = bin()
+            .args(args)
+            .env("CSL_DATABASE_URL", &url)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("marked 0 clip(s)"), "{}", text(&o));
+    }
+    for bad in ["0", "10001", "many"] {
+        let o = bin()
+            .args(["recheck-file-audio", bad])
+            .env("CSL_DATABASE_URL", &url)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{bad}");
+        assert!(text(&o).contains("LIMIT"), "{}", text(&o));
+    }
+    let o = bin().arg("recheck-file-audio").output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("CSL_DATABASE_URL"));
+    drop_db(&name).await;
+}

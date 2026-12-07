@@ -32,6 +32,7 @@ implements `csl_api::store::Store` (`csl_api::impl_dyn_store!(MyStore)` for an `
 ```bash
 csl-api              # = csl-api serve
 csl-api migrate      # apply embedded migrations and exit (needs only CSL_DATABASE_URL)
+csl-api recheck-file-audio [LIMIT]   # F-67: mark up to LIMIT (500) verified clips without a file audio check for a re-check by the running verifier; repeat until "0 eligible clip(s) not yet marked"
 csl-api --version
 ```
 

@@ -86,6 +86,38 @@ async fn migrate_job() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// F-67: `csl-api recheck-file-audio [LIMIT]` marks up to LIMIT (default 500, max 10000)
+/// verified clips without a file audio check for a re-check by the running verifier.
+async fn recheck_file_audio_job(limit: &str) -> anyhow::Result<()> {
+    let limit: i64 = limit
+        .parse()
+        .ok()
+        .filter(|n| (1..=10_000).contains(n))
+        .context("LIMIT must be a number from 1 to 10000")?;
+    let url = std::env::var("CSL_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .context("missing required environment variable CSL_DATABASE_URL")?;
+    let pool = csl_api::db::connect_url(&url, 2)
+        .await
+        .context("database connection failed")?;
+    if csl_api::db::pending_migrations(&pool).await? > 0 {
+        anyhow::bail!("database migration(s) pending: run `csl-api migrate` first");
+    }
+    let r = csl_api::verifier::request_file_audio_recheck(&pool, limit).await?;
+    tracing::info!(
+        marked = r.marked,
+        awaiting = r.awaiting,
+        remaining = r.remaining,
+        "file audio recheck requested"
+    );
+    println!(
+        "marked {} clip(s); {} marked clip(s) awaiting the verifier; {} eligible clip(s) not yet marked",
+        r.marked, r.awaiting, r.remaining
+    );
+    Ok(())
+}
+
 async fn serve_api() -> anyhow::Result<()> {
     let cfg = Config::from_env().context("invalid configuration")?;
     // F-25: fail fast on invalid CSL_TRUSTED_PROXIES / CSL_CLIENT_IP_HEADER, quota and
@@ -143,6 +175,8 @@ fn usage() {
     println!(
         "csl-api {VERSION}\n\nUSAGE:\n    csl-api [serve]      run the API server (default)\n    \
          csl-api migrate      apply database migrations and exit (needs CSL_DATABASE_URL)\n    \
+         csl-api recheck-file-audio [LIMIT]\n                          mark up to LIMIT (500) verified clips without a file audio check \
+         for a re-check by the running verifier (F-67; needs CSL_DATABASE_URL)\n    \
          csl-api --version    print version\n\nConfiguration is read from CSL_* environment \
          variables; see services/api/README.md."
     );
@@ -173,6 +207,14 @@ async fn main() -> anyhow::Result<()> {
         ["migrate"] => {
             init_tracing();
             migrate_job().await
+        }
+        ["recheck-file-audio"] => {
+            init_tracing();
+            recheck_file_audio_job("500").await
+        }
+        ["recheck-file-audio", limit] => {
+            init_tracing();
+            recheck_file_audio_job(limit).await
         }
         [] | ["serve"] => {
             init_tracing();

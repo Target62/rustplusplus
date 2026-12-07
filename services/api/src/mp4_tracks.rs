@@ -11,13 +11,23 @@
 //! # Bounded work
 //!
 //! [`Mp4Scanner`] is fed the object's bytes in order (the SHA-256 verifier already streams the
-//! whole object, so a tap costs no extra I/O). It never buffers more than `limit` bytes of the
-//! object, and only the `moov` payload itself is buffered: every other top-level box is skipped
-//! by length. `moov` is at the front for faststart files; when it does not end within the first
-//! `limit` bytes (default [`DEFAULT_SCAN_LIMIT`], 16 MiB) the result is
-//! [`Layout::Unknown`] and the caller keeps the declared value. Box nesting is fixed at
-//! `moov > trak > mdia > hdlr`, track count is capped ([`MAX_TRACKS`]) and every length is
-//! checked against its parent, so hostile input cannot cause unbounded work or memory.
+//! whole object, so a tap costs no extra I/O). Two separate bounds apply (F-66):
+//!
+//! * the **skip limit** (`skip_limit`; the verifier passes the object's size): top-level boxes
+//!   are skipped by length, which costs no memory, so `moov` is found wherever it sits, before
+//!   (faststart) or after (non-faststart) a large `mdat`. A box that ends past the skip limit
+//!   can never be completed within the bytes that exist: [`UnknownReason::Truncated`];
+//! * the **`moov` buffer cap** ([`MAX_MOOV_BYTES`], 16 MiB): only the `moov` payload is
+//!   buffered, so a larger `moov` is [`UnknownReason::BeyondLimit`] and memory stays bounded.
+//!
+//! A top-level box with size 0 ("to end of file") that is not `moov` leaves nothing after it, so
+//! no `moov` is reachable: [`UnknownReason::NoMoov`]. A size-0 `moov` has an unknown length and
+//! is [`UnknownReason::BeyondLimit`] (the recorder writes neither). The scanner does not read
+//! sample tables (`stco`/`co64`), only handler names, so the offsets inside a relocated `moov`
+//! are irrelevant to it. On any `Unknown` result the caller keeps the declared value.
+//! Box nesting is fixed at `moov > trak > mdia > hdlr`, track count is capped ([`MAX_TRACKS`])
+//! and every length is checked against its parent, so hostile input cannot cause unbounded
+//! work or memory.
 //!
 //! # Use
 //!
@@ -27,8 +37,8 @@
 
 use csl_contracts::api::{FileAudioCheck, FileAudioCheckOutcome};
 
-/// Default number of leading object bytes in which `moov` must end (faststart files).
-pub const DEFAULT_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
+/// Largest `moov` payload buffered; a bigger `moov` is not read (bounded memory).
+pub const MAX_MOOV_BYTES: u64 = 16 * 1024 * 1024;
 /// More `trak` boxes than this is treated as malformed.
 pub const MAX_TRACKS: usize = 64;
 /// Longest `hdlr` name kept.
@@ -52,9 +62,11 @@ impl TrackHandler {
 /// Why the layout could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownReason {
-    /// `moov` (or a box before it) extends past the scan limit: not a faststart file.
+    /// `moov` is larger than the buffer cap [`MAX_MOOV_BYTES`] (or has size 0, i.e. unknown
+    /// length).
     BeyondLimit,
-    /// The object ended without a `moov` box.
+    /// The object ended without a top-level `moov` box (including a size-0 box swallowing the
+    /// rest of the file).
     NoMoov,
     /// The object ended inside a box.
     Truncated,
@@ -76,7 +88,8 @@ struct MoovBuf {
 
 /// Incremental top-level box walker. See the module docs.
 pub struct Mp4Scanner {
-    limit: u64,
+    skip_limit: u64,
+    moov_cap: u64,
     /// Bytes consumed so far (offset of the next byte).
     pos: u64,
     hdr: Vec<u8>,
@@ -94,9 +107,12 @@ fn header_len_for(hdr: &[u8]) -> usize {
 }
 
 impl Mp4Scanner {
-    pub fn new(limit: u64) -> Self {
+    /// `skip_limit`: bytes of the object the scanner may walk (the object's size);
+    /// `moov_cap`: largest `moov` payload it will buffer ([`MAX_MOOV_BYTES`]).
+    pub fn new(skip_limit: u64, moov_cap: u64) -> Self {
         Self {
-            limit,
+            skip_limit,
+            moov_cap,
             pos: 0,
             hdr: Vec::with_capacity(16),
             skip: 0,
@@ -137,7 +153,7 @@ impl Mp4Scanner {
                 chunk = &chunk[n..];
                 continue;
             }
-            if self.hdr.is_empty() && self.pos >= self.limit {
+            if self.hdr.is_empty() && self.pos >= self.skip_limit {
                 self.result = Some(Layout::Unknown(UnknownReason::BeyondLimit));
                 break;
             }
@@ -175,9 +191,19 @@ impl Mp4Scanner {
         let start = self.pos - header_len;
         let end = start.saturating_add(total);
         let payload = total - header_len;
-        if end > self.limit {
-            // Unbounded (size 0) or too far: the answer would need bytes past the limit.
+        if size32 == 0 && &kind != b"moov" {
+            // To end of file: nothing, in particular no `moov`, can follow.
+            self.result = Some(Layout::Unknown(UnknownReason::NoMoov));
+            return;
+        }
+        if size32 == 0 || (&kind == b"moov" && payload > self.moov_cap) {
+            // Size-0 moov (unknown length) or too big to buffer.
             self.result = Some(Layout::Unknown(UnknownReason::BeyondLimit));
+            return;
+        }
+        if end > self.skip_limit {
+            // The box claims more bytes than the object has.
+            self.result = Some(Layout::Unknown(UnknownReason::Truncated));
             return;
         }
         if &kind == b"moov" {
@@ -207,8 +233,8 @@ impl Mp4Scanner {
 }
 
 /// Scan an in-memory prefix (tests, small objects).
-pub fn scan(bytes: &[u8], limit: u64) -> Layout {
-    let mut s = Mp4Scanner::new(limit);
+pub fn scan(bytes: &[u8], skip_limit: u64, moov_cap: u64) -> Layout {
+    let mut s = Mp4Scanner::new(skip_limit, moov_cap);
     s.push(bytes);
     s.finish()
 }
@@ -383,7 +409,7 @@ mod tests {
     #[test]
     fn faststart_layout_is_read() {
         let f = file(true, 1000, LAYOUT);
-        let l = scan(&f, DEFAULT_SCAN_LIMIT);
+        let l = scan(&f, f.len() as u64, MAX_MOOV_BYTES);
         assert_eq!(names(&l), ["Video", "Mix (Game)", "Game"]);
         let c = file_audio_check(&l, false);
         assert_eq!(c.contains_private_audio, Some(false));
@@ -392,7 +418,7 @@ mod tests {
     #[test]
     fn works_byte_by_byte_and_stops_early() {
         let f = file(true, 5000, LAYOUT);
-        let mut s = Mp4Scanner::new(DEFAULT_SCAN_LIMIT);
+        let mut s = Mp4Scanner::new(f.len() as u64, MAX_MOOV_BYTES);
         let mut fed = 0;
         for b in &f {
             fed += 1;
@@ -409,15 +435,15 @@ mod tests {
     #[test]
     fn moov_after_a_large_mdat_within_the_limit_is_found() {
         let f = file(false, 100_000, LAYOUT);
-        assert_eq!(names(&scan(&f, 1 << 20)).len(), 3);
+        assert_eq!(names(&scan(&f, 1 << 20, MAX_MOOV_BYTES)).len(), 3);
     }
 
     #[test]
-    fn moov_beyond_the_limit_is_unknown() {
+    fn box_past_the_skip_limit_is_truncated() {
         let f = file(false, 100_000, LAYOUT);
         assert_eq!(
-            scan(&f, 50_000),
-            Layout::Unknown(UnknownReason::BeyondLimit)
+            scan(&f, 50_000, MAX_MOOV_BYTES),
+            Layout::Unknown(UnknownReason::Truncated)
         );
     }
 
@@ -429,13 +455,82 @@ mod tests {
         mdat.extend_from_slice(&(16u64 + 10).to_be_bytes());
         mdat.extend_from_slice(&[1; 10]);
         let f = [bx(b"ftyp", b"isom"), mdat, moov(LAYOUT)].concat();
-        assert_eq!(names(&scan(&f, 1 << 20)).len(), 3);
+        assert_eq!(names(&scan(&f, 1 << 20, MAX_MOOV_BYTES)).len(), 3);
         // size 0 (to end of file) on a non-moov box: nothing can follow.
         let mut open = 0u32.to_be_bytes().to_vec();
         open.extend_from_slice(b"mdat");
         open.extend_from_slice(&[1; 10]);
         assert_eq!(
-            scan(&[bx(b"ftyp", b"isom"), open].concat(), 1 << 20),
+            scan(
+                &[bx(b"ftyp", b"isom"), open].concat(),
+                1 << 20,
+                MAX_MOOV_BYTES
+            ),
+            Layout::Unknown(UnknownReason::NoMoov)
+        );
+        // size 0 on a moov: unknown length, not read.
+        let mut open_moov = 0u32.to_be_bytes().to_vec();
+        open_moov.extend_from_slice(b"moov");
+        open_moov.extend_from_slice(&[1; 10]);
+        assert_eq!(
+            scan(&open_moov, 1 << 20, MAX_MOOV_BYTES),
+            Layout::Unknown(UnknownReason::BeyondLimit)
+        );
+    }
+
+    #[test]
+    fn non_faststart_moov_after_a_huge_mdat_is_read_with_bounded_memory() {
+        // F-66: the skip limit is the object size, so a moov after a 40 MiB mdat (more than
+        // MAX_MOOV_BYTES) is found; the mdat is skipped by length, never buffered. Fed in odd
+        // chunks, with a hand-made header for the big mdat (no 40 MiB allocation).
+        let mdat_payload: u64 = 40 * 1024 * 1024;
+        let mut hdr = 1u32.to_be_bytes().to_vec();
+        hdr.extend_from_slice(b"mdat");
+        hdr.extend_from_slice(&(16 + mdat_payload).to_be_bytes());
+        let m = moov(LAYOUT);
+        let ftyp = bx(b"ftyp", b"isom");
+        let total = ftyp.len() as u64 + 16 + mdat_payload + m.len() as u64;
+        let mut s = Mp4Scanner::new(total, MAX_MOOV_BYTES);
+        s.push(&ftyp);
+        s.push(&hdr);
+        let zeros = vec![0u8; 1 << 20 | 1];
+        let mut left = mdat_payload;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            assert!(s.push(&zeros[..n]));
+            left -= n as u64;
+        }
+        assert!(s.moov.is_none() && s.hdr.is_empty());
+        for b in &m {
+            s.push(std::slice::from_ref(b));
+        }
+        assert!(s.is_done());
+        assert_eq!(names(&s.finish()), ["Video", "Mix (Game)", "Game"]);
+    }
+
+    #[test]
+    fn oversized_moov_is_beyond_the_limit_and_never_buffered() {
+        // moov payload of cap + 1 bytes: refused at its header.
+        let mut big = 1u32.to_be_bytes().to_vec();
+        big.extend_from_slice(b"moov");
+        big.extend_from_slice(&(16 + MAX_MOOV_BYTES + 1).to_be_bytes());
+        let mut s = Mp4Scanner::new(u64::MAX, MAX_MOOV_BYTES);
+        s.push(&bx(b"ftyp", b"isom"));
+        s.push(&big);
+        assert!(s.is_done());
+        assert!(s.moov.is_none());
+        assert_eq!(s.finish(), Layout::Unknown(UnknownReason::BeyondLimit));
+        // Exactly at the cap is accepted (and, here, truncated by the end of input).
+        let mut at_cap = 1u32.to_be_bytes().to_vec();
+        at_cap.extend_from_slice(b"moov");
+        at_cap.extend_from_slice(&(16 + MAX_MOOV_BYTES).to_be_bytes());
+        let mut s = Mp4Scanner::new(u64::MAX, MAX_MOOV_BYTES);
+        s.push(&at_cap);
+        assert!(!s.is_done());
+        assert_eq!(s.finish(), Layout::Unknown(UnknownReason::Truncated));
+        // A small cap shows the cap and the skip limit are independent.
+        assert_eq!(
+            scan(&file(false, 100_000, LAYOUT), 1 << 20, 10),
             Layout::Unknown(UnknownReason::BeyondLimit)
         );
     }
@@ -445,46 +540,46 @@ mod tests {
         let f = file(true, 100, LAYOUT);
         for cut in 0..f.len() {
             // Never panics; either unknown or (past moov) the full layout.
-            let _ = scan(&f[..cut], 1 << 20);
+            let _ = scan(&f[..cut], 1 << 20, MAX_MOOV_BYTES);
         }
         assert_eq!(
-            scan(&bx(b"ftyp", b"isom"), 1 << 20),
+            scan(&bx(b"ftyp", b"isom"), 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::NoMoov)
         );
         let m = moov(LAYOUT);
         assert_eq!(
-            scan(&m[..m.len() - 3], 1 << 20),
+            scan(&m[..m.len() - 3], 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::Truncated)
         );
         // Box length smaller than its header.
         let mut bad = 4u32.to_be_bytes().to_vec();
         bad.extend_from_slice(b"free");
         assert_eq!(
-            scan(&bad, 1 << 20),
+            scan(&bad, 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::Malformed)
         );
         // trak without mdia/hdlr; child longer than its parent.
         let no_mdia = bx(b"moov", &bx(b"trak", &bx(b"tkhd", &[0; 4])));
         assert_eq!(
-            scan(&no_mdia, 1 << 20),
+            scan(&no_mdia, 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::Malformed)
         );
         let mut lying = bx(b"moov", &bx(b"trak", &[0; 8]));
         lying[8..12].copy_from_slice(&999u32.to_be_bytes());
         assert_eq!(
-            scan(&lying, 1 << 20),
+            scan(&lying, 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::Malformed)
         );
         // Too many tracks.
         let many: Vec<(&[u8; 4], &str)> = (0..=MAX_TRACKS).map(|_| (b"soun", "Game")).collect();
         assert_eq!(
-            scan(&moov(&many), 1 << 20),
+            scan(&moov(&many), 1 << 20, MAX_MOOV_BYTES),
             Layout::Unknown(UnknownReason::Malformed)
         );
     }
 
     fn check(f: &[u8], declared: bool) -> FileAudioCheck {
-        file_audio_check(&scan(f, DEFAULT_SCAN_LIMIT), declared)
+        file_audio_check(&scan(f, f.len() as u64, MAX_MOOV_BYTES), declared)
     }
 
     #[test]
@@ -525,7 +620,7 @@ mod tests {
     #[test]
     fn unreadable_layouts_map_to_outcomes_and_keep_the_declared_value() {
         let f = file(false, 100_000, LAYOUT);
-        let c = file_audio_check(&scan(&f, 50_000), false);
+        let c = file_audio_check(&scan(&f, f.len() as u64, 10), false);
         assert_eq!(
             c,
             FileAudioCheck::unreadable(FileAudioCheckOutcome::BeyondScanLimit)
