@@ -574,7 +574,10 @@ impl Recipient {
     }
 }
 
-async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), sqlx::Error> {
+pub(crate) async fn publish_inner(
+    state: &AppState,
+    outcome: &IngestOutcome,
+) -> Result<(), sqlx::Error> {
     if state.hub.connected_users().is_empty() {
         return Ok(());
     }

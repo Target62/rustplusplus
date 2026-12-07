@@ -1,4 +1,6 @@
-//! ADR-0018 (F-08d / F-82): running more than one API instance. **Phase 0 only.**
+//! ADR-0018 (F-08d / F-82): running more than one API instance. **Phase 0 (this file) and
+//! phase 1a ([`bus`], [`handlers`], [`runtime`])**; the module docs of those three describe
+//! phase 1a.
 //!
 //! Phase 0 adds the pieces that need no cross-instance behaviour and leave `single` mode
 //! (the default) behaviourally unchanged:
@@ -25,6 +27,14 @@
 //! Phase 1 moves the `postgres`-mode check onto the leader session (the check is
 //! [`single_instance_live`], already here and tested). Phase 2 adds election on that session
 //! and the other `postgres`-mode role handling; the lock keys are defined here once.
+
+pub mod bus;
+pub mod handlers;
+pub mod runtime;
+
+pub use bus::{Bus, LocalBus, Message, Notifier, PgBus};
+pub use handlers::{Handlers, StateHandlers};
+pub use runtime::{Cluster, ClusterConfig, ClusterError, ClusterStatus};
 
 use crate::config::{ClusterMode, Config, ConfigResult, bail};
 use sqlx::postgres::PgConnectOptions;

@@ -21,7 +21,18 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn ready(axum::extract::State(state): axum::extract::State<AppState>) -> Response {
     match sqlx::query("SELECT 1").execute(&state.db).await {
-        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
+        // ADR-0018 (RE-10): in `postgres` mode readiness also follows the listener's heartbeat
+        // echo, but only a fault local to this instance (the status is never installed in
+        // `single` mode, where this stays today's check).
+        Ok(_) => match state.cluster() {
+            Some(c) if !c.ready().await => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(axum::http::header::RETRY_AFTER, "5")],
+                Json(json!({ "code": "unavailable", "message": "cluster bus unavailable" })),
+            )
+                .into_response(),
+            _ => Json(json!({ "status": "ok" })).into_response(),
+        },
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "5")],
