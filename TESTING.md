@@ -149,3 +149,9 @@ After T2.23 merge + lead integration 868c4f4 (desktop status fixture, TS mirrors
 - Admin `Tests 234 passed (234)`, build OK.
 
 After T2.25 merge: admin typecheck, lint OK; `Tests 242 passed (242)`; build clean; a11y every route `0 violations`.
+
+## 2026-12-07 — lead verification T2.24 (desktop SEC-301 UI) + T2.26 (devops)
+
+- Desktop: typecheck, lint OK; `Test Files 21 passed (21)`, `Tests 362 passed (362)`; build OK (no dev fixtures); a11y no serious/critical (incl. `home-whole-pc`, `settings-audio`).
+- Desktop core: fmt and clippy clean; `cargo test` 82 passed (incl. `sec_301_*`) + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` all ok; updater config OK; `security_round2` 8 passed.
+- T2.26: `actionlint` clean; `shellcheck .github/scripts/*.sh infra/deploy/*.sh` clean; `check-release-features.sh` OK.
