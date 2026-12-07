@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   Clapperboard,
+  KeyRound,
   FolderKanban,
   Layers,
   LogOut,
@@ -62,6 +63,9 @@ export function Shell() {
               </NavLink>
               <NavLink to="/telemetry" className={linkClass}>
                 <Activity size={16} aria-hidden /> Engine health
+              </NavLink>
+              <NavLink to="/monitoring" className={linkClass}>
+                <KeyRound size={16} aria-hidden /> Monitoring
               </NavLink>
             </nav>
           </>

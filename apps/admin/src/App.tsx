@@ -6,6 +6,7 @@ import { EmptyState } from './components/ui';
 import { ClipDetailPage } from './features/clip/ClipDetailPage';
 import { CollectionDetailPage } from './features/collections/CollectionDetailPage';
 import { CollectionsPage } from './features/collections/CollectionsPage';
+import { MonitoringPage } from './features/admin/MonitoringPage';
 import { ServersPage } from './features/admin/ServersPage';
 import { TournamentsPage } from './features/admin/TournamentsPage';
 import { UsersPage } from './features/admin/UsersPage';
@@ -32,6 +33,7 @@ export function App() {
         <Route path="storage" element={<StoragePage />} />
         <Route path="users" element={<UsersPage />} />
         <Route path="servers" element={<ServersPage />} />
+        <Route path="monitoring" element={<MonitoringPage />} />
         <Route path="telemetry" element={<TelemetryPage />} />
         <Route
           path="*"

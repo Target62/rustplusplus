@@ -637,3 +637,27 @@ Optional queue filter for `declared_understates` once the backend exposes a quer
 **Outstanding issues**: handover relies on timing margins (250 ms wait, 500 ms hold); a message delayed beyond both would still cause reuse, which is no worse than before. Real-browser two-tab behaviour was not exercised (jsdom only, fakes).
 **Dependencies on other agents**: none. Agent 07 / lead: flag `retryRefreshWithSameToken` should be switched on when the ADR-0017 server window ships.
 **Next steps**: manual two-tab check in a real browser against a staging API; enable the retry flag with the server window.
+
+## 2026-12-07 T2.53: monitoring credentials page (F-71, ADR-0016)
+
+**Tasks completed** (ADR-0016 Agent 09 checklist; backend is T2.46)
+* Types and decoders (`MonitoringCredentialSummary`, `MonitoringCredentialCreateRequest`, `MonitoringCredentialCreated`, status union) in `api/contracts.ts` and `api/decoders.ts`. An unknown status decodes as `unknown` and never throws; a non-string status still does. `created_by: null`, absent `last_used_*` and `revoked_at` are accepted. `ApiRequestError.field` added to read the `field` of a 400 `validation_failed`.
+* The `api/monitoring_*` golden fixtures (already synced) are now validated by the decoder test (summary, created, all four statuses); the byte-for-byte sync test already covered them. There was no separate "not mirrored" list in the tests, so this is the first time they are decoded.
+* New admin-only page `/monitoring` ("Monitoring" in the Administration nav; `RequireAdmin`, hidden for editors, no request made for them). Newest first (server order). Columns: name, status badge (Active/Expired/Revoked/Unknown), created time and creator ("by a deleted account" when `created_by` is null), expires with "in N days" and a warning "in N days: rotate soon" when an active credential has fewer than 14 days left, last used (relative time and IP, or "Never"). Revoke button on active rows only, with a confirm dialog ("stops working immediately"), no step-up, then the list reloads. One line explains the scope: two monitor endpoints, aggregate data, no personal data.
+* Create dialog: name 1..=64 characters (counted as code points), lifetime 1..=90 days (default 90, omitted from the request when 90). Local validation, plus server errors: 403 `reauth_required` shows "needs a recent sign-in" and a "Sign in again" button (the console has no in-place step-up flow, so this signs out, and the sign-in screen returns to the page); 409 shows "5 active credentials: revoke one first."; 400 `validation_failed` with `field` `name` or `expires_in_days` is shown at that field (`aria-invalid`, `aria-describedby`).
+* One-time token: shown in a non-dismissible dialog (copy button, warning "Store it in your secret store now; it can't be shown again.", a "stored" checkbox enables Done). The token never enters react-query: `useCreateMonitoringCredential(onToken)` hands it to the page state and returns only the summary, with `gcTime: 0`. No storage, URL or logging. Closing the dialog unmounts it, so the value is gone from state and DOM.
+* Dev fixture adapter (fixture mode only, absent from release builds: `check-no-fixtures` clean) mocks the three endpoints; the `monitoring` screen was added to `pnpm a11y`.
+
+**Files created**: apps/admin/src/features/admin/MonitoringPage.tsx, apps/admin/src/features/admin/__tests__/MonitoringPage.test.tsx.
+**Files modified** (apps/admin): src/api/{contracts,decoders,queries,errors}.ts, src/api/__tests__/contracts.test.ts, src/App.tsx, src/components/Shell.tsx, src/fixtures/adapter.ts, scripts/a11y.mjs.
+
+**Tests**
+* `pnpm typecheck` clean; `pnpm lint` clean (eslint, "All matched files use Prettier code style!").
+* `pnpm test`: `Test Files  28 passed (28)`, `Tests  306 passed (306)`.
+* `pnpm build` ok, `check-no-fixtures: dist/ is clean (9 markers checked)`.
+* `pnpm a11y`: `monitoring: 0 violations, 23 rules passed`, all other screens 0 violations.
+* New tests: decoders and every golden fixture; list with all four statuses, expiry warning boundary (3 days warns, 14 days does not), never-used, deleted creator; empty state; role gating (editor sees "Admin role required" and no request); create (default lifetime omitted, changed lifetime sent, local range and name-length checks, token shown once with copy, absent from query cache, mutation cache, sessionStorage, localStorage and DOM after Done, Esc does not dismiss); 403 reauth leading to sign-out and `/signin`; 409; 400 with `field`; revoke confirm, cancel, success with reload, failure; axe (list and create dialog, contrast excluded in jsdom, covered by `pnpm a11y`).
+
+**Outstanding issues**: no real-backend run (stubbed fetch and fixture adapter only). "Step-up" is a sign-out and fresh sign-in because the admin console has no in-place re-authentication flow; the form input is lost on that round trip. The page does not show the 5-active limit before the user tries (the server enforces it with 409).
+**Dependencies on other agents**: none. Lead: API.md still says "admin UI pending" in the Monitoring credentials paragraph and the `csl_contracts::monitoring` module doc; both can say the UI shipped (T2.53).
+**Next steps**: manual check against a staging API (create, copy, poll `/v1/monitor/storage`, revoke, 401 on the next poll).

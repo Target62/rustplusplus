@@ -512,3 +512,48 @@ export interface AdminMatch {
   teams: AdminMatchTeam[];
   clip_count: number;
 }
+
+// ---- monitoring credentials (ADR-0016, F-64) ------------------------------------------------
+
+export const MONITORING_CREDENTIAL_STATUSES = ['active', 'expired', 'revoked', 'unknown'] as const;
+export type MonitoringCredentialStatus = (typeof MONITORING_CREDENTIAL_STATUSES)[number];
+/** Maps any wire status onto the known union (a newer backend's status becomes `unknown`). */
+export function monitoringCredentialStatus(s: string): MonitoringCredentialStatus {
+  return (MONITORING_CREDENTIAL_STATUSES as readonly string[]).includes(s)
+    ? (s as MonitoringCredentialStatus)
+    : 'unknown';
+}
+
+/** Limits mirrored from `csl_contracts::monitoring`. */
+export const MONITORING_NAME_MAX = 64;
+export const MONITORING_DAYS_MAX = 90;
+export const MONITORING_DAYS_DEFAULT = 90;
+export const MONITORING_ACTIVE_MAX = 5;
+
+/** `MonitoringCredentialSummary`: never carries the secret or its hash. */
+export interface MonitoringCredentialSummary {
+  id: Uuid;
+  name: string;
+  status: MonitoringCredentialStatus;
+  created_at: UnixMillis;
+  /** `null` after the creating account was deleted. */
+  created_by?: Uuid | null;
+  created_by_name?: string | null;
+  expires_at: UnixMillis;
+  last_used_at?: UnixMillis | null;
+  last_used_ip?: string | null;
+  revoked_at?: UnixMillis | null;
+}
+
+export interface MonitoringCredentialCreateRequest {
+  /** 1..=64 characters after trimming. */
+  name: string;
+  /** 1..=90; omitted = 90. */
+  expires_in_days?: number;
+}
+
+/** 201 body of the create call. `token` is shown once and must never be stored. */
+export interface MonitoringCredentialCreated {
+  credential: MonitoringCredentialSummary;
+  token: string;
+}

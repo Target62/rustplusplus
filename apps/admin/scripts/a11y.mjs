@@ -67,6 +67,7 @@ const SCREENS = [
   ['storage', 'admin', '/storage', 'h2:has-text("Uploaded per day")'],
   ['users', 'admin', '/users', 'table.data-table tbody tr'],
   ['servers', 'admin', '/servers', 'table.data-table tbody tr'],
+  ['monitoring', 'admin', '/monitoring', 'table.data-table tbody tr'],
   ['telemetry', 'admin', '/telemetry', 'table.data-table tbody tr'],
   ['tournaments', 'admin', '/tournaments', 'table.data-table tbody tr'],
 ];
