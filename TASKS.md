@@ -46,7 +46,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
 - ✅ (T2.61 triage: verified in code) F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
 - ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
-- ▶ F-03d Capture multiple voice apps (currently first running of `voice_process_names`) — T2.90 (Agent 03)
+- ✅ F-03d Capture multiple voice apps — T2.90: every running app in `voice_process_names` (max 4, one per process tree, game trees excluded) summed into the Voice track; Windows glue type-checked only (hardware checklist step 14)
 - ✅ (T2.61 triage: verified in code) F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
 - ✅ F-04a (done; confirmed by T3.3 review) Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0

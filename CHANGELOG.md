@@ -34,6 +34,9 @@ hardware (see PROGRESS.md).
   holds an advisory lock so a second `single` instance on the same database logs an error; new
   tables `realtime_outbox`, `api_instances`, `engine_stats_snapshots`, `maintenance_runs`
   (unused in `single` mode, expand-only migration). One extra database connection per instance.
+- Recorder audio: the Voice track captures every running voice app listed in
+  `audio.voice_process_names` (up to 4, mixed with a −1 dBFS limiter); apps starting or quitting
+  mid-recording are added or removed without restarting the track.
 
 ### Changed
 - One handler-name vocabulary (`csl_contracts::audio_names`) shared by the recorder and backend.

@@ -19,7 +19,7 @@ admin dashboard for content production.
  │  RustClient.exe (EAC)          csl-recorder.exe (child process)                   │
  │   ▲  (never touched)            WGC capture ─► D3D11 ─► MF HW encoder (NVENC/     │
  │   │  OS compositor only          AMF/QSV) ─► encoded ring buffer ─► MP4 muxer      │
- │   │                             WASAPI process-loopback (game, Discord) + mic      │
+ │   │                             WASAPI process-loopback (game, voice) + mic        │
  │   │                                 ▲  named pipe, length-prefixed JSON            │
  │   │                                 ▼                                              │
  │  CSL Capture.exe (Tauri v2 shell, Rust core)                                       │
@@ -100,7 +100,7 @@ on Linux CI; Windows-only parts are `#[cfg(windows)]` and type-checked with
 
 ## 5. Audio pipeline (Agent 03)
 
-* Game and Discord: WASAPI **process loopback** (`ActivateAudioInterfaceAsync` with
+* Game and voice apps: WASAPI **process loopback** (`ActivateAudioInterfaceAsync` with
   `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, include target process tree), Windows 10
   2004+ (build 19041). Fallback (opt-in, `audio.allow_system_loopback_fallback`, default off;
   SEC-301, ADR-0013 amendment 2): system loopback of the default render endpoint into the Game
@@ -109,6 +109,11 @@ on Linux CI; Windows-only parts are `#[cfg(windows)]` and type-checked with
   With the fallback off, Game records nothing on unsupported systems. Only `E_NOTIMPL`,
   `REGDB_E_CLASSNOTREG` and the build check count as unsupported; other activation errors are
   retried with back-off. `RecorderStatus.game_audio_mode` reports the active mode.
+* Voice (T2.90, F-03d): process loopback of the root of every running app in
+  `audio.voice_process_names` (one client per distinct process tree, trees containing the game
+  excluded, at most 4), each aligned and drift-corrected separately and summed into the Voice
+  track (−1 dBFS limiter, limited frames counted); a voice app starting or quitting adds or
+  removes its input without restarting the track. Voice never falls back to system loopback.
 * Audio track names in the MP4 (`hdlr`) are self-describing (`Mix (Game + Voice)`, `Game`,
   `Game (system loopback)`, …) and defined once in `csl_contracts::audio_names`; the recorder
   writes them, and the upload strip and the backend's file check (SEC-305) read them, fail
