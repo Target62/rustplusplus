@@ -20,6 +20,38 @@
 //! time. Track layout: Mix (always track 0), then Game, Voice, Microphone (each only when
 //! `separate_tracks` is set and the source is enabled).
 //!
+//! ## Wake-up timing and timer granularity (m-19, T2.84)
+//! When the event-driven engine thread wakes up never changes *what* is emitted or its
+//! `pts_us`: timestamps come from the timeline index, and every deadline is an absolute
+//! capture time re-checked against the clock after each wake-up, so a late wake-up cannot
+//! accumulate over a session. It only delays when frames reach the recorder.
+//!
+//! Wake-ups come from two places:
+//! * **Source notifications** ([`SourceWaker`]) end the wait at once on every platform (a
+//!   condvar notify is not tied to the timer tick). They are the primary trigger: in steady
+//!   state the last packet a block needs arrives *after* the block end (a WASAPI packet is
+//!   delivered once its last frame is captured), so its notification emits the block.
+//! * **Timed waits** (block end when every source has already delivered, the overdue
+//!   deadline, the stats period) are a backstop. On Linux they are precise to tens of µs. On
+//!   Windows, std's `Condvar::wait_timeout` passes the kernel a timeout rounded *up* to whole
+//!   milliseconds (`WaitOnAddress`; `SleepConditionVariableSRW` on the win7 target), and the
+//!   wait ends on the next system timer tick: 15.625 ms by default, and since Windows 10
+//!   2004 not guaranteed finer unless this process raises the timer resolution itself.
+//!   A timed wake-up can therefore be up to ≈ 1 ms + one tick (≈ 16.6 ms) late. Any packet
+//!   notification in the meantime (every ≈ 10 ms per WASAPI source) re-evaluates the
+//!   deadline, so with one source delivering the extra delay is about one packet period at
+//!   most; with every source silent (overdue emission only) it is up to one tick on top of
+//!   the 150 ms deadline.
+//!
+//! The engine deliberately does **not** raise the timer resolution (`timeBeginPeriod`): it
+//! would cost power for the whole session to shave at most one tick off a path that has a
+//! 150 ms budget and no effect on A/V sync. Nor does it wake early by a margin: on a tick
+//! grid, asking for the exact deadline already yields the first tick at or after it, and an
+//! earlier request only adds a wake-up that finds the block not yet ready. The behaviour is
+//! simulated in `sim.rs` (exact vs 15.625 ms-tick timer; the tick model over 4 simulated
+//! hours); on hardware it shows in [`AudioStats::engine_wakeups`] and
+//! [`AudioStats::emit_lateness_mean_us`].
+//!
 //! ## Privacy (ADR-0013)
 //! Voice and Microphone are mixed into the Mix track only when
 //! `AudioSettings::include_voice_in_mix` is set; otherwise they exist only in their own
@@ -125,7 +157,7 @@ pub trait CaptureSource: Send {
 }
 
 /// Engine statistics publication period (capture µs).
-const STATS_INTERVAL_US: i64 = 100_000;
+pub(crate) const STATS_INTERVAL_US: i64 = 100_000;
 /// Longest single wait of the event-driven engine thread (capture µs): bounds the effect of a
 /// clock that does not advance in real time.
 const MAX_WAIT_US: i64 = STATS_INTERVAL_US;
@@ -133,11 +165,48 @@ const MAX_WAIT_US: i64 = STATS_INTERVAL_US;
 const SEND_RETRY: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Default)]
-struct WakeState {
+pub(crate) struct WakeState {
     /// A control message or a non-packet source event is queued: handle it at once.
-    urgent: bool,
+    pub(crate) urgent: bool,
     /// Sources (bit = source index) that queued packets since the engine last woke.
-    delivered: u64,
+    pub(crate) delivered: u64,
+}
+
+/// Event-driven wait (m-19): `None` when the engine thread should run now, otherwise the
+/// capture time to sleep until; a notification ([`WakeHub::notify`]) ends the sleep sooner
+/// and the decision is taken again with the new `st`.
+///
+/// It runs now when something urgent is queued, `timer_us` (stats) or the block's overdue
+/// time is reached, or the block's end is reached and every source in `plan.missing` has
+/// delivered since the previous wake-up. The deadlines are absolute and exact: on a coarse
+/// timer (Windows, see the module docs) the sleep ends at the first tick at or after them,
+/// which no earlier request could improve on.
+pub(crate) fn wake_deadline(
+    plan: &NextBlock,
+    timer_us: i64,
+    st: &WakeState,
+    now: i64,
+) -> Option<i64> {
+    let timer_us = timer_us.min(plan.overdue_us);
+    if st.urgent || now >= timer_us {
+        return None;
+    }
+    let data_ready = plan.missing & !st.delivered == 0;
+    if !data_ready {
+        // Waiting for data: a source notification is the expected wake-up, the timer only a
+        // backstop (overdue block or stats).
+        return Some(timer_us);
+    }
+    if now >= plan.end_us {
+        return None;
+    }
+    Some(plan.end_us.min(timer_us))
+}
+
+/// Timeout of one condvar wait towards `until` (at least 1 µs, at most [`MAX_WAIT_US`]).
+/// Windows rounds it up to whole milliseconds and to the next timer tick.
+pub(crate) fn timed_wait(until: i64, now: i64) -> Duration {
+    Duration::from_micros((until - now).clamp(1, MAX_WAIT_US) as u64)
 }
 
 /// What the engine thread waits on (m-19): control messages and source notifications.
@@ -171,33 +240,19 @@ impl WakeHub {
         Self::take(&mut st);
     }
 
-    /// Event-driven mode: wait until something urgent is queued, `timer_us` is reached, or
-    /// the pending block can be emitted (`plan.end_us` reached and every source in
-    /// `plan.missing` delivered since the previous wake-up).
+    /// Event-driven mode: sleep until [`wake_deadline`] says the engine should run. A timed
+    /// wake-up may come late by up to one system timer tick on Windows and early on any
+    /// platform (spurious wake-up); either way the deadline is re-checked against `clock`.
     fn wait_event_driven(&self, plan: &NextBlock, timer_us: i64, clock: &ClockFn) {
-        let timer_us = timer_us.min(plan.overdue_us);
         let mut st = lock(&self.state);
         loop {
-            if st.urgent {
-                break;
-            }
             let now = clock();
-            if now >= timer_us {
+            let Some(until) = wake_deadline(plan, timer_us, &st, now) else {
                 break;
-            }
-            let data_ready = plan.missing & !st.delivered == 0;
-            if data_ready && now >= plan.end_us {
-                break;
-            }
-            let until = if data_ready {
-                plan.end_us.min(timer_us)
-            } else {
-                timer_us
             };
-            let wait = Duration::from_micros((until - now).clamp(1, MAX_WAIT_US) as u64);
             st = self
                 .cv
-                .wait_timeout(st, wait)
+                .wait_timeout(st, timed_wait(until, now))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
@@ -226,7 +281,7 @@ impl SourceWaker {
 
 /// Wake-up bit of source `index` (sources beyond the 64th share the last bit, which only makes
 /// the engine wake up more often for them).
-fn source_bit(index: usize) -> u64 {
+pub(crate) fn source_bit(index: usize) -> u64 {
     1u64 << index.min(63)
 }
 
@@ -391,6 +446,17 @@ pub struct AudioStats {
     pub emitted_until_us: i64,
     /// `now − emitted_until` at the last processing step.
     pub latency_us: i64,
+    /// Blocks emitted because every source had delivered them (the other blocks of
+    /// `blocks_emitted` went out at their deadline, with silence for the missing sources).
+    pub ready_blocks: u64,
+    /// Mean of `now − block end` at the emission of the `ready_blocks`, since start (T2.84):
+    /// how long after its end a complete block reached the encoders. It is packet delivery
+    /// (the packet that completes a block arrives after the block end) plus the engine
+    /// thread's wake-up delay (scheduling; on Windows up to one timer tick for a timed
+    /// wake-up). Does not affect `pts_us`.
+    pub emit_lateness_mean_us: i64,
+    /// Largest such lateness since start.
+    pub emit_lateness_max_us: i64,
 }
 
 struct SourceSlot {
@@ -465,6 +531,11 @@ pub struct EngineCore {
     meters: Vec<MeterWindow>,
     mix_limiter_min_gain: f32,
     blocks_emitted: u64,
+    /// Blocks emitted with every source present, and the sum / maximum of their emission
+    /// lateness (`now − end`, µs).
+    ready_blocks: u64,
+    ready_lateness_sum_us: i64,
+    ready_lateness_max_us: i64,
     scratch: Vec<f32>,
     last_now_us: i64,
 }
@@ -553,6 +624,9 @@ impl EngineCore {
             meters,
             mix_limiter_min_gain: 1.0,
             blocks_emitted: 0,
+            ready_blocks: 0,
+            ready_lateness_sum_us: 0,
+            ready_lateness_max_us: 0,
             scratch: vec![0.0; BLOCK * 2],
             last_now_us: epoch_us,
         })
@@ -639,6 +713,12 @@ impl EngineCore {
             let overdue = now_idx - end >= self.deadline_frames;
             if !ready && !overdue {
                 break;
+            }
+            if ready {
+                let lateness = now_us - self.index_time_ceil(end);
+                self.ready_blocks += 1;
+                self.ready_lateness_sum_us = self.ready_lateness_sum_us.saturating_add(lateness);
+                self.ready_lateness_max_us = self.ready_lateness_max_us.max(lateness);
             }
             self.mix_block(now_us, out)?;
         }
@@ -802,6 +882,12 @@ impl EngineCore {
             engine_wakeups: 0,
             emitted_until_us,
             latency_us: now - emitted_until_us,
+            ready_blocks: self.ready_blocks,
+            emit_lateness_mean_us: self
+                .ready_lateness_sum_us
+                .checked_div(self.ready_blocks as i64)
+                .unwrap_or(0),
+            emit_lateness_max_us: self.ready_lateness_max_us,
         }
     }
 }
@@ -2016,6 +2102,119 @@ mod tests {
         assert!(nb.end_us >= epoch + 300_000, "{nb:?}");
     }
 
+    /// T2.84: emission lateness is `now − block end`, counted only for blocks every source
+    /// delivered (blocks emitted at their deadline are underruns, not wake-up delays).
+    #[test]
+    fn emission_lateness_counts_ready_blocks_from_their_end() {
+        let s = AudioSettings::default();
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 0 };
+        let epoch = 1_000_000;
+        let mut core = EngineCore::new(cfg, &s, &[AudioRole::Game], &factory, epoch).unwrap();
+        // 100 ms of data: blocks 0..=3 (ends 21.3 .. 85.3 ms) are complete, block 4 is not.
+        for k in 0..10 {
+            core.push(
+                0,
+                &SourcePacket {
+                    sample_rate: 48_000,
+                    samples: vec![0.1; 960],
+                    timestamp_us: epoch + k * 10_000,
+                    device_position: Some(k as u64 * 480),
+                    discontinuity: false,
+                },
+                epoch + k * 10_000,
+            );
+        }
+        let mut out = Vec::new();
+        let b0 = core.next_block();
+        assert_eq!(b0.missing, 0);
+        core.process(b0.end_us + 3_000, &mut out).unwrap();
+        let b1 = core.next_block();
+        core.process(b1.end_us + 7_000, &mut out).unwrap();
+        let st = core.stats();
+        assert_eq!((st.blocks_emitted, st.ready_blocks), (2, 2));
+        assert_eq!(
+            (st.emit_lateness_mean_us, st.emit_lateness_max_us),
+            (5_000, 7_000)
+        );
+        // Catching up emits blocks 2 and 3 in one step; each is measured from its own end.
+        let b2 = core.next_block();
+        let now = b2.end_us + 25_000;
+        core.process(now, &mut out).unwrap();
+        let st = core.stats();
+        assert_eq!((st.blocks_emitted, st.ready_blocks), (4, 4));
+        let b3_end = b2.end_us + 21_333; // ±1 µs of rounding
+        let sum = 3_000 + 7_000 + 25_000 + (now - b3_end);
+        assert!((st.emit_lateness_mean_us - sum / 4).abs() <= 1, "{st:?}");
+        assert_eq!(st.emit_lateness_max_us, 25_000);
+        // Block 4 lacks data and goes out at its deadline: not a ready block.
+        let b4 = core.next_block();
+        assert_ne!(b4.missing, 0);
+        core.process(b4.overdue_us + 40_000, &mut out).unwrap();
+        let st = core.stats();
+        assert!(st.blocks_emitted > 4);
+        assert_eq!(st.ready_blocks, 4);
+        assert_eq!(st.emit_lateness_max_us, 25_000);
+    }
+
+    /// T2.84: the event-driven wait runs the engine as soon as a notification makes the block
+    /// emittable, sleeps to absolute deadlines (never early) and catches up at once after a
+    /// late (coarse-timer) wake-up.
+    #[test]
+    fn wake_deadline_runs_on_notifications_and_sleeps_to_absolute_deadlines() {
+        let plan = NextBlock {
+            end_us: 1_000,
+            overdue_us: 151_000,
+            missing: 0b101,
+        };
+        let st = |urgent, delivered| WakeState { urgent, delivered };
+        // Data missing: sleep until the backstop (stats timer or overdue, whichever is first);
+        // the expected wake-up is the notification of the missing source.
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0), 0),
+            Some(100_000)
+        );
+        assert_eq!(
+            wake_deadline(&plan, 200_000, &st(false, 0), 0),
+            Some(151_000)
+        );
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0b001), 2_000),
+            Some(100_000)
+        );
+        // Every missing source delivered after the block end: run now.
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0b111), 2_000),
+            None
+        );
+        // Delivered before the block end: sleep exactly until it.
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0b101), 500),
+            Some(1_000)
+        );
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0b101), 999),
+            Some(1_000)
+        );
+        assert_eq!(
+            wake_deadline(&plan, 1_000, &st(false, 0b101), 999),
+            Some(1_000)
+        );
+        // A wake-up one Windows tick late runs at once; nothing is pushed further out.
+        assert_eq!(wake_deadline(&plan, 100_000, &st(false, 0), 116_625), None);
+        assert_eq!(wake_deadline(&plan, 200_000, &st(false, 0), 166_625), None);
+        assert_eq!(
+            wake_deadline(&plan, 100_000, &st(false, 0b101), 16_625),
+            None
+        );
+        // Control messages and route/error events: at once.
+        assert_eq!(wake_deadline(&plan, 100_000, &st(true, 0), 0), None);
+        // One wait is ≥ 1 µs (no busy loop) and ≤ the 100 ms cap.
+        assert_eq!(timed_wait(1_000, 1_000), Duration::from_micros(1));
+        assert_eq!(timed_wait(1_000, 999), Duration::from_micros(1));
+        assert_eq!(timed_wait(10_000_000, 0), Duration::from_millis(100));
+    }
+
     fn test_frame(n: i64) -> EncodedAudioFrame {
         EncodedAudioFrame {
             role: AudioRole::Mix,
@@ -2069,6 +2268,22 @@ mod tests {
         sender.send_all(&mut (0..3).map(test_frame).collect());
         assert_eq!((sender.sent, sender.dropped), (0, 3));
         assert!(t.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Bound for the "stops at once" tests (T2.84, review T77-08). `stop()` takes one wake-up
+    /// (a condvar notify: µs), a `finish` of at most a few blocks through the PCM test encoder,
+    /// one frame batch into a channel with room, and joining the sources one after another
+    /// (a push source thread sleeps up to 10 ms between packets). Measured on the 4-vCPU dev
+    /// container (13 runs, full suite in parallel): 0.6–2.8 ms with one pull source, 12–33 ms
+    /// with three push sources (their joins). An engine that waits out its poll interval (1 h
+    /// in these tests), or regresses to a multi-second stop, fails. 500 ms is ~15× the slowest
+    /// measured stop: margin for a loaded CI runner descheduling the test for several time
+    /// slices, so it does not flake.
+    const PROMPT_STOP: Duration = Duration::from_millis(500);
+
+    fn assert_prompt_stop(elapsed: Duration) {
+        eprintln!("stop took {elapsed:?}");
+        assert!(elapsed < PROMPT_STOP, "stop took {elapsed:?}");
     }
 
     /// A WASAPI-like push source: a producer thread queues 10 ms tone packets in real time,
@@ -2211,8 +2426,12 @@ mod tests {
         let elapsed_s = (b.emitted_until_us - a.emitted_until_us) as f64 / 1e6;
         eprintln!(
             "event-driven engine: {wakeups} wake-ups for {blocks} blocks in {elapsed_s:.3} s \
-             ({:.1}/s; polling every 5 ms: 200/s)",
-            wakeups / elapsed_s
+             ({:.1}/s; polling every 5 ms: 200/s); emission lateness of {} complete blocks: \
+             mean {} µs, max {} µs",
+            wakeups / elapsed_s,
+            b.ready_blocks,
+            b.emit_lateness_mean_us,
+            b.emit_lateness_max_us,
         );
         // ≈ 2 per block (block end + last source's packet) + 10 stats/s ≈ 104/s; 5 ms
         // polling is 200/s ≈ 4.3 per block.
@@ -2221,9 +2440,11 @@ mod tests {
             "{wakeups} wake-ups for {blocks} blocks"
         );
         assert!(b.latency_us < 500_000, "{b:?}");
+        assert!(b.ready_blocks > 0, "{b:?}");
+        assert!(b.emit_lateness_mean_us < 500_000, "{b:?}");
         let t = Instant::now();
         let fin = engine.stop();
-        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_prompt_stop(t.elapsed());
         frames.extend(rx.try_iter());
         assert_eq!(fin.frames_dropped, 0);
         assert_eq!(fin.frames_sent as usize, frames.len());
@@ -2275,7 +2496,7 @@ mod tests {
         });
         let t = Instant::now();
         let fin = engine.stop();
-        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_prompt_stop(t.elapsed());
         assert_eq!(fin.engine_wakeups, 2);
         assert!(fin.blocks_emitted > 0);
     }
