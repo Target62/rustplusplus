@@ -135,6 +135,52 @@ impl TokenStore for MemoryStore {
     }
 }
 
+/// Shared in-memory store whose writes can be made to fail (tests: a broken OS credential
+/// store). Clones share the state, so a test keeps a handle while `Auth` owns another.
+#[cfg(test)]
+#[derive(Default, Clone)]
+pub struct FlakyStore {
+    pub value: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    pub fail_saves: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub save_attempts: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[cfg(test)]
+impl FlakyStore {
+    pub fn stored(&self) -> Option<String> {
+        self.value.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub fn set_failing(&self, failing: bool) {
+        self.fail_saves
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn attempts(&self) -> u32 {
+        self.save_attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl TokenStore for FlakyStore {
+    fn load(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.stored())
+    }
+    fn save(&self, t: &str) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        self.save_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_saves.load(Ordering::SeqCst) {
+            return Err(StoreError(
+                "Windows Credential Manager: access denied".into(),
+            ));
+        }
+        *self.value.lock().unwrap_or_else(|p| p.into_inner()) = Some(t.to_owned());
+        Ok(())
+    }
+    fn clear(&self) -> Result<(), StoreError> {
+        *self.value.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        Ok(())
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
