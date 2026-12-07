@@ -17,6 +17,7 @@ use crate::engine::{
 };
 use crate::mux::{MuxError, VideoCodecConfig, aac, nal};
 use bytes::Bytes;
+use csl_audio::SourceSet;
 use csl_contracts::clip::{AudioRole, VideoCodec};
 use csl_contracts::recorder::{RecorderError, RecorderErrorCode};
 use csl_contracts::settings::{AudioSettings, VideoSettings};
@@ -234,6 +235,11 @@ impl AudioFeed for SyntheticAudioFeed {
                 }
             }
         }
+        // What the real engine would mix for these settings (ADR-0013 / SEC-201 stamps).
+        let mix_sources: SourceSet = csl_audio::enabled_source_roles(settings)
+            .into_iter()
+            .filter(|r| csl_audio::role_in_mix(*r, settings.include_voice_in_mix))
+            .collect();
         let a = self.audio.clone();
         let tracks: Vec<AudioTrackConfig> = roles
             .iter()
@@ -267,6 +273,11 @@ impl AudioFeed for SyntheticAudioFeed {
                                 pts_us: t(k),
                                 duration_us: t(k + 1) - t(k),
                                 data: au.to_vec(),
+                                sources: if role == AudioRole::Mix {
+                                    mix_sources
+                                } else {
+                                    SourceSet::only(role)
+                                },
                             });
                         }
                         k += 1;

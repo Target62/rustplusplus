@@ -25,6 +25,7 @@
 
 use crate::clock::timeline_to_us;
 use crate::error::{AudioError, Result};
+use crate::sources::SourceSet;
 use csl_contracts::clip::AudioRole;
 
 /// Samples per channel in one AAC-LC access unit.
@@ -160,6 +161,10 @@ pub struct EncodedAudioFrame {
     pub duration_us: i64,
     /// Raw AAC access unit, no ADTS header.
     pub data: Vec<u8>,
+    /// Capture sources whose audio this AU may carry (ADR-0013, SEC-201): the track's own role
+    /// for a separate track; for the Mix every source mixed into any block this AU can
+    /// contain (conservative over the encoder delay and MDCT overlap).
+    pub sources: SourceSet,
 }
 
 /// Static configuration of one output track (agreed interface with Agent 02).
@@ -187,6 +192,8 @@ pub struct TrackEncoder {
     /// Number of AUs emitted so far.
     emitted: i64,
     scratch: Vec<Vec<u8>>,
+    /// Stamped on every emitted frame; see [`TrackEncoder::set_sources`].
+    sources: SourceSet,
 }
 
 impl TrackEncoder {
@@ -203,7 +210,14 @@ impl TrackEncoder {
             start_index,
             emitted: 0,
             scratch: Vec::new(),
+            sources: SourceSet::only(role),
         }
+    }
+
+    /// Sources stamped on the frames emitted from now on (default: the track's own role; the
+    /// engine sets the Mix track's before every block).
+    pub fn set_sources(&mut self, sources: SourceSet) {
+        self.sources = sources;
     }
 
     pub fn role(&self) -> AudioRole {
@@ -253,6 +267,7 @@ impl TrackEncoder {
                 pts_us,
                 duration_us: end - pts_us,
                 data,
+                sources: self.sources,
             });
             self.emitted += 1;
         }
