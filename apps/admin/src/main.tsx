@@ -12,6 +12,7 @@ import { App } from './App';
 import { ApiProvider } from './api/ApiContext';
 import { ApiClient } from './api/client';
 import { isApiError } from './api/errors';
+import { browserCoordination } from './api/refreshCoordination';
 import { Session } from './api/session';
 import { AuthProvider } from './auth/AuthProvider';
 import { ToastProvider } from './components/Toasts';
@@ -24,7 +25,7 @@ async function boot() {
   }
   const client = new ApiClient({
     baseUrl: import.meta.env.VITE_API_BASE_URL ?? '',
-    session: new Session(),
+    session: new Session(undefined, undefined, browserCoordination()),
     fetchImpl,
   });
   const queryClient = new QueryClient({

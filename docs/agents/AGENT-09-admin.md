@@ -620,3 +620,20 @@ Optional queue filter for `declared_understates` once the backend exposes a quer
 **Tests**: typecheck clean; lint clean (eslint + prettier); `Test Files 26 passed (26), Tests 280 passed (280)`; build ok, `check-no-fixtures: dist/ is clean`; a11y 0 violations on all pages. New tests cover every changed string, all five outcomes, the chip in table and grid, and chip absence (declared private, checked, no check).
 
 **Outstanding issues**: none. **Dependencies on other agents**: none (ADR-0013 threat-model sentence remains with lead/Agent 01 per the review). **Next steps**: none.
+
+## 2026-12-07 T2.50: cross-tab refresh coordination (F-70)
+
+**Tasks completed** (ADR-0017 Agent 09 checklist, RC-10, D17-09)
+* Single flight across tabs: `Session.refresh` takes a Web Lock named `csl-admin-refresh:<sha256hex(refresh token)>`; after acquiring it re-reads the held token and does not refresh if a broadcast pair already replaced it. Within a tab one in-flight promise is kept. A tab that waited pauses `handoverWaitMs` (250 ms) and drains pending adoptions before deciding; the refreshing tab keeps the lock `handoverHoldMs` (500 ms) after broadcasting so a tab that asks right afterwards queues and sees the message.
+* Hand-over: `BroadcastChannel('csl-admin-auth')` message `{ key: sha256hex(old token), pair }`; the old token is never sent. A tab adopts only if `key` equals the SHA-256 of the token it currently holds and the pair decodes; messages are applied in order, none dropped.
+* 10 s client timeout per refresh attempt (code `timeout`, kind `network`); 408 and timeout render "Connection problem, retrying later." and keep the session and token. The ADR retry rule (same token, 10 s per attempt, 30 s total, backoff 1/2/4 s; set: network, timeout, 408, 429, 5xx) is behind `ApiClientOptions.retryRefreshWithSameToken`, default OFF, with a comment linking ADR-0017. Turn it on only after the server window (`CSL_REFRESH_GRACE_S` > 0) is deployed.
+* Fallback: if Web Locks, BroadcastChannel or `crypto.subtle` is missing, `browserCoordination()` returns `{}` and only in-tab single flight applies (a duplicated tab behaves as before). Locks are never enabled without a channel.
+
+**Files created**: apps/admin/src/api/refreshCoordination.ts, apps/admin/src/api/__tests__/crossTabRefresh.test.ts.
+**Files modified**: apps/admin/src/api/session.ts, client.ts, errors.ts, apps/admin/src/main.tsx (wires `browserCoordination()`).
+
+**Tests**: typecheck clean; lint clean (eslint + prettier); `Test Files  27 passed (27)`, `Tests  291 passed (291)`; build ok, `check-no-fixtures: dist/ is clean (9 markers checked)`; a11y 0 violations on all pages. New tests (fake locks, channel, fetch): two tabs same token => 1 network refresh and both hold the new pair; in-tab single flight; broadcast has the hash and never the old token; foreign-key tab ignores it; malformed/foreign messages ignored; pair replaced before lock => no refresh; no-locks fallback; 408 flag off (no retry, token kept) and on (same token retried); 30 s budget; hung refresh times out at 10 s; no `any` in touched sources.
+
+**Outstanding issues**: handover relies on timing margins (250 ms wait, 500 ms hold); a message delayed beyond both would still cause reuse, which is no worse than before. Real-browser two-tab behaviour was not exercised (jsdom only, fakes).
+**Dependencies on other agents**: none. Agent 07 / lead: flag `retryRefreshWithSameToken` should be switched on when the ADR-0017 server window ships.
+**Next steps**: manual two-tab check in a real browser against a staging API; enable the retry flag with the server window.

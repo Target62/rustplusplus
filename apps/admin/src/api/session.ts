@@ -1,4 +1,6 @@
 import type { TokenPair } from './contracts';
+import { decodeTokenPair } from './decoders';
+import type { RefreshCoordination } from './refreshCoordination';
 
 const REFRESH_KEY = 'csl.admin.refresh';
 
@@ -21,7 +23,40 @@ export class Session {
   constructor(
     private readonly storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = sessionStorage,
     private readonly now: () => number = Date.now,
-  ) {}
+    /**
+     * Cross-tab coordination (F-70, ADR-0017). Empty (no Web Locks / BroadcastChannel) means
+     * in-tab single flight only.
+     */
+    private readonly coordination: RefreshCoordination = {},
+  ) {
+    coordination.channel?.subscribe((msg) => {
+      this.adoptQueue = this.adoptQueue.then(() => this.adopt(msg)).catch(() => undefined);
+    });
+  }
+
+  private adoptQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * A pair broadcast by another tab. Adopted only when `key` is the SHA-256 of the refresh token
+   * this tab currently holds, so tabs of other sessions or accounts ignore it. Never dropped:
+   * messages are applied in arrival order.
+   */
+  private async adopt(msg: unknown): Promise<void> {
+    const sha = this.coordination.sha256hex;
+    if (!sha || typeof msg !== 'object' || msg === null) return;
+    const { key, pair } = msg as { key?: unknown; pair?: unknown };
+    if (typeof key !== 'string') return;
+    const cur = this.refreshToken;
+    if (cur === null || (await sha(cur)) !== key) return;
+    let decoded: TokenPair;
+    try {
+      decoded = decodeTokenPair(pair);
+    } catch {
+      return;
+    }
+    // Re-check after the await: the token may have moved on meanwhile.
+    if (this.refreshToken === cur) this.setTokens(decoded);
+  }
 
   get accessToken(): string | null {
     return this.access;
@@ -80,11 +115,7 @@ export class Session {
       this.clear();
       return Promise.resolve(false);
     }
-    this.inflight = doRefresh(rt)
-      .then((pair) => {
-        this.setTokens(pair);
-        return true;
-      })
+    this.inflight = this.coordinated(doRefresh, rt)
       .catch((e: unknown) => {
         // Only a definitive rejection ends the session; transient errors keep the refresh token.
         const status = (e as { status?: unknown }).status;
@@ -95,5 +126,55 @@ export class Session {
         this.inflight = null;
       });
     return this.inflight;
+  }
+
+  /** Network refresh with the new pair stored (no cross-tab logic). */
+  private async networkRefresh(
+    doRefresh: (refreshToken: string) => Promise<TokenPair>,
+    rt: string,
+  ): Promise<TokenPair> {
+    const pair = await doRefresh(rt);
+    this.setTokens(pair);
+    return pair;
+  }
+
+  /**
+   * One refresh per refresh token across tabs: Web Locks named by the token's SHA-256, then
+   * re-read the held token (a broadcast pair may already have replaced it), else refresh and
+   * broadcast `{ key: sha256(old), pair }`. Without locks/hash: in-tab single flight only.
+   */
+  private async coordinated(
+    doRefresh: (refreshToken: string) => Promise<TokenPair>,
+    rt: string,
+  ): Promise<boolean> {
+    const {
+      locks,
+      channel,
+      sha256hex,
+      handoverWaitMs = 250,
+      handoverHoldMs = 500,
+    } = this.coordination;
+    if (!locks || !sha256hex) {
+      await this.networkRefresh(doRefresh, rt);
+      return true;
+    }
+    const key = await sha256hex(rt);
+    return locks.run(
+      'csl-admin-refresh:' + key,
+      async (waited) => {
+        // The holder broadcasts before releasing, but delivery is a separate task: give it a moment.
+        if (waited && this.refreshToken === rt && handoverWaitMs > 0) {
+          await new Promise<void>((r) => setTimeout(r, handoverWaitMs));
+          await this.adoptQueue; // a message that arrived may still be hashing
+        }
+        const cur = this.refreshToken;
+        if (cur === null) return false; // signed out meanwhile
+        if (cur !== rt) return true; // another tab's pair already adopted
+        const pair = await this.networkRefresh(doRefresh, rt);
+        channel?.post({ key, pair });
+        return true;
+      },
+      handoverHoldMs,
+    );
   }
 }
