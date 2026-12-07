@@ -664,8 +664,10 @@ pub fn all() -> Vec<(&'static str, Value)> {
             "upload_details",
             to(to_value(vec![
                 // Queued, but the server is at upload capacity (F-35): a wait, not a failure.
+                // F-59: the queue tries again when the server's wait ends.
                 UploadDetail {
                     waiting_for_capacity: true,
+                    next_retry_at: Some(NOW_MS + 4 * 60_000),
                     ..UploadDetail::idle(clips[2].id)
                 },
                 // Quarantined after upload (F-41).

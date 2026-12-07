@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { UploadDetail, UploadStatus } from './contracts';
+import { formatTime } from './format';
 import { describeUpload, quotaFromError, reasonFromError, retryWhen } from './uploadIssue';
 
 // Local noon, so "+2 h" is the same local day in any time zone.
@@ -14,6 +15,9 @@ function detail(patch: Partial<UploadDetail>): UploadDetail {
     http_status: null,
     retryable: false,
     retry_after_at: null,
+    next_retry_at: null,
+    limit_bytes: null,
+    tier: null,
     ...patch,
   };
 }
@@ -60,10 +64,16 @@ describe('describeUpload (F-35)', () => {
       expect(issue?.label).toBe('Waiting for capacity');
       expect(issue?.message).toMatch(/^Waiting for upload capacity/);
     }
-    // Capacity wait exhausted: still a wait, with the retry timing when known.
+    // Capacity wait exhausted: still a wait, with the retry timing when known. (F-59: the
+    // queue reports its scheduled retry as `next_retry_at`.)
     const later = describeUpload(
       failed('busy (reason: upload_capacity)', true),
-      detail({ reason: 'upload_capacity', retryable: true, retry_after_at: NOW + 10 * 60_000 }),
+      detail({
+        reason: 'upload_capacity',
+        retryable: true,
+        retry_after_at: NOW + 10 * 60_000,
+        next_retry_at: NOW + 10 * 60_000,
+      }),
       NOW,
     );
     expect(later).toMatchObject({ kind: 'capacity', waiting: true, canRetry: true });
@@ -100,6 +110,7 @@ describe('describeUpload (F-35)', () => {
         reason: 'daily_upload_cap',
         retryable: true,
         retry_after_at: NOW + 3 * 3_600_000,
+        next_retry_at: NOW + 3 * 3_600_000 + 1_000,
       }),
       NOW,
     );
@@ -161,8 +172,157 @@ describe('describeUpload (F-35)', () => {
       canRetry: false,
     });
   });
+});
 
-  it('retryWhen phrases near, same-day and later times', () => {
+describe('describeUpload: limit, tier and the next retry (F-59)', () => {
+  const at = formatTime;
+
+  it('names the typed limit and tier the server sent, not a parsed guess', () => {
+    const issue = describeUpload(
+      failed('quota (reason: quota_exceeded)'),
+      detail({
+        reason: 'quota_exceeded',
+        http_status: 413,
+        limit_bytes: 50 * 1024 ** 3,
+        tier: 'rostered',
+      }),
+      NOW,
+    );
+    expect(issue?.message).toBe(
+      'Your CSL Capture cloud storage is full (50.0 GB on the rostered tier). Free up space in ' +
+        'your cloud library, then retry.',
+    );
+    // The tier is shown as sent, whatever it is; no tier means no tier text.
+    expect(
+      describeUpload(
+        failed('x (reason: quota_exceeded)'),
+        detail({ reason: 'quota_exceeded', limit_bytes: 5 * 1024 ** 3, tier: 'some_new_tier' }),
+        NOW,
+      )?.message,
+    ).toContain('(5.0 GB on the some_new_tier tier)');
+    expect(
+      describeUpload(
+        failed('x (reason: quota_exceeded)'),
+        detail({ reason: 'quota_exceeded', limit_bytes: 5 * 1024 ** 3 }),
+        NOW,
+      )?.message,
+    ).toContain('storage is full (5.0 GB).');
+  });
+
+  it('daily cap: the time the queue retries, and an honest message when it will not', () => {
+    const next = NOW + 2 * 3_600_000 + 5 * 60_000;
+    const scheduled = describeUpload(
+      failed('cap (reason: daily_upload_cap)', true),
+      detail({
+        reason: 'daily_upload_cap',
+        http_status: 429,
+        retryable: true,
+        retry_after_at: next - 1_000,
+        next_retry_at: next,
+        limit_bytes: 5 * 1024 ** 3,
+        tier: 'player',
+      }),
+      NOW,
+    );
+    expect(scheduled?.label).toBe('Daily limit reached');
+    expect(scheduled?.message).toBe(
+      `You hit today's upload limit (5.0 GB per 24 h on the player tier). It retries ` +
+        `automatically at ${at(next)}.`,
+    );
+    // Automatic retries used up: no promise of an automatic retry.
+    const exhausted = describeUpload(
+      failed('cap (reason: daily_upload_cap)', true),
+      detail({
+        reason: 'daily_upload_cap',
+        retryable: true,
+        retry_after_at: next,
+        limit_bytes: 5 * 1024 ** 3,
+        tier: 'player',
+      }),
+      NOW,
+    );
+    expect(exhausted?.message).not.toContain('automatically');
+    expect(exhausted?.message).toContain(`Retry it at ${at(next)}.`);
+    expect(exhausted?.canRetry).toBe(true);
+    expect(
+      describeUpload(
+        failed('cap (reason: daily_upload_cap)', true),
+        detail({ reason: 'daily_upload_cap', retryable: true }),
+        NOW,
+      )?.message,
+    ).toBe("You hit today's upload limit. Retry it later.");
+  });
+
+  it('a capacity wait shows when the queue tries again', () => {
+    const issue = describeUpload(
+      { type: 'queued' },
+      detail({ waiting_for_capacity: true, next_retry_at: NOW + 4 * 60_000 }),
+      NOW,
+    );
+    expect(issue?.message).toContain('Next try in 4 minutes.');
+    // A failed capacity wait with nothing scheduled is not shown as waiting.
+    const stopped = describeUpload(
+      failed('busy (reason: upload_capacity)', true),
+      detail({ reason: 'upload_capacity', retryable: true }),
+      NOW,
+    );
+    expect(stopped).toMatchObject({ kind: 'capacity', waiting: false, tone: 'warn' });
+    expect(stopped?.message).not.toContain('automatically');
+    expect(stopped?.message).toContain('Retry it later.');
+  });
+
+  it('plain failures say when they retry, or that retries are used up', () => {
+    const next = NOW + 90_000;
+    expect(
+      describeUpload(failed('reset', true), detail({ retryable: true, next_retry_at: next }), NOW)
+        ?.message,
+    ).toBe(
+      'The connection or the server had a problem. CSL Capture retries automatically in 2 minutes.',
+    );
+    const used = describeUpload(failed('reset', true), detail({ retryable: true }), NOW);
+    expect(used?.message).toContain('Automatic retries are used up');
+    expect(used?.canRetry).toBe(true);
+    // Unknown reasons: the same rule.
+    expect(
+      describeUpload(
+        failed('x (reason: brand_new)', true),
+        detail({ reason: 'brand_new', retryable: true }),
+        NOW,
+      )?.message,
+    ).toBe('CSL Capture cloud refused this upload.');
+  });
+});
+
+describe('describeUpload: uploads of another account (SEC-302)', () => {
+  const paused: UploadStatus = { type: 'paused' };
+
+  it('says a held upload belongs to another account and offers no resume', () => {
+    for (const status of [paused, failed('backend: unauthorized', true)]) {
+      const issue = describeUpload(status, detail({ reason: 'other_account' }), NOW);
+      expect(issue?.kind).toBe('other_account');
+      expect(issue?.label).toBe('Another account');
+      expect(issue?.message).toMatch(/queued while another account was signed in/);
+      expect(issue?.message).toMatch(/will not upload to your account/);
+      expect(issue?.canRetry).toBe(false);
+      expect(issue?.waiting).toBe(false);
+    }
+  });
+
+  it('lets the player resume an upload of an older build whose account is unknown', () => {
+    const issue = describeUpload(paused, detail({ reason: 'owner_unknown' }), NOW);
+    expect(issue?.kind).toBe('owner_unknown');
+    expect(issue?.canRetry).toBe(true);
+    expect(issue?.message).toMatch(/resume it to upload it to your account, or cancel it/);
+  });
+
+  it('keeps a plain pause without a note', () => {
+    expect(describeUpload(paused, detail({}), NOW)).toBeNull();
+    expect(describeUpload(paused, undefined, NOW)).toBeNull();
+  });
+});
+
+describe('retryWhen', () => {
+  it('phrases near, same-day and later times', () => {
     expect(retryWhen(NOW + 20_000, NOW)).toBe('shortly');
     expect(retryWhen(NOW + 5 * 60_000, NOW)).toBe('in 5 minutes');
     expect(retryWhen(NOW + 2 * 3_600_000, NOW)).toMatch(/^at /);

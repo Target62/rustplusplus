@@ -41,6 +41,7 @@ import type {
   Highlight,
   Me,
   RecorderHealth,
+  UnixMillis,
   UploadDetail,
 } from '../lib/contracts';
 import { validateSettings } from '../lib/settingsValidation';
@@ -77,10 +78,14 @@ export interface FixtureTransport extends Transport {
 /** Mirrors the core: these reasons are never retried (`uploads.rs`, `is_permanent_reason`). */
 const PERMANENT = /\(reason: (quarantined|not_mp4)\)$/;
 
+/** How far fixture timestamps move so the newest clip was made a minute ago. */
+function fixtureShift(clips: ClipMetadata[], now: number): number {
+  return now - 60_000 - Math.max(...clips.map((c) => c.created_at));
+}
+
 /** Shift fixture timestamps so "3 minutes ago" stays true whenever the dev server runs. */
 function rebaseClips(clips: ClipMetadata[], now: number): ClipMetadata[] {
-  const newest = Math.max(...clips.map((c) => c.created_at));
-  const shift = now - 60_000 - newest;
+  const shift = fixtureShift(clips, now);
   return clips.map((c) => ({
     ...c,
     created_at: c.created_at + shift,
@@ -132,8 +137,11 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
   }
   if (status.live_match) status.live_match.started_at = now - 52 * 60_000;
   let settings: AppSettings = fixture(settingsJson);
-  let clips: ClipMetadata[] =
-    scenario === 'empty' ? [] : rebaseClips(fixture<ClipList>(clipListJson).items, now);
+  const fixtureClips = fixture<ClipList>(clipListJson).items;
+  let clips: ClipMetadata[] = scenario === 'empty' ? [] : rebaseClips(fixtureClips, now);
+  // Upload detail times move with the clips ("next try in 4 minutes" stays true).
+  const detailShift = fixtureShift(fixtureClips, now);
+  const shiftAt = (at: UnixMillis | null) => (at === null ? null : at + detailShift);
   const me: Me = fixture(meJson);
   const deviceAuth = params.get('device_auth') ?? 'approve';
   // `?delete_reauth=1`: the first `delete_account` answers `reauth_required` (SEC-204).
@@ -141,7 +149,14 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
   const details = new Map<string, UploadDetail>(
     fixture<UploadDetail[]>(uploadDetailsJson)
       .filter((d) => clips.some((c) => c.id === d.clip_id))
-      .map((d) => [d.clip_id, d]),
+      .map((d) => [
+        d.clip_id,
+        {
+          ...d,
+          retry_after_at: shiftAt(d.retry_after_at),
+          next_retry_at: shiftAt(d.next_retry_at),
+        },
+      ]),
   );
   const listeners = new Map<EventName, Set<(payload: never) => void>>();
 
@@ -210,6 +225,9 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
       http_status: null,
       retryable: false,
       retry_after_at: null,
+      next_retry_at: null,
+      limit_bytes: null,
+      tier: null,
     });
   };
 

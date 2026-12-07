@@ -197,8 +197,12 @@ function UploadRow({
         {u.type === 'paused' && (
           <IconButton
             icon={Play}
-            label="Resume upload"
-            disabled={busy}
+            label={
+              issue?.kind === 'other_account'
+                ? 'Resume upload (not available: queued by another account)'
+                : 'Resume upload'
+            }
+            disabled={busy || !canRetry}
             onClick={() => void act(() => api.uploadClip(clip.id), 'Could not resume')}
           />
         )}

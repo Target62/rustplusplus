@@ -8,6 +8,7 @@ import {
   Hourglass,
   Pause,
   ShieldAlert,
+  UserX,
 } from 'lucide-react';
 import type { ClipMetadata, HighlightKind, UploadStatus } from '../lib/contracts';
 import { kindLabel, kindTone, scoreTier, uploadLabel } from '../lib/format';
@@ -69,6 +70,7 @@ export function UploadIndicator({
   const icon = (() => {
     if (issue?.waiting) return <Hourglass size={13} aria-hidden />;
     if (issue?.kind === 'quarantined') return <ShieldAlert size={13} aria-hidden />;
+    if (issue?.kind === 'other_account') return <UserX size={13} aria-hidden />;
     switch (status.type) {
       case 'uploaded':
         return <Check size={13} aria-hidden />;

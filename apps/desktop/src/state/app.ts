@@ -51,8 +51,18 @@ export const uploadProgressStore = createStore<Readonly<Record<ClipId, TrackedUp
  */
 export const uploadDetailStore = createStore<Readonly<Record<ClipId, UploadDetail>>>({});
 
+/** Mirrors `UploadDetail::idle` in the core: every field at its default. */
 function isIdle(d: UploadDetail): boolean {
-  return !d.waiting_for_capacity && d.reason === null && d.retry_after_at === null;
+  return (
+    !d.waiting_for_capacity &&
+    d.reason === null &&
+    d.http_status === null &&
+    !d.retryable &&
+    d.retry_after_at === null &&
+    d.next_retry_at === null &&
+    d.limit_bytes === null &&
+    d.tier === null
+  );
 }
 
 export function applyUploadDetail(d: UploadDetail): void {

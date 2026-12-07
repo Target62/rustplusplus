@@ -10,6 +10,9 @@
 //!   build-time `CSL_UPLOAD_HOSTS` (comma-separated; `.example.com` allows sub-domains) for a
 //!   custom `CSL_R2_ENDPOINT`. A debug build pointed at an `http` loopback API may also use
 //!   `http` loopback storage (local backend and tests).
+//! * Presigned multipart part URLs (clip uploads) are checked inside `csl-uploader` against
+//!   [`uploader_policy`]: the same allow-list. There, `http` loopback storage needs the dev-only
+//!   `dev-loopback` cargo feature, which a release build refuses to compile.
 
 use reqwest::Url;
 
@@ -57,9 +60,14 @@ pub fn check_verification_url(api_base: &str, url: &str) -> Result<Url, String> 
     Ok(u)
 }
 
+/// Build-time `CSL_UPLOAD_HOSTS` (comma-separated; `.example.com` allows sub-domains).
+const UPLOAD_HOSTS: &str = match option_env!("CSL_UPLOAD_HOSTS") {
+    Some(hosts) => hosts,
+    None => "",
+};
+
 fn upload_hosts() -> impl Iterator<Item = &'static str> {
-    option_env!("CSL_UPLOAD_HOSTS")
-        .unwrap_or_default()
+    UPLOAD_HOSTS
         .split(',')
         .map(str::trim)
         .filter(|h| !h.is_empty())
@@ -95,6 +103,23 @@ pub fn check_upload_url(api_base: &str, url: &str) -> Result<Url, String> {
         return Err("storage URL host is not allowed".into());
     }
     Ok(u)
+}
+
+/// SEC-211: the policy `csl-uploader` checks every presigned part URL against before it sends
+/// a byte. Same allow-list as [`check_upload_url`]: `https`, no user info, and the API host,
+/// `*.r2.cloudflarestorage.com` or a `CSL_UPLOAD_HOSTS` entry.
+///
+/// `http` loopback storage (a local backend) is accepted only with the dev-only `dev-loopback`
+/// feature, which cannot be built in release mode (guard in `lib.rs`), and only while the API
+/// itself is an `http` loopback origin (`CSL_API_URL`, debug builds).
+pub fn uploader_policy(api_base: &str) -> csl_uploader::UrlPolicy {
+    let policy =
+        csl_uploader::UrlPolicy::for_api(api_base, csl_uploader::parse_host_list(UPLOAD_HOSTS));
+    #[cfg(feature = "dev-loopback")]
+    if parse(api_base).is_ok_and(|b| b.scheme() == "http" && is_loopback(&b)) {
+        return policy.allow_loopback_http();
+    }
+    policy
 }
 
 #[cfg(test)]
@@ -156,5 +181,76 @@ mod tests {
         let dev = "http://127.0.0.1:8080";
         assert!(check_upload_url(dev, "http://127.0.0.1:9000/r2/x").is_ok());
         assert!(check_upload_url(dev, "http://192.168.1.5/r2/x").is_err());
+    }
+
+    #[test]
+    fn sec_211_uploader_policy_uses_the_same_allow_list() {
+        let policy = uploader_policy(API);
+        for url in [
+            "https://acc123.r2.cloudflarestorage.com/csl-clips/u/c.mp4?partNumber=1&X-Amz-Signature=1",
+            "https://api.csl.example/storage/x",
+            "https://API.csl.example:443/storage/x",
+            "http://acc123.r2.cloudflarestorage.com/x",
+            "https://r2.cloudflarestorage.com/x",
+            "https://evil.example/x",
+            "https://acc123.r2.cloudflarestorage.com.evil.example/x",
+            "https://api.csl.example.evil.example/x",
+            "https://u:p@acc123.r2.cloudflarestorage.com/x",
+            "file:///tmp/x",
+            "http://127.0.0.1:9000/x",
+            "not a url",
+        ] {
+            assert_eq!(
+                policy.check(url).is_ok(),
+                check_upload_url(API, url).is_ok(),
+                "{url}"
+            );
+        }
+        assert!(
+            policy
+                .check("https://acc123.r2.cloudflarestorage.com/x")
+                .is_ok()
+        );
+        assert!(policy.check("https://evil.example/x").is_err());
+    }
+
+    /// Default and release builds: no http storage, whatever the API base is.
+    #[cfg(not(feature = "dev-loopback"))]
+    #[test]
+    fn sec_211_uploader_policy_refuses_http_without_the_dev_feature() {
+        use csl_uploader::UrlPolicyError;
+        let local = uploader_policy("http://127.0.0.1:8080");
+        assert_eq!(
+            local.check("http://127.0.0.1:9000/r2/x"),
+            Err(UrlPolicyError::NotHttps)
+        );
+        assert_eq!(
+            local.check("http://localhost:9000/r2/x"),
+            Err(UrlPolicyError::NotHttps)
+        );
+    }
+
+    /// `cargo test --features dev-loopback` (debug builds only): http loopback storage, and
+    /// only while the API itself is an http loopback origin.
+    #[cfg(feature = "dev-loopback")]
+    #[test]
+    fn sec_211_dev_loopback_allows_http_loopback_only_for_a_local_api() {
+        use csl_uploader::UrlPolicyError;
+        let local = uploader_policy("http://127.0.0.1:8080");
+        assert_eq!(local.check("http://127.0.0.1:9000/r2/x"), Ok(()));
+        assert_eq!(local.check("http://localhost:9000/r2/x"), Ok(()));
+        assert_eq!(
+            local.check("http://192.168.1.5/r2/x"),
+            Err(UrlPolicyError::NotHttps)
+        );
+        // A real API keeps the strict policy even in a dev build.
+        assert_eq!(
+            uploader_policy(API).check("http://127.0.0.1:9000/r2/x"),
+            Err(UrlPolicyError::NotHttps)
+        );
+        assert_eq!(
+            uploader_policy("http://192.168.1.5:8080").check("http://127.0.0.1:9000/r2/x"),
+            Err(UrlPolicyError::NotHttps)
+        );
     }
 }

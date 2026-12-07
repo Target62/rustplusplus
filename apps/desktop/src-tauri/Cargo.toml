@@ -16,6 +16,14 @@ default-run = "csl-capture-desktop"
 name = "csl_capture_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+# DEV ONLY: debug builds against a local `http://` backend (`CSL_API_URL=http://127.0.0.1:…`)
+# may send upload parts to http loopback storage (csl-uploader `UrlPolicy::allow_loopback_http`,
+# SEC-211). Enable with `pnpm tauri dev --features dev-loopback`. A release build with this
+# feature does not compile (guard in src/lib.rs).
+dev-loopback = ["csl-uploader/dev-loopback"]
+
 [build-dependencies]
 tauri-build = { version = "2.5", features = [] }
 

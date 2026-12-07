@@ -37,10 +37,13 @@ const RATE_LIMIT_MAX: Duration = Duration::from_secs(300);
 #[async_trait]
 pub trait SessionSource: Send + Sync + 'static {
     fn signed_in(&self) -> watch::Receiver<bool>;
-    async fn access_token(&self) -> Result<String, AuthError>;
+    /// A valid access token and the generation of the session it belongs to.
+    async fn access_token(&self) -> Result<(String, u64), AuthError>;
     async fn invalidate(&self);
-    /// The server revoked the session (`Goodbye { session_revoked }`).
-    async fn revoked(&self);
+    /// The server revoked the session of `generation` (`Goodbye { session_revoked }`).
+    /// `true`: the current session was dropped. `false`: a sign-in replaced that session since
+    /// (SEC-204 re-login), so the client reconnects with the new one.
+    async fn revoked(&self, generation: u64) -> bool;
 }
 
 #[async_trait]
@@ -48,14 +51,14 @@ impl SessionSource for Auth {
     fn signed_in(&self) -> watch::Receiver<bool> {
         self.subscribe()
     }
-    async fn access_token(&self) -> Result<String, AuthError> {
-        Auth::access_token(self).await
+    async fn access_token(&self) -> Result<(String, u64), AuthError> {
+        self.session_token().await
     }
     async fn invalidate(&self) {
         self.invalidate_access().await;
     }
-    async fn revoked(&self) {
-        self.session_revoked().await;
+    async fn revoked(&self, generation: u64) -> bool {
+        self.session_revoked(generation).await
     }
 }
 
@@ -274,7 +277,7 @@ impl Client {
         shutdown: &mut watch::Receiver<bool>,
         signed_in: &mut watch::Receiver<bool>,
     ) -> End {
-        let token = match self.session.access_token().await {
+        let (token, generation) = match self.session.access_token().await {
             Ok(t) => t,
             Err(AuthError::NotSignedIn | AuthError::SessionExpired) => return End::SignedOut,
             Err(e) => return End::Retry(e.to_string()),
@@ -374,9 +377,14 @@ impl Client {
                             return match reason {
                                 GoodbyeReason::SessionRevoked => {
                                     let _ = ws.close(None).await;
-                                    self.session.revoked().await;
-                                    self.handler.session_revoked();
-                                    End::SignedOut
+                                    if self.session.revoked(generation).await {
+                                        self.handler.session_revoked();
+                                        End::SignedOut
+                                    } else {
+                                        // The socket belonged to a session a new sign-in
+                                        // replaced (and revoked): reconnect with the new one.
+                                        End::Immediate
+                                    }
                                 }
                                 // T2.15: sent with close 1008 when the access token expires.
                                 // Refresh and reconnect at once, no backoff.
@@ -470,6 +478,18 @@ mod tests {
     struct FakeSession {
         signed_in: watch::Sender<bool>,
         invalidated: AtomicU32,
+        /// Session generation; a test bumps it to simulate a re-login.
+        generation: AtomicU32,
+    }
+
+    impl FakeSession {
+        fn new(signed_in: watch::Sender<bool>) -> Self {
+            Self {
+                signed_in,
+                invalidated: AtomicU32::new(0),
+                generation: AtomicU32::new(0),
+            }
+        }
     }
 
     #[async_trait]
@@ -477,14 +497,30 @@ mod tests {
         fn signed_in(&self) -> watch::Receiver<bool> {
             self.signed_in.subscribe()
         }
-        async fn access_token(&self) -> Result<String, AuthError> {
-            Ok(format!("tok{}", self.invalidated.load(Ordering::SeqCst)))
+        async fn access_token(&self) -> Result<(String, u64), AuthError> {
+            let generation = self.generation.load(Ordering::SeqCst);
+            Ok((
+                format!(
+                    "tok{}{}",
+                    self.invalidated.load(Ordering::SeqCst),
+                    if generation > 0 {
+                        format!("g{generation}")
+                    } else {
+                        String::new()
+                    }
+                ),
+                u64::from(generation),
+            ))
         }
         async fn invalidate(&self) {
             self.invalidated.fetch_add(1, Ordering::SeqCst);
         }
-        async fn revoked(&self) {
+        async fn revoked(&self, generation: u64) -> bool {
+            if u64::from(self.generation.load(Ordering::SeqCst)) != generation {
+                return false;
+            }
             let _ = self.signed_in.send(false);
+            true
         }
     }
 
@@ -619,10 +655,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (tx, _) = watch::channel(true);
-        let session = Arc::new(FakeSession {
-            signed_in: tx,
-            invalidated: AtomicU32::new(0),
-        });
+        let session = Arc::new(FakeSession::new(tx));
         let handler = Arc::new(Handler::default());
         let rt = spawn(
             realtime_url(&format!("http://{addr}")),
@@ -691,10 +724,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (tx, _) = watch::channel(true);
-        let session = Arc::new(FakeSession {
-            signed_in: tx,
-            invalidated: AtomicU32::new(0),
-        });
+        let session = Arc::new(FakeSession::new(tx));
         let rt = spawn(
             realtime_url(&format!("http://{addr}")),
             Arc::clone(&session) as Arc<dyn SessionSource>,
@@ -751,10 +781,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (tx, _) = watch::channel(true);
-        let session = Arc::new(FakeSession {
-            signed_in: tx,
-            invalidated: AtomicU32::new(0),
-        });
+        let session = Arc::new(FakeSession::new(tx));
         let rt = spawn(
             realtime_url(&format!("http://{addr}")),
             Arc::clone(&session) as Arc<dyn SessionSource>,
@@ -768,5 +795,89 @@ mod tests {
         assert!(gap >= Duration::from_millis(450), "{gap:?}");
         // The token stays valid: a shutdown is not an auth problem.
         assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
+    }
+
+    /// F-59: after a re-login the old session is revoked on the server, which closes its
+    /// socket with `Goodbye { session_revoked }`. That must not sign out the new session: the
+    /// client reconnects at once with the new token.
+    #[tokio::test]
+    async fn revocation_of_a_replaced_session_reconnects_with_the_new_one() {
+        let protocols: Arc<Mutex<Vec<String>>> = Arc::default();
+        let p = Arc::clone(&protocols);
+        let app = axum::Router::new().route(
+            "/v1/realtime",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let p = Arc::clone(&p);
+                async move {
+                    let proto = headers
+                        .get("sec-websocket-protocol")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let n = {
+                        let mut p = p.lock().unwrap();
+                        p.push(proto);
+                        p.len()
+                    };
+                    ws.protocols(["csl.v1"])
+                        .on_upgrade(move |mut socket| async move {
+                            let send = |m: &ServerMessage| {
+                                AxMsg::Text(serde_json::to_string(m).unwrap().into())
+                            };
+                            let _ = socket
+                                .send(send(&ServerMessage::Hello {
+                                    protocol: csl_contracts::PROTOCOL_VERSION,
+                                    server_time_ms: now_ms(),
+                                }))
+                                .await;
+                            if n == 1 {
+                                // The test re-logs in meanwhile; then the old family is revoked.
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                let _ = socket
+                                    .send(send(&ServerMessage::Goodbye {
+                                        reason: GoodbyeReason::SessionRevoked,
+                                    }))
+                                    .await;
+                                return;
+                            }
+                            while let Some(Ok(_)) = socket.recv().await {}
+                        })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tx, _) = watch::channel(true);
+        let session = Arc::new(FakeSession::new(tx));
+        let handler = Arc::new(Handler::default());
+        let rt = spawn(
+            realtime_url(&format!("http://{addr}")),
+            Arc::clone(&session) as Arc<dyn SessionSource>,
+            Arc::clone(&handler) as Arc<dyn RealtimeHandler>,
+        );
+        wait_for(|| protocols.lock().unwrap().len() == 1).await;
+        // Re-login: a new session generation.
+        session.generation.store(1, Ordering::SeqCst);
+        wait_for(|| protocols.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *protocols.lock().unwrap(),
+            vec![
+                "csl.v1, bearer.tok0".to_owned(),
+                "csl.v1, bearer.tok0g1".to_owned()
+            ]
+        );
+        assert!(
+            *session.signed_in.borrow(),
+            "the new session stays signed in"
+        );
+        assert!(!handler.log.lock().unwrap().contains(&"revoked".to_owned()));
+        assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
+
+        // A revocation of the current session still signs out.
+        assert!(SessionSource::revoked(session.as_ref(), 1).await);
+        assert!(!*session.signed_in.borrow());
+        rt.shutdown();
     }
 }

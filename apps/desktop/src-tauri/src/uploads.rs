@@ -16,10 +16,14 @@
 //!   (`app://upload-detail`, `get_upload_details`).
 //! * F-41: a realtime `clip_quarantined` marks the local clip failed for good (reason
 //!   `quarantined`, no retry) and tells the player.
+//! * SEC-302: the queue is bound to the account that queued each clip (see [`UploadService`]).
+//! * SEC-303: turning "Upload voice tracks" off stops and re-prepares unfinished uploads that
+//!   were prepared with voice; a resume or retry re-runs the SEC-201 gate when needed.
 
-use crate::auth::{Auth, UploaderTokens};
+use crate::auth::{Auth, ConfirmedSession, UploaderTokens};
 use crate::contracts_ext::{
-    CommandError, ErrorCode, MAX_THUMBNAIL_BYTES, REASON_QUARANTINED, UploadDetail,
+    CommandError, ErrorCode, MAX_THUMBNAIL_BYTES, REASON_OTHER_ACCOUNT, REASON_OWNER_UNKNOWN,
+    REASON_QUARANTINED, UploadDetail,
 };
 use crate::hub::{StatusHub, UiSink, notice};
 use crate::library::Library;
@@ -35,11 +39,11 @@ use csl_contracts::settings::UploadSettings;
 use csl_contracts::time::UnixMillis;
 use csl_localdb::{LocalDb, UploadQueueState};
 use csl_uploader::{
-    ApiReason, BandwidthLimiter, QueueEntry, ReqwestBackend, StateError, UploadEvent, UploadItem,
-    UploadSession, UploadStateStore, Uploader, UploaderConfig,
+    ApiReason, BackendClient, BandwidthLimiter, QueueEntry, ReqwestBackend, StateError,
+    UploadEvent, UploadItem, UploadSession, UploadStateStore, Uploader, UploaderConfig,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,6 +98,8 @@ fn detail_for(
     let Some(f) = &e.failure else {
         return UploadDetail {
             waiting_for_capacity: e.waiting_for_capacity,
+            // The end of a capacity wait; nothing is scheduled otherwise.
+            next_retry_at: e.next_retry_at.filter(|_| e.waiting_for_capacity),
             ..UploadDetail::idle(e.clip_id)
         };
     };
@@ -108,6 +114,9 @@ fn detail_for(
         http_status: f.http_status,
         retryable: f.retryable,
         retry_after_at,
+        next_retry_at: e.next_retry_at,
+        limit_bytes: f.limit_bytes,
+        tier: f.tier.clone(),
     }
 }
 
@@ -125,15 +134,80 @@ struct ItemMeta {
     retryable: bool,
 }
 
+/// KV: the account (user id) whose session is stored on this PC and was confirmed for
+/// uploads (SEC-302). Removed when a session ends or a new sign-in starts.
+const UPLOAD_ACCOUNT_KEY: &str = "upload_account";
+
+fn local_key(id: ClipId) -> String {
+    format!("upload_local:{id}")
+}
+
+/// What the desktop knows about a queued upload that `csl-uploader` does not keep
+/// (`upload_local:<id>`; written at enqueue, removed when the clip is deleted).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct UploadLocal {
+    /// SEC-302: user id of the account that queued it. `None`: queued by an older build.
+    #[serde(default)]
+    owner: Option<String>,
+    /// SEC-302/303: paused by the app (account gate, voice consent), not by the player; the
+    /// app resumes it when its owner is signed in again.
+    #[serde(default)]
+    held: bool,
+    /// SEC-303: prepared while "Upload voice tracks" was on (the original file, voice kept).
+    #[serde(default)]
+    voice_opt_in: bool,
+}
+
+fn read_local(db: &LocalDb, id: ClipId) -> UploadLocal {
+    db.get_json(&local_key(id))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Would the queue start this entry on its own (now, on a retry timer or at the next start)?
+/// Failures the server will refuse again are left alone.
+fn runs_on_its_own(status: &UploadStatus) -> bool {
+    match status {
+        UploadStatus::Queued | UploadStatus::Uploading { .. } => true,
+        UploadStatus::Failed { error, .. } => {
+            !reason_in_error(error).is_some_and(is_permanent_reason)
+        }
+        UploadStatus::Paused | UploadStatus::NotUploaded | UploadStatus::Uploaded { .. } => false,
+    }
+}
+
+/// SEC-302/303 at start-up: which persisted uploads may run before anyone is confirmed.
+#[derive(Debug, Clone)]
+struct LoadGate {
+    /// The confirmed account of the stored session (`None`: nobody).
+    account: Option<String>,
+    /// "Upload voice tracks" is on now.
+    voice_on: bool,
+}
+
 /// [`UploadStateStore`] over the `csl-localdb` upload queue.
 #[derive(Clone)]
 pub struct LocalDbStateStore {
     db: LocalDb,
+    gate: Option<LoadGate>,
 }
 
 impl LocalDbStateStore {
+    /// Without the start-up gate (store tests).
+    #[cfg(test)]
     pub fn new(db: LocalDb) -> Self {
-        Self { db }
+        Self { db, gate: None }
+    }
+
+    /// SEC-302/303: at load, an upload that would run on its own is held (loaded as paused)
+    /// unless it belongs to `account`, and one prepared with voice is held while
+    /// `voice_on` is off. [`UploadService`] resumes or re-prepares held items later.
+    fn with_gate(db: LocalDb, account: Option<String>, voice_on: bool) -> Self {
+        Self {
+            db,
+            gate: Some(LoadGate { account, voice_on }),
+        }
     }
 }
 
@@ -212,7 +286,7 @@ fn save_blocking(db: &LocalDb, item: &UploadItem) -> Result<(), StateError> {
     db.set_json(&item_key(id), &meta).map_err(io)
 }
 
-fn load_blocking(db: &LocalDb) -> Result<Vec<UploadItem>, StateError> {
+fn load_blocking(db: &LocalDb, gate: Option<&LoadGate>) -> Result<Vec<UploadItem>, StateError> {
     let mut out = Vec::new();
     for row in db.list_uploads(&[]).map_err(io)? {
         let id = row.clip_id;
@@ -236,6 +310,21 @@ fn load_blocking(db: &LocalDb) -> Result<Vec<UploadItem>, StateError> {
             },
             // A running upload is resumed as queued.
             _ => UploadStatus::Queued,
+        };
+        let status = match gate {
+            Some(gate) if runs_on_its_own(&status) => {
+                let mut local = read_local(db, id);
+                let foreign = local.owner.is_none() || local.owner != gate.account;
+                let consent_gone = local.voice_opt_in && !gate.voice_on;
+                if foreign || consent_gone {
+                    local.held = true;
+                    db.set_json(&local_key(id), &local).map_err(io)?;
+                    UploadStatus::Paused
+                } else {
+                    status
+                }
+            }
+            _ => status,
         };
         let session = match (&row.upload_id, row.part_size, row.part_count) {
             (Some(u), Some(part_size), Some(part_count)) => match u.parse::<UploadId>() {
@@ -286,7 +375,8 @@ async fn blocking<T: Send + 'static>(
 impl UploadStateStore for LocalDbStateStore {
     async fn load_all(&self) -> Result<Vec<UploadItem>, StateError> {
         let db = self.db.clone();
-        blocking(move || load_blocking(&db)).await
+        let gate = self.gate.clone();
+        blocking(move || load_blocking(&db, gate.as_ref())).await
     }
     async fn save(&self, item: &UploadItem) -> Result<(), StateError> {
         let db = self.db.clone();
@@ -426,6 +516,15 @@ fn permanent_failure(reason: &str) -> CommandError {
     )
 }
 
+/// SEC-302: resume/retry of an upload another account queued.
+fn other_account_error() -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationFailed,
+        "This upload was queued while another account was signed in, so it will not upload to \
+         your account. Cancel it, then upload the clip again to send it with your account.",
+    )
+}
+
 /// F-47 / SEC-209: the backend refuses thumbnails below this size (`ThumbnailUploadRequest`
 /// docs in csl-contracts; `MIN_THUMBNAIL_BYTES` in services/api), so the app refuses them first.
 pub const MIN_THUMBNAIL_BYTES: usize = 128;
@@ -470,6 +569,19 @@ pub struct UploadDeps {
     pub data_dir: PathBuf,
 }
 
+/// SEC-302: the upload queue is bound to an account.
+///
+/// * Every enqueued clip records the account that queued it ([`UploadLocal::owner`]).
+/// * When the session ends (sign-out, revocation, account deletion) or a new sign-in starts,
+///   every upload that would run on its own is paused ("held") and the token gate
+///   ([`ConfirmedSession`]) hands the queue no token until the new session's account is known.
+///   Staging copies are deleted when a session ends.
+/// * Once `GET /v1/me` names the account ([`UploadService::account_confirmed`]), only its own
+///   held uploads are resumed (re-prepared when their staging copy is gone or voice consent was
+///   withdrawn), the other accounts' stay paused and show "another account", and only then is
+///   `Uploader::auth_restored()` called.
+/// * At start-up, persisted uploads of anyone but the stored session's confirmed account are
+///   loaded paused ([`LocalDbStateStore::with_gate`]).
 pub struct UploadService {
     deps: UploadDeps,
     uploader: Option<Uploader>,
@@ -477,29 +589,85 @@ pub struct UploadService {
     match_live: AtomicBool,
     /// Last [`UploadDetail`] pushed per clip (only non-idle ones are kept).
     details: Mutex<HashMap<ClipId, UploadDetail>>,
+    /// SEC-302: the session generation the queue may use tokens of.
+    confirmed: ConfirmedSession,
+    /// SEC-302: user id of the confirmed account; `None` while nobody is confirmed.
+    account: Mutex<Option<String>>,
+    /// Clips whose upload copy is being prepared by [`Self::enqueue_new`]. The event pump
+    /// handles the end of the previous entry (e.g. the cancel inside [`Self::reprepare`])
+    /// later and must not delete the new staging copy. Held while deleting, so a preparation
+    /// starts only after that deletion.
+    preparing: Mutex<HashSet<ClipId>>,
+}
+
+/// Removes the clip from [`UploadService::preparing`] when the preparation ends either way.
+struct Preparing<'a>(&'a Mutex<HashSet<ClipId>>, ClipId);
+
+impl Drop for Preparing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.1);
+    }
 }
 
 impl UploadService {
     /// Start the queue (resuming persisted uploads) and the event pump.
     pub async fn start(deps: UploadDeps, settings: UploadSettings) -> Arc<Self> {
+        Self::start_with(deps, settings, |auth, confirmed| {
+            let tokens = Arc::new(UploaderTokens {
+                auth: Arc::clone(auth),
+                confirmed,
+            });
+            ReqwestBackend::new(auth.base_url(), tokens)
+                .map(|b| Arc::new(b) as Arc<dyn BackendClient>)
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// [`Self::start`] with the backend built by `backend` (tests use a fake one).
+    async fn start_with(
+        deps: UploadDeps,
+        settings: UploadSettings,
+        backend: impl FnOnce(&Arc<Auth>, ConfirmedSession) -> Result<Arc<dyn BackendClient>, String>,
+    ) -> Arc<Self> {
+        let db = deps.library.db().clone();
+        // SEC-302: the stored session's account, if it was confirmed before; its uploads may
+        // resume right away. Everything else waits for `account_confirmed`.
+        let stored_account = match &deps.auth {
+            Some(auth) if auth.is_signed_in() => {
+                db.get_json::<String>(UPLOAD_ACCOUNT_KEY).ok().flatten()
+            }
+            _ => None,
+        };
+        let confirmed: ConfirmedSession =
+            Arc::new(Mutex::new(match (&deps.auth, &stored_account) {
+                (Some(auth), Some(_)) => Some(auth.generation()),
+                _ => None,
+            }));
         let mut rx = None;
         let uploader = match &deps.auth {
             None => None,
             Some(auth) => {
-                let tokens = Arc::new(UploaderTokens(Arc::clone(auth)));
-                let started = match ReqwestBackend::new(auth.base_url(), tokens) {
+                let started = match backend(auth, Arc::clone(&confirmed)) {
                     Ok(backend) => {
-                        let store = Arc::new(LocalDbStateStore::new(deps.library.db().clone()));
-                        Uploader::start(
-                            UploaderConfig::default(),
-                            Arc::new(backend),
-                            store,
-                            BandwidthLimiter::unlimited(),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
+                        let store = Arc::new(LocalDbStateStore::with_gate(
+                            db.clone(),
+                            stored_account.clone(),
+                            settings.upload_voice_tracks,
+                        ));
+                        // SEC-211: presigned part URLs must be https on an allowed host.
+                        let config = UploaderConfig {
+                            url_policy: crate::url_policy::uploader_policy(auth.base_url()),
+                            ..UploaderConfig::default()
+                        };
+                        Uploader::start(config, backend, store, BandwidthLimiter::unlimited())
+                            .await
+                            .map_err(|e| e.to_string())
                     }
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(e),
                 };
                 match started {
                     Ok((u, events)) => {
@@ -519,6 +687,9 @@ impl UploadService {
             settings: Mutex::new(settings.clone()),
             match_live: AtomicBool::new(false),
             details: Mutex::new(HashMap::new()),
+            confirmed,
+            account: Mutex::new(stored_account),
+            preparing: Mutex::default(),
         });
         svc.apply_settings(&settings);
         if let Some(mut rx) = rx {
@@ -550,10 +721,293 @@ impl UploadService {
             .join(format!("{id}.jpg"))
     }
 
-    pub fn apply_settings(&self, s: &UploadSettings) {
-        *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = s.clone();
-        if let Some(u) = &self.uploader {
-            u.apply_settings(s, self.match_live.load(Ordering::SeqCst));
+    pub fn apply_settings(self: &Arc<Self>, s: &UploadSettings) {
+        let was_voice_on = std::mem::replace(
+            &mut *self.settings.lock().unwrap_or_else(|p| p.into_inner()),
+            s.clone(),
+        )
+        .upload_voice_tracks;
+        let Some(u) = &self.uploader else { return };
+        u.apply_settings(s, self.match_live.load(Ordering::SeqCst));
+        // SEC-303: withdrawing voice consent reaches uploads that have not happened yet.
+        if was_voice_on && !s.upload_voice_tracks {
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.voice_consent_withdrawn().await });
+        }
+    }
+
+    /// SEC-303: "Upload voice tracks" was turned off. Every unfinished upload that was prepared
+    /// with voice (or whose tracks may carry voice) is stopped. The signed-in account's own are
+    /// prepared again under the new setting (voice removed, or refused); the others stay held
+    /// and are prepared again when their owner signs in.
+    async fn voice_consent_withdrawn(self: Arc<Self>) {
+        let Some(u) = &self.uploader else { return };
+        let account = self.current_account();
+        for e in u.snapshot() {
+            let id = e.clip_id;
+            if !self.voice_needs_reprepare(id) {
+                continue;
+            }
+            let mut local = self.local(id);
+            if !runs_on_its_own(&e.status) {
+                // Paused: prepared again when it is resumed (`upload`).
+                continue;
+            }
+            if account.is_some() && local.owner == account {
+                self.reprepare_and_report(id).await;
+            } else {
+                local.held = true;
+                self.set_local(id, &local);
+                u.pause(id).await;
+                self.remove_staging(id);
+            }
+        }
+        self.refresh_counts();
+    }
+
+    // ------------------------------------------------------------------ SEC-302 account gate
+
+    fn local(&self, id: ClipId) -> UploadLocal {
+        read_local(self.deps.library.db(), id)
+    }
+
+    fn set_local(&self, id: ClipId, local: &UploadLocal) {
+        if let Err(e) = self.deps.library.db().set_json(&local_key(id), local) {
+            tracing::warn!(clip = %id, error = %e, "could not store the upload record");
+        }
+    }
+
+    /// The account confirmed for uploads, if any.
+    pub fn current_account(&self) -> Option<String> {
+        self.account
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_confirmed(&self, generation: Option<u64>) -> Option<u64> {
+        std::mem::replace(
+            &mut *self.confirmed.lock().unwrap_or_else(|p| p.into_inner()),
+            generation,
+        )
+    }
+
+    /// Pause an upload on the app's behalf (released by [`Self::account_confirmed`]).
+    async fn hold(&self, u: &Uploader, id: ClipId) {
+        let mut local = self.local(id);
+        if !local.held {
+            local.held = true;
+            self.set_local(id, &local);
+        }
+        u.pause(id).await;
+    }
+
+    /// A sign-in is starting: until its account is confirmed, a restart must not resume
+    /// anything (the stored session may change under it).
+    pub fn sign_in_started(&self) {
+        let _ = self.deps.library.db().delete_setting(UPLOAD_ACCOUNT_KEY);
+    }
+
+    /// SEC-302: the session ended (`ended`: sign-out, revocation, account deletion; staging
+    /// copies are deleted) or was replaced by a sign-in whose account is not known yet. No
+    /// token goes to the queue and every upload that would run on its own is held.
+    pub async fn session_ended(&self, ended: bool) {
+        self.set_confirmed(None);
+        *self.account.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = self.deps.library.db().delete_setting(UPLOAD_ACCOUNT_KEY);
+        let Some(u) = &self.uploader else { return };
+        let entries = u.snapshot();
+        for e in &entries {
+            if runs_on_its_own(&e.status) {
+                self.hold(u, e.clip_id).await;
+            }
+            if ended {
+                self.remove_staging(e.clip_id);
+            }
+        }
+        for e in &entries {
+            self.sync_detail(e.clip_id, None);
+        }
+        self.refresh_counts();
+    }
+
+    /// SEC-302: `DELETE /v1/me` succeeded for `account`. Its uploads are cancelled (their
+    /// staging copies go with them); other accounts' stay held.
+    pub async fn account_deleted(&self, account: Option<String>) {
+        if let (Some(u), Some(account)) = (&self.uploader, account.as_deref()) {
+            for e in u.snapshot() {
+                if self.local(e.clip_id).owner.as_deref() == Some(account) {
+                    u.cancel(e.clip_id).await;
+                    self.remove_staging(e.clip_id);
+                }
+            }
+        }
+        self.session_ended(true).await;
+    }
+
+    /// SEC-302: `GET /v1/me` on session `generation` named `account`. Its own held uploads
+    /// resume (or are prepared again), every other account's are held, and only then does the
+    /// queue get tokens again. On a newly confirmed session (a sign-in), uploads that failed
+    /// for lack of a session are re-queued (`Uploader::auth_restored`, F-50): at that point
+    /// only the account's own can be among them.
+    pub async fn account_confirmed(self: &Arc<Self>, account: String, generation: u64) {
+        let Some(auth) = &self.deps.auth else { return };
+        if auth.generation() != generation {
+            return; // A newer sign-in replaced that session meanwhile.
+        }
+        *self.account.lock().unwrap_or_else(|p| p.into_inner()) = Some(account.clone());
+        if let Err(e) = self
+            .deps
+            .library
+            .db()
+            .set_json(UPLOAD_ACCOUNT_KEY, &account)
+        {
+            tracing::warn!(error = %e, "could not store the upload account");
+        }
+        let Some(u) = &self.uploader else {
+            self.set_confirmed(Some(generation));
+            return;
+        };
+        let entries = u.snapshot();
+        for e in &entries {
+            let id = e.clip_id;
+            let mut local = self.local(id);
+            if local.owner.as_deref() == Some(account.as_str()) {
+                if local.held || (runs_on_its_own(&e.status) && self.voice_needs_reprepare(id)) {
+                    local.held = false;
+                    self.set_local(id, &local);
+                    if self.needs_reprepare(id) {
+                        let me = Arc::clone(self);
+                        tokio::spawn(async move { me.reprepare_and_report(id).await });
+                    } else {
+                        u.resume(id).await;
+                    }
+                }
+            } else if runs_on_its_own(&e.status) {
+                self.hold(u, id).await;
+            }
+        }
+        let newly = self.set_confirmed(Some(generation)) != Some(generation);
+        if newly {
+            let requeued = u.auth_restored().await;
+            if requeued > 0 {
+                tracing::info!(requeued, "uploads re-queued after sign-in");
+            }
+        }
+        for e in &entries {
+            self.sync_detail(e.clip_id, None);
+        }
+        self.refresh_counts();
+    }
+
+    /// The confirmed account, asking `GET /v1/me` when none is confirmed for the current
+    /// session yet.
+    async fn require_account(self: &Arc<Self>, auth: &Auth) -> Result<String, CommandError> {
+        let generation = auth.generation();
+        let confirmed = *self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+        if confirmed == Some(generation)
+            && let Some(account) = self.current_account()
+        {
+            return Ok(account);
+        }
+        let me = auth.me().await.map_err(CommandError::from)?;
+        self.account_confirmed(me.user_id.to_string(), generation)
+            .await;
+        match self.current_account() {
+            Some(a) if a == me.user_id.to_string() => Ok(a),
+            _ => Err(CommandError::network(
+                "Could not confirm which account is signed in. Try again.",
+            )),
+        }
+    }
+
+    // ------------------------------------------------------------------ SEC-303 voice consent
+
+    /// The queued item was prepared with voice (or its tracks may carry voice) and voice
+    /// uploads are off now.
+    fn voice_needs_reprepare(&self, id: ClipId) -> bool {
+        let voice_on = self
+            .settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upload_voice_tracks;
+        if voice_on {
+            return false;
+        }
+        if self.local(id).voice_opt_in {
+            return true;
+        }
+        self.deps
+            .library
+            .db()
+            .get_json::<ItemMeta>(&item_key(id))
+            .ok()
+            .flatten()
+            .is_some_and(|m| tracks_may_contain_private_audio(&m.clip.audio_tracks))
+    }
+
+    /// The queued item cannot be resumed as it is: voice consent was withdrawn, or its
+    /// staging copy was deleted when a session ended.
+    fn needs_reprepare(&self, id: ClipId) -> bool {
+        if self.voice_needs_reprepare(id) {
+            return true;
+        }
+        let staging = self.staging_dir();
+        self.deps
+            .library
+            .db()
+            .get_json::<ItemMeta>(&item_key(id))
+            .ok()
+            .flatten()
+            .and_then(|m| m.clip.local_path)
+            .is_some_and(|p| Path::new(&p).starts_with(&staging) && !Path::new(&p).is_file())
+    }
+
+    /// Drop the queued item and queue the library clip again through `prepare_for_upload`
+    /// under the current settings and account (SEC-201 gate at upload time).
+    async fn reprepare(self: &Arc<Self>, id: ClipId) -> Result<(), CommandError> {
+        let u = self.uploader()?;
+        // A running upload stops at its next checkpoint; then it can be removed at once.
+        u.pause(id).await;
+        for _ in 0..600 {
+            match u.snapshot().into_iter().find(|e| e.clip_id == id) {
+                Some(e) if matches!(e.status, UploadStatus::Uploading { .. }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                _ => break,
+            }
+        }
+        u.cancel(id).await;
+        self.remove_staging(id);
+        if u.snapshot().iter().any(|e| e.clip_id == id) {
+            return Err(CommandError::internal(
+                "The previous upload is still stopping. Try again in a moment.",
+            ));
+        }
+        let account = self
+            .current_account()
+            .ok_or_else(CommandError::not_signed_in)?;
+        let clip = self.deps.library.require(id)?;
+        self.enqueue_new(clip, account).await
+    }
+
+    /// [`Self::reprepare`] in the background: a refusal is told to the player.
+    async fn reprepare_and_report(self: &Arc<Self>, id: ClipId) {
+        if let Err(e) = self.reprepare(id).await {
+            tracing::warn!(clip = %id, error = %e.message, "upload not prepared again");
+            let title = self
+                .deps
+                .library
+                .get(id)
+                .ok()
+                .flatten()
+                .map(|c| c.title)
+                .unwrap_or_else(|| "A clip".into());
+            self.deps.sink.notice(&notice(
+                NoticeLevel::Warning,
+                "Upload stopped",
+                format!("\u{201c}{title}\u{201d} was not uploaded: {}", e.message),
+            ));
         }
     }
 
@@ -583,7 +1037,7 @@ impl UploadService {
     }
 
     /// `upload_clip`: queue (or resume/retry) the upload of a library clip.
-    pub async fn upload(&self, clip: ClipMetadata) -> Result<(), CommandError> {
+    pub async fn upload(self: &Arc<Self>, clip: ClipMetadata) -> Result<(), CommandError> {
         // Not MP4 / quarantined: the server will refuse this clip again (F-35, F-41). The
         // reason survives restarts in the library's `Failed.error`.
         if let UploadStatus::Failed { error, .. } = &clip.upload
@@ -600,6 +1054,7 @@ impl UploadService {
         if !auth.is_signed_in() {
             return Err(CommandError::not_signed_in());
         }
+        let account = self.require_account(auth).await?;
         let entry = uploader
             .snapshot()
             .into_iter()
@@ -613,13 +1068,40 @@ impl UploadService {
             return Err(permanent_failure(reason.as_str()));
         }
         if let Some(entry) = entry {
+            let id = clip.id;
+            let mut local = self.local(id);
+            match local.owner.as_deref() {
+                // SEC-302: never into another account's library.
+                Some(owner) if owner != account => return Err(other_account_error()),
+                // Queued by an older build: the signed-in player asked for it explicitly.
+                None => local.owner = Some(account.clone()),
+                Some(_) => {}
+            }
+            local.held = false;
+            self.set_local(id, &local);
+            let stopped = matches!(
+                entry.status,
+                UploadStatus::Paused | UploadStatus::Failed { .. }
+            );
+            // SEC-303 / SEC-302: re-run the SEC-201 gate when voice consent was withdrawn or
+            // the staging copy is gone.
+            if stopped && self.needs_reprepare(id) {
+                return self.reprepare(id).await;
+            }
             match entry.status {
-                UploadStatus::Paused => uploader.resume(clip.id).await,
-                UploadStatus::Failed { .. } => uploader.retry(clip.id).await,
+                UploadStatus::Paused => uploader.resume(id).await,
+                UploadStatus::Failed { .. } => uploader.retry(id).await,
                 _ => {}
             }
+            self.sync_detail(id, None);
             return Ok(());
         }
+        self.enqueue_new(clip, account).await
+    }
+
+    /// Prepare (SEC-201 gate) and queue a clip that is not in the queue, owned by `account`.
+    async fn enqueue_new(&self, clip: ClipMetadata, account: String) -> Result<(), CommandError> {
+        let uploader = self.uploader()?;
         if matches!(clip.upload, UploadStatus::Uploaded { .. }) {
             return Ok(());
         }
@@ -630,6 +1112,12 @@ impl UploadService {
         {
             return Err(CommandError::not_found("The clip file"));
         }
+        let id = clip.id;
+        self.preparing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
+        let _preparing = Preparing(&self.preparing, id);
         let voice_ok = self
             .settings
             .lock()
@@ -642,6 +1130,15 @@ impl UploadService {
         })
         .await
         .map_err(|e| CommandError::internal(e.to_string()))??;
+        // Recorded before the queue can start it (SEC-302, SEC-303).
+        self.set_local(
+            id,
+            &UploadLocal {
+                owner: Some(account),
+                held: false,
+                voice_opt_in: voice_ok,
+            },
+        );
         uploader
             .enqueue(prepared)
             .await
@@ -671,6 +1168,7 @@ impl UploadService {
         self.lock_details().remove(&id);
         let _ = std::fs::remove_file(self.thumbnail_path(id));
         let _ = self.deps.library.db().delete_setting(&thumb_flag_key(id));
+        let _ = self.deps.library.db().delete_setting(&local_key(id));
     }
 
     /// `set_clip_thumbnail`: store the poster JPEG and upload it if the clip is already up.
@@ -719,6 +1217,19 @@ impl UploadService {
         }
     }
 
+    /// The queue entry of `id` ended: remove its staging copy, unless a new copy is being
+    /// prepared or was queued meanwhile (the event is handled after the fact).
+    fn remove_ended_staging(&self, id: ClipId) {
+        let preparing = self.preparing.lock().unwrap_or_else(|p| p.into_inner());
+        let queued_again = self
+            .uploader
+            .as_ref()
+            .is_some_and(|u| u.snapshot().iter().any(|e| e.clip_id == id));
+        if !preparing.contains(&id) && !queued_again {
+            self.remove_staging(id);
+        }
+    }
+
     fn remove_staging(&self, id: ClipId) {
         let p = self.staging_dir().join(format!("{id}.mp4"));
         if p.exists()
@@ -741,9 +1252,16 @@ impl UploadService {
             .as_ref()
             .map(Uploader::snapshot)
             .unwrap_or_default();
+        let notes: HashMap<ClipId, &'static str> = snapshot
+            .iter()
+            .filter_map(|e| self.account_note(e.clip_id).map(|n| (e.clip_id, n)))
+            .collect();
         let mut cache = self.lock_details();
         for e in &snapshot {
-            let next = detail_for(e, cache.get(&e.clip_id), None);
+            let mut next = detail_for(e, cache.get(&e.clip_id), None);
+            if let Some(note) = notes.get(&e.clip_id) {
+                next.reason = Some((*note).to_owned());
+            }
             if next == UploadDetail::idle(e.clip_id) {
                 cache.remove(&e.clip_id);
             } else {
@@ -755,16 +1273,35 @@ impl UploadService {
         out
     }
 
+    /// SEC-302: the `reason` a queued upload shows while someone is signed in who did not
+    /// queue it: `other_account`, or `owner_unknown` for a held upload of an older build.
+    fn account_note(&self, id: ClipId) -> Option<&'static str> {
+        let account = self.current_account()?;
+        let local = self.local(id);
+        match local.owner {
+            Some(owner) if owner != account => Some(REASON_OTHER_ACCOUNT),
+            None if local.held => Some(REASON_OWNER_UNKNOWN),
+            _ => None,
+        }
+    }
+
     /// Re-read the queue entry of `id` and push its [`UploadDetail`] if it changed.
     /// `failed_at`: the entry just failed (fresh `Retry-After`).
     fn sync_detail(&self, id: ClipId, failed_at: Option<UnixMillis>) {
         let Some(u) = &self.uploader else { return };
         let entry = u.snapshot().into_iter().find(|e| e.clip_id == id);
+        let note = entry.as_ref().and_then(|_| self.account_note(id));
         let next = {
             let mut cache = self.lock_details();
             let prev = cache.get(&id).cloned();
             let next = match &entry {
-                Some(e) => detail_for(e, prev.as_ref(), failed_at),
+                Some(e) => {
+                    let mut d = detail_for(e, prev.as_ref(), failed_at);
+                    if let Some(note) = note {
+                        d.reason = Some(note.to_owned());
+                    }
+                    d
+                }
                 // Left the queue. A quarantine note outlives the queue entry.
                 None if prev
                     .as_ref()
@@ -849,7 +1386,7 @@ impl UploadService {
                     }
                 }
                 if terminal {
-                    self.remove_staging(clip_id);
+                    self.remove_ended_staging(clip_id);
                 }
                 self.sync_detail(clip_id, failed_at);
                 self.refresh_counts();
@@ -1301,6 +1838,9 @@ mod tests {
                 http_status: Some(429),
                 retryable: true,
                 retry_after_at: Some(91_000),
+                next_retry_at: None,
+                limit_bytes: None,
+                tier: None,
             }
         );
         // Read again later without a new failure: the same absolute time, so no new event.
@@ -1318,6 +1858,75 @@ mod tests {
         );
         assert_eq!(other.reason.as_deref(), Some("brand_new"));
         assert!(!other.retryable);
+    }
+
+    #[test]
+    fn f59_details_carry_limit_tier_and_the_queues_next_retry() {
+        use csl_uploader::UploadFailure;
+        use std::time::Duration;
+        let id = ClipId::new();
+        // Capacity wait inside a run: the end of the wait.
+        let waiting = QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Queued,
+            waiting_for_capacity: true,
+            failure: None,
+            next_retry_at: Some(7_000),
+        };
+        assert_eq!(detail_for(&waiting, None, None).next_retry_at, Some(7_000));
+        // Not waiting and not failed: nothing to report, whatever the entry says.
+        let idle = QueueEntry {
+            waiting_for_capacity: false,
+            ..waiting.clone()
+        };
+        assert_eq!(detail_for(&idle, None, None), UploadDetail::idle(id));
+
+        // Daily cap: limit and tier as the server sent them; the queue's own retry time.
+        let cap = QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Failed {
+                error: "daily upload limit reached (reason: daily_upload_cap)".into(),
+                retryable: true,
+            },
+            waiting_for_capacity: false,
+            failure: Some(UploadFailure {
+                reason: Some(ApiReason::DailyUploadCap),
+                http_status: Some(429),
+                retry_after: Some(Duration::from_secs(60)),
+                retryable: true,
+                limit_bytes: Some(21_474_836_480),
+                tier: Some("rostered".into()),
+                auth_failed: false,
+            }),
+            next_retry_at: Some(61_000),
+        };
+        let d = detail_for(&cap, None, Some(0));
+        assert_eq!(d.limit_bytes, Some(21_474_836_480));
+        assert_eq!(d.tier.as_deref(), Some("rostered"));
+        assert_eq!(d.retry_after_at, Some(60_000));
+        assert_eq!(d.next_retry_at, Some(61_000));
+        // Automatic retries used up: nothing scheduled, the rest stays.
+        let exhausted = QueueEntry {
+            next_retry_at: None,
+            ..cap.clone()
+        };
+        let e = detail_for(&exhausted, Some(&d), None);
+        assert_eq!(e.next_retry_at, None);
+        assert_eq!(e.limit_bytes, Some(21_474_836_480));
+        // Additive on the wire: an older payload without the new fields still decodes.
+        let old: UploadDetail = serde_json::from_value(serde_json::json!({
+            "clip_id": id,
+            "waiting_for_capacity": false,
+            "retryable": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            old,
+            UploadDetail {
+                retryable: true,
+                ..UploadDetail::idle(id)
+            }
+        );
     }
 
     fn jpeg(header: &[u8], len: usize) -> Vec<u8> {
@@ -1342,5 +1951,374 @@ mod tests {
         assert!(check_thumbnail(&jpeg(b"\xFF\xD8\xFF\xE0\x00\x10JFXX\x00", 1024)).is_err());
         assert!(check_thumbnail(&jpeg(b"\x89PNG\r\n\x1a\n", 1024)).is_err());
         assert!(check_thumbnail(&jpeg(JFIF, MAX_THUMBNAIL_BYTES + 1)).is_err());
+    }
+
+    // ------------------------------------------------------------------ SEC-302 / SEC-303
+
+    #[tokio::test]
+    async fn sec_302_startup_holds_uploads_of_anyone_but_the_confirmed_account() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let plain = LocalDbStateStore::new(db.clone());
+        let own = item(clip("own", 1));
+        let mut other = item(clip("other", 2));
+        other.status = UploadStatus::Failed {
+            error: "backend: unauthorized".into(),
+            retryable: false,
+        };
+        let legacy = item(clip("legacy", 3));
+        let mut user_paused = item(clip("paused", 4));
+        user_paused.status = UploadStatus::Paused;
+        for i in [&own, &other, &legacy, &user_paused] {
+            plain.save(i).await.unwrap();
+        }
+        let owned = |owner: &str| UploadLocal {
+            owner: Some(owner.into()),
+            ..UploadLocal::default()
+        };
+        db.set_json(&local_key(own.clip.id), &owned("user-a"))
+            .unwrap();
+        db.set_json(&local_key(other.clip.id), &owned("user-b"))
+            .unwrap();
+        db.set_json(&local_key(user_paused.clip.id), &owned("user-b"))
+            .unwrap();
+
+        let status = |items: &[UploadItem], id: ClipId| {
+            items
+                .iter()
+                .find(|i| i.clip.id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        // Stored session confirmed as A: only A's upload may run.
+        let loaded = LocalDbStateStore::with_gate(db.clone(), Some("user-a".into()), false)
+            .load_all()
+            .await
+            .unwrap();
+        assert_eq!(status(&loaded, own.clip.id), UploadStatus::Queued);
+        assert_eq!(status(&loaded, other.clip.id), UploadStatus::Paused);
+        assert_eq!(status(&loaded, legacy.clip.id), UploadStatus::Paused);
+        assert_eq!(status(&loaded, user_paused.clip.id), UploadStatus::Paused);
+        assert!(read_local(&db, other.clip.id).held);
+        assert!(read_local(&db, legacy.clip.id).held);
+        assert!(
+            !read_local(&db, user_paused.clip.id).held,
+            "paused by the player"
+        );
+
+        // Nobody confirmed (signed out, or a sign-in was under way): nothing runs.
+        let loaded = LocalDbStateStore::with_gate(db.clone(), None, false)
+            .load_all()
+            .await
+            .unwrap();
+        assert_eq!(status(&loaded, own.clip.id), UploadStatus::Paused);
+
+        // SEC-303: prepared with voice, and voice uploads are off now.
+        let db = LocalDb::open_in_memory().unwrap();
+        LocalDbStateStore::new(db.clone()).save(&own).await.unwrap();
+        db.set_json(
+            &local_key(own.clip.id),
+            &UploadLocal {
+                voice_opt_in: true,
+                ..owned("user-a")
+            },
+        )
+        .unwrap();
+        let loaded = LocalDbStateStore::with_gate(db.clone(), Some("user-a".into()), false)
+            .load_all()
+            .await
+            .unwrap();
+        assert_eq!(status(&loaded, own.clip.id), UploadStatus::Paused);
+        let loaded = LocalDbStateStore::with_gate(db, Some("user-a".into()), true)
+            .load_all()
+            .await
+            .unwrap();
+        assert_eq!(status(&loaded, own.clip.id), UploadStatus::Queued);
+    }
+
+    /// Fake upload API: registers on behalf of whoever the test says is signed in on the
+    /// server, after asking the app's token gate for a token like the real backend does, and
+    /// stops there (registration is where an upload lands in an account).
+    struct RecordingBackend {
+        tokens: UploaderTokens,
+        signed_in_as: Mutex<String>,
+        registered: Mutex<Vec<(ClipId, String, Vec<AudioTrackInfo>)>>,
+        parts: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl BackendClient for RecordingBackend {
+        async fn register_clip(
+            &self,
+            r: &csl_contracts::api::RegisterClipRequest,
+        ) -> Result<csl_uploader::RegisterOutcome, csl_uploader::BackendError> {
+            use csl_uploader::TokenProvider;
+            self.tokens.access_token().await?;
+            let who = self.signed_in_as.lock().unwrap().clone();
+            self.registered
+                .lock()
+                .unwrap()
+                .push((r.id, who, r.audio_tracks.clone()));
+            Err(csl_uploader::BackendError::Decode(
+                "test backend stops after registration".into(),
+            ))
+        }
+        async fn create_upload(
+            &self,
+            _: ClipId,
+            _: &csl_contracts::api::CreateUploadRequest,
+        ) -> Result<csl_contracts::api::CreateUploadResponse, csl_uploader::BackendError> {
+            Err(csl_uploader::BackendError::Decode("unused".into()))
+        }
+        async fn presign_parts(
+            &self,
+            _: UploadId,
+            _: &[u32],
+        ) -> Result<Vec<csl_contracts::api::PresignedPart>, csl_uploader::BackendError> {
+            self.parts.fetch_add(1, Ordering::SeqCst);
+            Err(csl_uploader::BackendError::Decode("unused".into()))
+        }
+        async fn complete_upload(
+            &self,
+            _: UploadId,
+            _: &[CompletedPart],
+        ) -> Result<ClipMetadata, csl_uploader::BackendError> {
+            Err(csl_uploader::BackendError::Decode("unused".into()))
+        }
+        async fn abort_upload(&self, _: UploadId) -> Result<(), csl_uploader::BackendError> {
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        svc: Arc<UploadService>,
+        backend: Arc<RecordingBackend>,
+        auth: Arc<Auth>,
+        library: Arc<Library>,
+        _api: Arc<crate::auth::tests::FakeApi>,
+    }
+
+    impl Harness {
+        async fn start(dir: &Path, file: FakeMedia, voice: bool) -> Self {
+            let api = Arc::new(crate::auth::tests::FakeApi::default());
+            let base = crate::auth::tests::serve(Arc::clone(&api)).await;
+            let store = crate::token_store::MemoryStore::default();
+            crate::token_store::TokenStore::save(&store, "family").unwrap();
+            let auth = Auth::new(crate::auth::http_client().unwrap(), &base, Box::new(store));
+            let library = Arc::new(Library::new(LocalDb::open_in_memory().unwrap()));
+            let slot: Arc<Mutex<Option<Arc<RecordingBackend>>>> = Arc::default();
+            let svc = UploadService::start_with(
+                UploadDeps {
+                    library: Arc::clone(&library),
+                    sink: Arc::new(crate::hub::testing::RecordingSink::default()),
+                    hub: Arc::new(StatusHub::new()),
+                    media: Arc::new(file),
+                    auth: Some(Arc::clone(&auth)),
+                    data_dir: dir.to_path_buf(),
+                },
+                UploadSettings {
+                    upload_voice_tracks: voice,
+                    ..UploadSettings::default()
+                },
+                |auth, confirmed| {
+                    let b = Arc::new(RecordingBackend {
+                        tokens: UploaderTokens {
+                            auth: Arc::clone(auth),
+                            confirmed,
+                        },
+                        signed_in_as: Mutex::new(String::new()),
+                        registered: Mutex::default(),
+                        parts: Default::default(),
+                    });
+                    *slot.lock().unwrap() = Some(Arc::clone(&b));
+                    Ok(b as Arc<dyn BackendClient>)
+                },
+            )
+            .await;
+            let backend = slot.lock().unwrap().clone().unwrap();
+            Self {
+                svc,
+                backend,
+                auth,
+                library,
+                _api: api,
+            }
+        }
+
+        /// The server now sees `user` signed in, and `GET /v1/me` confirmed it.
+        async fn sign_in_as(&self, user: &str) {
+            *self.backend.signed_in_as.lock().unwrap() = user.into();
+            self.svc
+                .account_confirmed(user.into(), self.auth.generation())
+                .await;
+        }
+
+        fn registered(&self) -> Vec<(ClipId, String, Vec<AudioTrackInfo>)> {
+            self.backend.registered.lock().unwrap().clone()
+        }
+
+        fn status(&self, id: ClipId) -> Option<UploadStatus> {
+            self.svc
+                .uploader
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .into_iter()
+                .find(|e| e.clip_id == id)
+                .map(|e| e.status)
+        }
+
+        /// A clip of `size` bytes in the library.
+        fn clip(
+            &self,
+            dir: &Path,
+            name: &str,
+            size: usize,
+            tracks: Vec<AudioTrackInfo>,
+        ) -> ClipMetadata {
+            let src = dir.join(format!("{name}.mp4"));
+            std::fs::write(&src, vec![b'x'; size]).unwrap();
+            let mut c = clip(name, 1);
+            c.local_path = Some(src.display().to_string());
+            c.size_bytes = size as u64;
+            c.sha256 = Some("ab".repeat(32));
+            c.audio_tracks = tracks;
+            self.library.upsert(&c).unwrap();
+            c
+        }
+    }
+
+    async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..250 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("not reached: {what}");
+    }
+
+    fn is_failed(s: Option<UploadStatus>) -> bool {
+        matches!(s, Some(UploadStatus::Failed { .. }))
+    }
+
+    /// SEC-302: queue as A, sign out, sign in as B: nothing uploads into B. A gets it back.
+    #[tokio::test]
+    async fn sec_302_queue_as_a_sign_out_sign_in_as_b_nothing_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::start(
+            dir.path(),
+            media(vec![layout(Some(AudioRole::Mix), Some(GAME))]),
+            false,
+        )
+        .await;
+        h.sign_in_as("user-a").await;
+        let c = h.clip(dir.path(), "a1", 3, vec![track(AudioRole::Mix)]);
+        h.svc.upload(c.clone()).await.unwrap();
+        eventually("registered as A", || h.registered().len() == 1).await;
+        assert_eq!(h.registered()[0].1, "user-a");
+        eventually("A's attempt ended", || is_failed(h.status(c.id))).await;
+
+        // A signs out: the upload is held.
+        h.svc.session_ended(true).await;
+        assert_eq!(h.status(c.id), Some(UploadStatus::Paused));
+        // While nobody is confirmed, the queue gets no token even if something ran.
+        assert!(
+            csl_uploader::TokenProvider::access_token(&h.backend.tokens)
+                .await
+                .is_err(),
+            "token gate closed"
+        );
+
+        // B signs in on the same PC.
+        h.sign_in_as("user-b").await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(h.registered().len(), 1, "nothing was registered into B");
+        assert_eq!(h.status(c.id), Some(UploadStatus::Paused));
+        let detail = h.svc.details().into_iter().find(|d| d.clip_id == c.id);
+        assert_eq!(
+            detail.and_then(|d| d.reason).as_deref(),
+            Some(REASON_OTHER_ACCOUNT)
+        );
+        // B cannot resume it either.
+        let err = h.svc.upload(c.clone()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("another account"), "{err:?}");
+        assert_eq!(h.registered().len(), 1);
+        assert_eq!(h.backend.parts.load(Ordering::SeqCst), 0);
+
+        // A signs in again: A's upload goes on, into A.
+        h.svc.session_ended(true).await;
+        h.sign_in_as("user-a").await;
+        eventually("registered as A again", || h.registered().len() == 2).await;
+        assert!(h.registered().iter().all(|(_, who, _)| who == "user-a"));
+        h.svc.shutdown().await;
+    }
+
+    /// SEC-303: consent withdrawn after queueing reaches the queued item. Enqueue with voice
+    /// on, pause, turn voice off, resume: what is sent is the copy without voice. An item that
+    /// would run on its own is prepared again at once.
+    #[tokio::test]
+    async fn sec_303_turning_voice_off_reaches_queued_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = media(vec![
+            layout(Some(AudioRole::Mix), Some(GAME)),
+            layout(Some(AudioRole::Voice), Some(VOICE)),
+        ]);
+        let h = Harness::start(dir.path(), file, true).await;
+        h.sign_in_as("user-a").await;
+        let has_voice = |tracks: &[AudioTrackInfo]| {
+            tracks
+                .iter()
+                .any(|t| matches!(t.role, AudioRole::Voice | AudioRole::Microphone))
+        };
+        let voice_tracks = vec![track(AudioRole::Mix), track(AudioRole::Voice)];
+
+        // 1. Queued with voice on (opted in), then paused.
+        let c1 = h.clip(dir.path(), "c1", 7, voice_tracks.clone());
+        h.svc.upload(c1.clone()).await.unwrap();
+        eventually("c1 registered", || h.registered().len() == 1).await;
+        assert!(has_voice(&h.registered()[0].2), "opted in: voice included");
+        eventually("c1 attempt ended", || is_failed(h.status(c1.id))).await;
+        h.svc.pause(c1.id).await.unwrap();
+        assert_eq!(h.status(c1.id), Some(UploadStatus::Paused));
+
+        // Voice uploads off, then resume: the SEC-201 gate runs again.
+        h.svc.apply_settings(&UploadSettings::default());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(h.registered().len(), 1, "a paused upload stays paused");
+        h.svc.upload(c1.clone()).await.unwrap();
+        eventually("c1 registered again", || h.registered().len() == 2).await;
+        let (id, _, tracks) = h.registered()[1].clone();
+        assert_eq!(id, c1.id);
+        assert!(!has_voice(&tracks), "{tracks:?}");
+        assert!(!h.svc.local(c1.id).voice_opt_in);
+
+        // 2. An upload that would retry on its own is prepared again at once.
+        h.svc.apply_settings(&UploadSettings {
+            upload_voice_tracks: true,
+            ..UploadSettings::default()
+        });
+        let c2 = h.clip(dir.path(), "c2", 7, voice_tracks);
+        h.svc.upload(c2.clone()).await.unwrap();
+        eventually("c2 registered", || h.registered().len() == 3).await;
+        assert!(has_voice(&h.registered()[2].2));
+        eventually("c2 attempt ended", || is_failed(h.status(c2.id))).await;
+        h.svc.apply_settings(&UploadSettings::default());
+        eventually("c2 registered again", || h.registered().len() == 4).await;
+        let (id, _, tracks) = h.registered()[3].clone();
+        assert_eq!(id, c2.id);
+        assert!(!has_voice(&tracks), "{tracks:?}");
+
+        // Nothing with voice was sent after consent was withdrawn, and no part at all.
+        assert_eq!(
+            h.registered()
+                .iter()
+                .filter(|(_, _, t)| has_voice(t))
+                .count(),
+            2
+        );
+        assert_eq!(h.backend.parts.load(Ordering::SeqCst), 0);
+        h.svc.shutdown().await;
     }
 }

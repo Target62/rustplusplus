@@ -1102,3 +1102,218 @@ Cleanup: `node_modules`, `dist`, `src-tauri/target`, the empty `src-tauri/binari
 2. Once CSL confirms the R2 custom domain, set `CSL_UPLOAD_HOSTS` in the release workflow.
 3. Revoke the previous refresh family after a re-login, for example with a
    `POST /v1/auth/logout` of the old token before storing the new pair.
+
+## 2026-12-07 — T2.20 (F-59): uploader URL policy, auth_restored, UploadDetail limits, re-login revoke; security round 3 (SEC-302, SEC-303, SEC-304, SEC-312)
+
+Security round 3 (2d9c7b5) was merged into this branch first (956d43f).
+
+### Tasks completed
+
+1. **SEC-211 / SEC-304: uploader URL policy (0ca4dff).**
+   - The uploader is built with `UploaderConfig { url_policy: url_policy::uploader_policy(api_base), .. }`.
+     This is `UrlPolicy::for_api(api_base, parse_host_list(CSL_UPLOAD_HOSTS))`, the same allow-list as
+     the desktop's own presign checks.
+   - **Dev only:** a new desktop feature `dev-loopback = ["csl-uploader/dev-loopback"]`. With it, and
+     only when the API base is `http://` on a loopback host, the policy calls `.allow_loopback_http()`.
+     Run it with `pnpm tauri dev --features dev-loopback`.
+   - **Release guard** in `src/lib.rs`:
+     `#[cfg(all(feature = "dev-loopback", not(debug_assertions)))] compile_error!(...)`.
+   - Proof that a release build cannot have it:
+     - `cargo check --release --features dev-loopback` fails with
+       ``error: the `dev-loopback` feature is dev only (http loopback upload storage); never build a release with it``,
+       then ``error: could not compile `csl-capture-desktop` (lib)`` (exit 101).
+     - `cargo tree -e normal,features -i csl-uploader`: the default build shows only feature
+       `"default"`. With `--features dev-loopback` it shows `csl-uploader feature "dev-loopback"`.
+       The feature is never on by default.
+   - Tests (`url_policy.rs`):
+     - `sec_211_uploader_policy_uses_the_same_allow_list`;
+     - `sec_211_uploader_policy_refuses_http_without_the_dev_feature` (without the feature);
+     - `sec_211_dev_loopback_allows_http_loopback_only_for_a_local_api` (with the feature).
+2. **`auth_restored()` only after a sign-in or re-login (422a511, refined in d9c6860).**
+   - Routine token refreshes never call it.
+   - Since SEC-302, it is called from `UploadService::account_confirmed`, only on a newly confirmed
+     session generation, and only after other accounts' items have been held.
+3. **UploadDetail `next_retry_at`, `limit_bytes`, `tier` (422a511).**
+   - Additive, `#[serde(default)]`, nullable. Updated together: the TS mirror, the decoder schema,
+     `isIdle`, the fixture transport and `pnpm fixtures`.
+   - `uploadIssue.ts` wording:
+     - The limit and tier come from the typed detail, falling back to the server message, e.g.
+       "(5.0 GB per 24 h on the player tier)". The tier is the server's string; no tier name is
+       invented.
+     - "Next try in 4 minutes." / "retries automatically at 14:05" come from `next_retry_at`.
+     - `next_retry_at: null` means retries are used up: "Automatic retries are used up: use Retry
+       to try again." / "Retry it at …".
+     - A capacity failure after the retries are used up reads "Cloud busy" (not waiting).
+4. **SEC-312: the old session is revoked after a re-login (fec1a81).**
+   - `poll_device` keeps the replaced session. `revoke_replaced()` sends `POST /v1/auth/logout` with
+     the old access token, or with one refreshed from the old refresh token, which revokes the old
+     family. A 401 counts as already gone.
+   - This runs after a re-login completes and on sign-out.
+   - **Session generations:** without them, the revoke would make the realtime server send
+     `Goodbye{session_revoked}` on the old socket and sign out the new session.
+     `Auth::session_revoked(generation)` ignores revocations of a replaced generation, and
+     `realtime.rs` reconnects with the new session.
+   - Tests:
+     - `relogin_revokes_the_replaced_session_on_the_server`;
+     - `revocation_of_a_replaced_session_reconnects_with_the_new_one`.
+5. **SEC-302: queued uploads are bound to the account that queued them (d9c6860, f7961d4).**
+   csl-uploader is unchanged; all of this is in the desktop's own KV store.
+   - **Owner record:** every enqueue records `upload_local:<id> = {owner: user id, held, voice_opt_in}`
+     before the item can start.
+   - **Session end:** sign-out, `session_revoked`, an expired session and `delete_account` all go
+     through `on_signed_in(false)`, which calls `UploadService::session_ended(true)`. It:
+     - clears the confirmed account;
+     - pauses every queued, uploading or auto-retrying item, marked `held`;
+     - deletes the staging copies.
+     `delete_account` also cancels the deleted account's items (`account_deleted`).
+   - **Sign-in:**
+     - `sign_in_started()` clears the stored account, so a crash during sign-in restarts with
+       everything held.
+     - On `Complete`, the queue is held (`session_ended(false)`), then `GET /v1/me` names the
+       account, then `account_confirmed(user_id, generation)` runs.
+     - That account's held items resume, re-prepared if their staging copy is gone. Every other
+       item stays or becomes held. Then `auth_restored()` runs.
+     - `get_me` confirms in the same way after a restart.
+   - **Token gate:** `UploaderTokens` hands out a token only for the session generation that was
+     confirmed. Between a sign-in and its confirmation, or after a sign-out, every request fails as
+     an auth error instead of running with a token of an account the item may not belong to.
+   - **Start-up:** `LocalDbStateStore::with_gate` loads items that belong to other accounts, or
+     whose owner is unknown, as `Paused` + `held`. This also applies to every item while no account
+     is confirmed.
+   - **UI:**
+     - `UploadDetail.reason = "other_account"` reads "Another account": "This upload was queued
+       while another account was signed in, so it will not upload to your account. Cancel it, then
+       upload the clip again to send it with your account." Resume is disabled, the icon is `UserX`,
+       and the core refuses it too (`validation_failed`).
+     - Items queued by an older build (`owner_unknown`) stay paused until the signed-in player
+       resumes them, which adopts them.
+   - Tests:
+     - `sec_302_queue_as_a_sign_out_sign_in_as_b_nothing_uploads`: queue as A, sign out, sign in
+       as B, and nothing registers into B, the item stays paused with `other_account`, B's resume is
+       refused, and A signing in again resumes it into A;
+     - `sec_302_startup_holds_uploads_of_anyone_but_the_confirmed_account`;
+     - TS: `describeUpload: uploads of another account (SEC-302)` (3 tests) and
+       `uploads queued by another account (SEC-302)` in `Uploads.test.tsx`.
+6. **SEC-303: withdrawn voice consent reaches queued items (d9c6860).**
+   - Turning "Upload voice tracks" off re-runs the SEC-201 gate (`prepare_for_upload`) on queued
+     items that were prepared with voice, or whose tracks may carry voice:
+     - **Runnable items:** at once. Pause, wait for the run to stop, cancel, then re-queue the
+       stripped copy.
+     - **Paused or failed items:** on Resume or Retry.
+     - **At start-up:** they are held.
+   - If the gate refuses (e.g. voice only in the Mix), the player gets an "Upload stopped" notice
+     and nothing is sent.
+   - Test `sec_303_turning_voice_off_reaches_queued_uploads`: enqueue with voice on, pause, turn
+     voice off, resume, and the new registration has no Voice/Mic track. A runnable item is
+     re-prepared automatically. No part is presigned.
+7. **Bug found by the SEC-303 test, fixed in d9c6860.** The `NotUploaded` event of the cancel inside
+   a re-prepare is handled after the fact, and it deleted the new staging copy. Staging removal for
+   ended entries now skips clips that are being prepared (`preparing` set) or are queued again.
+8. **Test inputs changed:** the existing daily-cap and capacity-exhausted tests in
+   `uploadIssue.test.ts` gained `next_retry_at` in their detail inputs, so their expected texts
+   stay true under the F-59 rules. The expected texts did not change.
+
+### Files
+
+- Created: none.
+- Modified (all under `apps/desktop`):
+  - `src-tauri/Cargo.toml`
+  - `src-tauri/src/lib.rs`
+  - `src-tauri/src/url_policy.rs`
+  - `src-tauri/src/auth.rs`
+  - `src-tauri/src/realtime.rs`
+  - `src-tauri/src/core.rs`
+  - `src-tauri/src/uploads.rs`
+  - `src-tauri/src/contracts_ext.rs`
+  - `src-tauri/fixtures/samples.rs`
+  - `src/lib/contracts.ts`
+  - `src/test/contractSchemas.ts`
+  - `src/state/app.ts`
+  - `src/dev/fixtureTransport.ts`
+  - `src/lib/__fixtures__/upload_details.json`
+  - `src/lib/uploadIssue.ts`
+  - `src/lib/uploadIssue.test.ts`
+  - `src/screens/Uploads.tsx`
+  - `src/screens/Uploads.test.tsx`
+  - `src/components/clipBits.tsx`
+- Commits:
+  - 0ca4dff, fec1a81, 422a511, merge 956d43f, d9c6860, f7961d4, and this report.
+
+### Tests performed
+
+```
+pnpm install && pnpm typecheck                 # tsc -b --noEmit: no errors
+pnpm lint                                      # eslint clean; "All matched files use Prettier code style!"
+pnpm test                                      # Test Files 19 passed (19); Tests 347 passed (347)
+pnpm build                                     # OK: no dev fixture data in the production bundle.
+pnpm a11y                                      # OK: no serious or critical axe violations.
+cargo fmt --check                              # clean
+cargo clippy --all-targets -- -D warnings      # clean (also with --features dev-loopback)
+cargo test                                     # test result: ok. 78 passed; 0 failed (lib) + 2 passed
+cargo test --features dev-loopback             # test result: ok. 78 passed; 0 failed
+SEC-302/303 tests repeated 8x                  # 3 passed each run (~0.6 s)
+cargo audit                                    # exit 0; 4 allowed warnings (unmaintained chrono, zbus_names, zvariant, zvariant_derive)
+cargo deny ... check advisories licenses bans sources   # advisories ok, bans ok, licenses ok, sources ok
+bash .github/scripts/check-updater-config.sh   # updater config OK (plugin not linked: inert; endpoints https)
+cargo check --release --features dev-loopback  # fails as intended (compile_error!), exit 101
+cargo test -p csl-integration-tests --test security_round3 sec3_ok_211
+  # FAILED (expected, see Outstanding issue 1): "apps/desktop/src-tauri/Cargo.toml: `dev-loopback`
+  # enabled outside [dev-dependencies] (section [features])"
+```
+
+Cleanup: `node_modules`, `dist` and `src-tauri/target` were deleted.
+
+### Outstanding issues
+
+1. **`security_round3::sec3_ok_211_dev_loopback_is_never_a_normal_dependency_feature` fails.**
+   - The test forbids `dev-loopback` outside `[dev-dependencies]`, and forbids `allow_loopback_http`
+     in desktop sources.
+   - The coordinator asked for exactly this design: a dev-only desktop feature plus a
+     `compile_error!` release guard. The guard is the stronger proof, since a release with the
+     feature cannot be built.
+   - The test was not changed: it is outside my paths. See the dependencies below.
+2. **Windows checks:** the desktop crate's `cargo check --target x86_64-pc-windows-msvc` still needs
+   the MSVC toolchain (aws-lc-sys). This change adds no Windows-only code.
+3. **Re-prepared uploads start from 0.** SEC-302 resume after the staging copy was deleted, and the
+   SEC-303 re-prepare, abort the old multipart session and send the clip again. Correct, but the
+   earlier progress is lost.
+4. **Uploads queued by an older build** are held as `owner_unknown` until the player resumes or
+   cancels them. Nothing uploads automatically after the update.
+5. **SEC-304(b):** an R2 wildcard host still needs an explicit host list
+   (`CSL_UPLOAD_HOSTS` / an account-host variable) from the release build.
+6. **If `GET /v1/me` fails right after sign-in** (e.g. offline), uploads stay held until the next
+   `get_me` or the next upload request. Both confirm the account and resume them. This is
+   fail-closed on purpose.
+
+### Dependencies on other agents
+
+- **Agent 11/12 (security / integration tests):** update `sec3_ok_211` in
+  `tests/integration/tests/security_round3.rs` to allow:
+  - the desktop's `[features] dev-loopback = ["csl-uploader/dev-loopback"]` when `src/lib.rs`
+    carries the `compile_error!` guard (`all(feature = "dev-loopback", not(debug_assertions))`);
+  - the `#[cfg(feature = "dev-loopback")]` call of `allow_loopback_http` in `url_policy.rs`.
+
+  Alternatively, assert the guard directly.
+- **Agent 06 (uploader):**
+  - Optional: an `owner` field on `UploadItem` and an owner filter in `auth_restored()`, which
+    would let the desktop drop its KV owner record. Not required: the desktop fix is complete
+    without it.
+  - Optional: a matching `compile_error!` guard for `dev-loopback` in csl-uploader itself.
+- **Agent 13 (DevOps/CI):**
+  - Add a dev script for `tauri dev --features dev-loopback`.
+  - Make sure release workflows never pass `--features` to the desktop build.
+  - Set `CSL_UPLOAD_HOSTS` for the R2 hosts.
+- **Lead:**
+  - Mark F-59, SEC-302, SEC-303, SEC-304 (desktop) and SEC-312 as done in TASKS.md.
+  - Note the `sec3_ok_211` conflict.
+
+### Recommended next steps
+
+1. Land the `sec3_ok_211` update together with this branch, so CI stays green.
+2. On a test PC, run the SEC-302 scenario end to end with two Steam accounts:
+   1. queue as A;
+   2. sign out;
+   3. sign in as B;
+   4. check that nothing appears in B's library;
+   5. sign in as A again and check that the upload finishes.
+3. Add the SEC-301 UI once the recorder/audio contract field lands.

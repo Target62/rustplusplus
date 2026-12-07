@@ -222,6 +222,14 @@ pub const MAX_THUMBNAIL_BYTES: usize = csl_contracts::api::MAX_THUMBNAIL_BYTES a
 /// (`clip_quarantined`, F-41). Same string as the 409 `reason: quarantined` (API.md §1).
 pub const REASON_QUARANTINED: &str = "quarantined";
 
+/// SEC-302 (desktop-recorded `UploadDetail.reason`): the upload was queued by another account
+/// than the one signed in now. It stays paused and never uploads into this account.
+pub const REASON_OTHER_ACCOUNT: &str = "other_account";
+
+/// SEC-302 (desktop-recorded): an upload queued by an older build, so the account that queued
+/// it is not known. It stays paused until the signed-in player resumes it.
+pub const REASON_OWNER_UNKNOWN: &str = "owner_unknown";
+
 /// `app://upload-detail` / `get_upload_details` (F-35, F-41; desktop addition, lead decision
 /// T2.12: `UploadStatus` in csl-contracts stays unchanged). What the upload queue knows about a
 /// clip beyond its `UploadStatus`: the typed API `reason` of the last failure and whether the
@@ -235,6 +243,8 @@ pub struct UploadDetail {
     /// The API error body's `reason` of the last failure, verbatim (`not_mp4`,
     /// `quota_exceeded`, `daily_upload_cap`, `upload_capacity`, `quarantined`, or a reason this
     /// build does not know). `None` while nothing failed or when the failure had no reason.
+    /// SEC-302: the desktop sets `other_account` / `owner_unknown` on uploads held because
+    /// they were not queued by the signed-in account.
     #[serde(default)]
     pub reason: Option<String>,
     /// HTTP status of the failing backend call, when it was a backend answer.
@@ -246,6 +256,19 @@ pub struct UploadDetail {
     /// retry succeed (daily cap, capacity). `None` when the server sent none.
     #[serde(default)]
     pub retry_after_at: Option<UnixMillis>,
+    /// F-59: when the queue itself tries again (Unix ms): the end of the current capacity wait,
+    /// or the scheduled automatic retry of a failed upload (for `daily_upload_cap`, after the
+    /// server's `Retry-After`). `None` when nothing is scheduled (e.g. automatic retries are
+    /// used up): then only a manual retry starts it again.
+    #[serde(default)]
+    pub next_retry_at: Option<UnixMillis>,
+    /// F-59: `limit_bytes` the server sent with `quota_exceeded` (stored-bytes quota) or
+    /// `daily_upload_cap` (bytes per 24 h).
+    #[serde(default)]
+    pub limit_bytes: Option<u64>,
+    /// F-59: the account's upload `tier` the server sent with those two reasons, verbatim.
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 impl UploadDetail {
@@ -258,6 +281,9 @@ impl UploadDetail {
             http_status: None,
             retryable: false,
             retry_after_at: None,
+            next_retry_at: None,
+            limit_bytes: None,
+            tier: None,
         }
     }
 }
