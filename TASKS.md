@@ -135,7 +135,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ SEC-015/016 (L) fixed (T2.0, T2.7); regression tests un-ignored
 - ✅ (T2.61 triage: verified in code) Supply chain: rusqlite ≥ 0.41 (RUSTSEC-2026-0459), `cargo update` ctutils (RUSTSEC-2026-0385); adopt proposed deny.toml
 - ✅ (T2.61 triage: verified in code) Security round 2: apps/desktop + apps/admin (now merged)
-- ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
+- ✅ (T2.63 3ecd38f; placement flip tested in jsdom only) F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
 - ✅ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
 - ✅ (T2.23 recorder/contracts, T2.24 desktop toggle+warning+gate tests; Windows hardware run pending) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
 - ✅ (T2.20, desktop-side owner record; uploader owner field optional) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
@@ -175,6 +175,6 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ (needs the human-held updater key F-13d; split from F-13b) F-13e Updater `pubkey` and `tauri-plugin-updater` dependency
 - ☐ F-77 F-08c remainder: maintenance reaper for uploads stuck in `created`/`uploading` past the bucket multipart lifecycle (abort multipart, reset clip upload status, audit); decide/document realtime 400 vs 401 on missing upgrade headers (Agent 08)
 - ✅ (T2.65 03402fd/2334383; installer hook unverified on Windows) F-78 Crash folders: in-process handler writes `crashes`, WER LocalDumps writes `crashdumps`; pick one folder, align installer hook and docs/release/crash-reporting.md (F-23) (Agents 13/02)
-- ☐ F-79 m-15: remove or port the four `#[ignore]` placeholder tests in `tests/integration/tests/e2e_pipeline.rs` (Agent 12)
+- ✅ (T2.66 8c31495; coverage mapped to e2e_server_pipeline/admin tests; clock-skew case added to release-checklist §5) F-79 m-15: remove or port the four `#[ignore]` placeholder tests in `tests/integration/tests/e2e_pipeline.rs` (Agent 12)
 - ✅ (lead: five crates forbid unsafe_code; desktop crate has Windows FFI in recorder/launcher.rs so stays under the SAFETY-comment rule) F-80 n-1: `#![forbid(unsafe_code)]` in crates without FFI (csl-contracts, csl-highlights, csl-telemetry, csl-storage, csl-uploader, desktop crate if feasible) (crate owners; lead batch)
 - ☐ F-81 Desktop: `FolderKind::Crashes` (resolved via `csl_capture::crash::crash_dir()`), "Open crash folder" in Settings, optional link from the recorder-stopped notice (Agent 07)

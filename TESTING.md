@@ -206,3 +206,5 @@ After merging T2.55 (ADR-0017 refresh retry window, default `CSL_REFRESH_GRACE_S
 After merging T2.58 (F-73 two deterministic tests for the successor `FOR SHARE` lock order, mutation-checked; F-74 epoch keys unusable 2G after their draw, idle tick `clamp(G/4, 1, 5)` s; process-wide log capture fixes a pre-existing ~1-in-4 flake of `no_token_material_in_logs_or_audit_rows`): fmt/clippy clean; `cargo test -p csl-api` **264 passed, 0 failed, 1 ignored** (agent: `t255_refresh_window` 31 passed, 8 consecutive runs).
 
 After merging T2.59/T2.60 (runbook gate, env.example): `infra/deploy/check-env-reference.sh` → `env reference is in sync (71 variables)` (it failed before with 23 undocumented variables; it runs in CI).
+
+After merging T2.63 (admin F-09d), T2.65 (crash folder), T2.66 (e2e placeholders removed) and the lead's F-80 (`forbid(unsafe_code)` in five crates): admin typecheck/lint OK, `Tests 315 passed (315)`, build OK (agent: a11y 0 violations); `cargo test` for contracts/highlights/telemetry/storage/uploader 248 passed, 0 failed; csl-integration-tests clippy clean; `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `1 passed; 0 failed` (57.74 s).
