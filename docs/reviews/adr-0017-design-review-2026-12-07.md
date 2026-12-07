@@ -321,3 +321,198 @@ applies them to DECISIONS.md; Agent 11 does not edit it.
 * Exposing the refresh outcome counters in admin stats or the ADR-0016 monitor view.
 * SECURITY.md rows for this ADR are added with status "planned" (this commit). Re-verify them
   against the implementation in the next audit round.
+
+## T2.51 follow-up: amended ADR-0017 (2026-12-07)
+
+Reviewer: Agent 11. Read: DECISIONS.md ADR-0017 as amended in T2.47 (`ddeb7d0`, at `47d63c2`),
+against RC-1..RC-10 above and `services/api/src/auth/mod.rs`, `maintenance.rs` (`prune`) and the
+token tables of `20261206000001_init.sql`. Design check only; no code exists for the window yet.
+
+### Verdict
+
+**Approve for implementation, with required edits RE-1 and RE-2 (both mechanical) and the text
+edit RE-3.** The seven details the architect added do not weaken RC-1..RC-10. Detail (4) is
+right: RC-4 applied literally (a revocation locks the family, then waits for token rows) deadlocks
+with a replay that holds `R0` and waits for the family (reproduced, T8 below). The new order fixes
+that for rotate, replay, reuse, logout and revoke-all. It misses one erasure: checklist 6
+(`prune`) is still a plain `UPDATE`, which deadlocks with a replay, and in one ordering the
+aborted transaction is the replay that should have revoked the family (RE-1). `SKIP LOCKED` never
+lets a replay succeed after a revocation, but it can leave nonces armed in a revoked family until
+`prune`, which relaxes RC-4 (RE-2).
+
+### Method (scratch database)
+
+PostgreSQL 16.15, READ COMMITTED, `deadlock_timeout` 1 s. Scratch database `csl_a11_t251`, dropped
+afterwards; `csl_test` was not touched. The schema was the init token tables plus checklist 1
+verbatim. Each path was a psql script in the order of Decision 6:
+* replay `R0`: `R0 FOR UPDATE OF t`, then successor `FOR SHARE`, then the family re-read through
+  the clamp `UPDATE … RETURNING`, then the (d) branch, the reuse branch or the 200 branch;
+* rotation of `R1`;
+* logout `revoke_family`;
+* the `prune` erasure.
+
+All erasures used `UPDATE … WHERE id IN (SELECT id … FOR UPDATE SKIP LOCKED)`. Interleavings
+were forced with `pg_sleep`. A stress harness ran replay, rotation, logout and prune concurrently
+with random 0–20 ms jitter, 150 rounds per configuration.
+
+| # | Interleaving | Result |
+|---|---|---|
+| T1 | replay `R0` holds `R0` + `R1` (share), rotation of `R1` arrives | rotation waits on `R1`; replay answers 200; rotation then erases `R0` (not skipped). Replay before rotation. |
+| T2 | rotation of `R1` holds `R1`, replay of `R0` arrives | rotation's predecessor erasure skips `R0` (`UPDATE 0`); replay then sees `R1` used: `successor_used`, revokes and erases `R0` and `R1` itself. No deadlock. |
+| T3 | replay of `R0` holds its locks, logout runs | logout skips `R0`; the replay's clamp re-read returns `revoked_at` (fresh, not the snapshot): 401 without revocation. **`R0` stays armed** in the revoked family. |
+| T4 | replay of an old `R0` (successor `R1` used and armed) against the checklist-6 plain `UPDATE` (heap scan reaches `R1` first) | **deadlock** (40P01). With prune starting 0.2 s after the replay, **the replay is the victim**: the reuse branch never runs and the family stays live (`revoked_reason` NULL, access row kept). With the `SKIP LOCKED` form: no deadlock, reuse revokes. |
+| T5 | rotation holds `R1`, `prune` deletes the expired family (cascade to tokens) | deadlock (pre-existing: today's `rotate_refresh` also locks `t` before the clamp `UPDATE` of `f`). See RE-3. |
+| T6 | cascade delete of a family whose chain links through `successor_id … ON DELETE SET NULL` | deletes cleanly (no self-modified-tuple error). |
+| T7 | as T3 with `R1` used and armed | logout skips `R0` (`FOR UPDATE`) **and** `R1` (`FOR SHARE`): `FOR UPDATE SKIP LOCKED` also skips share-locked rows. Both stay armed. |
+| T8 | as T3 with literal RC-4 (logout erasure without `SKIP LOCKED`) | deadlock; confirms detail (4) is needed. |
+
+Stress, 150 rounds each (replay `R0`, rotate `R1`, logout, prune, concurrently):
+
+| Prune form | Replay (d) branch | Seed | Deadlocks | Rounds leaving armed rows in the revoked family |
+|---|---|---|---|---|
+| `SKIP LOCKED` | rollback (as amended) | `R1` unused | 0 | 26 |
+| `SKIP LOCKED` | rollback (as amended) | `R1` used + armed | 0 | 41 |
+| `SKIP LOCKED` | erase family, commit (RE-2) | `R1` unused | 0 | **0** |
+| `SKIP LOCKED` | erase family, commit (RE-2) | `R1` used + armed | 0 | **0** |
+| plain (checklist 6 as written) | rollback | `R1` used + armed | **23** | 20 |
+
+### Questions asked by the lead
+
+**Deadlock freedom.** Locks taken by each path:
+* rotate (unused `R0`): `R0`, family, its own new rows;
+* replay (used `R0`): `R0`, then `R1` share, then family;
+* reuse: as replay, then a family-wide erasure that never waits;
+* logout and revoke-all: families, access tokens, then an erasure that never waits;
+* `authenticate_token`'s `first_used_at` write: one access-token row, autocommit, nothing else
+  held.
+
+So the only waits are chain order (`R_k` before `R_k+1`), token before family, and family before
+access token. There is no cycle among rotate, replay, reuse, logout and revoke-all. Two gaps
+remain:
+* **Prune.** Its plain `UPDATE` locks token rows in scan order, so it can hold a successor and
+  wait for a predecessor (T4). Fixed by RE-1.
+* **Cascading deletes of `token_families`.** These are prune's family delete and
+  `DELETE FROM users`. They lock the family before its tokens (T5). This is pre-existing and
+  limited to families expired for more than 24 h or already revoked, where every refresh answer
+  is 401 anyway: a 40P01 costs a retry, never a security decision (RE-3).
+
+**Can `SKIP LOCKED` let a replay succeed after a revocation?** No:
+* Every revocation path takes the family row first.
+* A replay decides (d) from the clamp `UPDATE … RETURNING` while holding the family row. That
+  statement re-reads the newest committed version (T3), not the snapshot version that D17-04
+  found.
+* If the replay holds the family first, the revocation waits for it, and the replay is ordered
+  before the revocation. Its `A1` is then deleted by the revocation.
+* If the revocation commits first, the replay gets (d) and 401.
+* Independently, (e) requires `A1` to be an unexpired access token of a live family, and every
+  revocation deletes the family's access tokens.
+
+**Can it leave a nonce live longer than intended?** Yes, in one case. A row skipped by a
+revocation is held by a refresh. That refresh then fails (d), because the family is already
+revoked, and (as amended) rolls back. Nobody erases the row until `prune`, and a later
+revocation will not come, because the family is already revoked (T3, T7; 26–41 of 150 stress
+rounds). Every other skip is erased by its holder:
+* a rotation's skipped predecessor is held by a replay that must fail (b) and take the reuse
+  branch (T2);
+* a revocation that waits for the family row erases after the holder commits.
+
+Security effect after RC-1: none. (d) is evaluated before any reuse or replay check, and the
+epoch key is gone after 2G. But it contradicts RC-4 ("synchronously … on every token of a family
+in `revoke_family`, `revoke_user_families`"), and with `CSL_MAINT_PRUNE_INTERVAL_S=0` the nonces
+and IP MACs stay in the table indefinitely. Fixed by RE-2.
+
+**Reason order.** Safe. Every reason in rows 1–9 leads to the same action (revoke, 401, audit),
+so the order only chooses the label. The orders that matter for safety all hold:
+* (d) before every reuse reason, so a dead family is neither revoked again nor revived;
+* "unused" before "used";
+* (b) decided under the successor's share lock.
+
+`key_unavailable` before `ip_mismatch` is forced, because the MAC needs the key, and `no_nonce`
+before `key_unavailable` is needed for the epoch. One addition: a used row with
+`successor_id IS NULL` (rows used before the migration) must evaluate (b) as vacuously true and
+reach `not_armed`, never "successor unused" (RE-4c).
+
+**Details (1)–(7) against RC-1..RC-10.**
+
+| Detail | Verdict |
+|---|---|
+| (1) `successor_armed` | Accepted. It only sharpens `not_armed` versus `no_nonce`. The CHECK ties a present nonce to `successor_armed = true`. No weakening. |
+| (2) random 63-bit epoch id | Accepted. Better than a counter: a restart cannot make an old row look up a new key under a reused id. A collision (2^-63) looks up the wrong key, so the outcome is `derivation_mismatch` (fail closed), never acceptance. Redraw if the new id equals the previous key's (RE-4e). |
+| (3) `key_unavailable` before `ip_mismatch` | Accepted, see "Reason order". |
+| (4) lock order and `SKIP LOCKED` erasure | Accepted with RE-1, RE-2 and RE-3. It is needed: literal RC-4 deadlocks (T8). The successor `FOR SHARE` before the family keeps RC-5 (b) under lock (T1, T2). |
+| (5) cost of (g) as a threat | Accepted and accurate. It is bounded by the server's 30 s `TimeoutLayer`, which cancels a stalled request (its transaction rolls back), and by the client rules. |
+| (6) duplicated admin tabs left to F-70 | Accepted. RC-10 asked for the `BroadcastChannel` rules only "if built". Without F-70, a duplicated tab behaves as today (both sign out). That costs availability, not security. |
+| (7) IP MAC `"csl/refresh-ip/v2" ‖ 0x00 ‖ bucket` | Accepted. `ip_bucket` returns a canonical string (IPv4 dotted, v4-mapped IPv6 folded to IPv4, IPv6 `…::/64`) and it is the last field, so the input is unambiguous. The label differs from `"csl/refresh-successor/v2"`, so the two uses of `K_e` are domain-separated. Optional: add `N` to the MAC input so two rows from one bucket within an epoch do not carry equal MACs. That is a small privacy gain; raw IPs are in the audit rows anyway. |
+
+RC-1, RC-2, RC-3, RC-5 to RC-10: unchanged or strengthened. RC-4: relaxed by `SKIP LOCKED`, and
+restored by RE-1 and RE-2.
+
+### Required edits to ADR-0017 (the lead or Agent 01 applies them; Agent 11 does not edit DECISIONS.md)
+
+**RE-1 (Low; prune erasure deadlocks and can abort a reuse revocation).**
+* Decision 6, erasure bullet: add `prune` to the list of erasures that use `FOR UPDATE SKIP LOCKED`.
+* Checklist 6 becomes:
+
+  ```sql
+  UPDATE refresh_tokens
+     SET successor_nonce = NULL, successor_key_epoch = NULL, used_ip_mac = NULL
+   WHERE id IN (SELECT id FROM refresh_tokens
+                 WHERE successor_nonce IS NOT NULL AND used_at < $1   -- now - G
+                 FOR UPDATE SKIP LOCKED);
+  ```
+
+* Checklist 3 adds: *"PostgreSQL's `UPDATE` has no `SKIP LOCKED` clause; every erasure uses the
+  `WHERE id IN (SELECT id … FOR UPDATE SKIP LOCKED)` form."*
+
+**RE-2 (Info; restores RC-4).**
+* Decision 6, erasure bullet: replace *"that refresh then fails (b) or (d), its row is erased by
+  a later revocation or `prune`"* with:
+
+  > that refresh then fails (b) and takes the reuse branch, or fails (d); both run the family-wide
+  > erasure before committing, so its rows are erased when its locks are released. `prune` is the
+  > backstop.
+
+* Checklist 3 adds: *"In the (d) branch (family revoked or expired, or token expired: 401
+  without revocation), run the family-wide erasure (the same `SKIP LOCKED` statement as
+  `revoke_family`) and commit instead of rolling back. Nothing else is written."* With this,
+  0 of 300 stress rounds left an armed row in a revoked family, against 67 of 300 without it.
+* Checklist 9, Erasure test, adds: *"a replay that holds `R0` (and `R1` share-locked) while a
+  logout commits ends with 401, and afterwards no token of the family has a nonce, epoch or
+  MAC."*
+
+**RE-3 (Info; text and tests).**
+* Decision 6 adds:
+
+  > Cascading deletes of `token_families` (prune's expired-family delete, account deletion) lock
+  > the family before its tokens and can deadlock with a refresh of that family. They touch only
+  > families expired for more than 24 h or already revoked, where every refresh answer is 401,
+  > so PostgreSQL's deadlock abort (40P01) costs one retry and no security decision. This is
+  > pre-existing.
+
+* Checklist 9, Race test: run the matrix rotate × replay × logout × revoke-all × prune, in both
+  orders, repeatedly, and assert no 40P01 among them.
+
+**RE-4 (implementation notes for checklist 3; no design change; Agent 11 checks them in the PR
+review).**
+* a. The (f) read of the predecessor's `replayed_at` is a plain read, with **no** lock. Locking
+  it would wait for a predecessor while holding `R0`, against Decision 6. It is sound unlocked: a
+  successful replay of the predecessor holds `R0 FOR SHARE` until it commits, so its
+  `replayed_at` is committed before `R0` can be rotated.
+* b. `authenticate_token`'s `first_used_at` write completes **before** the request is served,
+  and an error fails the request closed. It is never spawned or left fire-and-forget.
+  Otherwise (g)'s race widens from milliseconds to the request's duration.
+* c. A used row with `successor_id IS NULL` (rows used before the migration) is reuse with
+  reason `not_armed`. Add a test.
+* d. `used_ip_mac` is compared with `subtle::ConstantTimeEq`, like the hashes. `vouched_ip`
+  folds IPv4-mapped IPv6 to IPv4 before the address-class test, as `ip_bucket` does, so
+  `::ffff:10.0.0.5` is not vouched. It treats Teredo `2001::/32` as not vouched, because Teredo
+  clients of one server share a /64.
+* e. The epoch ring redraws an epoch id equal to the previous key's.
+* f. `clamp_staff_family` on the refresh path uses `fetch_optional`. A family deleted under the
+  refresh (cascade) is `Invalid` (401), not a 500.
+
+### SECURITY.md
+
+The three ADR-0017 rows were updated in this commit (still "planned"): the reason codes, the
+`SKIP LOCKED` erasure with holder-side erasure (RE-1, RE-2) and the cost of (g). Re-verify them
+against the implementation in the next audit round.
