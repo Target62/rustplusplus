@@ -15,6 +15,7 @@ dev-synthetic = []
 
 [dependencies]
 csl-contracts.workspace = true
+csl-clock = { path = "../csl-clock" }
 csl-audio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -53,7 +54,6 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Kernel",
     "Win32_System_Memory",
     "Win32_System_Ole",
-    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
