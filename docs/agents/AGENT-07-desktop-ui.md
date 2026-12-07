@@ -1317,3 +1317,190 @@ Cleanup: `node_modules`, `dist` and `src-tauri/target` were deleted.
    4. check that nothing appears in B's library;
    5. sign in as A again and check that the upload finishes.
 3. Add the SEC-301 UI once the recorder/audio contract field lands.
+
+## 2026-12-07 — T2.24: SEC-301 desktop (whole-PC game audio fallback: setting, status warning, clip note, upload gate)
+
+Built on the lead's integration commit 868c4f4. That commit already had the `samples.rs` compile fix,
+the regenerated fixtures and the TS mirrors (`GameAudioMode`, `RecorderStatus.game_audio_mode`,
+`AudioSettings.allow_system_loopback_fallback`) with their schemas. They were not redone.
+
+### Tasks completed
+
+1. **Settings toggle (331e8a7).**
+   - It sits in Settings → Audio, inside the Game audio source block, under the Game controls. It is
+     bound to `audio.allow_system_loopback_fallback` and is off by default.
+   - Label: "Record all system audio if game-only capture is unavailable".
+   - Help text (`FALLBACK_HELP` in `src/lib/gameAudio.ts`): "Off (default): on a PC where game-only
+     capture isn't supported (it needs Windows 10 version 2004 or later), clips have no game audio.
+     On: CSL Capture records everything your PC plays instead, which **captures every app's sound,
+     including voice chat**. Clips recorded this way are treated like voice clips: their game audio
+     is removed from uploads unless “Upload voice tracks” is on."
+   - The switch is disabled while Game audio is off.
+   - The help text is now the switch's accessible description. `Toggle` sets `aria-describedby`
+     whenever it has a description, so this applies to all toggles.
+   - Copy that was no longer always true:
+     - Game source: "Only RustClient.exe — never your music or browser, unless the whole-PC fallback
+       below is in use."
+     - "Voice in the mix": now says the fallback is the exception.
+     - First run (305f03f): "By default, CSL Capture records Rust's game audio only."
+   - **Round trip:**
+     - TS: the draft is the stored `AppSettings` updated with spreads, so new and unknown fields are
+       sent back unchanged. The test injects an unknown `future_section`, toggles, saves, and checks
+       that the stored object is exactly the input with only the flag flipped.
+     - Rust (da1e105): `sec_301_system_loopback_fallback_round_trip` saves, reloads and checks the
+       flag. Settings stored without the key (older build) load with it off, and their other values
+       are kept.
+2. **Status warning from `RecorderStatus.game_audio_mode` (331e8a7).** Logic is in `src/lib/gameAudio.ts`,
+   the UI in `src/components/GameAudioNotice.tsx`.
+   - `system_loopback`, `unknown`, or any mode string this build does not know (fail closed): a
+     persistent **warning**, "Game audio includes voice chat". Body, verbatim: "Game audio is being
+     recorded from your whole PC, including voice chat. It won't be uploaded unless you allow voice
+     uploads."
+   - `unavailable`: an **info** notice, "Game audio isn't being recorded". It gives the Windows 10 2004
+     requirement, says to turn on the fallback (by its label) in Settings → Audio, and says that this
+     records every app's sound, including voice chat, and that the game audio is then uploaded only
+     with “Upload voice tracks” on.
+   - `null`, absent, or recorder offline: nothing.
+   - Where it shows:
+     - the Home replay-buffer hero, with an "Audio settings" link;
+     - under the fallback toggle;
+     - Settings → About → Recorder, which also gets a "Game audio" row: Game only / Whole PC,
+       including voice chat / Not recorded (unsupported on this PC) / Not running.
+   - **Notice channel (da1e105):** `Core`'s `RecorderObserver::status` raises a warning notice once
+     per change into whole-PC capture: a toast, and a native notification while the window is
+     hidden. It uses the same title and body as the UI.
+     - Tracked state: `game_audio_whole_pc: Mutex<Option<bool>>`. It is kept across recorder
+       restarts.
+     - A status with no mode, which happens during a restart, changes nothing.
+     - `system_loopback` ↔ `unknown` does not repeat the notice.
+     - Going through `process_loopback` or `unavailable` and back does repeat it.
+     - `unavailable` gets no toast; it is shown in the UI only.
+     - The tray is unchanged.
+3. **Clip details (d0edcb1).** `mixVoiceNote` is renamed `trackVoiceNote`.
+   - A Game track whose `sources` include voice or microphone (`Game (system loopback)`) reads
+     "Recorded from the whole PC (may include voice chat)".
+   - Mix notes are unchanged. Voice and Mic tracks get no extra note.
+4. **Desktop upload-gate tests (403be86), `uploads.rs`.**
+   - `sec_301_whole_pc_game_audio_is_never_uploaded_without_opt_in` uses the `FakeMedia` layouts, like
+     `sec_201_*`. It checks that:
+     - Mix and Game, both `[game, voice]`, are stripped and the upload is refused; the staging file
+       is removed;
+     - with voice uploads on, the original goes up;
+     - stored "game only" metadata is ignored, because the file decides;
+     - with an extra Voice track, the upload is still refused;
+     - a fallback clip without separate tracks (only `Mix (Game + Voice)`) is refused;
+     - a strip that kept the whole-PC Game track is refused (`VOICE_NOT_REMOVED`).
+   - `sec_301_system_loopback_file_is_refused_by_the_real_gate` runs end to end on a real file:
+     - It writes an MP4 with csl-capture's muxer (`csl_capture::mux::write_mp4`). Its AUs are stamped
+       `SourceRoute::SystemLoopback.sources(Game)`. The test asserts the handler names
+       `["Mix (Game + Voice)", "Game (system loopback)"]`.
+     - It then runs `prepare_for_upload` with `NativeMedia` (the real probe and remux):
+       - voice uploads off: refused, no staging file;
+       - opted in: the original is uploaded;
+       - a process-loopback clip of the same shape is uploaded unchanged.
+   - The gate's code path is unchanged. Only the **refusal text** changed, so that it stays true:
+     - New `WHOLE_PC_AUDIO_REFUSED`, used when the file has a whole-PC Game track: "This clip was not
+       uploaded: its game audio was recorded from your whole PC (game-only capture was unavailable),
+       so it may contain voice chat, and "Upload voice tracks" is off. Turn on …".
+     - `VOICE_IN_MIX_REFUSED` used to claim that "Voice in the mix" was on. A fallback clip without
+       separate tracks cannot be told apart from that case in the file, so the text now says the mix
+       "may contain voice chat or your microphone ("Voice in the mix" was on, or game audio was
+       recorded from your whole PC)". No fixture, UI code or other area quotes the old text
+       (checked with grep).
+5. **a11y.**
+   - New axe pages: `home-whole-pc` (`?game_audio=system_loopback`) and `settings-audio`
+     (`?game_audio=unavailable`). Both are clean.
+   - The new `settings-audio` page showed an existing **serious color-contrast** failure: the off
+     Voice and Mic sources faded all their controls, text included, to 50% opacity. Fixed:
+     - off sources fade only the level meter;
+     - disabled sliders fade only the range track, and their value stays `--text-3`;
+     - disabled toggles fade only the switch, and their label is `--text-2`.
+   - Dev fixtures: `?game_audio=system_loopback|unavailable|unknown` overrides the mode while the
+     recorder is connected. It is dev-only and tree-shaken; `check-prod-bundle` passes.
+   - Screenshot entries were added: `01b-home-whole-pc` and `13b-settings-audio-unavailable`. The
+     PNGs in `docs/screenshots` were not regenerated. I checked the four new states visually in
+     ad-hoc captures.
+
+### Files
+
+- New:
+  - `apps/desktop/src/lib/gameAudio.ts`
+  - `apps/desktop/src/lib/gameAudio.test.ts`
+  - `apps/desktop/src/components/GameAudioNotice.tsx`
+  - `apps/desktop/src/components/GameAudioNotice.test.tsx`
+- Modified:
+  - `apps/desktop/src/screens/Settings.tsx`
+  - `apps/desktop/src/screens/Settings.test.tsx`
+  - `apps/desktop/src/screens/Home.tsx`
+  - `apps/desktop/src/screens/ClipViewer.tsx`
+  - `apps/desktop/src/lib/format.ts`
+  - `apps/desktop/src/lib/format.test.ts`
+  - `apps/desktop/src/components/ui.tsx`
+  - `apps/desktop/src/components/FirstRun.tsx`
+  - `apps/desktop/src/dev/fixtureTransport.ts`
+  - `apps/desktop/src/styles/components.css`
+  - `apps/desktop/src/styles/screens.css`
+  - `apps/desktop/scripts/a11y.mjs`
+  - `apps/desktop/scripts/screenshots.mjs`
+  - `apps/desktop/src-tauri/src/core.rs`
+  - `apps/desktop/src-tauri/src/uploads.rs`
+  - `apps/desktop/src-tauri/src/settings_store.rs`
+
+### Tests performed
+
+```
+pnpm install            Done in 501ms using pnpm v10.28.0
+pnpm typecheck          (no errors)
+pnpm lint               All matched files use Prettier code style! (eslint --max-warnings 0 clean)
+pnpm test               Test Files  21 passed (21) / Tests  362 passed (362)
+pnpm build              OK: no dev fixture data in the production bundle.
+pnpm a11y               home-whole-pc 28 rules passed, 0 serious/critical, 0 minor
+                        settings-audio 28 rules passed, 0 serious/critical, 0 minor
+                        (all 12 pages 0 serious/critical) OK: no serious or critical axe violations.
+cargo fmt --check       ok
+cargo clippy --all-targets -- -D warnings   Finished (no warnings)
+cargo test              test result: ok. 82 passed; 0 failed   (lib)
+                        test result: ok. 2 passed; 0 failed    (fixtures_up_to_date)
+  incl. core::tests::sec_301_whole_pc_game_audio_is_announced_once_per_change ... ok
+        settings_store::tests::sec_301_system_loopback_fallback_round_trip ... ok
+        uploads::tests::sec_301_whole_pc_game_audio_is_never_uploaded_without_opt_in ... ok
+        uploads::tests::sec_301_system_loopback_file_is_refused_by_the_real_gate ... ok
+        uploads::tests::sec_201_voice_in_the_mix_is_never_uploaded_without_opt_in ... ok
+bash .github/scripts/check-updater-config.sh   updater config OK (plugin not linked: inert; endpoints https)
+```
+
+### Outstanding issues
+
+1. **Unknown settings fields are dropped by the Rust store.** The UI sends every field back.
+   `SettingsStore` deserialises into the typed `AppSettings`, so a key that only a newer build knows
+   is dropped when an older build saves. Fields added with `#[serde(default)]`, like this one, are
+   fine. Keeping unknown keys would need a contract change (e.g. `#[serde(flatten)] extra`) and an
+   ADR. Not needed for SEC-301.
+2. The `unavailable` notice gives Windows 10 2004 as the requirement. `unavailable` is also reported
+   for `E_NOTIMPL`/`REGDB_E_CLASSNOTREG` on a supported build. The sentence states a requirement; it
+   does not claim the player's Windows is too old.
+3. The whole-PC warning text exists twice: in Rust (`core.rs`, for the notice) and in TS
+   (`gameAudio.ts`, for the UI). Tests pin both. Change them together.
+4. Not verified on Windows hardware: the native notification while hidden, and the end-to-end
+   fallback.
+
+### Dependencies on other agents
+
+- **Lead:**
+  - Mark T2.24 / SEC-301 (desktop) as done.
+  - The new desktop tests can be cited in the round-3 traceability table.
+  - **Windows checklist step 33/34 additions:** with the fallback on and forced, check that:
+    - the Home and Settings warning shows;
+    - one toast or native notification appears, and none after a recorder restart;
+    - auto-upload of the clip is refused with the "recorded from your whole PC" message;
+    - the clip details show "Recorded from the whole PC (may include voice chat)" on the Game track.
+  - With the fallback off: check the info notice.
+- **Agent 11 (privacy inventory):** row 13 can now cite the opt-in setting text and the persistent
+  warning.
+- **Agent 09 (admin):** nothing new. SEC-306 (Game `sources` badge) is theirs, as already listed.
+
+### Recommended next steps
+
+1. Regenerate `docs/screenshots` (`pnpm screenshots`) on a machine with the reference fonts. The two
+   new entries are already defined.
+2. Run the Windows checklist items above on a pre-19041 VM.
