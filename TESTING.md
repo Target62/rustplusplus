@@ -60,3 +60,11 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 
 ### 2026-12-06 — lead verification T2.11 uploader (F-35)
 * fmt OK; clippy (csl-uploader) clean; `cargo test -p csl-uploader` with moto: unit 14, e2e_memory 10, e2e_moto 1 (ran), e2e_reasons 4 — **all passed**.
+
+### CI (T2.14, 2026-12-07)
+* `rust-linux`: moto started before `cargo test --workspace`; `CSL_REQUIRE_S3=1` turns S3-test skips into failures; storage/uploader emulator step fails on any `SKIP` marker.
+* `e2e`: `tools/qa/e2e.sh --strict` (PG 16 service + cached moto/botocore venv); part of `ci-ok`.
+* `rust-windows`: also `cargo check`/`clippy --target x86_64-pc-windows-msvc` for apps/desktop/src-tauri (real csl-recorder.exe staged as sidecar).
+* `security` (blocking): cargo-audit + cargo-deny for root and desktop locks (`.github/deny-desktop.toml`, no ignores), `pnpm audit --prod` for both apps. Expected red until the desktop lock update (T2.13c, SEC-203).
+* `lint-meta`: `.github/scripts/check-updater-config.sh` (SEC-216).
+* Local: actionlint clean; e2e.sh --strict 1 passed (56.5 s, 0 findings); root audit/deny clean; desktop lock: 4 advisories (RUSTSEC-2026-0459/-0009/-0194/-0195).
