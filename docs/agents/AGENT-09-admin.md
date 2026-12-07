@@ -583,3 +583,27 @@ Agent 07: `apps/desktop/vite.config.ts:91` has the same SEC-310 pattern and need
 
 ### Recommended next steps
 Mark SEC-310 fixed for admin in the next review pass.
+
+## 2026-12-07 — T2.37 (SEC-305): server file audio check in the admin dashboard
+
+### Tasks completed
+1. Contracts and decoders: `FileAudioCheck`, `FileAudioCheckOutcome` (`checked | beyond_scan_limit | no_moov | truncated | malformed | unknown`) and `AdminClipItem.file_audio_check?` in `contracts.ts`. `decodeFileAudioCheck` maps an unknown or absent outcome to `unknown` (never throws on a string), absent `contains_private_audio` to `null`, `declared_understates` to `false`, `unrecognised_tracks` to `0`. A wrong type still throws.
+2. `pnpm fixtures:sync` copied the 13 new golden fixtures; the drift test and the golden decoder sweep pass (`admin_clip_item_*` prefix covers the understated item).
+3. Clip detail: new "Audio check" section with "Declared: game only / may contain voice" and "Found in file: game only / voice or mic / unrecognised track(s) / couldn't check (reason)", a plain-English sentence per outcome, and a calm warning badge "File has voice audio the app didn't declare" (icon plus text) when `declared_understates`. Field absent shows "Not checked yet". Declared is derived as the effective flag unless `declared_understates` (effective = declared OR found).
+4. Queue (table and grid): compact "Undeclared voice" badge when `declared_understates`; the existing `VoiceBadge` still follows the effective flag, `lib/audio.ts` untouched. Badge reuses the `.voice-badge` warn tokens.
+5. Dev fixtures (`src/fixtures/data.ts`, gated out of release) now include an understated, an unreadable and clean checks so the a11y run covers the UI.
+
+### Files
+Created: `apps/admin/src/lib/fileAudio.ts`, `src/api/__tests__/fileAudioCheck.test.ts`, `src/features/clip/__tests__/ClipAudioCheck.test.tsx`, `src/features/queue/__tests__/QueueAudioCheck.test.tsx`, 13 synced fixtures under `src/api/__fixtures__/contracts/`. Modified: `src/api/contracts.ts`, `src/api/decoders.ts`, `src/components/ui.tsx`, `src/features/clip/ClipDetailPage.tsx`, `src/features/queue/QueuePage.tsx`, `src/fixtures/data.ts`.
+
+### Tests
+typecheck and lint (eslint + prettier) clean; `Test Files  26 passed (26)`, `Tests  272 passed (272)`; build ok, `check-no-fixtures: dist/ is clean (9 markers checked)`; a11y: 15 routes, 0 violations each.
+
+### Outstanding issues
+None. Until T2.35 lands the backend, the field is absent and the UI shows "Not checked yet".
+
+### Dependencies on other agents
+Agent 08 (T2.35): emit `file_audio_check` per the contract.
+
+### Recommended next steps
+Optional queue filter for `declared_understates` once the backend exposes a query parameter (not in API.md today).
