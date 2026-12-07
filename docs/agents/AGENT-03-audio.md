@@ -219,6 +219,28 @@ limiters when gains ≤ 1).
       sources resuming after silence.
     * `underruns` and `late_frames` ≈ 0 (item 10), and the item 9 A/V offset is unchanged.
       Wake-up timing never enters `pts_us`.
+14. **Two voice apps at once; one quits mid-recording** (added T2.90, F-03d). Settings: voice
+    on, `separate_tracks` on, `voice_process_names = ["Discord.exe", "ts3client_win64.exe"]`
+    (or TeamSpeak 5 `TeamSpeak.exe` / Mumble `mumble.exe`). Rust running.
+    1. Start Discord and TeamSpeak, each in a call with a different person talking (or play a
+       distinct test tone into each), then start recording. Log shows two "voice app found:
+       capture slot assigned" lines (slots 0 and 1) and two "audio capture started ...
+       voice slot N" lines. Both voices are audible in the Voice track, neither is doubled
+       or echoed (helper processes not captured twice), and no game audio is in it.
+       `stats().sources[Voice].inputs` has 2 entries, both `attached` and `active`.
+    2. Quit TeamSpeak mid-recording (tray > Quit). Within about 3 s the log shows "voice app
+       gone: capture slot released" and the slot reopens as waiting. Discord continues
+       without a gap or click; the recording, the Voice track and the A/V offset (item 9)
+       are unaffected; `inputs[1].attached` becomes false and its `underruns` stop
+       increasing. Save a clip spanning the quit: the Voice track is continuous.
+    3. Start TeamSpeak again: it is captured again within about 3 s (slot re-assigned,
+       `reanchors` +1), without restarting the recording.
+    4. Talk loudly in both at once: `sources[Voice].track_limited_frames` rises, no audible
+       clipping. Note the value.
+    5. Optional: add `steam.exe` to the list while the game runs: a warning "its process
+       tree contains the game" is logged and Steam is not captured (otherwise the game would
+       be recorded as voice). Confirms that Toolhelp lists processes in creation order (the
+       PID-reuse guard relies on it); record any counter-example.
 
 ### Verified vs. type-checked only
 * Verified by tests on Linux: everything outside `src/win/`.
@@ -253,8 +275,8 @@ limiters when gains ≤ 1).
 ### Outstanding issues
 * MF AAC priming value unverified (affects absolute A/V offset by up to ~21 ms if wrong).
 * Windows code never executed; process-loopback QPC/device-position semantics unverified.
-* Voice targets the first running name of `voice_process_names` only (no simultaneous
-  Discord + TeamSpeak capture).
+* ~~Voice targets the first running name of `voice_process_names` only (no simultaneous
+  Discord + TeamSpeak capture).~~ Resolved in T2.90 (every running voice app, cap 4).
 * System-loopback fallback mixes Discord into Game (documented limitation).
 * Default debug test suite spends ~70 s in csl-audio (4 h scaled + 3 min full-rate sims) on
   the shared box.
@@ -549,3 +571,224 @@ failed". Stop times per run, in ms (pull-source test / three-push-source test):
 2. Only if hardware shows a real problem, consider a high-resolution waitable timer
    (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for the backstop. Keep it in `src/win/` and do
    not use `timeBeginPeriod`.
+
+## 2026-12-07 - T2.90 Several voice apps captured at once (F-03d)
+
+### Tasks completed
+1. **Process selection (`procs::select_capture_roots`, platform-independent).** Every
+   distinct process-tree root of the configured voice executables is selected:
+   * A matching process is a root unless one of its ancestors also matches. The ancestor walk
+     crosses unlisted processes, so a listed app launched by another listed app (or Discord's
+     helper processes) is not captured twice. Process loopback with
+     `INCLUDE_TARGET_PROCESS_TREE` already captures it in the parent's tree.
+   * A parent link is trusted only if the parent is listed **before** the child in the
+     Toolhelp snapshot (creation order). A stale parent PID that was reused by a newer process
+     is not treated as an ancestor. This also rules out PID-reuse cycles. It is a heuristic:
+     hardware step 14.5 checks it.
+   * A root whose tree contains the game (`EngineOptions::game_process`) is **not** captured
+     and a warning is logged. Example: `steam.exe` launches `RustClient.exe`, so capturing it
+     would record the game audio as voice.
+   * Order: the main root of each name (largest tree, then lowest PID) in list order, then
+     second instances. A capped capture therefore covers every listed app before it covers a
+     second instance of any of them.
+2. **Slots and the process group (`procgroup`, new, platform-independent).**
+   * `VOICE_SOURCE_CAP = 4`. `voice_slot_count(names) = clamp(names.len(), 1, 4)`: one slot
+     per configured app. With one name (the default), the cost is unchanged: one capture
+     thread, as before.
+   * `SlotTable::update` keeps assignments stable. A slot keeps its process while that
+     process is wanted. A gone process frees its slot, and new roots take free slots in
+     priority order. A running capture is never pre-empted; roots beyond the cap are
+     reported and logged.
+   * `ProcessGroup` is shared by the slots' capture threads. It takes at most one Toolhelp
+     snapshot per second for all slots (`VOICE_GROUP_REFRESH`). A failed snapshot keeps the
+     running captures. It logs assignments, releases, game-tree exclusions and over-cap apps
+     when they change.
+3. **Engine: several sources of one role (`engine.rs`).**
+   * `EngineCore::new` accepts a role more than once. Each source of a role is an *input*
+     with its own `SourceSync` (drift PI loop, resampler, re-anchoring) and `TimelineFifo`.
+   * The role's block is the sum of its inputs, then the role's `GainRamp`. A role has one
+     track, one meter and one `SourceStats` entry, so the track layout, `meter_roles`,
+     `source_status` (one Voice VU) and the muxer are unchanged.
+   * **Mixing policy:** the same as the Mix track, which already sums game, voice and mic:
+     `f32` sum, then the existing zero-latency −1 dBFS limiter on the role's own track and on
+     the mix. Nothing is clipped. Limited frames are counted: `Limiter::limited_frames`,
+     `SourceStats::track_limited_frames` and `AudioStats::mix_limited_frames` are new.
+   * **New `SourceEvent::Attached` / `SourceEvent::Detached`.** A detached input holds up no
+     block (it is excluded from `ready` and from `NextBlock::missing`), counts no underruns
+     and mixes as silence. What it buffered before detaching is still mixed. Sources start
+     attached, so Game, Mic and every existing source behave exactly as before. This is
+     what keeps the event-driven engine prompt with empty voice slots: before, a silent
+     Voice source held every block until the 150 ms deadline.
+   * `SourceStats` now aggregates its inputs: sums of the counters, maximum buffer figures,
+     the clock figures of the first active input, and the widest route. Per-input figures are
+     in `SourceStats::inputs: Vec<InputStats>` (new; includes `attached`, `active`,
+     `peak_dbfs`, `drift_ppm`, `underruns`, `late_frames`, `reanchors`, `packets`).
+   * Appear/disappear does not restart the track. A restarted app's stream is re-anchored by
+     the existing `SourceSync` logic (gap > 250 ms), or bridged with silence if the gap is
+     shorter.
+4. **Windows glue (`win/`, type-checked only).**
+   * Voice creates one `WasapiSource` per slot with the new
+     `StreamTarget::ProcessSlot { group, slot }`. Threads are named `csl-audio-voice-N`.
+   * A slot thread asks the group for its process. With none (or unsupported OS) it waits
+     (2 s re-check) and reports `Detached`. It reports `Attached` before the first packet of
+     an opened stream, and `Detached` after a stream error ends the stream. It reopens when
+     the group says its app exited or was replaced, the same 2 s watch as before, now through
+     the shared group snapshot. It never falls back to system loopback (SEC-301).
+   * Game still uses `StreamTarget::ProcessLoopback` and `select_first_running` (unchanged).
+5. **Default voice names: unchanged (`["Discord.exe"]`).** No names are added.
+   * The default lives in `csl-contracts` (not my area). Users already add apps with
+     `voice_process_names`, which `settings_store.rs` validates; up to 16 names, and 4 are
+     captured at once.
+   * Capturing more apps by default would record voice chat users did not choose (privacy,
+     ADR-0013 opt-in spirit).
+   * **`steam.exe` must not be a default.** It is the game's parent, so its tree contains
+     the game. It is now excluded automatically while the game runs. Steam in-game voice for
+     Rust is played by `RustClient.exe` itself, so it is already in the Game track.
+   * Executable names for users who ask: TeamSpeak 3 `ts3client_win64.exe`, TeamSpeak 5
+     `TeamSpeak.exe`, Mumble `mumble.exe`, Discord PTB/Canary `DiscordPTB.exe` /
+     `DiscordCanary.exe`.
+
+### Files created / modified
+* `crates/csl-audio/src/procgroup.rs` (new): `VOICE_SOURCE_CAP`, `voice_slot_count`,
+  `SlotTable`, `SlotChange`, `SlotUpdate`, `ProcessGroup`, `SnapshotFn`; 3 tests.
+* `crates/csl-audio/src/procs.rs`: `ProcessTarget`, `RootSelection`,
+  `select_capture_roots`; 4 tests.
+* `crates/csl-audio/src/engine.rs`:
+  * `InputSlot` / `SourceSlot` split and `input_map`;
+  * `SourceEvent::{Attached, Detached}` and `EngineCore::set_attached`;
+  * `InputStats`, plus `SourceStats::{inputs, track_limited_frames}` and
+    `AudioStats::mix_limited_frames`;
+  * module docs;
+  * 3 tests.
+* `crates/csl-audio/src/mixer.rs`: `Limiter::limited_frames`, test assertions, and a broken
+  doc link fixed.
+* `crates/csl-audio/src/sim.rs`:
+  * per-source marker analyzers on a chosen channel, so two apps share one track;
+  * `SimSourceCfg::{marker_channel, absent}`, with `Attached`/`Detached` driven by the
+    absence windows;
+  * `check` uses per-input stats;
+  * `two_voice_apps_scenario` and `two_voice_apps_absences`;
+  * 2 tests.
+* `crates/csl-audio/src/lib.rs`: `pub mod procgroup`, the `InputStats` re-export and crate
+  docs.
+* `crates/csl-audio/src/win/mod.rs`, `win/capture.rs`: slot sources (see 4).
+* `docs/agents/AGENT-03-audio.md`: hardware checklist step 14, the outstanding-issue entry
+  struck through, and this section.
+
+### Tests (new: 12; csl-audio 68 → 80)
+* `procs::tests::every_voice_app_root_is_selected_once`: Discord, TeamSpeak and Mumble each
+  captured once from their root; name order is priority.
+* `procs::tests::nested_listed_apps_are_deduplicated_across_intermediates`
+* `procs::tests::reused_parent_pid_is_not_an_ancestor`: includes a PID-reuse cycle.
+* `procs::tests::game_trees_are_excluded_and_second_instances_come_last`
+* `procgroup::tests::slot_count_is_capped`
+* `procgroup::tests::slot_table_is_stable_and_capped`: start, a higher-priority app arriving,
+  over-cap, quit and slot reuse, restart with a new PID.
+* `procgroup::tests::group_refreshes_at_most_once_per_interval_and_survives_snapshot_errors`
+* `engine::tests::voice_inputs_are_summed_into_one_track_and_limited_not_clipped`: 0.2 + 0.3
+  gives a 0.5 Voice track. 0.6 + 0.6 is held at −1 dBFS: peak ≤ threshold, more than 40 000
+  limited frames counted.
+* `engine::tests::voice_input_appears_and_disappears_without_a_gap`:
+  * An attached silent slot holds blocks for 150 ms. After `Detached`, latency is under
+    25 ms.
+  * The app starting and quitting changes the Voice track 0.2 → 0.5 → 0.2 on the right
+    samples.
+  * The track and mix are gap-free (contiguous pts), with 0 underruns and 0 late frames for
+    the absent app.
+* `engine::tests::threaded_engine_does_not_wait_for_a_detached_voice_slot` (real threads,
+  event-driven):
+  * With a detached empty slot, ≥ 80 % of blocks are complete. With a silent attached slot,
+    ≤ 10 % are.
+  * `source_status` still has one Voice entry.
+* `sim::tests::four_hours_two_voice_apps_appear_and_disappear_scaled_rate`: 4 simulated
+  hours, event-driven engine on the Windows 15.625 ms timer model. Voice app 1 runs at
+  −300 ppm, 44.1 kHz. Voice app 2 runs at +200 ppm, 48 kHz, without device positions, and is
+  absent for the first 24 min, quits for 24 min at 1 h 12 min, quits for 37 s at 2 h 48 min
+  and restarts within 0.2 s at 3 h 36 min. Results:
+
+  | Source | Markers (missing) | Max error | Final | Drift est. |
+  |---|---|---|---|---|
+  | Game | 3586 (0) | 517 µs | 78 µs | +299.8 ppm |
+  | Voice app 1 | 3561 (0) | 1077 µs | 691 µs | −300.5 ppm |
+  | Voice app 2 | 2871 (0) | 833 µs (just after the 0.2 s restart) | 63 µs | +199.7 ppm |
+  | Mic | 3592 (0) | 48.5 µs | 27 µs | +149.2 ppm |
+
+  * 3 anchors for app 2, 0 underruns, 0 overflow.
+  * 27 816 of 28 124 blocks complete (> 90 % asserted).
+  * Same A/V bounds as the single-app runs: max < 2 ms, final < 1 ms, rms < 0.5 ms, drift
+    estimate within 25 ppm.
+  * Game, Voice app 1 and Mic figures are identical to the T2.84 single-voice run, so the
+    single-input path is unchanged.
+* `sim::tests::three_minutes_two_voice_apps_full_rate_sinc`: the production 48 kHz sinc chain,
+  same checks. App 2: max 317 µs, drift estimate +201.0 ppm.
+
+### Verification
+```
+cargo fmt --all --check                                         -> clean
+cargo clippy --workspace --all-targets -- -D warnings           -> clean
+cargo clippy --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture --all-targets -- -D warnings -> clean
+cargo check --target x86_64-pc-windows-msvc -p csl-audio -p csl-capture -> Finished
+cargo doc -p csl-audio --no-deps (linux + windows target)       -> 0 warnings
+cargo test -p csl-audio   -> test result: ok. 80 passed; 0 failed; 1 ignored
+cargo test -p csl-capture -> ok. 77 passed; 2 ignored / 1 passed / 1 passed / 5 passed
+(cd apps/desktop/src-tauri && cargo check) -> Finished (csl-audio API change is additive)
+```
+`cargo test -p csl-audio` in a loop, 5 times (shared box, other agents building):
+5 × "ok. 80 passed; 0 failed; 1 ignored", wall times 178.8 / 119.1 / 117.1 / 109.9 / 120.7 s.
+
+### Hardware checklist item (exact text, added as step 14 of the checklist in this file)
+```
+14. **Two voice apps at once; one quits mid-recording** (added T2.90, F-03d). Settings: voice
+    on, `separate_tracks` on, `voice_process_names = ["Discord.exe", "ts3client_win64.exe"]`
+    (or TeamSpeak 5 `TeamSpeak.exe` / Mumble `mumble.exe`). Rust running.
+    1. Start Discord and TeamSpeak, each in a call with a different person talking (or play a
+       distinct test tone into each), then start recording. ...
+    2. Quit TeamSpeak mid-recording (tray > Quit). Within about 3 s ... Discord continues
+       without a gap or click; ... Save a clip spanning the quit: the Voice track is
+       continuous.
+    3. Start TeamSpeak again: it is captured again within about 3 s ...
+    4. Talk loudly in both at once: `track_limited_frames` rises, no audible clipping.
+    5. Optional: add `steam.exe` while the game runs: warning logged, Steam not captured;
+       confirms the Toolhelp creation-order assumption.
+```
+(The full text is step 14 of the "Hardware validation checklist" above.)
+
+### Outstanding issues
+* Windows code is type-checked only. These are unverified on hardware: whether process
+  loopback of two trees at once works on every build, Toolhelp creation order (the PID-reuse
+  guard), and how fast a quitting app is noticed (≤ 2 s watch + ≤ 1 s snapshot age).
+* Until the slot thread notices an app quit (≤ about 3 s), that slot is still attached and
+  blocks wait up to the 150 ms deadline. This is the same as the single-app behaviour today.
+  The A/V offset is unaffected.
+* A restart within the re-anchor threshold (< 250 ms) is bridged with silence that arrives
+  after those blocks were emitted. It is counted as `late_frames` for that input (sim: about
+  9 000 frames for a 0.2 s restart at 48 kHz). The stat is accurate but can look alarming;
+  the audio is correct.
+* The csl-audio debug suite now takes about 110–180 s wall time on the shared box (it was
+  about 55 s). The new 4 h two-app simulation is about 50 s of CPU and runs in parallel.
+* The slot count is per configured name (max 4). With a single name, a second root of the
+  same app (rare: a stray instance during a Discord self-update) is not captured, which is
+  the same as before.
+
+### Dependencies on other agents
+* **Lead / Agent 01:** ARCHITECTURE.md §5 "Audio pipeline" still says voice is process
+  loopback of Discord. Proposed replacement text for the Game/Discord bullet's voice part:
+  "Voice: process loopback of the root of every running app in
+  `audio.voice_process_names` (one client per distinct process tree, trees containing the
+  game excluded, at most 4), each drift-corrected separately and summed into the Voice track
+  (−1 dBFS limiter); a voice app starting or quitting adds or removes its input without
+  restarting the track."
+* **Lead:** in `docs/release/release-checklist.md` §5, the Audio line says "13 steps". Change
+  it to "14 steps" and add "two voice apps at once, one quitting mid-recording (step 14)".
+* **Agent 07 (optional):** the settings help text for `voice_process_names` could list the
+  executable names above, and say that at most 4 apps are captured at once and that a
+  launcher of the game (e.g. `steam.exe`) is never captured.
+* **Agent 02 (optional):** add `mix_limited_frames` and the Voice
+  `inputs.len()`/`attached` count to the "audio feed stopped" log line in `CslAudioFeed::stop`.
+* No contract change was needed (`AudioSourceStatus` stays one entry per role).
+
+### Recommended next steps
+1. Run hardware step 14 together with steps 3 and 13 on P-WIN.
+2. If hardware shows a slow quit detection that matters, a slot could report `Detached` as
+   soon as its stream's packets stop for longer than the deadline while the group no longer
+   lists its process. Do not add this without a measurement.
