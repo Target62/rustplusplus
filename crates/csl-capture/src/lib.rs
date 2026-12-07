@@ -3,7 +3,8 @@
 //! Owner: Agent 02 (Recording Engine). See ARCHITECTURE.md §4.
 //!
 //! Platform-independent, fully tested on Linux:
-//! * [`clock`] — the shared capture clock (QPC µs).
+//! * [`clock`] — the shared capture clock (QPC µs, re-exported from `csl-clock`).
+//! * [`arena`] — pooled storage for encoded packet payloads (no allocation per packet).
 //! * [`buffer`] — encoded replay ring buffer (GOP-aligned eviction, zero-copy snapshots).
 //! * [`mux`] — pure-Rust MP4 muxer (H.264/HEVC + up to four AAC tracks, faststart).
 //! * [`pacer`] — constant-frame-rate pacing of irregular capture timestamps.
@@ -17,6 +18,7 @@
 //! Windows only (`#[cfg(windows)]`): [`win`] — Windows.Graphics.Capture, D3D11 video
 //! processor conversion, Media Foundation hardware encoders, named-pipe transport.
 
+pub mod arena;
 pub mod audio;
 pub mod buffer;
 pub mod clock;

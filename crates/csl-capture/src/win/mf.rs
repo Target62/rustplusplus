@@ -9,6 +9,7 @@
 use super::convert::VideoConverter;
 use super::d3d::{Gpu, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, classify};
 use super::wgc::WgcFrame;
+use crate::arena::PacketArena;
 use crate::buffer::{EncodedPacket, VIDEO_TRACK};
 use crate::engine::{PipelineError, VideoEncoder};
 use crate::mux::{VideoCodecConfig, nal};
@@ -236,6 +237,8 @@ pub struct MfEncoder {
     dropped: u64,
     /// Packets produced while waiting inside `encode`, handed out by the next `drain`.
     pending: Vec<EncodedPacket>,
+    /// Pooled storage the encoded payloads are copied into (review m-20).
+    arena: PacketArena,
 }
 
 /// Output size: native (even) or fitted into the requested box, preserving aspect ratio.
@@ -555,6 +558,7 @@ impl MfEncoder {
             drained: false,
             dropped: 0,
             pending: Vec::new(),
+            arena: PacketArena::new(),
         };
         enc.refresh_sequence_header();
         Ok(enc)
@@ -679,7 +683,8 @@ impl MfEncoder {
             return Ok(true);
         };
         // SAFETY: reads of a sample produced by the encoder; the buffer is locked only for
-        // the copy and always unlocked.
+        // the copy and always unlocked. While locked, `ptr` is valid for `len` readable bytes;
+        // the slice is copied into the arena before `Unlock` and does not escape.
         let (pts_hns, dur_hns, dts_hns, data) = unsafe {
             let pts = sample
                 .GetSampleTime()
@@ -696,7 +701,13 @@ impl MfEncoder {
             let mut len = 0u32;
             buf.Lock(&mut ptr, None, Some(&mut len))
                 .map_err(|e| self.map(e, "Lock"))?;
-            let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            // Copied into the pooled arena (m-20): one allocation per chunk, not per packet.
+            let data = if ptr.is_null() || len == 0 {
+                Bytes::new()
+            } else {
+                self.arena
+                    .copy(std::slice::from_raw_parts(ptr, len as usize))
+            };
             let _ = buf.Unlock();
             (pts, dur, dts, data)
         };
@@ -719,7 +730,7 @@ impl MfEncoder {
             dts_us: dts_hns.min(pts_hns) / 10,
             duration_us: dur_hns / 10,
             keyframe,
-            data: Bytes::from(data),
+            data,
             sources: csl_audio::SourceSet::EMPTY,
         });
         Ok(true)

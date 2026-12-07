@@ -1,0 +1,17 @@
+[package]
+name = "csl-clock"
+description = "The single capture clock (QPC microseconds) shared by csl-capture and csl-audio (review m-22). Owner: Agent 02 (Recording Engine), with Agent 03 (Audio)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csl-contracts.workspace = true
+
+# Same exact `windows` version as csl-capture and csl-audio (F-03a): one copy is linked.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Performance"] }
+
+[lints]
+workspace = true
