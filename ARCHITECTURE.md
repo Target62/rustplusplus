@@ -108,6 +108,10 @@ on Linux CI; Windows-only parts are `#[cfg(windows)]` and type-checked with
   With the fallback off, Game records nothing on unsupported systems. Only `E_NOTIMPL`,
   `REGDB_E_CLASSNOTREG` and the build check count as unsupported; other activation errors are
   retried with back-off. `RecorderStatus.game_audio_mode` reports the active mode.
+* Audio track names in the MP4 (`hdlr`) are self-describing (`Mix (Game + Voice)`, `Game`,
+  `Game (system loopback)`, …) and defined once in `csl_contracts::audio_names`; the recorder
+  writes them, and the upload strip and the backend's file check (SEC-305) read them, fail
+  closed (ADR-0013 amendments 1 and 3).
 * Microphone: WASAPI shared-mode capture of the selected endpoint.
 * All sources timestamped against QPC (`IAudioCaptureClient::GetBuffer` QPC position),
   resampled to 48 kHz float stereo; drift corrected by an adaptive resampler that steers the

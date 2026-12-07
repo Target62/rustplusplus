@@ -8,6 +8,7 @@
 //! * backend -> desktop (WebSocket push)                         — [`realtime`]
 //! * desktop/admin <-> backend (REST)                            — [`api`]
 //! * clip & highlight metadata shared by everyone                — [`clip`], [`highlight`]
+//! * MP4 audio track handler names (writer and file readers)     — [`audio_names`]
 //!
 //! Rules (see DECISIONS.md ADR-0003):
 //! * All wire formats are JSON, `snake_case` fields, enums tagged with `"type"`.
@@ -25,6 +26,7 @@
 //!   skew with a `Hello` handshake ([`recorder::IPC_PROTOCOL_VERSION`]). DECISIONS.md ADR-0011.
 
 pub mod api;
+pub mod audio_names;
 pub mod clip;
 pub mod desktop;
 pub mod float;

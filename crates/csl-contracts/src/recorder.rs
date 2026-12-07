@@ -160,7 +160,8 @@ pub struct RecorderStatus {
     pub buffered_ms: u64,
     #[serde(default)]
     pub buffered_bytes: u64,
-    /// Average encode latency per frame (µs).
+    /// Average encode latency per frame (µs): exponentially smoothed mean (frame submitted to
+    /// the encoder → its packet out). Percentiles: [`RecorderStatus::encode_latency_histogram`].
     #[serde(default)]
     pub encode_latency_us: u64,
     #[serde(default)]
@@ -172,6 +173,55 @@ pub struct RecorderStatus {
     /// (audio off, Game disabled, not buffering) or the recorder predates the field.
     #[serde(default)]
     pub game_audio_mode: Option<GameAudioMode>,
+    /// P-H4 (additive, T2.32): per-frame encode latency distribution over the rolling window
+    /// [`ENCODE_LATENCY_WINDOW_MS`] (see [`LatencyHistogram`]). Same measurement as
+    /// [`RecorderStatus::encode_latency_us`] (frame submitted to the encoder → its packet
+    /// out), which stays the smoothed mean. `None` (omitted) when no frame was encoded in the
+    /// window (not buffering) or the recorder predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_latency_histogram: Option<LatencyHistogram>,
+}
+
+/// Length of the rolling window [`RecorderStatus::encode_latency_histogram`] covers.
+pub const ENCODE_LATENCY_WINDOW_MS: u32 = 10_000;
+
+/// P-H4: a latency distribution in microseconds, summarised from a fixed-size histogram on the
+/// producer (no allocation per sample).
+///
+/// **Window (normative for [`RecorderStatus::encode_latency_histogram`]):** samples whose
+/// measurement completed in the last [`ENCODE_LATENCY_WINDOW_MS`]; producers may age samples
+/// out in buckets of up to 1 s, so the window is 10–11 s. It does **not** reset when a status is
+/// read: every reader (desktop, perf harness) sees the same rolling view, and two statuses a
+/// few seconds apart overlap. The window starts empty when buffering starts.
+///
+/// **Precision:** `p50_us`/`p95_us`/`p99_us` are the nearest-rank percentiles, possibly
+/// rounded **up** to the producer's bucket bound (never below the true value; at most 1/16
+/// ≈ 6.25 % or 1 µs above it). `max_us` is exact. Values saturate at `u32::MAX` µs (~71 min).
+/// Readers may rely on `p50_us <= p95_us <= p99_us <= max_us` and `samples >= 1`; a value that
+/// breaks this ([`LatencyHistogram::is_consistent`]) should be shown as unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LatencyHistogram {
+    #[serde(default)]
+    pub p50_us: u32,
+    #[serde(default)]
+    pub p95_us: u32,
+    #[serde(default)]
+    pub p99_us: u32,
+    #[serde(default)]
+    pub max_us: u32,
+    /// Number of samples (encoded frames) in the window.
+    #[serde(default)]
+    pub samples: u64,
+}
+
+impl LatencyHistogram {
+    /// Whether the documented invariants hold (ordered percentiles, at least one sample).
+    pub fn is_consistent(&self) -> bool {
+        self.samples >= 1
+            && self.p50_us <= self.p95_us
+            && self.p95_us <= self.p99_us
+            && self.p99_us <= self.max_us
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -361,6 +411,53 @@ mod tests {
         assert_eq!(back.audio[0].level_db, crate::float::DB_FLOOR);
         assert_eq!(back.audio[0].drift_ppm, 0.0);
         assert_eq!(back.game_audio_mode, None);
+    }
+
+    /// P-H4 (T2.32): the encode latency histogram is additive, omitted when `None`, and its
+    /// fields are tolerant of a partial object.
+    #[test]
+    fn encode_latency_histogram_is_additive() {
+        let st = RecorderStatus::default();
+        let json = serde_json::to_value(&st).unwrap();
+        assert!(json.get("encode_latency_histogram").is_none());
+        let old: RecorderStatus = serde_json::from_str(r#"{"state":"buffering"}"#).unwrap();
+        assert_eq!(old.encode_latency_histogram, None);
+
+        let h = LatencyHistogram {
+            p50_us: 2_100,
+            p95_us: 3_800,
+            p99_us: 5_200,
+            max_us: 9_750,
+            samples: 2_398,
+        };
+        assert!(h.is_consistent());
+        let st = RecorderStatus {
+            state: RecorderState::Buffering,
+            encode_latency_us: 2_400,
+            encode_latency_histogram: Some(h),
+            ..RecorderStatus::default()
+        };
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(
+            v["encode_latency_histogram"],
+            serde_json::json!({
+                "p50_us": 2100, "p95_us": 3800, "p99_us": 5200, "max_us": 9750, "samples": 2398
+            })
+        );
+        assert_eq!(serde_json::from_value::<RecorderStatus>(v).unwrap(), st);
+        // Partial object: missing fields default (and then fail the consistency check).
+        let partial: LatencyHistogram = serde_json::from_str(r#"{"p50_us":5}"#).unwrap();
+        assert!(!partial.is_consistent());
+        assert!(
+            !LatencyHistogram {
+                p95_us: 1,
+                p99_us: 0,
+                max_us: 2,
+                samples: 1,
+                ..LatencyHistogram::default()
+            }
+            .is_consistent()
+        );
     }
 
     /// SEC-301: the Game capture mode is additive (absent = `None`), and a newer recorder's

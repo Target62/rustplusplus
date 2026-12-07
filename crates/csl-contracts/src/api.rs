@@ -541,6 +541,101 @@ pub enum Sha256Verification {
     Unknown,
 }
 
+/// SEC-305: how the server's own read of an uploaded file's audio track names ended
+/// ([`FileAudioCheck::outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAudioCheckOutcome {
+    /// Every track's `hdlr` box was read; [`FileAudioCheck::contains_private_audio`] is set.
+    Checked,
+    /// `moov` does not end within the server's scan limit (not a faststart file): not read.
+    BeyondScanLimit,
+    /// The object has no `moov` box.
+    NoMoov,
+    /// The object ended inside a box.
+    Truncated,
+    /// A box length or structure is invalid (or too many tracks).
+    Malformed,
+    /// An outcome this build does not know (sent by a newer backend). Use
+    /// [`FileAudioCheck::contains_private_audio`] as given.
+    #[serde(other)]
+    Unknown,
+}
+
+/// SEC-305 (ADR-0013 amendment 3): the server's own check of an uploaded clip's audio tracks,
+/// read from the stored MP4's `hdlr` names with [`crate::audio_names`] — as opposed to the
+/// client-declared [`crate::clip::AudioTrackInfo::sources`]. **Staff-only** (admin queue); never
+/// part of a player-facing type. The backend records it and warns; it never rejects a clip on it.
+///
+/// Build it with [`FileAudioCheck::from_audio_track_names`] or [`FileAudioCheck::unreadable`];
+/// combine it with the declared flag with [`FileAudioCheck::effective_contains_private_audio`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAudioCheck {
+    pub outcome: FileAudioCheckOutcome,
+    /// What the file says: `Some(true)` when any audio track's name is private or unrecognised
+    /// (fail closed), `Some(false)` when every audio track is recognised and clean (or there is
+    /// no audio track). `None` = could not tell (any outcome other than `checked`).
+    #[serde(default)]
+    pub contains_private_audio: Option<bool>,
+    /// The file may carry private audio but the client's declaration said it does not
+    /// (`contains_private_audio == Some(true)` while the declared tracks are clean). The server
+    /// logs a warning; the dashboard shows "declared vs found". Always `false` unless `checked`.
+    #[serde(default)]
+    pub declared_understates: bool,
+    /// Audio tracks whose name is not in the recorder's vocabulary
+    /// ([`crate::audio_names::AudioNameClass::Unrecognised`]); each counts as private. `0` unless
+    /// `checked`.
+    #[serde(default)]
+    pub unrecognised_tracks: u32,
+}
+
+impl FileAudioCheck {
+    /// The result of a successful read. `audio_track_names` are the `hdlr` names of the file's
+    /// **audio** (`soun`) tracks only, each cut at its first NUL; `declared_private` is the
+    /// client-declared flag ([`crate::clip::tracks_may_contain_private_audio`] on the
+    /// registered tracks).
+    pub fn from_audio_track_names<'a>(
+        declared_private: bool,
+        audio_track_names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        use crate::audio_names::{AudioNameClass, classify_audio_handler_name};
+        let mut found = false;
+        let mut unrecognised: u32 = 0;
+        for name in audio_track_names {
+            let class = classify_audio_handler_name(name);
+            found |= class.may_contain_private_audio();
+            if class == AudioNameClass::Unrecognised {
+                unrecognised = unrecognised.saturating_add(1);
+            }
+        }
+        Self {
+            outcome: FileAudioCheckOutcome::Checked,
+            contains_private_audio: Some(found),
+            declared_understates: found && !declared_private,
+            unrecognised_tracks: unrecognised,
+        }
+    }
+
+    /// The file could not be read (`outcome` other than `checked`): nothing is known.
+    pub fn unreadable(outcome: FileAudioCheckOutcome) -> Self {
+        Self {
+            outcome,
+            contains_private_audio: None,
+            declared_understates: false,
+            unrecognised_tracks: 0,
+        }
+    }
+
+    /// The effective flag ([`AdminClipItem::contains_private_audio`]): **declared OR found**.
+    /// A check that could not tell (or is absent) leaves the declared value.
+    pub fn effective_contains_private_audio(
+        declared_private: bool,
+        check: Option<&FileAudioCheck>,
+    ) -> bool {
+        declared_private || check.is_some_and(|c| c.contains_private_audio == Some(true))
+    }
+}
+
 /// One row of the editor queue (`GET /v1/admin/highlights`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminClipItem {
@@ -577,8 +672,16 @@ pub struct AdminClipItem {
     /// Microphone track, or a Mix whose `sources` are unknown or include them). Staff-visible
     /// only; the backend records it and never rejects on it (the user may have opted in to
     /// upload voice tracks). Omitted when `false`; absent from older backends = `false`.
+    ///
+    /// SEC-305 (T2.32): this stays the **effective** flag — declared OR found by
+    /// [`AdminClipItem::file_audio_check`] ([`FileAudioCheck::effective_contains_private_audio`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub contains_private_audio: bool,
+    /// SEC-305 (additive, T2.32, staff-only): the server's own check of the stored file's audio
+    /// track names. Omitted when the file was not checked: not uploaded yet, check pending,
+    /// object gone, clip checked before this field existed, or an older backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_audio_check: Option<FileAudioCheck>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1255,6 +1358,7 @@ mod tests {
             sha256_verification: Sha256Verification::Mismatch,
             quarantined_at: Some(5),
             contains_private_audio: false,
+            file_audio_check: None,
         };
         let mut v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["sha256_verification"], "mismatch");
@@ -1277,6 +1381,108 @@ mod tests {
                 want
             );
         }
+    }
+
+    /// SEC-305 (T2.32): the server's file check is additive, staff-only, and combines with the
+    /// declared flag as declared OR found.
+    #[test]
+    fn file_audio_check_is_additive_and_fails_closed() {
+        let mut item = AdminClipItem {
+            clip: clip(),
+            owner_steam_id: SteamId(76_561_198_000_000_001),
+            owner_display_name: "p".into(),
+            verified: false,
+            review_status: ReviewStatus::Pending,
+            review_note: None,
+            assigned_editor: None,
+            tournament_name: None,
+            thumbnail_url: None,
+            assigned_editor_name: None,
+            sha256_verification: Sha256Verification::Verified,
+            quarantined_at: None,
+            contains_private_audio: false,
+            file_audio_check: None,
+        };
+        // Absent when not checked; older payloads parse to `None`.
+        let v = serde_json::to_value(&item).unwrap();
+        assert!(v.get("file_audio_check").is_none());
+        assert_eq!(serde_json::from_value::<AdminClipItem>(v).unwrap(), item);
+
+        // Declared clean, file carries voice: found, understated, effective flag private.
+        let check = FileAudioCheck::from_audio_track_names(false, ["Mix (Game + Voice)", "Game"]);
+        assert_eq!(check.outcome, FileAudioCheckOutcome::Checked);
+        assert_eq!(check.contains_private_audio, Some(true));
+        assert!(check.declared_understates);
+        assert_eq!(check.unrecognised_tracks, 0);
+        assert!(FileAudioCheck::effective_contains_private_audio(
+            false,
+            Some(&check)
+        ));
+        item.contains_private_audio = true;
+        item.file_audio_check = Some(check.clone());
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            v["file_audio_check"],
+            serde_json::json!({
+                "outcome": "checked",
+                "contains_private_audio": true,
+                "declared_understates": true,
+                "unrecognised_tracks": 0
+            })
+        );
+        assert_eq!(serde_json::from_value::<AdminClipItem>(v).unwrap(), item);
+
+        // Unrecognised names fail closed and are counted; declared private is not understated.
+        let odd = FileAudioCheck::from_audio_track_names(true, ["SoundHandler", "mix (game)"]);
+        assert_eq!(odd.contains_private_audio, Some(true));
+        assert_eq!(odd.unrecognised_tracks, 2);
+        assert!(!odd.declared_understates);
+        // Clean file, declared private: the declaration wins (OR).
+        let clean = FileAudioCheck::from_audio_track_names(true, ["Mix (Game)", "Game"]);
+        assert_eq!(clean.contains_private_audio, Some(false));
+        assert!(FileAudioCheck::effective_contains_private_audio(
+            true,
+            Some(&clean)
+        ));
+        assert!(!FileAudioCheck::effective_contains_private_audio(
+            false,
+            Some(&clean)
+        ));
+        // No audio tracks: nothing private.
+        let silent = FileAudioCheck::from_audio_track_names(false, []);
+        assert_eq!(silent.contains_private_audio, Some(false));
+        // Could not tell: declared value kept.
+        let unread = FileAudioCheck::unreadable(FileAudioCheckOutcome::BeyondScanLimit);
+        assert_eq!(unread.contains_private_audio, None);
+        assert!(!FileAudioCheck::effective_contains_private_audio(
+            false,
+            Some(&unread)
+        ));
+        assert!(!FileAudioCheck::effective_contains_private_audio(
+            false, None
+        ));
+
+        // Golden outcome strings; unknown outcomes from a newer backend stay decodable, and a
+        // minimal object (only `outcome`) parses.
+        for (s, want) in [
+            ("checked", FileAudioCheckOutcome::Checked),
+            ("beyond_scan_limit", FileAudioCheckOutcome::BeyondScanLimit),
+            ("no_moov", FileAudioCheckOutcome::NoMoov),
+            ("truncated", FileAudioCheckOutcome::Truncated),
+            ("malformed", FileAudioCheckOutcome::Malformed),
+            ("rescanning", FileAudioCheckOutcome::Unknown),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<FileAudioCheckOutcome>(serde_json::json!(s)).unwrap(),
+                want
+            );
+        }
+        let min: FileAudioCheck =
+            serde_json::from_value(serde_json::json!({"outcome": "no_moov"})).unwrap();
+        assert_eq!(
+            min,
+            FileAudioCheck::unreadable(FileAudioCheckOutcome::NoMoov)
+        );
     }
 
     /// SEC-208: the version-2 export fields are additive; a version-1 export still decodes.

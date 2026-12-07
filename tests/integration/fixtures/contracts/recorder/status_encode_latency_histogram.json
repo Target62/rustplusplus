@@ -1,0 +1,36 @@
+{
+  "audio": [
+    {
+      "connected": true,
+      "drift_ppm": 12.5,
+      "level_db": -18.5,
+      "peak_db": -3.25,
+      "role": "game"
+    },
+    {
+      "connected": false,
+      "drift_ppm": 0.0,
+      "level_db": -120.0,
+      "peak_db": -120.0,
+      "role": "microphone"
+    }
+  ],
+  "buffered_bytes": 402653184,
+  "buffered_ms": 120000,
+  "capture_height": 1440,
+  "capture_width": 2560,
+  "encode_latency_histogram": {
+    "max_us": 9750,
+    "p50_us": 2100,
+    "p95_us": 3800,
+    "p99_us": 5200,
+    "samples": 2398
+  },
+  "encode_latency_us": 2400,
+  "encoder": "AMD AMF H.264",
+  "fps_actual": 239.8,
+  "frames_dropped": 3,
+  "game_audio_mode": "process_loopback",
+  "state": "buffering",
+  "target_process": "RustClient.exe"
+}
