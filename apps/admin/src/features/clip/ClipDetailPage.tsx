@@ -40,7 +40,11 @@ import {
   AudioUnderstatedBadge,
 } from '../../components/ui';
 import { describeSources, mayContainVoice } from '../../lib/audio';
-import { declaredPrivateAudio, summariseFileAudioCheck } from '../../lib/fileAudio';
+import {
+  declaredPrivateAudio,
+  NOT_CHECKED_NOTE,
+  summariseFileAudioCheck,
+} from '../../lib/fileAudio';
 import {
   formatBytes,
   formatDuration,
@@ -684,19 +688,23 @@ function AudioCheckSection({ item }: { item: AdminClipItem }) {
   return (
     <section aria-labelledby="audio-check-h" className="audio-check">
       <h3 className="subhead" id="audio-check-h">
-        Audio check
+        Track labels in file
       </h3>
+      <p className="muted">
+        These are the labels stored in the file. They help spot mistakes, but a modified file can
+        carry wrong labels.
+      </p>
       <dl className="kv">
         <Row k="Declared">{declared}</Row>
-        <Row k="Found in file">
+        <Row k="Labels in file">
           {summary
             ? summary.reason
               ? `${summary.found} (${summary.reason})`
               : summary.found
-            : 'Not checked yet'}
+            : 'Not checked'}
         </Row>
       </dl>
-      {summary ? <p className="muted">{summary.detail}</p> : null}
+      <p className="muted">{summary ? summary.detail : NOT_CHECKED_NOTE}</p>
       {check?.declared_understates ? (
         <p>
           <AudioUnderstatedBadge />

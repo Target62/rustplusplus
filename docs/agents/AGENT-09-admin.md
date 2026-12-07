@@ -607,3 +607,16 @@ Agent 08 (T2.35): emit `file_audio_check` per the contract.
 
 ### Recommended next steps
 Optional queue filter for `declared_understates` once the backend exposes a query parameter (not in API.md today).
+
+## 2026-12-07 T2.43: review findings R-02, R-06, R-09
+
+**Tasks completed**
+* R-02: the clip detail section is now "Track labels in file" with the note "These are the labels stored in the file. They help spot mistakes, but a modified file can carry wrong labels." Row "Found in file" is now "Labels in file"; values are "game-only labels", "voice or mic labels", "unrecognised label(s)", "labels unreadable (reason)". New queue chip "Labels unreadable" (table and grid) for clips whose check outcome is present and not `checked` while the declared flag is clean; text plus icon, not colour alone. "Undeclared voice" is unchanged.
+* R-06: plain-English text updated for every outcome: `beyond_scan_limit` (track metadata over 16 MiB or no stated length), `no_moov` (no top-level track metadata), `truncated` (file ends part-way through a section), `malformed` (invalid or unusual structure: no tracks, no video track, repeated section), `unknown`.
+* R-09: absent check shows "Not checked" with the note "Uploaded before this check existed or not yet verified; an operator can recheck older clips." (no promise it will happen). Decoder unchanged.
+
+**Files modified** (all under apps/admin/src): lib/fileAudio.ts (labelsUnreadable, NOT_CHECKED_NOTE, new strings), components/ui.tsx (LabelsUnreadableBadge), features/queue/QueuePage.tsx, features/clip/ClipDetailPage.tsx, features/clip/__tests__/ClipAudioCheck.test.tsx, features/queue/__tests__/QueueAudioCheck.test.tsx.
+
+**Tests**: typecheck clean; lint clean (eslint + prettier); `Test Files 26 passed (26), Tests 280 passed (280)`; build ok, `check-no-fixtures: dist/ is clean`; a11y 0 violations on all pages. New tests cover every changed string, all five outcomes, the chip in table and grid, and chip absence (declared private, checked, no check).
+
+**Outstanding issues**: none. **Dependencies on other agents**: none (ADR-0013 threat-model sentence remains with lead/Agent 01 per the review). **Next steps**: none.
