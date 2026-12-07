@@ -64,6 +64,8 @@ the same device flow.
 | `CSL_R2_REGION` / `CSL_R2_PATH_STYLE` | no | `auto` / `true` | As emitted by `terraform output backend_env` |
 | `CSL_ADMIN_DIR` | no | unset (no SPA) | Built admin SPA (`apps/admin/dist`), served under `/admin` with CSP + `frame-ancestors 'none'`; ignored (with a warning) unless it contains `index.html` |
 | `CSL_AUTO_MIGRATE` | no | `true` | Apply migrations at start; `false` = fail while any are pending |
+| `CSL_CLUSTER_MODE` | no | `single` | ADR-0018: `single` (exactly one instance, today's behaviour) or `postgres` (several instances; **not implemented yet**: phase 0 validates the value and refuses to start with `postgres`, see "Operations notes"). Any other value, `postgres` with the dev memory store, `postgres` without a usable session URL, and `postgres` with `CSL_WS_REVALIDATE_S` above 60 are startup errors |
+| `CSL_DATABASE_SESSION_URL` | no | `CSL_DATABASE_URL` | ADR-0018: PostgreSQL URL for the dedicated session connections (the guard lock now; later the listener and the leader session). Must be a direct connection or a session-mode pooler, never a transaction-mode pooler (`LISTEN` and session advisory locks do not work through one). Must parse in either mode; the value is never echoed in an error |
 | `CSL_HIGHLIGHT_TICK_MS` | no | 500 | Highlight engine `tick(now)` period (100..=5000; AGENT-04: 250..=1000) |
 | `CSL_HIGHLIGHT_SNAPSHOT_S` | no | 5 | Interval for persisting dirty highlight-engine snapshots |
 | `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` | no | 600000 | F-34: the highlight engine ignores events older than this at receive time (60000..=259200000, i.e. 1 min..72 h; also applied to restored snapshots). Drops are logged at warn and counted in `ignored_stale` (`GET /v1/admin/stats/telemetry`) |
@@ -90,7 +92,7 @@ the same device flow.
 | `CSL_MAINT_SHA256_INTERVAL_S` / `CSL_MAINT_SHA256_BATCH` | no | 60 / 20 | F-27 sha256 verifier: run interval (`0` disables) and clips per run (`src/verifier.rs`) |
 | `CSL_MAINT_SHA256_MAX_BYTES` | no | 21474836480 (20 GiB) | Object bytes hashed per run (≥ 1 MiB; the first clip is always taken) |
 | `CSL_MAINT_SHA256_CONCURRENCY` / `CSL_MAINT_SHA256_MAX_ATTEMPTS` | no | 2 / 5 | Objects streamed at once (1..=16); claims before a failing clip becomes `error` (1..=100) |
-| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600); revocations on the same instance are pushed at once (F-31) |
+| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600; at most 60 with `CSL_CLUSTER_MODE=postgres`); revocations on the same instance are pushed at once (F-31) |
 | `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER` | no | none | Trusted proxy CIDRs / edge client-IP header (`src/ratelimit.rs`) |
 | `CSL_QUOTA_*`, `CSL_DAILY_UPLOAD_*`, `CSL_RL_UPLOAD_*` | no | see `src/quota.rs` | Upload quota tiers and per-user upload limits |
 | `CSL_RETENTION_*`, `CSL_CLIP_OBJECT_LIFETIME_DAYS` | no | see `src/account.rs` | Retention periods in days (`0` disables a rule) |
@@ -126,6 +128,20 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
   in-process. Path to several instances (F-08d): see the module docs of `src/hub.rs`
   (Postgres `LISTEN/NOTIFY` fan-out behind `Hub::send`/`send_staff`, shared rate limiter, one
   highlight engine owner per game server via advisory lock, `CSL_AUTO_MIGRATE=false` + migrate job).
+* ADR-0018 phase 0 (T2.86): the schema for several instances exists (`realtime_outbox`,
+  `api_instances` UNLOGGED, `engine_stats_snapshots`, `maintenance_runs`, and the partial index
+  `highlights_push_created_idx`), but `single` mode (the default; exactly one instance) never
+  writes it; prune only deletes stale `realtime_outbox` and `api_instances` rows (older than
+  10 minutes) in both modes. `csl-api serve` also keeps **one idle database connection** (the
+  guard, `src/cluster.rs`, on `CSL_DATABASE_SESSION_URL`, default `CSL_DATABASE_URL`) that holds
+  the session advisory locks `CSLSINGL`, `CSLLDENG` and `CSLLDMNT`. If another `csl-api`
+  instance in `single` mode already holds `CSLSINGL`, this one logs `error` "another csl-api
+  instance in single mode uses this database; realtime, rate limits and highlights are wrong;
+  see ADR-0018" every 60 s (expected for a few seconds during a deploy, serious otherwise) and
+  keeps serving. A guard connection failure logs `warn` and retries with backoff. Size
+  `max_connections` for one more connection. `CSL_CLUSTER_MODE=postgres` is refused at startup
+  until ADR-0018 phases 1 and 2 are implemented. The key-ring tick and the `refresh counters`
+  log line each run on their own ticker (the counters at `CSL_MAINT_PRUNE_INTERVAL_S`).
 * Telemetry replay protection is the Postgres `SeqGuard` (`src/seqguard.rs`, ADR-0011 window
   1024) and runs inside the ingest transaction; highlight-engine snapshots live in
   `highlight_engine_snapshots` and are restored (plus telemetry replay) at start.
