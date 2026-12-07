@@ -228,3 +228,5 @@ After merging T2.79 (admin T77-01/12): admin typecheck/lint OK, `Tests 318 passe
 After merging T2.82 (desktop replay factor 1.02-1.12x, installed-RAM check): desktop typecheck/lint OK, `Tests 415 passed (415)`, build OK, no dev fixtures in the bundle, no serious/critical axe violations; desktop core fmt/clippy clean, `100 passed` + fixtures 2 passed; `cargo audit` 0 vulnerabilities (569 crates); `cargo deny` ok; updater config OK; security_round2 8 passed. The Windows `GlobalMemoryStatusEx` path is type-checked only.
 
 After merging T2.83 (env reference scans linked crates) and T2.85 (ObjectHead.last_modified, reaper stale-object rule): `check-env-reference.sh` in sync (75 variables, 5 source roots); installer branding tests 4 passed; security_round3 16 passed; fmt/clippy clean; `cargo test -p csl-storage -p csl-api` (moto 5121) **326 passed, 0 failed, 1 ignored**.
+
+After merging T2.84 (audio wake granularity, emission-lateness stats, stop tests 500 ms; agent: 10/10 loop runs of the csl-audio suite passed): fmt/clippy clean; `cargo test -p csl-audio -p csl-capture` 152 passed, 0 failed, 3 ignored; Windows-target check OK; desktop `cargo check` OK.
