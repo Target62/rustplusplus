@@ -1019,3 +1019,173 @@ module the T2.32 report asks the server to switch to.
    MF/NVENC latencies, in BENCHMARKS.md.
 3. Optionally, the Windows hardware checklist could add a step: after 30 s of buffering,
    `GetStatus` shows `encode_latency_histogram.samples` ≈ fps × 10–11 and p99 ≤ max.
+
+## 2026-12-07 — T2.75 Review m-22 (one shared capture clock, new `csl-clock`) and m-20 (video-path copies)
+
+Scope given by the lead for this task: I could create `crates/csl-clock`, add it to the root
+workspace members, and edit `crates/csl-audio/src/clock.rs` plus its call sites (normally
+Agent 03's area), but only what m-22 needs.
+
+### Tasks completed
+**m-22: one clock.**
+* New crate `crates/csl-clock`. It is a workspace member, edition 2024 through the workspace,
+  and depends on `csl-contracts` for the `CaptureMicros`/`UnixMillis` aliases.
+  * `#![deny(unsafe_code)]` is set at the crate root. The only `#[allow(unsafe_code)]` is on the
+    `#[cfg(windows)]` FFI module, and each of its two `unsafe` blocks has a `// SAFETY:`
+    comment.
+  * API: `now_us`, `frequency`, `qpc_to_us`, `hundred_ns_to_us`, `unix_now_ms`,
+    `sample_clock_pair`.
+  * Windows: `QueryPerformanceFrequency` is read once into a `OnceLock<i64>`, with a fallback
+    to 10 MHz if it is ever non-positive. Each `now_us` call then does one
+    `QueryPerformanceCounter` call plus the agreed i128 formula.
+  * Elsewhere: one process-wide `OnceLock<Instant>` anchor plus the 1 s base, the same values
+    as the old capture clock.
+* `windows = "0.62.2"` with only `Win32_System_Performance`. That is the exact version
+  csl-capture and csl-audio use (F-03a). I removed the now-unused `Win32_System_Performance`
+  feature from both of those crates. Feature unification still builds it once.
+* `csl_capture::clock` is now a thin re-export:
+  `pub use csl_clock::{frequency, hundred_ns_to_us, now_us, qpc_to_us, sample_clock_pair, unix_now_ms}`.
+  Every existing call site compiles unchanged.
+* `csl_audio::clock` re-exports `{frequency, now_us, qpc_to_us}` and keeps its own
+  audio-specific `hns_to_us` (u64 WASAPI position) and `timeline_to_us`. Its call sites
+  (`engine.rs`, `aac.rs`, `win/capture.rs`) are unchanged, and its tests are unchanged and
+  still pass.
+* The old audio `now_us` returned 0 if the frequency was ≤ 0. It now uses the shared 10 MHz
+  fallback; the documentation says this case does not happen.
+* The new crate is a path dependency in each crate's own `Cargo.toml`
+  (`csl-clock = { path = "../csl-clock" }`). The only root edit is the members line.
+
+**m-20: video-path copies and allocations.**
+* New `csl_capture::arena::PacketArena` (platform-independent, in `src/arena.rs`).
+  * It copies payloads back to back into 2 MiB `BytesMut` chunks and returns `split().freeze()`
+    `Bytes` views.
+  * The heap is touched once per chunk: the buffer plus the `bytes` shared header.
+  * Payloads over 1/8 of a chunk (256 KiB, typically large keyframes) get their own exact
+    `Bytes::copy_from_slice`, which bounds the unused tail of each chunk.
+  * If every view of the current chunk has been dropped, `try_reclaim` reuses the chunk in
+    place.
+* `win/mf.rs` `MfEncoder` now holds an arena and copies the locked sample with
+  `self.arena.copy(..)` instead of `from_raw_parts(..).to_vec()` followed by `Bytes::from`.
+  * `EncodedPacket::data` is still `Bytes`, so the ring, snapshots and the muxer are
+    unchanged.
+  * A null or zero-length lock now yields an empty `Bytes` (it was already skipped
+    afterwards).
+  * The one remaining copy is out of the encoder-owned buffer, which has to happen before the
+    sample is released, so it is not avoidable this way.
+* `engine/capture.rs` `Session::store()` now reuses a `configs: Vec<Option<VideoCodecConfig>>`
+  field (clear → push → `drain(..)`) instead of allocating a Vec per drain. Construction is
+  factored into `Session::new()` so the test can build a session; `run_session` uses it.
+  Behaviour is otherwise identical.
+* Memory note, documented in `arena.rs`: a chunk is freed when its last packet drops. Because
+  the ring evicts in order, resident payload memory can exceed the ring's accounted bytes by
+  about two chunks plus under 1/8 of each chunk. I did not change the ring's accounting.
+
+### Measurement (allocation counts only; for Agent 10, BENCHMARKS.md not edited)
+Method: `cargo test -p csl-capture --test arena_alloc`.
+* A `harness = false` binary with the same counting-allocator method as `latency_no_alloc`.
+* 3 600 packets (60 s at 60 fps): 30–60 KiB P-frames plus a 150 KiB keyframe every 60th
+  packet (~22 Mbit/s).
+* A ring of 600 packets is kept alive, so chunks really are retained.
+
+Result: **168 allocations (84 chunks) for 3 600 packets / 164 MiB, 0 reallocations**. A
+per-packet `Vec` copy makes 3 600, one per packet. This is an allocation count only.
+
+I did **not** measure CPU time or throughput, and I make no time-based performance claim.
+Measuring that on Windows hardware (MF/NVENC) is for Agent 10.
+
+Suggested BENCHMARKS line:
+
+> m-20 encoded-payload copy: `PacketArena` makes 168 heap allocations for 3 600 video packets (60 s @ 60 fps, ~22 Mbit/s, 600 kept alive) vs 3 600 for the previous per-packet `Vec` copy; 0 reallocations. Method: `cargo test -p csl-capture --test arena_alloc` (stats_alloc counting allocator, harness = false). Allocation count only; CPU time not measured.
+
+### Files
+* New:
+  * `crates/csl-clock/{Cargo.toml,src/lib.rs}`
+  * `crates/csl-capture/src/arena.rs`
+  * `crates/csl-capture/tests/clock_epoch.rs`
+  * `crates/csl-capture/tests/arena_alloc.rs`
+* Modified:
+  * `Cargo.toml` (root: members gets `crates/csl-clock`; authorised)
+  * `Cargo.lock`
+  * `apps/desktop/src-tauri/Cargo.lock` (csl-clock entry, generated by `cargo check`)
+  * `crates/csl-capture/{Cargo.toml,src/lib.rs,src/clock.rs,src/win/mf.rs,src/engine/capture.rs}`
+  * `crates/csl-audio/{Cargo.toml,src/clock.rs}` (authorised for m-22)
+
+### Commits
+| Commit | Summary |
+|---|---|
+| f521ade | clock: add csl-clock, the one shared capture clock (review m-22) |
+| 23e6bda | capture: pool encoded payload copies and reuse store() scratch (review m-20) |
+| 20b5963 | clock: add csl-clock to the desktop Cargo.lock |
+
+### Tests
+New tests:
+* csl-clock:
+  * `now_is_monotonic_and_positive`
+  * `monotonic_across_threads`
+  * `frequency_is_cached_and_stable` (the `OnceLock` is populated after the first `now_us`;
+    `frequency()` is stable)
+  * `qpc_conversion_matches_agreed_formula`
+  * `clock_pair_is_sane`
+* csl-capture `clock::tests::same_clock_as_audio`: interleaved readings through both
+  re-export paths.
+* `tests/clock_epoch.rs`: its own process, so the first-call order is deterministic. The video
+  clock is read first, then the audio clock 20 ms later, and the gap must be ≥ 20 ms. With
+  the old per-crate anchors both first readings were ~1 s, so this test would fail. I
+  reasoned this from the old code; I did not re-run the old code.
+* `arena::tests`: three tests covering exact copies and shared chunks, large-payload bypass,
+  and released-chunk reuse versus held-chunk retention.
+* `engine::capture::tests::store_reuses_scratch_and_applies_configs`: a scripted encoder. The
+  scratch vectors are never reallocated across six drains plus a flush. It also checks the
+  leading-delta drop → `need_key`, latency matching, the keyframe config, a config change
+  that resets the ring video, and track stamping.
+
+```
+cargo fmt --all --check                                         -> exit 0
+cargo clippy --workspace --all-targets -- -D warnings           -> Finished (0 warnings)
+cargo clippy -p csl-capture --features dev-synthetic --all-targets -- -D warnings -> Finished
+cargo test -p csl-clock -p csl-capture -p csl-audio
+  csl-audio lib:    test result: ok. 58 passed; 0 failed; 1 ignored
+  csl-capture lib:  test result: ok. 77 passed; 0 failed; 2 ignored
+  csl-recorder bin: test result: ok. 1 passed
+  arena_alloc:      arena_alloc: ok (168 allocations, 84 chunks for 3600 packets / 168324 KiB; a per-packet Vec copy makes 3600)
+  clock_epoch:      test result: ok. 1 passed
+  latency_no_alloc: latency_no_alloc: ok (...; 0 allocations in 14 400 records + snapshot + reset)
+  recorder_stdio:   test result: ok. 5 passed
+  csl-clock lib:    test result: ok. 5 passed; 0 failed
+cargo check  --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -p csl-clock -> Finished
+cargo clippy --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio -p csl-clock --all-targets -- -D warnings -> Finished
+(cd apps/desktop/src-tauri && cargo check)                      -> Finished (Cargo.lock gained csl-clock; committed)
+```
+I did not run the full `cargo test --workspace`, because only the three crates above changed
+behaviour. I did not run the TS apps: no TS changed.
+
+### Outstanding issues
+* The Windows `now_us` and `MfEncoder` arena path are type-checked and linted for
+  `x86_64-pc-windows-msvc` but not executed: there is no Windows host here. They need the
+  usual hardware checklist run, where the recording and clip should be byte-for-byte
+  unaffected.
+* The ring's byte cap counts payload bytes, not the chunks behind them. The overshoot is
+  bounded (see above) but not reported in `BufferStats`.
+* m-20 does not change the audio path. `csl_capture::audio` still does
+  `Bytes::from(frame.data)` with the Vec produced by the csl-audio AAC encoder; that is m-19
+  (Agent 03).
+
+### Dependencies on other agents
+* **Agent 03 (audio).** `csl_audio::clock` is now a re-export of `csl-clock` for
+  `now_us`/`qpc_to_us`/`frequency`. Please treat `crates/csl-clock` as the single place for
+  clock changes, shared with Agent 02.
+* **Agent 01 / lead.**
+  * Add `crates/csl-clock` to AGENTS.md (owner 02, co-owner 03) and ARCHITECTURE.md (crate
+    map).
+  * Optionally record a short note that the capture clock lives in `csl-clock` rather than
+    `csl-contracts::time`. I kept it out of contracts because contracts is a pure data crate
+    with no `unsafe`/FFI.
+* **Agent 10.** Add the measurement line above. CPU time per packet for the arena versus the
+  old Vec copy on Windows hardware is not measured.
+
+### Recommended next steps
+1. Run the Windows hardware checklist (60 s recording + clip save) on this build to execute
+   the new `now_us` and arena paths.
+2. Optionally add an arena chunk count to the recorder stats so the real resident memory of
+   the ring is observable.
+3. Agent 03: m-19's per-packet `Vec` on the WASAPI thread could reuse the same pattern.
