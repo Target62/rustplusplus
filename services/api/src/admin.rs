@@ -111,6 +111,8 @@ fn item_from_row(state: &AppState, row: &PgRow) -> ApiResult<AdminClipItem> {
         tournament_name: row.try_get("tournament_name")?,
         sha256_verification: parse_sha256_state(&row.try_get::<String, _>("sha256_verified")?),
         quarantined_at: row.try_get("quarantined_at")?,
+        // SEC-305: the server file check is not persisted yet (Agent 08).
+        file_audio_check: None,
     })
 }
 

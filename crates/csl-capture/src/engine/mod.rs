@@ -264,6 +264,8 @@ impl<B: MediaBackend> Engine<B> {
             target_process,
             audio: self.audio_status.clone(),
             game_audio_mode: self.game_audio_mode,
+            // P-H4: histogram not wired yet (Agent 02).
+            encode_latency_histogram: None,
         }
     }
 

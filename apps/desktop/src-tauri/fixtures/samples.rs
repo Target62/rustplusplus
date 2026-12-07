@@ -539,6 +539,7 @@ pub fn status_live() -> AppStatus {
             target_process: Some("RustClient.exe".into()),
             audio: meters(),
             game_audio_mode: Some(GameAudioMode::ProcessLoopback),
+            encode_latency_histogram: None,
         },
         recorder_connected: true,
         signed_in: true,

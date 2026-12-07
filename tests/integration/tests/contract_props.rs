@@ -460,6 +460,7 @@ fn recorder_status() -> impl Strategy<Value = RecorderStatus> {
                     target_process: target,
                     audio: vec![],
                     game_audio_mode,
+                    encode_latency_histogram: None,
                 }
             },
         )
@@ -823,6 +824,7 @@ fn admin_clip_item() -> impl Strategy<Value = AdminClipItem> {
                     sha256_verification: sha,
                     quarantined_at,
                     contains_private_audio: false,
+                    file_audio_check: None,
                 }
             },
         )
