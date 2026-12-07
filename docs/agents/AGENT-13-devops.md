@@ -275,3 +275,28 @@ Modified: `infra/deploy/env.example`, `infra/deploy/README.md`, `docs/release/op
 
 ### Recommended next steps
 Run the gate on the first real deployment before setting `CSL_REFRESH_GRACE_S=60`.
+
+## 2026-12-07 — T2.60 (F-76): check-env-reference.sh exits 0
+
+### Tasks completed
+* Merged the lead branch (`claude/csl-capture-multi-agent-9c4sq9`, contains T2.59 as d7a7047), no conflicts.
+* Documented 23 missing names in `infra/deploy/env.example` (commented, defaults and meaning read from
+  `config.rs`, `quota.rs`, `account.rs`, `auth/browser.rs`, `admin.rs`, `services/api/README.md`):
+  * object storage: `CSL_R2_REGION=auto`, `CSL_R2_PATH_STYLE=true`;
+  * auth/admin: `CSL_STAFF_REFRESH_IDLE_S=43200`, `CSL_STAFF_SESSION_MAX_S=604800`,
+    `CSL_STAFF_REAUTH_WINDOW_S=600`, `CSL_MAX_PENDING_DEVICE_REQUESTS=10000`,
+    `CSL_SECRET_ROTATION_GRACE_S=900`;
+  * runtime: `CSL_ADMIN_DIR`, `CSL_AUTO_MIGRATE=true`, `CSL_HIGHLIGHT_TICK_MS=500`, `CSL_HIGHLIGHT_SNAPSHOT_S=5`;
+  * limits: `CSL_QUOTA_PLAYER_BYTES`, `CSL_QUOTA_ROSTERED_BYTES` (unset = `CSL_USER_QUOTA_BYTES`),
+    `CSL_DAILY_UPLOAD_PLAYER_BYTES`, `CSL_DAILY_UPLOAD_ROSTERED_BYTES`, `CSL_RL_UPLOAD_CREATE_PER_MIN=30`,
+    `CSL_RL_UPLOAD_COMPLETE_PER_MIN=60`, `CSL_RL_MONITOR_PER_MIN=30`;
+  * new heading "retention (SEC-009)": `CSL_RETENTION_AUDIT_AUTH_DAYS=90`, `CSL_RETENTION_AUDIT_DAYS=365`,
+    `CSL_RETENTION_TELEMETRY_DAYS=90`, `CSL_RETENTION_HIGHLIGHT_DAYS=90`, `CSL_CLIP_OBJECT_LIFETIME_DAYS=90`.
+* One exclusion in `check-env-reference.sh`, commented: `CSL_GIT_SHA` is a build-time variable
+  (`option_env!` in `main.rs`, shown by `--version`), not a runtime operator setting.
+
+### Tests performed + results
+* `bash infra/deploy/check-env-reference.sh` final output: `env reference is in sync (71 variables)`, exit 0.
+
+### Outstanding issues
+None. Dependencies on other agents: none.
