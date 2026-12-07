@@ -1,5 +1,5 @@
 //! Read-only monitoring credentials (ADR-0016, F-64). Served by the backend since T2.46; the admin
-//! UI (Agent 09) is pending.
+//! page (Settings, Monitoring) since T2.53.
 //!
 //! A monitoring credential is a long-lived, admin-issued bearer secret that can read exactly the
 //! `/v1/monitor/*` routes (aggregate health, no personal data) and nothing else. It is not a user
