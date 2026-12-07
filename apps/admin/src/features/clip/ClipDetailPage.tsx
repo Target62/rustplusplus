@@ -37,8 +37,10 @@ import {
   StatusBadge,
   VerifiedBadge,
   VoiceBadge,
+  AudioUnderstatedBadge,
 } from '../../components/ui';
 import { describeSources, mayContainVoice } from '../../lib/audio';
+import { declaredPrivateAudio, summariseFileAudioCheck } from '../../lib/fileAudio';
 import {
   formatBytes,
   formatDuration,
@@ -363,6 +365,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
                 </Row>
               ) : null}
             </dl>
+            {item ? <AudioCheckSection item={item} /> : null}
             <h3 className="subhead">Audio tracks</h3>
             {clip.audio_tracks.length === 0 ? (
               <p className="muted">No audio tracks.</p>
@@ -669,6 +672,36 @@ function CollectionPanel({ clipId }: { clipId: string }) {
           Create &amp; add
         </Button>
       </form>
+    </section>
+  );
+}
+
+/** SEC-305: what the app declared against what the server found in the uploaded file. */
+function AudioCheckSection({ item }: { item: AdminClipItem }) {
+  const check = item.file_audio_check;
+  const declared = declaredPrivateAudio(item) ? 'may contain voice' : 'game only';
+  const summary = check ? summariseFileAudioCheck(check) : null;
+  return (
+    <section aria-labelledby="audio-check-h" className="audio-check">
+      <h3 className="subhead" id="audio-check-h">
+        Audio check
+      </h3>
+      <dl className="kv">
+        <Row k="Declared">{declared}</Row>
+        <Row k="Found in file">
+          {summary
+            ? summary.reason
+              ? `${summary.found} (${summary.reason})`
+              : summary.found
+            : 'Not checked yet'}
+        </Row>
+      </dl>
+      {summary ? <p className="muted">{summary.detail}</p> : null}
+      {check?.declared_understates ? (
+        <p>
+          <AudioUnderstatedBadge />
+        </p>
+      ) : null}
     </section>
   );
 }

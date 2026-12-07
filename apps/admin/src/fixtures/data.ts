@@ -241,6 +241,27 @@ export function buildWorld(now = Date.now()): FixtureWorld {
       // T2.9: most uploads are verified within a minute; a few are still queued for the
       // verifier, one hit a storage error (stays available but unverified).
       sha256_verification: n === 11 ? 'error' : n % 6 === 1 ? 'pending' : 'verified',
+      // SEC-305 (dev fixtures): absent while the hash is pending; one understated, one unreadable.
+      ...(n % 6 === 1
+        ? {}
+        : n === 5
+          ? {
+              contains_private_audio: true,
+              file_audio_check: {
+                outcome: 'checked' as const,
+                contains_private_audio: true,
+                declared_understates: true,
+                unrecognised_tracks: 0,
+              },
+            }
+          : {
+              file_audio_check: {
+                outcome: n === 8 ? ('beyond_scan_limit' as const) : ('checked' as const),
+                contains_private_audio: n === 8 ? null : false,
+                declared_understates: false,
+                unrecognised_tracks: 0,
+              },
+            }),
     };
   });
   // Manual clips keep `highlight.score` 0 in the contract; the UI shows the score only for telemetry.

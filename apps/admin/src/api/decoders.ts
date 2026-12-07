@@ -11,7 +11,11 @@ import {
   tagged,
   type Decoder,
 } from './decode';
-import { HIGHLIGHT_KIND_TAGS, sha256Verification as toSha256Verification } from './contracts';
+import {
+  HIGHLIGHT_KIND_TAGS,
+  fileAudioCheckOutcome,
+  sha256Verification as toSha256Verification,
+} from './contracts';
 import type {
   AdminClipItem,
   AdminMatch,
@@ -26,6 +30,7 @@ import type {
   DeviceAuthStart,
   DeviceTokenResponse,
   DownloadUrl,
+  FileAudioCheck,
   GameServerInfo,
   Highlight,
   HighlightKind,
@@ -182,6 +187,20 @@ export const decodeClip: Decoder<ClipMetadata> = obj<ClipMetadata>({
 export const decodeSha256Verification: Decoder<Sha256Verification> = (v, p = '') =>
   toSha256Verification(str(v, p));
 
+/** Absent or unknown outcome decodes to `unknown` (never throws); a wrong type still does. */
+const fileAudioOutcome: Decoder<FileAudioCheck['outcome']> = (v, p = '') =>
+  v === undefined ? 'unknown' : fileAudioCheckOutcome(str(v, p));
+
+const nullableBool: Decoder<boolean | null> = (v, p = '') =>
+  v === undefined || v === null ? null : bool(v, p);
+
+export const decodeFileAudioCheck: Decoder<FileAudioCheck> = obj<FileAudioCheck>({
+  outcome: fileAudioOutcome,
+  contains_private_audio: nullableBool,
+  declared_understates: boolDefault(false),
+  unrecognised_tracks: (v, p = '') => (v === undefined ? 0 : num(v, p)),
+});
+
 export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   clip: decodeClip,
   owner_steam_id: str,
@@ -196,6 +215,7 @@ export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   sha256_verification: opt(decodeSha256Verification),
   quarantined_at: opt(num),
   contains_private_audio: boolDefault(false),
+  file_audio_check: opt(decodeFileAudioCheck),
 });
 
 export const decodeQueuePage = page(decodeAdminClipItem);
