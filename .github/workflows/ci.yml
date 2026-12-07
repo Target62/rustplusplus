@@ -531,9 +531,16 @@ jobs:
         with:
           prefix-key: v1-linux-release
 
-      # Superset of the Dockerfile build (`cargo build --release --locked -p csl-api --bin csl-api`).
-      - name: Check workspace, release profile, all targets
-        run: cargo check --release --workspace --all-targets --locked
+      # Everything that ships (libs + bins), no test targets. NOT `--all-targets`: csl-uploader has a
+      # self dev-dependency enabling its dev-only `dev-loopback` feature, whose build guard (correctly)
+      # aborts release builds, so test targets of that crate must never be built in release.
+      - name: Check workspace libs and bins, release profile
+        run: cargo check --release --workspace --locked
+
+      # Release-profile check of csl-api test targets (cfg(debug_assertions) test hooks, R105-01);
+      # csl-api's test targets do not pull `dev-loopback`.
+      - name: Check csl-api including test targets, release profile
+        run: cargo check --release --locked -p csl-api --all-targets
 
       - name: Check Windows-only code, release profile (cross target)
         run: cargo check --release --locked --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio

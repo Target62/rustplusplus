@@ -425,3 +425,21 @@ merge this before it, or expect `ci-ok` red.
 Agent 08: T2.107. Optional: a docker build job on PRs could be added later if wanted.
 ### Recommended next steps
 Add the new job to branch protection only via `ci-ok` (already aggregated).
+
+## 2026-12-07 - T2.111 release check without dev-only features
+
+### Tasks completed
+* `rust-release-check` no longer uses `--workspace --all-targets` (it enabled csl-uploader's dev-only
+  `dev-loopback` via its self dev-dependency, tripping the correct build guard). Now:
+  `cargo check --release --workspace --locked` (libs + bins) and
+  `cargo check --release --locked -p csl-api --all-targets`; Windows release check unchanged.
+  Docs updated in `docs/release/ci-cd.md`. The build guard is untouched.
+### Tests performed (local, all pass)
+* `cargo check --release --workspace --locked` -> Finished in 1m42s
+* `cargo check --release --locked -p csl-api --all-targets` -> Finished in 19s
+* `cargo check --release --locked --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio` -> Finished in 38s
+* actionlint on `.github/workflows/ci.yml`: clean.
+### Outstanding issues
+Test targets of other crates are not release-checked (intentional; only csl-api has release-relevant hooks).
+### Dependencies on other agents
+None. Recommended: if another crate gains release-relevant test hooks, add it to the csl-api style step.
