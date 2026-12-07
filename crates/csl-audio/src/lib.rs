@@ -38,7 +38,8 @@ pub mod win;
 pub use aac::{AacEncoder, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame};
 pub use engine::{
     AudioEngine, AudioStats, CaptureSource, ClockFn, CoreConfig, EngineCore, EngineOptions,
-    SourceEvent, SourceStats, enabled_source_roles, requires_restart, role_in_mix,
+    NextBlock, SourceEvent, SourceStats, SourceWaker, enabled_source_roles, requires_restart,
+    role_in_mix,
 };
 pub use error::{AudioError, Result};
 pub use route::SourceRoute;
