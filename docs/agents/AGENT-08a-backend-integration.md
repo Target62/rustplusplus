@@ -1704,3 +1704,25 @@ Aligned with the T2.96 amendment (items 5-8, 11). `single` mode untouched, `serv
 ### Outstanding / dependencies / next
 * Not done: R94-07 (phase 2), R94-08, R94-11, R94-13. Agent 13: Caddy `health_uri` must be `/health/ready` for N > 1.
 * Next: phase 2 (serve wiring, election, fencing, task 19).
+
+## 2026-12-07 - T2.98 (R97-01 blocker, R97-02, R97-06, R97-07 log)
+
+### Done
+* **R97-01**: `BusTx` now tracks `open` (true from before the raw `BEGIN` until a `COMMIT`/`ROLLBACK` is known to have ended the transaction). `Drop for BusTx` calls `close_on_drop()` on the connection while `open`, so a connection is never pooled inside a transaction: cancellation at any await point (body, `BEGIN`, `COMMIT`, `ROLLBACK`, the 54000 re-run), a panic, an aborted task, a body error whose `ROLLBACK` failed, and a `COMMIT` that failed with a non-server error (unknown outcome) all close it; the server rolls back when the session ends. A commit failing with a server (`Database`) error counts as ended (the 54000 case), so the re-run still reuses the same `PoolConnection` (same backend; R94-12 test unchanged). Chose the guard over `pool.begin()` because a `Transaction<'static>` cannot hand its connection back for the same-backend re-run.
+* **R97-02**: `BusTx` counts sends; `transact_owned` re-runs a commit-time 54000 only if the body sent (`sent > 0`).
+* **R97-06**: `PgBus::send_on` returns `Ok(false)` on an encode error and no longer raises the RE-18 flag itself. `BusTx`, `Notifier` (`transact`), `send_standalone` and the `hb` sender raise it only after their COMMIT succeeded. No test: no message can exceed the cap today (150-id chunks), so the path is unreachable (as the review said).
+* **R97-07 (log)**: `quarantine_from` logs `delivery = "bus"` in postgres mode, `notified_sockets` only in single mode.
+* **Audit**: the only other raw `BEGIN`/`COMMIT`/`ROLLBACK` via `execute` in services/api/src is `cluster/runtime.rs::send_hb`, on a dedicated (non-pooled) listener-side `PgConnection` under `timed()`; a timeout or I/O error is `HbError::Fatal` (connection discarded), a server error is rolled back explicitly. Not the same bug; unchanged. `crates/csl-localdb`: none.
+
+### Test notes
+* Un-ignored `r97_01_*` (both) and `r97_02_*` in `adr0018_review_t297.rs`; the requirement assertions are unchanged. **One probe fix:** the first test's "next borrower" probe ran `xact_start < statement_timestamp()` inside a fresh `pool.begin()` over the extended protocol, which is true for any healthy fresh transaction (and also in autocommit, since Parse/Bind/Execute set different statement timestamps), so it could never pass. It now runs in autocommit via `sqlx::raw_sql` (simple protocol); the assertion text and the `v2 == 0` check are unchanged.
+* New `services/api/tests/adr0018_t298.rs`: after a cancelled body / body error / panic / aborted task the next pooled connection (1-connection pool) is not in a transaction and the row is lockable, in single and postgres mode; cancellation during the 54000 re-run; a body that did send is still re-run once. All 3 fail against the previous `txn.rs`.
+
+### Results
+* fmt ok; `cargo clippy --workspace --all-targets -- -D warnings` ok.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5198 cargo test -p csl-api` (own moto): every suite ok, 0 failed.
+* Loops: `adr0018_review_t297` x5: 4 passed each; `adr0018_t298` x5: 3 passed each; `adr0018_phase1b` x5: 23 passed each; `adr0018_phase1a` x3: 29 passed (runs 1-2 captured, run 3 exit 0 with no failure).
+* `CSL_QA_E2E_DB=csl_qa_t298 CSL_QA_E2E_PORT=18798 tools/qa/e2e.sh --strict`: "findings reproduced: 0", ok.
+
+### Outstanding / dependencies / next
+No cross-agent request. Tasks 20/21 (phase 2/3) not touched.

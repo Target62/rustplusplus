@@ -1005,8 +1005,11 @@ impl ClusterStatus {
             sqlx::query("SET LOCAL lock_timeout = '1s'")
                 .execute(&mut *conn)
                 .await?;
-            self.bus.send_on(conn, env).await?;
+            let queued = self.bus.send_on(conn, env).await?;
             sqlx::query("COMMIT").execute(&mut *conn).await?;
+            if !queued {
+                self.bus.flag_raise();
+            }
             Ok::<(), sqlx::Error>(())
         };
         match timed(op, tx).await {
