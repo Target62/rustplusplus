@@ -41,7 +41,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-08a (done; confirmed by T3.3 review) Wire `csl_storage::R2Store` into `services/api` `build_store` (removes dev-memory-store requirement) — T2.2
 - ✅ F-08b (done; confirmed by T3.3 review) Swap backend batch validation for `csl_telemetry::ingest::verify_request` + Postgres `SeqGuard`; plug `csl-highlights` into `HighlightSink` — T2.2
 - ☐ F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
-- ☐ F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
+- ▶ (T2.62 ADR-0018 Proposed: CSL_CLUSTER_MODE single|postgres, LISTEN/NOTIFY hints + outbox, advisory-lock leader for engine and maintenance, per-instance limits; T2.68 Agent 11 review next; implementation phases 0-3 after lead approval) F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
 - ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
 - ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
 - ✅ (T2.61 triage: verified in code) F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
