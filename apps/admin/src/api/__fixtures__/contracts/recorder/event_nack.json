@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "not_buffering",
+    "message": "sample error message",
+    "recoverable": false
+  },
+  "request_id": 2,
+  "type": "nack"
+}

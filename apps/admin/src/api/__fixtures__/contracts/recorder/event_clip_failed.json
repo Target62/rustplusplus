@@ -1,0 +1,9 @@
+{
+  "clip_id": "01920000-0000-7000-8000-000000000c11",
+  "error": {
+    "code": "range_not_buffered",
+    "message": "sample error message",
+    "recoverable": false
+  },
+  "type": "clip_failed"
+}

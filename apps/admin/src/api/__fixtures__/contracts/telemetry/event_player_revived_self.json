@@ -1,0 +1,12 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e07",
+  "kind": {
+    "player": "76561198087654321",
+    "reviver": null,
+    "type": "player_revived"
+  },
+  "match_key": "m-2026-12-06-01",
+  "occurred_at": 1796515207000,
+  "round": 2,
+  "seq": 7
+}

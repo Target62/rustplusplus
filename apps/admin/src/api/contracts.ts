@@ -223,6 +223,26 @@ export const REVIEW_STATUSES: readonly ReviewStatus[] = [
   'needs_edit',
 ];
 
+/**
+ * Server-side SHA-256 check of the uploaded object (T2.9, F-27, API.md "Upload integrity").
+ * Until `verified`, `clip.sha256` is only what the client declared. `mismatch` = quarantined
+ * (object deleted). Absent on older backends = `pending`; an unknown value is `unknown`.
+ */
+export const SHA256_VERIFICATIONS = [
+  'pending',
+  'verified',
+  'mismatch',
+  'error',
+  'unknown',
+] as const;
+export type Sha256Verification = (typeof SHA256_VERIFICATIONS)[number];
+/** Maps any wire value onto the known union (ADR-0011 forward compatibility). */
+export function sha256Verification(v: string): Sha256Verification {
+  return (SHA256_VERIFICATIONS as readonly string[]).includes(v)
+    ? (v as Sha256Verification)
+    : 'unknown';
+}
+
 export interface AdminClipItem {
   clip: ClipMetadata;
   owner_steam_id: SteamId;
@@ -236,6 +256,10 @@ export interface AdminClipItem {
   thumbnail_url?: string | null;
   /** Display name of `assigned_editor` (readable by editors, unlike `/v1/admin/users`). */
   assigned_editor_name?: string | null;
+  /** T2.9 (additive): absent from older backends, which means `pending`. */
+  sha256_verification?: Sha256Verification | null;
+  /** Unix ms; present only when the clip was quarantined (`sha256_verification: mismatch`). */
+  quarantined_at?: UnixMillis | null;
 }
 
 export interface ReviewRequest {

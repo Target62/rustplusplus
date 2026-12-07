@@ -23,6 +23,7 @@ import {
   decodeQueuePage,
   decodeServerSecret,
   decodeServers,
+  decodeSha256Verification,
   decodeStorage,
   decodeTokenPair,
   decodeTournamentPage,
@@ -83,6 +84,28 @@ describe('contract fixtures are accepted by the hand-mirrored decoders', () => {
     expect(codes).toContain('duplicate_clip');
     for (const c of codes) expect(API_ERROR_CODES).toContain(apiErrorCode(c));
     expect(apiErrorCode('brand_new_code')).toBe('unknown');
+  });
+
+  it('sha256 verification (T2.9, F-40): golden admin items and every state', () => {
+    expectAll('api', 'admin_clip_item_', decodeAdminClipItem);
+    const verified = decodeAdminClipItem(
+      files['../__fixtures__/contracts/api/admin_clip_item_verified.json'],
+    );
+    expect(verified.sha256_verification).toBe('verified');
+    expect(verified.quarantined_at).toBeUndefined();
+    const quarantined = decodeAdminClipItem(
+      files['../__fixtures__/contracts/api/admin_clip_item_quarantined.json'],
+    );
+    expect(quarantined.sha256_verification).toBe('mismatch');
+    expect(quarantined.quarantined_at).toBe(1796515800000);
+    expect(quarantined.clip.upload).toEqual({ type: 'not_uploaded' });
+
+    const states = byDir('api')
+      .filter(([n]) => n.startsWith('sha256_verification_'))
+      .map(([, v]) => decodeSha256Verification(v));
+    expect(states.sort()).toEqual(['error', 'mismatch', 'pending', 'unknown', 'verified']);
+    expect(decodeSha256Verification('rehashing')).toBe('unknown');
+    expect(() => decodeSha256Verification(3)).toThrow(DecodeError);
   });
 
   it('pages', () => {
@@ -150,6 +173,9 @@ describe('forward compatibility (ADR-0011)', () => {
     const full = decodeAdminClipItem(base);
     expect(full.thumbnail_url).toBe('https://cdn.example/t.jpg');
     expect(full.assigned_editor_name).toBe('Jonas Keil');
+    // Older backends omit the T2.9 fields (= pending, not quarantined).
+    expect(plain.sha256_verification).toBeUndefined();
+    expect(plain.quarantined_at).toBeUndefined();
   });
 });
 

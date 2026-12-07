@@ -1,0 +1,12 @@
+{
+  "command": {
+    "request": {
+      "clip_id": "01920000-0000-7000-8000-000000000c11",
+      "end_us": 10000000,
+      "output_path": "/tmp/clip.mp4",
+      "start_us": -5000
+    },
+    "type": "save_clip"
+  },
+  "request_id": 42
+}

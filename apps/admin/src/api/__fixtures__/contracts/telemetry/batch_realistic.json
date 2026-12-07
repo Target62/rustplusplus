@@ -1,0 +1,77 @@
+{
+  "events": [
+    {
+      "event_id": "01920000-0000-7000-8000-000000000e01",
+      "kind": {
+        "external_ref": "8v8gg-match-991",
+        "format": "2v2",
+        "map": "Procedural Map",
+        "region": "eu",
+        "teams": [
+          {
+            "name": "Alpha Wolves",
+            "players": [
+              "76561198012345678",
+              "76561198087654321"
+            ],
+            "team_key": "t-alpha"
+          },
+          {
+            "name": "Bravo \"Zulu\" Squad",
+            "players": [
+              "76561199000000001",
+              "76561198000000042"
+            ],
+            "team_key": "t-bravo"
+          }
+        ],
+        "tournament_name": "CSL Winter Cup",
+        "type": "match_started"
+      },
+      "match_key": "m-2026-12-06-01",
+      "occurred_at": 1796515201000,
+      "round": 2,
+      "seq": 1
+    },
+    {
+      "event_id": "01920000-0000-7000-8000-000000000e02",
+      "kind": {
+        "round": 1,
+        "type": "round_started"
+      },
+      "match_key": "m-2026-12-06-01",
+      "occurred_at": 1796515202000,
+      "round": 2,
+      "seq": 2
+    },
+    {
+      "event_id": "01920000-0000-7000-8000-000000000e03",
+      "kind": {
+        "attacker": "76561198012345678",
+        "distance_m": 42.5,
+        "headshot": true,
+        "type": "player_killed",
+        "victim": "76561199000000001",
+        "weapon": "rifle.ak"
+      },
+      "match_key": "m-2026-12-06-01",
+      "occurred_at": 1796515203000,
+      "round": 2,
+      "seq": 3
+    },
+    {
+      "event_id": "01920000-0000-7000-8000-000000000e04",
+      "kind": {
+        "team_key": "t-bravo",
+        "type": "team_eliminated"
+      },
+      "match_key": "m-2026-12-06-01",
+      "occurred_at": 1796515204000,
+      "round": 2,
+      "seq": 4
+    }
+  ],
+  "plugin_version": "csl-telemetry/1.0.0 (Carbon)",
+  "protocol": 1,
+  "server_id": "01920000-0000-7000-8000-0000000005e7"
+}
