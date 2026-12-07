@@ -55,13 +55,29 @@ env CSL_DATABASE_URL=postgres://postgres:postgres@localhost:5432/csl_perf \
     CSL_R2_ACCESS_KEY_ID=perf-dummy CSL_R2_SECRET_ACCESS_KEY=perf-dummy \
     CSL_RL_PRESIGN_USER_PER_MIN=1000000 \
     nice -n -5 $B/csl-api > api.log 2>&1 &
-# Telemetry only (T2.22 re-run used --n 200, as T3.2 did):
-#   tools/perf/cpusplit.sh $B/api_load run --base http://127.0.0.1:18722 --seed seed.json --scenario telemetry --n 200
+# Telemetry only (T2.22 and T2.71 used --n 200, as T3.2 did):
+#   CPUSPLIT_DB=csl_perf tools/perf/cpusplit.sh $B/api_load run --base http://127.0.0.1:18722 --seed seed.json --scenario telemetry --n 200
+# seed ends with VACUUM ANALYZE (--no-vacuum: ANALYZE only, GIN pending lists left in place)
 $B/api_load seed --db postgres://postgres:postgres@localhost:5432/csl_perf --out seed.json --clips 100000
 $B/api_load run --base http://127.0.0.1:<port> --seed seed.json --scenario all
-tools/perf/cpusplit.sh <command>           # csl-api vs postgres CPU seconds during a command
-# cpusplit caveats: it takes the first `csl-api` process (check `pgrep -a -x csl-api` shows only yours)
-# and sums every postgres process on the host, so other databases in use inflate the postgres figure.
+CPUSPLIT_DB=csl_perf tools/perf/cpusplit.sh <command>   # csl-api vs this DB's postgres backends, CPU s
+CPUSPLIT_DB=csl_perf CPUSPLIT_PGURL=postgres://postgres:postgres@localhost:5432/csl_perf \
+  tools/perf/cpusplit.sh --self-check                   # attribution check, prints PASS/FAIL
+# cpusplit counts only backends (and autovacuum/parallel workers) of CPUSPLIT_DB, found by process
+# title; shared server processes are not included ("all postgres" is printed for reference). It
+# refuses to guess between several csl-api processes: set CPUSPLIT_API_PID.
+```
+
+Repeated runs (T2.71 P-RERUN; method and results in BENCHMARKS.md, raw outputs in
+`tools/perf/results/2026-12-07-t271/`):
+```bash
+export PGPASSWORD=postgres OUT=<dir> DB=csl_perf_rerun
+tools/perf/scripts/api_cycle.sh <n>        # fresh DB + csl-api + seed, telemetry and queue under cpusplit
+tools/perf/scripts/queue_explain.sh <n>    # auto_explain (analyze, buffers) of the queue filters
+python3 -I tools/perf/scripts/summarize_runs.py $OUT          # per-run, median, range
+python3 -I tools/perf/scripts/queue_plans.py $OUT/explain_raw.log $OUT/queue_plans.txt
+tools/perf/scripts/gin_pending.sh <tournament.sql> <team.sql> # no-match filters with/without GIN pending list
+tools/perf/scripts/ui_idle_runs.sh         # H8: ui_bench idle 4 20, three runs
 ```
 EXPLAIN plans: `ALTER DATABASE csl_perf SET session_preload_libraries='auto_explain'`, set
 `auto_explain.log_min_duration=0`, `auto_explain.log_analyze=on`, run the scenarios, read the PG log;
