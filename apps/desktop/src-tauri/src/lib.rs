@@ -312,6 +312,7 @@ pub fn run() {
             commands::get_recorder_health,
             commands::upload_clip,
             commands::cancel_upload,
+            commands::adopt_upload,
             commands::pause_upload,
             commands::get_upload_details,
             commands::sign_in,

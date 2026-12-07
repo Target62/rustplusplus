@@ -1486,6 +1486,35 @@
   margin-top: var(--s-6);
 }
 
+/* SEC-315: confirm the account an upload of an older build goes to (AdoptUploadDialog). */
+.adopt {
+  display: flex;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+}
+
+.adopt__icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.adopt__clip {
+  margin-bottom: var(--s-1);
+  font-weight: 650;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.adopt__name {
+  color: var(--text-1);
+  font-weight: 650;
+}
+
 .dialog__note {
   margin-right: auto;
   align-self: center;

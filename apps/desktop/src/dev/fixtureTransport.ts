@@ -15,6 +15,9 @@
  * `?game_audio=system_loopback|unavailable|unknown`: overrides `recorder.game_audio_mode` while
  * the recorder is connected (SEC-301 notices).
  *
+ * `?legacy_upload=1`: the paused fixture upload was queued by an older build that did not record
+ * the account (`owner_unknown`, SEC-315); it resumes only through `adopt_upload`.
+ *
  * `?device_auth=`: how the simulated browser sign-in ends. Default `approve` (after 4 s, for
  * manual dev use); `manual` never ends on its own (tests emit the outcome with
  * {@link FixtureTransport.emit}); `deny_now` reports `denied` before `sign_in` even resolves (the
@@ -168,6 +171,23 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
         },
       ]),
   );
+  // SEC-315: the paused fixture upload, as an older build left it (no account on record).
+  if (params.get('legacy_upload') === '1') {
+    const paused = clips.find((c) => c.upload.type === 'paused');
+    if (paused) {
+      details.set(paused.id, {
+        clip_id: paused.id,
+        waiting_for_capacity: false,
+        reason: 'owner_unknown',
+        http_status: null,
+        retryable: false,
+        retry_after_at: null,
+        next_retry_at: null,
+        limit_bytes: null,
+        tier: null,
+      });
+    }
+  }
   const listeners = new Map<EventName, Set<(payload: never) => void>>();
 
   const emit = <E extends EventName>(event: E, payload: EventMap[E]) => {
@@ -335,6 +355,38 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
         fail('validation_failed', 'CSL Capture cloud will not accept this clip again.');
       }
       if (!status.signed_in) fail('not_signed_in', 'Sign in to upload clips.');
+      // SEC-315: like the core, Resume never adopts an upload whose account is unknown.
+      if (details.get(id)?.reason === 'owner_unknown') {
+        fail(
+          'validation_failed',
+          'This upload was queued before accounts were tracked. Open Uploads and confirm which ' +
+            'account it goes to, or cancel it.',
+        );
+      }
+      if (details.get(id)?.reason === 'other_account') {
+        fail('validation_failed', 'This upload was queued while another account was signed in.');
+      }
+      clearDetail(id);
+      replaceClip({ ...c, upload: { type: 'queued' } });
+      simulateUpload(c);
+      return null;
+    },
+    adopt_upload: ({ id, user_id }) => {
+      const c = findClip(id);
+      if (!status.signed_in) fail('not_signed_in', 'Sign in to upload clips.');
+      if (user_id !== me.user_id) {
+        fail(
+          'validation_failed',
+          'The signed-in account changed, so this upload was not sent. Check the account and ' +
+            'confirm again.',
+        );
+      }
+      if (details.get(id)?.reason === 'other_account') {
+        fail('validation_failed', 'This upload was queued while another account was signed in.');
+      }
+      if (c.upload.type !== 'paused' && c.upload.type !== 'failed') {
+        fail('not_found', 'The queued upload was not found.');
+      }
       clearDetail(id);
       replaceClip({ ...c, upload: { type: 'queued' } });
       simulateUpload(c);

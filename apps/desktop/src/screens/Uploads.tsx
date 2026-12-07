@@ -1,5 +1,6 @@
 import { CloudUpload, Gauge, Pause, Play, RotateCcw, Unplug, X } from 'lucide-react';
 import { useState } from 'react';
+import { AdoptUploadDialog } from '../components/AdoptUploadDialog';
 import { ClipThumb } from '../components/ClipCard';
 import { UploadIndicator, UploadNote } from '../components/clipBits';
 import {
@@ -109,7 +110,10 @@ function UploadRow({
   issue: UploadIssue | null;
 }) {
   const [busy, setBusy] = useState(false);
+  const [adopting, setAdopting] = useState(false);
   const signedIn = useStore(statusStore, selectSignedIn);
+  // SEC-315: an upload of an older build resumes only after the player confirms the account.
+  const needsOwner = issue?.kind === 'owner_unknown';
   const u = clip.upload;
   const waiting = issue?.waiting === true;
   const canRetry = issue ? issue.canRetry && (issue.kind !== 'signed_out' || signedIn) : true;
@@ -203,7 +207,11 @@ function UploadRow({
                 : 'Resume upload'
             }
             disabled={busy || !canRetry}
-            onClick={() => void act(() => api.uploadClip(clip.id), 'Could not resume')}
+            onClick={() =>
+              needsOwner
+                ? setAdopting(true)
+                : void act(() => api.uploadClip(clip.id), 'Could not resume')
+            }
           />
         )}
         {u.type === 'failed' && (
@@ -215,7 +223,11 @@ function UploadRow({
                 : 'Retry upload'
             }
             disabled={busy || !canRetry}
-            onClick={() => void act(() => api.uploadClip(clip.id), 'Could not retry')}
+            onClick={() =>
+              needsOwner
+                ? setAdopting(true)
+                : void act(() => api.uploadClip(clip.id), 'Could not retry')
+            }
           />
         )}
         {u.type !== 'uploaded' && !isRejected(issue) && (
@@ -227,6 +239,9 @@ function UploadRow({
           />
         )}
       </div>
+      {needsOwner && (
+        <AdoptUploadDialog clip={clip} open={adopting} onClose={() => setAdopting(false)} />
+      )}
     </li>
   );
 }

@@ -31,6 +31,7 @@ import type {
   UpdateClipRequest,
   UploadDetail,
   UploadProgress,
+  UserId,
 } from './contracts';
 
 export type UpdateClipArgs = UpdateClipRequest;
@@ -59,6 +60,8 @@ export interface CommandMap {
   get_app_info: { args: undefined; result: AppInfo };
   open_folder: { args: { kind: FolderKind }; result: null };
   pause_upload: { args: { id: ClipId }; result: null };
+  /** SEC-315: the signed-in player confirmed that an upload of an older build goes to `user_id`. */
+  adopt_upload: { args: { id: ClipId; user_id: UserId }; result: null };
   get_upload_details: { args: undefined; result: UploadDetail[] };
   get_recorder_health: { args: undefined; result: RecorderHealth };
   set_clip_thumbnail: { args: { thumbnail: ClipThumbnail }; result: null };
@@ -203,6 +206,7 @@ export const api = {
   uploadClip: (id: ClipId) => call('upload_clip', { id }),
   cancelUpload: (id: ClipId) => call('cancel_upload', { id }),
   pauseUpload: (id: ClipId) => call('pause_upload', { id }),
+  adoptUpload: (id: ClipId, userId: UserId) => call('adopt_upload', { id, user_id: userId }),
   getUploadDetails: () => call('get_upload_details', undefined),
   signIn: () => call('sign_in', undefined),
   signOut: () => call('sign_out', undefined),

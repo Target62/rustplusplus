@@ -10,7 +10,7 @@ use crate::core::Core;
 use csl_contracts::api::{DeviceAuthStart, Me};
 use csl_contracts::clip::ClipMetadata;
 use csl_contracts::desktop::{AppStatus, ClipList, ClipQuery, NoticeLevel};
-use csl_contracts::ids::ClipId;
+use csl_contracts::ids::{ClipId, UserId};
 use csl_contracts::recorder::RecorderState;
 use csl_contracts::settings::AppSettings;
 use std::path::PathBuf;
@@ -120,6 +120,14 @@ pub async fn upload_clip(core: CoreState<'_>, id: ClipId) -> CmdResult<()> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_upload(core: CoreState<'_>, id: ClipId) -> CmdResult<()> {
     core.cancel_upload(id).await
+}
+
+/// Desktop addition (SEC-315, not in API.md yet): the signed-in player confirmed that an upload
+/// queued by an older build (no account recorded) goes to their account `user_id`, the account
+/// the confirmation named. Refused if someone else is signed in by now.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn adopt_upload(core: CoreState<'_>, id: ClipId, user_id: UserId) -> CmdResult<()> {
+    core.adopt_upload(id, user_id).await
 }
 
 /// Desktop addition (not in API.md yet): pause keeps the resumable multipart session.

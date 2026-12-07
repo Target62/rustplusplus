@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { FormatBanner } from '../components/brand/FormatBanner';
+import { AdoptUploadDialog } from '../components/AdoptUploadDialog';
 import { Dialog } from '../components/Dialog';
 import { KindChips, ScoreBadge, UploadIndicator, UploadNote } from '../components/clipBits';
 import { PLAYER_SHORTCUTS, VideoPlayer, type PlayerMarker } from '../components/VideoPlayer';
@@ -211,6 +212,7 @@ export function ClipViewer({ id }: { id: string }) {
   const [clip, setClip] = useState<ClipMetadata | null>(null);
   const [missing, setMissing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [adopting, setAdopting] = useState(false);
   const [deleteFile, setDeleteFile] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const version = useStore(libraryVersion);
@@ -338,15 +340,18 @@ export function ClipViewer({ id }: { id: string }) {
                   (issue !== null && !issue.canRetry)
                 }
                 onClick={() =>
-                  void run(
-                    'upload',
-                    async () => {
-                      await api.uploadClip(clip.id);
-                      pushToast({ level: 'success', title: 'Upload queued', body: clip.title });
-                      bumpLibrary();
-                    },
-                    'Upload unavailable',
-                  )
+                  // SEC-315: an upload of an older build asks which account it goes to first.
+                  issue?.kind === 'owner_unknown'
+                    ? setAdopting(true)
+                    : void run(
+                        'upload',
+                        async () => {
+                          await api.uploadClip(clip.id);
+                          pushToast({ level: 'success', title: 'Upload queued', body: clip.title });
+                          bumpLibrary();
+                        },
+                        'Upload unavailable',
+                      )
                 }
               >
                 {UPLOAD_BUTTON_LABEL[up.type]}
@@ -552,6 +557,10 @@ export function ClipViewer({ id }: { id: string }) {
           </Card>
         </aside>
       </div>
+
+      {issue?.kind === 'owner_unknown' && (
+        <AdoptUploadDialog clip={clip} open={adopting} onClose={() => setAdopting(false)} />
+      )}
 
       <Dialog
         open={confirmDelete}

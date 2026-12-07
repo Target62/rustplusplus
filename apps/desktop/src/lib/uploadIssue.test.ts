@@ -312,7 +312,9 @@ describe('describeUpload: uploads of another account (SEC-302)', () => {
     const issue = describeUpload(paused, detail({ reason: 'owner_unknown' }), NOW);
     expect(issue?.kind).toBe('owner_unknown');
     expect(issue?.canRetry).toBe(true);
-    expect(issue?.message).toMatch(/resume it to upload it to your account, or cancel it/);
+    expect(issue?.label).toBe('Confirm account');
+    expect(issue?.message).toMatch(/queued before accounts were tracked/);
+    expect(issue?.message).toMatch(/Resume it to confirm that it goes to your account/);
   });
 
   it('keeps a plain pause without a note', () => {

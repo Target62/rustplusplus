@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-adopt-upload"
+description = "Enables the adopt_upload command without any pre-configured scope."
+commands.allow = ["adopt_upload"]
+
+[[permission]]
+identifier = "deny-adopt-upload"
+description = "Denies the adopt_upload command without any pre-configured scope."
+commands.deny = ["adopt_upload"]

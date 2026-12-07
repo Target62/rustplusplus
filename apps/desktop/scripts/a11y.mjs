@@ -32,6 +32,13 @@ const PAGES = [
   { name: 'home-whole-pc', query: { game_audio: 'system_loopback' }, hash: '/' },
   { name: 'settings-audio', query: { game_audio: 'unavailable' }, hash: '/settings/audio' },
   { name: 'first-run', query: { first_run: '1' }, hash: '/' },
+  // SEC-315: the account confirmation for an upload queued before accounts were tracked.
+  {
+    name: 'uploads-adopt',
+    query: { legacy_upload: '1' },
+    hash: '/uploads',
+    open: { button: 'Resume upload', dialog: 'Confirm the account' },
+  },
 ];
 
 const server = await createServer({
@@ -56,6 +63,10 @@ try {
     const qs = params.size ? `?${params}` : '';
     await page.goto(`${base}${qs}#${p.hash}`, { waitUntil: 'networkidle' });
     await page.locator('.app').waitFor();
+    if (p.open) {
+      await page.getByRole('button', { name: p.open.button, exact: true }).first().click();
+      await page.getByRole('dialog', { name: p.open.dialog }).waitFor();
+    }
     await page.waitForTimeout(500);
     await page.addScriptTag({ content: axeSource });
     const result = await page.evaluate(() =>

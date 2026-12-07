@@ -33,7 +33,7 @@ use csl_contracts::desktop::{
     AppStatus, ClipList, ClipQuery, ClipSavedNotice, Notice, NoticeLevel,
 };
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource, TimeWindow};
-use csl_contracts::ids::{ClipId, EventId, HighlightId};
+use csl_contracts::ids::{ClipId, EventId, HighlightId, UserId};
 use csl_contracts::realtime::{ClientMessage, LiveMatch, ServerMessage};
 use csl_contracts::recorder::{
     GameAudioMode, RecorderCommand, RecorderConfig, RecorderError, RecorderStatus, SaveClipRequest,
@@ -830,6 +830,15 @@ impl Core {
         }
         let clip = self.library.require(id)?;
         self.uploads.upload(clip).await
+    }
+
+    /// SEC-315: see [`UploadService::adopt`].
+    pub async fn adopt_upload(&self, id: ClipId, user_id: UserId) -> CmdResult<()> {
+        if lock(&self.hidden).contains(&id) {
+            return Err(CommandError::not_found("Clip"));
+        }
+        let clip = self.library.require(id)?;
+        self.uploads.adopt(clip, &user_id.to_string()).await
     }
 
     pub async fn cancel_upload(&self, id: ClipId) -> CmdResult<()> {

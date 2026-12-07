@@ -29,6 +29,7 @@
     "allow-get-recorder-health",
     "allow-upload-clip",
     "allow-cancel-upload",
+    "allow-adopt-upload",
     "allow-pause-upload",
     "allow-get-upload-details",
     "allow-sign-in",

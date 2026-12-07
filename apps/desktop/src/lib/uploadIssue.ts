@@ -144,14 +144,16 @@ export function describeUpload(
       details: null,
     };
   }
+  // SEC-315: queued by an earlier version that did not record the account. Resuming asks the
+  // player to confirm, by name, that it goes to their account (AdoptUploadDialog).
   if (status.type !== 'uploaded' && detail?.reason === 'owner_unknown') {
     return {
       kind: 'owner_unknown',
       waiting: false,
-      label: 'Paused',
+      label: 'Confirm account',
       message:
-        'This upload was queued by an earlier version of CSL Capture, which did not record the ' +
-        'account. It waits for you: resume it to upload it to your account, or cancel it.',
+        'This upload was queued before accounts were tracked, so CSL Capture does not know ' +
+        'whose it is. Resume it to confirm that it goes to your account, or cancel it.',
       canRetry: true,
       tone: 'info',
       details: null,

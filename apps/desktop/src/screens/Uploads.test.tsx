@@ -190,3 +190,57 @@ describe('clip_quarantined while the app runs (F-41)', () => {
     expect(screen.getByText(/didn't match this clip's fingerprint/)).toBeInTheDocument();
   });
 });
+
+describe('uploads queued before accounts were tracked (SEC-315)', () => {
+  /** Fixture clip 06, paused; `?legacy_upload=1` gives it no account on record. */
+  const LEGACY = '0193a5f0-0000-7005-8000-000000000006';
+  const TITLE = 'Five-kill streak holding the roof';
+  const PROMPT = 'This upload was queued before accounts were tracked. Upload it to vexa?';
+
+  it('asks the signed-in player to confirm the account before it resumes', async () => {
+    teardown = await setupApp('live', { legacy_upload: '1' });
+    const user = userEvent.setup();
+    render(<Uploads />);
+    await screen.findByText(TITLE);
+    await waitFor(() => expect(uploadDetailStore.get()[LEGACY]?.reason).toBe('owner_unknown'));
+    const r = row(TITLE);
+    expect(within(r).getByText('Confirm account')).toBeInTheDocument();
+    expect(within(r).getByText(/queued before accounts were tracked/)).toBeInTheDocument();
+
+    // Resume opens the question; nothing is sent yet.
+    await user.click(within(r).getByRole('button', { name: 'Resume upload' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm the account' });
+    await waitFor(() => expect(dialog).toHaveTextContent(PROMPT));
+    expect((await api.getClip(LEGACY)).upload.type).toBe('paused');
+
+    // "Not now" leaves it paused, and the core refuses a plain Resume as well.
+    await user.click(within(dialog).getByRole('button', { name: 'Not now' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect((await api.getClip(LEGACY)).upload.type).toBe('paused');
+    await expect(api.uploadClip(LEGACY)).rejects.toMatchObject({ code: 'validation_failed' });
+    // A confirmation for an account that is not the signed-in one is refused.
+    await expect(
+      api.adoptUpload(LEGACY, '0193a5f0-0000-7006-8000-0000000000ff'),
+    ).rejects.toMatchObject({ code: 'validation_failed' });
+
+    // Confirming resumes it, into the account the dialog named.
+    await user.click(within(r).getByRole('button', { name: 'Resume upload' }));
+    const again = await screen.findByRole('dialog', { name: 'Confirm the account' });
+    await user.click(await within(again).findByRole('button', { name: 'Upload to vexa' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect((await api.getClip(LEGACY)).upload.type).not.toBe('paused');
+    expect(toastStore.get().some((t) => t.title === 'Uploading to vexa')).toBe(true);
+  });
+
+  it('the viewer asks too instead of resuming in one click', async () => {
+    teardown = await setupApp('live', { legacy_upload: '1' });
+    const user = userEvent.setup();
+    const { ClipViewer } = await import('./ClipViewer');
+    render(<ClipViewer id={LEGACY} />);
+    await waitFor(() => expect(uploadDetailStore.get()[LEGACY]?.reason).toBe('owner_unknown'));
+    await user.click(await screen.findByRole('button', { name: 'Resume upload' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm the account' });
+    await waitFor(() => expect(dialog).toHaveTextContent(PROMPT));
+    expect((await api.getClip(LEGACY)).upload.type).toBe('paused');
+  });
+});

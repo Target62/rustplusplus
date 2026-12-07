@@ -28,6 +28,7 @@ const COMMANDS: &[&str] = &[
     "get_recorder_health",
     "upload_clip",
     "cancel_upload",
+    "adopt_upload",
     "pause_upload",
     "get_upload_details",
     "sign_in",

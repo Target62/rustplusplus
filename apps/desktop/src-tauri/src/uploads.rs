@@ -34,7 +34,7 @@ use csl_contracts::clip::{
     AudioCodec, AudioRole, AudioTrackInfo, ClipMetadata, UploadStatus,
     tracks_may_contain_private_audio,
 };
-use csl_contracts::desktop::NoticeLevel;
+use csl_contracts::desktop::{ClipQuery, ClipSort, NoticeLevel};
 use csl_contracts::ids::{ClipId, UploadId};
 use csl_contracts::settings::UploadSettings;
 use csl_contracts::time::UnixMillis;
@@ -143,11 +143,20 @@ fn local_key(id: ClipId) -> String {
     format!("upload_local:{id}")
 }
 
+/// KV marker: the one-time clean-up of owner records that older builds left behind after an
+/// upload ended ([`sweep_orphan_records`], SEC-315) has run.
+const LOCAL_SWEEP_KEY: &str = "upload_local_sweep";
+
 /// What the desktop knows about a queued upload that `csl-uploader` does not keep
-/// (`upload_local:<id>`; written at enqueue, removed when the clip is deleted).
+/// (`upload_local:<id>`). SEC-315: it lives only while the upload is queued: written at
+/// enqueue, removed when the queue forgets the entry (cancelled, uploaded, already on the
+/// server, cancelled with a deleted account; see [`LocalDbStateStore::remove`]) and when the
+/// clip is deleted.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct UploadLocal {
-    /// SEC-302: user id of the account that queued it. `None`: queued by an older build.
+    /// SEC-302: user id of the account that queued it. `None`: queued by an older build; it
+    /// uploads only after the signed-in player confirms it goes to their account (SEC-315,
+    /// [`UploadService::adopt`]).
     #[serde(default)]
     owner: Option<String>,
     /// SEC-302/303: paused by the app (account gate, voice consent), not by the player; the
@@ -187,27 +196,44 @@ struct LoadGate {
     voice_on: bool,
 }
 
+/// Clips whose upload copy is being prepared by [`UploadService::enqueue_new`] (shared by the
+/// service and the state store).
+type PreparingSet = Arc<Mutex<HashSet<ClipId>>>;
+
 /// [`UploadStateStore`] over the `csl-localdb` upload queue.
 #[derive(Clone)]
 pub struct LocalDbStateStore {
     db: LocalDb,
     gate: Option<LoadGate>,
+    /// SEC-315: an owner record is not removed while a new copy of the same clip is being
+    /// prepared (the record is already the new entry's).
+    preparing: PreparingSet,
 }
 
 impl LocalDbStateStore {
     /// Without the start-up gate (store tests).
     #[cfg(test)]
     pub fn new(db: LocalDb) -> Self {
-        Self { db, gate: None }
+        Self {
+            db,
+            gate: None,
+            preparing: PreparingSet::default(),
+        }
     }
 
     /// SEC-302/303: at load, an upload that would run on its own is held (loaded as paused)
     /// unless it belongs to `account`, and one prepared with voice is held while
     /// `voice_on` is off. [`UploadService`] resumes or re-prepares held items later.
-    fn with_gate(db: LocalDb, account: Option<String>, voice_on: bool) -> Self {
+    fn with_gate(
+        db: LocalDb,
+        account: Option<String>,
+        voice_on: bool,
+        preparing: PreparingSet,
+    ) -> Self {
         Self {
             db,
             gate: Some(LoadGate { account, voice_on }),
+            preparing,
         }
     }
 }
@@ -299,8 +325,8 @@ fn load_blocking(db: &LocalDb, gate: Option<&LoadGate>) -> Result<Vec<UploadItem
             }
         };
         let Some(meta) = meta.filter(|_| row.state != UploadQueueState::Done) else {
-            // Finished, or nothing to resume from: forget it.
-            remove_blocking(db, id)?;
+            // Finished, or nothing to resume from: forget it (and its owner record, SEC-315).
+            remove_blocking(db, id, true)?;
             continue;
         };
         let status = match row.state {
@@ -357,13 +383,55 @@ fn load_blocking(db: &LocalDb, gate: Option<&LoadGate>) -> Result<Vec<UploadItem
             completed_parts,
         });
     }
+    if let Err(e) = sweep_orphan_records(db) {
+        tracing::warn!(error = %e, "could not remove the records of ended uploads");
+    }
     Ok(out)
 }
 
-fn remove_blocking(db: &LocalDb, id: ClipId) -> Result<(), StateError> {
+/// Forget a queue entry. `forget_owner`: also its owner record (SEC-315; not while a new copy
+/// of the clip is being prepared, whose record is already written).
+fn remove_blocking(db: &LocalDb, id: ClipId, forget_owner: bool) -> Result<(), StateError> {
     db.remove_upload(id).map_err(io)?;
     db.delete_setting(&item_key(id)).map_err(io)?;
+    if forget_owner {
+        db.delete_setting(&local_key(id)).map_err(io)?;
+    }
     Ok(())
+}
+
+/// SEC-315, once per PC: builds before it kept the owner record of an upload after it was
+/// cancelled or finished. Remove every record of a library clip that is not queued.
+fn sweep_orphan_records(db: &LocalDb) -> Result<(), StateError> {
+    if db.get_json::<u32>(LOCAL_SWEEP_KEY).map_err(io)?.is_some() {
+        return Ok(());
+    }
+    let queued: HashSet<ClipId> = db
+        .list_uploads(&[])
+        .map_err(io)?
+        .into_iter()
+        .map(|row| row.clip_id)
+        .collect();
+    let mut query = ClipQuery {
+        sort: ClipSort::Oldest,
+        limit: 500,
+        ..ClipQuery::default()
+    };
+    loop {
+        let page = db.list_clips(&query).map_err(io)?;
+        if page.items.is_empty() {
+            break;
+        }
+        for clip in &page.items {
+            if !queued.contains(&clip.id) {
+                db.delete_setting(&local_key(clip.id)).map_err(io)?;
+            }
+        }
+        query.offset = query
+            .offset
+            .saturating_add(u32::try_from(page.items.len()).unwrap_or(u32::MAX));
+    }
+    db.set_json(LOCAL_SWEEP_KEY, &1u32).map_err(io)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -384,9 +452,18 @@ impl UploadStateStore for LocalDbStateStore {
         let item = item.clone();
         blocking(move || save_blocking(&db, &item)).await
     }
+    /// The queue forgets an entry: it was cancelled (by the player, a re-preparation or with
+    /// its deleted account) or it ended on the server (uploaded, or already there). SEC-315:
+    /// its owner record goes with it, in the same step, so no crash can leave it behind.
     async fn remove(&self, clip_id: ClipId) -> Result<(), StateError> {
         let db = self.db.clone();
-        blocking(move || remove_blocking(&db, clip_id)).await
+        let preparing = Arc::clone(&self.preparing);
+        blocking(move || {
+            // Held while deleting: a preparation of a new copy writes its record only after.
+            let preparing = preparing.lock().unwrap_or_else(|p| p.into_inner());
+            remove_blocking(&db, clip_id, !preparing.contains(&clip_id))
+        })
+        .await
     }
 }
 
@@ -540,6 +617,24 @@ fn other_account_error() -> CommandError {
     )
 }
 
+/// SEC-315: resume/retry of an upload queued by an older build, without the confirmation.
+fn owner_unknown_error() -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationFailed,
+        "This upload was queued before accounts were tracked. Open Uploads and confirm which \
+         account it goes to, or cancel it.",
+    )
+}
+
+/// SEC-315: the account named in the confirmation is not the one signed in any more.
+fn account_changed_error() -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationFailed,
+        "The signed-in account changed, so this upload was not sent. Check the account and \
+         confirm again.",
+    )
+}
+
 /// F-47 / SEC-209: the backend refuses thumbnails below this size (`ThumbnailUploadRequest`
 /// docs in csl-contracts; `MIN_THUMBNAIL_BYTES` in services/api), so the app refuses them first.
 pub const MIN_THUMBNAIL_BYTES: usize = 128;
@@ -611,8 +706,8 @@ pub struct UploadService {
     /// Clips whose upload copy is being prepared by [`Self::enqueue_new`]. The event pump
     /// handles the end of the previous entry (e.g. the cancel inside [`Self::reprepare`])
     /// later and must not delete the new staging copy. Held while deleting, so a preparation
-    /// starts only after that deletion.
-    preparing: Mutex<HashSet<ClipId>>,
+    /// starts only after that deletion. Shared with the state store (SEC-315 owner records).
+    preparing: PreparingSet,
 }
 
 /// Removes the clip from [`UploadService::preparing`] when the preparation ends either way.
@@ -662,6 +757,7 @@ impl UploadService {
                 (Some(auth), Some(_)) => Some(auth.generation()),
                 _ => None,
             }));
+        let preparing = PreparingSet::default();
         let mut rx = None;
         let uploader = match &deps.auth {
             None => None,
@@ -672,6 +768,7 @@ impl UploadService {
                             db.clone(),
                             stored_account.clone(),
                             settings.upload_voice_tracks,
+                            Arc::clone(&preparing),
                         ));
                         // SEC-211: presigned part URLs must be https on an allowed host.
                         let config = UploaderConfig {
@@ -704,7 +801,7 @@ impl UploadService {
             details: Mutex::new(HashMap::new()),
             confirmed,
             account: Mutex::new(stored_account),
-            preparing: Mutex::default(),
+            preparing,
         });
         svc.apply_settings(&settings);
         if let Some(mut rx) = rx {
@@ -847,7 +944,8 @@ impl UploadService {
     }
 
     /// SEC-302: `DELETE /v1/me` succeeded for `account`. Its uploads are cancelled (their
-    /// staging copies go with them); other accounts' stay held.
+    /// staging copies and, SEC-315, their owner records go with them: the queue's `remove`);
+    /// other accounts' stay held.
     pub async fn account_deleted(&self, account: Option<String>) {
         if let (Some(u), Some(account)) = (&self.uploader, account.as_deref()) {
             for e in u.snapshot() {
@@ -1088,8 +1186,9 @@ impl UploadService {
             match local.owner.as_deref() {
                 // SEC-302: never into another account's library.
                 Some(owner) if owner != account => return Err(other_account_error()),
-                // Queued by an older build: the signed-in player asked for it explicitly.
-                None => local.owner = Some(account.clone()),
+                // SEC-315: queued by an older build. Only `adopt` (the player confirmed the
+                // account by name) gives it an owner; Resume alone never does.
+                None => return Err(owner_unknown_error()),
                 Some(_) => {}
             }
             local.held = false;
@@ -1112,6 +1211,48 @@ impl UploadService {
             return Ok(());
         }
         self.enqueue_new(clip, account).await
+    }
+
+    /// SEC-315, `adopt_upload`: the signed-in player confirmed that `clip`'s held upload, queued
+    /// by an older build that did not record the account, goes to their account `user_id`
+    /// (the account the confirmation named). It is refused when someone else is signed in by
+    /// now, when the upload has an owner already that is not `user_id`, or when it is not
+    /// queued. Then it resumes like [`Self::upload`] (re-prepared under today's settings when
+    /// needed).
+    pub async fn adopt(
+        self: &Arc<Self>,
+        clip: ClipMetadata,
+        user_id: &str,
+    ) -> Result<(), CommandError> {
+        let uploader = self.uploader()?;
+        let auth = self
+            .deps
+            .auth
+            .as_ref()
+            .ok_or_else(|| CommandError::not_integrated("Cloud uploads"))?;
+        if !auth.is_signed_in() {
+            return Err(CommandError::not_signed_in());
+        }
+        let account = self.require_account(auth).await?;
+        if account != user_id {
+            return Err(account_changed_error());
+        }
+        let id = clip.id;
+        if !uploader.snapshot().iter().any(|e| e.clip_id == id) {
+            return Err(CommandError::not_found("The queued upload"));
+        }
+        let mut local = self.local(id);
+        match local.owner.as_deref() {
+            None => {
+                tracing::info!(clip = %id, "upload of an older build adopted by the signed-in account");
+                local.owner = Some(account);
+                self.set_local(id, &local);
+            }
+            Some(owner) if owner == account => {}
+            Some(_) => return Err(other_account_error()),
+        }
+        // Owned now: `upload` checks the account again and resumes it.
+        self.upload(clip).await
     }
 
     /// Prepare (SEC-201 gate) and queue a clip that is not in the queue, owned by `account`.
@@ -1289,13 +1430,13 @@ impl UploadService {
     }
 
     /// SEC-302: the `reason` a queued upload shows while someone is signed in who did not
-    /// queue it: `other_account`, or `owner_unknown` for a held upload of an older build.
+    /// queue it: `other_account`, or `owner_unknown` for an upload of an older build (SEC-315:
+    /// the UI asks the player to confirm the account before it resumes it).
     fn account_note(&self, id: ClipId) -> Option<&'static str> {
         let account = self.current_account()?;
-        let local = self.local(id);
-        match local.owner {
+        match self.local(id).owner {
             Some(owner) if owner != account => Some(REASON_OTHER_ACCOUNT),
-            None if local.held => Some(REASON_OWNER_UNKNOWN),
+            None => Some(REASON_OWNER_UNKNOWN),
             _ => None,
         }
     }
@@ -2224,10 +2365,15 @@ mod tests {
                 .clone()
         };
         // Stored session confirmed as A: only A's upload may run.
-        let loaded = LocalDbStateStore::with_gate(db.clone(), Some("user-a".into()), false)
-            .load_all()
-            .await
-            .unwrap();
+        let loaded = LocalDbStateStore::with_gate(
+            db.clone(),
+            Some("user-a".into()),
+            false,
+            PreparingSet::default(),
+        )
+        .load_all()
+        .await
+        .unwrap();
         assert_eq!(status(&loaded, own.clip.id), UploadStatus::Queued);
         assert_eq!(status(&loaded, other.clip.id), UploadStatus::Paused);
         assert_eq!(status(&loaded, legacy.clip.id), UploadStatus::Paused);
@@ -2240,7 +2386,7 @@ mod tests {
         );
 
         // Nobody confirmed (signed out, or a sign-in was under way): nothing runs.
-        let loaded = LocalDbStateStore::with_gate(db.clone(), None, false)
+        let loaded = LocalDbStateStore::with_gate(db.clone(), None, false, PreparingSet::default())
             .load_all()
             .await
             .unwrap();
@@ -2257,15 +2403,21 @@ mod tests {
             },
         )
         .unwrap();
-        let loaded = LocalDbStateStore::with_gate(db.clone(), Some("user-a".into()), false)
-            .load_all()
-            .await
-            .unwrap();
+        let loaded = LocalDbStateStore::with_gate(
+            db.clone(),
+            Some("user-a".into()),
+            false,
+            PreparingSet::default(),
+        )
+        .load_all()
+        .await
+        .unwrap();
         assert_eq!(status(&loaded, own.clip.id), UploadStatus::Paused);
-        let loaded = LocalDbStateStore::with_gate(db, Some("user-a".into()), true)
-            .load_all()
-            .await
-            .unwrap();
+        let loaded =
+            LocalDbStateStore::with_gate(db, Some("user-a".into()), true, PreparingSet::default())
+                .load_all()
+                .await
+                .unwrap();
         assert_eq!(status(&loaded, own.clip.id), UploadStatus::Queued);
     }
 
@@ -2277,6 +2429,8 @@ mod tests {
         signed_in_as: Mutex<String>,
         registered: Mutex<Vec<(ClipId, String, Vec<AudioTrackInfo>)>>,
         parts: std::sync::atomic::AtomicU32,
+        /// The server already has the content: the upload ends as uploaded at registration.
+        duplicate: AtomicBool,
     }
 
     #[async_trait]
@@ -2292,6 +2446,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((r.id, who, r.audio_tracks.clone()));
+            if self.duplicate.load(Ordering::SeqCst) {
+                return Ok(csl_uploader::RegisterOutcome::Duplicate { existing: None });
+            }
             Err(csl_uploader::BackendError::Decode(
                 "test backend stops after registration".into(),
             ))
@@ -2362,6 +2519,7 @@ mod tests {
                         signed_in_as: Mutex::new(String::new()),
                         registered: Mutex::default(),
                         parts: Default::default(),
+                        duplicate: AtomicBool::new(false),
                     });
                     *slot.lock().unwrap() = Some(Arc::clone(&b));
                     Ok(b as Arc<dyn BackendClient>)
@@ -2526,6 +2684,8 @@ mod tests {
         assert_eq!(id, c1.id);
         assert!(!has_voice(&tracks), "{tracks:?}");
         assert!(!h.svc.local(c1.id).voice_opt_in);
+        // SEC-315: the cancel inside the re-preparation does not cost the new entry its owner.
+        assert_eq!(h.svc.local(c1.id).owner.as_deref(), Some("user-a"));
 
         // 2. An upload that would retry on its own is prepared again at once.
         h.svc.apply_settings(&UploadSettings {
@@ -2553,5 +2713,239 @@ mod tests {
         );
         assert_eq!(h.backend.parts.load(Ordering::SeqCst), 0);
         h.svc.shutdown().await;
+    }
+
+    // ------------------------------------------------------------------ SEC-315
+
+    fn stored_local(h: &Harness, id: ClipId) -> Option<UploadLocal> {
+        h.library.db().get_json(&local_key(id)).unwrap()
+    }
+
+    fn note(h: &Harness, id: ClipId) -> Option<String> {
+        h.svc
+            .details()
+            .into_iter()
+            .find(|d| d.clip_id == id)
+            .and_then(|d| d.reason)
+    }
+
+    /// SEC-315 (a): an upload queued by an older build (no owner record) is never adopted by
+    /// Resume. Only `adopt` with the signed-in account's id gives it an owner, and only then
+    /// does it upload, into that account.
+    #[tokio::test]
+    async fn sec_315_upload_of_an_older_build_needs_the_players_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::start(
+            dir.path(),
+            media(vec![layout(Some(AudioRole::Mix), Some(GAME))]),
+            false,
+        )
+        .await;
+        h.sign_in_as("user-a").await;
+        let c = h.clip(dir.path(), "legacy", 3, vec![track(AudioRole::Mix)]);
+        h.svc.upload(c.clone()).await.unwrap();
+        eventually("registered as A", || h.registered().len() == 1).await;
+        eventually("attempt ended", || is_failed(h.status(c.id))).await;
+        h.svc.session_ended(true).await;
+        // As an older build left it: queued, without an owner record.
+        h.library.db().delete_setting(&local_key(c.id)).unwrap();
+
+        // B signs in on the same PC: the upload stays held and says why.
+        h.sign_in_as("user-b").await;
+        assert_eq!(h.status(c.id), Some(UploadStatus::Paused));
+        assert_eq!(note(&h, c.id).as_deref(), Some(REASON_OWNER_UNKNOWN));
+
+        // Resume / Retry alone does not adopt it.
+        let err = h.svc.upload(c.clone()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("before accounts were tracked"),
+            "{err:?}"
+        );
+        assert_eq!(h.svc.local(c.id).owner, None);
+
+        // A confirmation that named another account (A, signed out since) is refused.
+        let err = h.svc.adopt(c.clone(), "user-a").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("account changed"), "{err:?}");
+        assert_eq!(h.svc.local(c.id).owner, None);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            h.registered().len(),
+            1,
+            "nothing uploaded without a confirmation"
+        );
+        assert_eq!(h.status(c.id), Some(UploadStatus::Paused));
+
+        // B confirms: it uploads into B, and the record names B from now on.
+        h.svc.adopt(c.clone(), "user-b").await.unwrap();
+        assert_eq!(h.svc.local(c.id).owner.as_deref(), Some("user-b"));
+        eventually("registered as B", || h.registered().len() == 2).await;
+        assert_eq!(h.registered()[1].1, "user-b");
+        assert_eq!(note(&h, c.id), None);
+
+        // Owned by B now: A cannot adopt it, by Resume or by confirming.
+        eventually("B's attempt ended", || is_failed(h.status(c.id))).await;
+        h.svc.session_ended(true).await;
+        h.sign_in_as("user-a").await;
+        assert_eq!(note(&h, c.id).as_deref(), Some(REASON_OTHER_ACCOUNT));
+        let err = h.svc.adopt(c.clone(), "user-a").await.unwrap_err();
+        assert!(err.message.contains("another account"), "{err:?}");
+        assert_eq!(h.svc.local(c.id).owner.as_deref(), Some("user-b"));
+
+        // Nothing queued: nothing to adopt.
+        let other = h.clip(dir.path(), "not-queued", 3, vec![track(AudioRole::Mix)]);
+        let err = h.svc.adopt(other, "user-a").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(h.registered().len(), 2);
+        assert_eq!(h.backend.parts.load(Ordering::SeqCst), 0);
+        h.svc.shutdown().await;
+    }
+
+    /// SEC-315 (b): the owner record lives only while the upload is queued. It goes when the
+    /// player cancels the upload, when the upload finishes, and when the account is deleted.
+    #[tokio::test]
+    async fn sec_315_owner_record_ends_with_the_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::start(
+            dir.path(),
+            media(vec![layout(Some(AudioRole::Mix), Some(GAME))]),
+            false,
+        )
+        .await;
+        let tracks = || vec![track(AudioRole::Mix)];
+
+        // Cancelled by the player.
+        h.sign_in_as("user-a").await;
+        let cancelled = h.clip(dir.path(), "cancelled", 3, tracks());
+        h.svc.upload(cancelled.clone()).await.unwrap();
+        eventually("registered", || h.registered().len() == 1).await;
+        eventually("attempt ended", || is_failed(h.status(cancelled.id))).await;
+        assert_eq!(
+            stored_local(&h, cancelled.id)
+                .and_then(|l| l.owner)
+                .as_deref(),
+            Some("user-a")
+        );
+        h.svc.cancel(cancelled.id).await.unwrap();
+        assert_eq!(h.status(cancelled.id), None);
+        assert_eq!(
+            stored_local(&h, cancelled.id),
+            None,
+            "cancelled: record gone"
+        );
+
+        // Finished (the server already had it: uploaded at registration).
+        h.backend.duplicate.store(true, Ordering::SeqCst);
+        let finished = h.clip(dir.path(), "finished", 3, tracks());
+        h.svc.upload(finished.clone()).await.unwrap();
+        eventually("finished", || {
+            h.status(finished.id).is_none()
+                && matches!(
+                    h.library.get(finished.id).unwrap().map(|c| c.upload),
+                    Some(UploadStatus::Uploaded { .. })
+                )
+        })
+        .await;
+        assert_eq!(stored_local(&h, finished.id), None, "uploaded: record gone");
+        h.backend.duplicate.store(false, Ordering::SeqCst);
+
+        // Account deleted: its uploads and their records go; another account's stay.
+        h.svc.session_ended(true).await;
+        h.sign_in_as("user-b").await;
+        let of_b = h.clip(dir.path(), "of-b", 3, tracks());
+        h.svc.upload(of_b.clone()).await.unwrap();
+        eventually("B's registered", || h.registered().len() == 3).await;
+        eventually("B's attempt ended", || is_failed(h.status(of_b.id))).await;
+        h.svc.session_ended(true).await;
+        h.sign_in_as("user-a").await;
+        let of_a = h.clip(dir.path(), "of-a", 3, tracks());
+        h.svc.upload(of_a.clone()).await.unwrap();
+        eventually("A's registered", || h.registered().len() == 4).await;
+        eventually("A's attempt ended", || is_failed(h.status(of_a.id))).await;
+        h.svc.account_deleted(Some("user-a".into())).await;
+        assert_eq!(h.status(of_a.id), None);
+        assert_eq!(
+            stored_local(&h, of_a.id),
+            None,
+            "account deleted: record gone"
+        );
+        assert_eq!(h.status(of_b.id), Some(UploadStatus::Paused));
+        let kept = stored_local(&h, of_b.id).unwrap();
+        assert_eq!(kept.owner.as_deref(), Some("user-b"));
+        assert!(kept.held);
+        h.svc.shutdown().await;
+    }
+
+    /// SEC-315 (b), at start-up: records of uploads that ended (a finished row; and, once,
+    /// what older builds left behind for clips that are not queued) are removed; queued
+    /// uploads keep theirs.
+    #[tokio::test]
+    async fn sec_315_startup_forgets_records_of_uploads_that_ended() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let store = LocalDbStateStore::new(db.clone());
+        let queued = item(clip("queued", 1));
+        let mut done = item(clip("done", 2));
+        done.status = UploadStatus::Uploaded { uploaded_at: 5 };
+        let old = clip("uploaded by an older build", 3);
+        for c in [&queued.clip, &done.clip, &old] {
+            db.upsert_clip(c).unwrap();
+        }
+        store.save(&queued).await.unwrap();
+        store.save(&done).await.unwrap();
+        let owned = UploadLocal {
+            owner: Some("user-a".into()),
+            voice_opt_in: true,
+            ..UploadLocal::default()
+        };
+        for c in [&queued.clip, &done.clip, &old] {
+            db.set_json(&local_key(c.id), &owned).unwrap();
+        }
+
+        let loaded = LocalDbStateStore::with_gate(
+            db.clone(),
+            Some("user-a".into()),
+            true,
+            PreparingSet::default(),
+        )
+        .load_all()
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].clip.id, queued.clip.id);
+        assert_eq!(
+            read_local(&db, queued.clip.id).owner.as_deref(),
+            Some("user-a")
+        );
+        assert_eq!(
+            db.get_json::<UploadLocal>(&local_key(done.clip.id))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_json::<UploadLocal>(&local_key(old.id)).unwrap(),
+            None
+        );
+
+        // The queue forgetting an entry removes its record too, unless a new copy of the same
+        // clip is being prepared (that record already belongs to the new entry).
+        let preparing = PreparingSet::default();
+        let store = LocalDbStateStore::with_gate(db.clone(), None, true, Arc::clone(&preparing));
+        preparing.lock().unwrap().insert(queued.clip.id);
+        store.remove(queued.clip.id).await.unwrap();
+        assert!(
+            db.get_json::<UploadLocal>(&local_key(queued.clip.id))
+                .unwrap()
+                .is_some()
+        );
+        store.save(&queued).await.unwrap();
+        preparing.lock().unwrap().clear();
+        store.remove(queued.clip.id).await.unwrap();
+        assert_eq!(
+            db.get_json::<UploadLocal>(&local_key(queued.clip.id))
+                .unwrap(),
+            None
+        );
     }
 }
