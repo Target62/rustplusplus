@@ -1,0 +1,8 @@
+{
+  "bitrate_kbps": 160,
+  "channels": 2,
+  "codec": "aac",
+  "index": 0,
+  "role": "mix",
+  "sample_rate": 48000
+}

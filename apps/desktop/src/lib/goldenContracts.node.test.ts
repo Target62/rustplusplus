@@ -43,7 +43,7 @@ const MIRRORED: [RegExp, Validator][] = [
   // clip/
   [/^clip\/audio_codec_\w+\.json$/, S.audioCodec],
   [/^clip\/audio_role_\w+\.json$/, S.audioRole],
-  [/^clip\/audio_track_info\.json$/, S.audioTrackS],
+  [/^clip\/audio_track_info(_\w+)?\.json$/, S.audioTrackS],
   [/^clip\/clip_metadata_\w+\.json$/, S.clipMetadata],
   [/^clip\/match_context(_\w+)?\.json$/, S.matchContextS],
   [/^clip\/upload_status_\w+\.json$/, S.uploadStatus],

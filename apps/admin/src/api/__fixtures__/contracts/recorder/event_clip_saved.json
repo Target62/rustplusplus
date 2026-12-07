@@ -6,7 +6,10 @@
       "codec": "aac",
       "index": 1,
       "role": "microphone",
-      "sample_rate": 48000
+      "sample_rate": 48000,
+      "sources": [
+        "microphone"
+      ]
     }
   ],
   "clip_id": "01920000-0000-7000-8000-000000000c11",

@@ -94,6 +94,11 @@ export interface AudioTrackInfo {
   sample_rate: number;
   channels: number;
   bitrate_kbps: number;
+  /**
+   * What was mixed into this track (SEC-201, ADR-0013 amendment). Absent on
+   * older clips: a `mix` track without it may contain voice or microphone.
+   */
+  sources?: AudioRole[] | null;
 }
 
 export interface MatchContext {
