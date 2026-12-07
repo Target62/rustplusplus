@@ -159,4 +159,4 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.39 77dd3c1: scanner skips boxes by length up to the object size; `moov` buffer cap 16 MiB) F-66 SEC-305 follow-up: non-faststart MP4s are checked (Agent 08)
 - ✅ (T2.39 9f2a27e: `csl-api recheck-file-audio [LIMIT]`, separate recheck flag, sha256 state untouched; runbook in docs/release/ops-alerting.md) F-67 file audio check for clips verified before T2.35 (Agents 08/13) — ops: run once after deploy
 - ☐ F-68 Optional: show the file-audio recheck backlog in `GET /v1/admin/storage` (additive contract field) (Agents 01/08/09)
-- ☐ F-69 Windows CI: a `cargo check --target x86_64-pc-windows-msvc` job for crates on reqwest 0.13 (`aws-lc-sys` needs a Windows C toolchain; not buildable in the Linux container) (Agent 13)
+- ⏸ (needs the user's go-ahead: the CI-workflow change was blocked by the session's permission check on 2026-12-07; not retried) F-69 Windows CI: a `cargo check --target x86_64-pc-windows-msvc` job for crates on reqwest 0.13 (`aws-lc-sys` needs a Windows C toolchain; not buildable in the Linux container) (Agent 13)
