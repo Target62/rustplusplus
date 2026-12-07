@@ -92,7 +92,7 @@ the same device flow.
 | `CSL_MAINT_SHA256_INTERVAL_S` / `CSL_MAINT_SHA256_BATCH` | no | 60 / 20 | F-27 sha256 verifier: run interval (`0` disables) and clips per run (`src/verifier.rs`) |
 | `CSL_MAINT_SHA256_MAX_BYTES` | no | 21474836480 (20 GiB) | Object bytes hashed per run (≥ 1 MiB; the first clip is always taken) |
 | `CSL_MAINT_SHA256_CONCURRENCY` / `CSL_MAINT_SHA256_MAX_ATTEMPTS` | no | 2 / 5 | Objects streamed at once (1..=16); claims before a failing clip becomes `error` (1..=100) |
-| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600; at most 60 with `CSL_CLUSTER_MODE=postgres`); revocations on the same instance are pushed at once (F-31) |
+| `CSL_WS_REVALIDATE_S` | no | 60 | Backstop re-check of a socket's session (1..=3600; at most 60 with `CSL_CLUSTER_MODE=postgres`); revocations are pushed at once (F-31; in `postgres` mode through the `LISTEN/NOTIFY` bus to every instance, so the re-check is the backstop for a lost notification and for family expiry) |
 | `CSL_TRUSTED_PROXIES`, `CSL_CLIENT_IP_HEADER` | no | none | Trusted proxy CIDRs / edge client-IP header (`src/ratelimit.rs`) |
 | `CSL_QUOTA_*`, `CSL_DAILY_UPLOAD_*`, `CSL_RL_UPLOAD_*` | no | see `src/quota.rs` | Upload quota tiers and per-user upload limits |
 | `CSL_RETENTION_*`, `CSL_CLIP_OBJECT_LIFETIME_DAYS` | no | see `src/account.rs` | Retention periods in days (`0` disables a rule) |
@@ -124,10 +124,13 @@ cargo clippy -p csl-api -p csl-localdb --all-targets -- -D warnings
 
 ## Operations notes
 
-* Single instance assumption: rate limiting, the realtime hub and the highlight engine are
-  in-process. Path to several instances (F-08d): see the module docs of `src/hub.rs`
-  (Postgres `LISTEN/NOTIFY` fan-out behind `Hub::send`/`send_staff`, shared rate limiter, one
-  highlight engine owner per game server via advisory lock, `CSL_AUTO_MIGRATE=false` + migrate job).
+* Deployment modes (ADR-0018, `CSL_CLUSTER_MODE`; see API.md §1 "Deployment modes"): `single`
+  (default) keeps the realtime hub, the highlight engine and the maintenance jobs in the one
+  process; `postgres` shares realtime events over a `LISTEN/NOTIFY` bus and elects one engine
+  leader and one maintenance leader. **Run exactly one instance in either mode until ADR-0018
+  phase 3.** Rate limits and socket caps stay per instance in both modes (Decision 3: ADR-0018
+  rejected a shared limiter; with N instances a client gets up to N x each budget, accepted for
+  N <= 3). Module docs: `src/hub.rs`, `src/cluster/`.
 * ADR-0018 phase 0 (T2.86): the schema for several instances exists (`realtime_outbox`,
   `api_instances` UNLOGGED, `engine_stats_snapshots`, `maintenance_runs`, and the partial index
   `highlights_push_created_idx`), but `single` mode (the default; exactly one instance) never
@@ -175,22 +178,23 @@ creation, rotation and leak response, and the alert actions. Poll every 60 s and
 | signal | source | recommended alert |
 |---|---|---|
 | verifier not running / backlog | `GET /v1/admin/storage` `sha256_oldest_pending_at` (age = now - value) | warn when age > 10 min, page when > 30 min (the verifier runs every 60 s; large clips take minutes). `sha256_pending` growing for 30 min while the age grows too confirms it |
-| maintenance job panics | `GET /v1/admin/storage` `maintenance_job_panics` (since process start; resets on restart) | warn on any increase (the job retries at its next interval; the cause is in the `error` log, message "maintenance job panicked"); page on 3 or more within 1 h |
+| maintenance job panics | `GET /v1/admin/storage` `maintenance_job_panics` (since process start; resets on restart; in `postgres` mode summed over the live instances, in `single` the process's own count) | warn on any increase (the job retries at its next interval; the cause is in the `error` log, message "maintenance job panicked"); page on 3 or more within 1 h |
 | dropped stale telemetry | `GET /v1/admin/stats/telemetry` `totals.ignored_stale` (and per `servers[]`) | warn on any increase (those highlights are lost; a dropped `match_started` loses the match); page when the 15-minute increase exceeds 1 % of `received` |
 | clock skew | same, `totals.ignored_clock` | warn on any sustained increase (a game server clock is wrong) |
 
 `GET /v1/admin/stats/telemetry` is **delayed** (SEC-307, ADR-0012/0012a): per-server counters
 and `pending` would show an admin, mid-round, that something just happened on a given server, so
 the endpoint serves the newest snapshot that is at least 60 s old (a snapshot is taken at most
-every 15 s, on a request; values are therefore 60 to 75 s behind, or as old as the previous poll
-for a rare poller). Before the first snapshot is 60 s old, the answer is empty (zero totals, no
+every 15 s, on a request; values are therefore 60 to 75 s behind in `single` mode and 60 to 85 s in `postgres` mode (the
+stats are read through a 5 s cache), or as old as the previous poll for a rare poller). Before the first snapshot is 60 s old, the answer is empty (zero totals, no
 servers). Alert rules are unaffected apart from that lag. `EngineSink::live_stats` is for tests.
 
 Shutdown (SEC-308): once the shutdown signal fires, open realtime sockets get
 `Goodbye { server_shutdown }` and new `GET /v1/realtime` upgrades are answered `503` with
 `Retry-After`.
 
-`ignored_*` counters are process-local (F-08d): with several API instances sum the per-instance
-values and treat a decrease as a restart. `contains_private_audio` on admin queue items is not an
+The `ignored_*` counters are the process's own in `single` mode and cluster-wide in `postgres`
+mode (ADR-0018; the restore replay of a new engine leader is excluded from them); treat a
+decrease as a restart or a leader change. `contains_private_audio` on admin queue items is not an
 alert: it marks clips staff should review before publishing (ADR-0013); the same registrations
 are logged at warn ("audio tracks that may contain voice or microphone audio").

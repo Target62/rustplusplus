@@ -373,6 +373,8 @@ pub struct ClusterStatus {
     clock_skew_ns: AtomicU64,
     #[cfg(debug_assertions)]
     drop_echoes: AtomicBool,
+    #[cfg(debug_assertions)]
+    check_lease_pause: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 
     prio_tx: mpsc::Sender<Vec<Uuid>>,
     fifo_tx: mpsc::Sender<Queued>,
@@ -719,6 +721,30 @@ impl ClusterStatus {
         self.submit(OpKind::TestSql(sql.to_owned()))
             .await
             .map(|_| ())
+    }
+
+    /// DEV/TEST ONLY (R105-08): arm a pause between the demotion signal and `demote_all` of the
+    /// next `check_lease` demotion. Returns the sender that releases it.
+    #[cfg(debug_assertions)]
+    pub fn test_pause_check_lease(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self
+            .check_lease_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(rx);
+        tx
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_lease_pause_point(&self) {
+        let rx = self
+            .check_lease_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(rx) = rx {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
     }
 
     /// DEV/TEST ONLY: make the leader task panic at its next heartbeat tick.
@@ -1221,8 +1247,13 @@ impl ClusterStatus {
             return Err(LeaderError::NotLeader(role.name()));
         }
         if !self.lease_fresh() {
-            self.demote_all("lease heartbeat older than the lease limit");
+            // R105-08: signal first, then demote. A tick that runs between the two steps either
+            // still sees the roles held (no election) or, once they are cleared, already sees
+            // the signal (`has_changed`) and never elects on the session that is going away.
             self.demote_tx.send_modify(|g| *g += 1);
+            #[cfg(debug_assertions)]
+            self.check_lease_pause_point();
+            self.demote_all("lease heartbeat older than the lease limit");
             return Err(LeaderError::LeaseExpired);
         }
         Ok(())
@@ -1318,10 +1349,20 @@ impl ClusterStatus {
         let mut backoff = self.cfg.backoff_start;
         loop {
             let app = format!("{LEADER_APPLICATION_NAME}-{}", short(self.bus.instance()));
-            let conn = tokio::select! {
-                biased;
-                () = super::stopped(&mut stop) => return,
-                c = self.connect_leader(&app) => c,
+            // R102-10: a fenced write that arrives while the session is being set up is
+            // answered at once with a retryable error, never queued behind the connect.
+            let connect = self.connect_leader(&app);
+            tokio::pin!(connect);
+            let conn = loop {
+                tokio::select! {
+                    biased;
+                    () = super::stopped(&mut stop) => return,
+                    c = &mut connect => break c,
+                    op = ops.recv() => match op {
+                        Some(op) => reject_op(op),
+                        None => return,
+                    },
+                }
             };
             let why = match conn {
                 Ok(conn) => {
@@ -1438,7 +1479,17 @@ impl ClusterStatus {
                 self.leader_closed(conn, true).await;
                 return SessionEnd::Stopped;
             }
-            _ = tokio::time::timeout(self.cfg.connect_timeout, self.until_listening()) => {}
+            () = async {
+                let wait = tokio::time::timeout(self.cfg.connect_timeout, self.until_listening());
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut wait => break,
+                        Some(op) = ops.recv() => reject_op(op),
+                    }
+                }
+            } => {}
         }
         let mut tick = tokio::time::interval_at(Instant::now(), self.cfg.hb_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2619,6 +2670,8 @@ impl Cluster {
             clock_skew_ns: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             drop_echoes: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            check_lease_pause: Mutex::new(None),
             prio_tx,
             fifo_tx,
             listener_sessions: AtomicU64::new(0),
@@ -2738,4 +2791,11 @@ impl Cluster {
             .execute(&self.status.pool)
             .await;
     }
+}
+
+/// R102-10: answer a fenced write that reached the leader task while no session is established.
+fn reject_op(op: LeaderOp) {
+    let _ = op
+        .reply
+        .send(Err(LeaderError::NotLeader("any (no leader session)")));
 }
