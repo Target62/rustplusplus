@@ -300,3 +300,40 @@ Run the gate on the first real deployment before setting `CSL_REFRESH_GRACE_S=60
 
 ### Outstanding issues
 None. Dependencies on other agents: none.
+
+## 2026-12-07 - T2.65 (F-78): one crash folder
+
+### Tasks completed
+* `apps/desktop/src-tauri/windows/installer-hooks.nsh`: WER `DumpFolder` changed from `...\crashdumps` to
+  `%LOCALAPPDATA%\CSL Capture\crashes`, matching `crash_dir()` in `crates/csl-capture/src/crash.rs`. No Rust change.
+* Uninstall review: `NSIS_HOOK_POSTUNINSTALL` deletes the whole `LocalDumps\csl-recorder.exe` key (covers
+  DumpFolder/DumpCount/DumpType, all added by POSTINSTALL, both guarded by `AllUsers`). It never deletes crash
+  files; this is now stated in the hook comments and in the doc.
+* `docs/release/crash-reporting.md` rewritten to the actual state (panic report, in-process minidump, WER fallback
+  for fast-fail/abort on per-machine installs, one folder, local only, no upload) with file references and a
+  "Not built yet" list. `docs/release/tauri-bundle-config.md`: same folder fix, and "in-process handler required"
+  reworded as implemented.
+* Release checklist (`release-checklist.md` lines 23, 75, 94): generic, no folder name; consistent, unchanged.
+
+### Findings
+* Desktop does not open/list the crash folder: `FolderKind` is `clips|logs|data` (`contracts_ext.rs:127`,
+  `commands.rs:230`, `contracts.ts:598`); Settings only shows the crash count. Nothing mismatches.
+* WER dumps are named `csl-recorder.exe.<pid>.dmp`; `prune()` only matches `crash-*`, so WER files are rotated by
+  WER (`DumpCount` 5) only, not by the 10 files / 100 MB cap.
+
+### Tests performed
+No NSIS toolchain and no Windows host here: review only, nothing compiled or run. The hook change is a string
+literal plus comments. `grep crashdumps` over the repo now hits only the privacy inventory (not my area).
+
+### Outstanding issues
+* Installer hook still untested on Windows.
+
+### Dependencies on other agents
+* Agent 07: add `Crashes` to `FolderKind` (resolve via `csl_capture::crash::crash_dir()`), an "Open crash folder"
+  button in Settings, and optionally link it from the "recorder stopped unexpectedly" notice.
+* Lead / privacy owner: `docs/security/privacy-data-inventory.md` item 19 still says `...\crashes\ (+ ...\crashdumps via WER)`
+  and "design: 5 files / 100 MB"; should say one folder `crashes`, in-process rotation 10 files / 100 MB, WER 5 dumps.
+* Agent 02: none (folder name already `crashes`).
+
+### Recommended next steps
+Verify on a Windows per-machine install that a forced `abort()` in the recorder yields a dump in `crashes`.
