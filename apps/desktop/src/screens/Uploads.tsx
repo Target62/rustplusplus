@@ -142,13 +142,23 @@ function UploadRow({
       </a>
       <div className="upload-row__main">
         <div className="upload-row__head">
-          <p className="upload-row__title">{clip.title}</p>
+          <p className="upload-row__title" title={clip.title}>
+            {clip.title}
+          </p>
           <UploadIndicator status={u} issue={issue} />
         </div>
         {u.type === 'uploaded' ? (
           <p className="upload-row__meta subtle">
             {formatBytes(clip.size_bytes)} · uploaded {formatRelative(u.uploaded_at)}
           </p>
+        ) : isRejected(issue) && issue ? (
+          // Nothing is in flight: no progress bar, just what happened and why.
+          <>
+            <p className="upload-row__meta subtle tabular">
+              {formatBytes(clip.size_bytes)} · not in CSL Capture cloud
+            </p>
+            <UploadNote issue={issue} />
+          </>
         ) : (
           <>
             <ProgressBar
