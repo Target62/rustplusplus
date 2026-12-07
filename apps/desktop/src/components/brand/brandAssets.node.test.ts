@@ -4,9 +4,12 @@
  */
 import {
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,7 +18,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BRAND_ASSETS, MAX_ART_BYTES, isWebp, readBrandArt } from '../../../vite.config';
+import {
+  BRAND_ASSETS,
+  BRAND_OUT_DIR,
+  MAX_ART_BYTES,
+  isWebp,
+  readBrandArt,
+  writeBrandArt,
+} from '../../../vite.config';
 import { FORMAT_BANNERS, LEAGUE_BACKGROUND, MAP_ART, OPERATOR_ART } from './assets';
 import { TIER_ART } from './TierBadge';
 
@@ -102,5 +112,96 @@ describe('brand copy hardening (SEC-215)', () => {
     const big = Buffer.concat([webp(), Buffer.alloc(MAX_ART_BYTES)]);
     writeFileSync(join(art, 'maps', 'big.webp'), big);
     expect(() => readBrandArt('maps/big.webp', art)).toThrow(/must be <=/);
+  });
+});
+
+describe('brand copy destination (SEC-310)', () => {
+  let dir = '';
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = '';
+  });
+
+  const art = Buffer.from('RIFF\u0000\u0000\u0000\u0000WEBP the copied art', 'latin1');
+
+  /** `<tmp>/app` (the build's app folder) and `<tmp>/victim.txt` outside of it. */
+  function setup() {
+    dir = mkdtempSync(join(tmpdir(), 'csl-brand-out-'));
+    const app = join(dir, 'app');
+    mkdirSync(app);
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'must stay untouched');
+    return { app, victim };
+  }
+  const dest = (app: string, name: string) => join(app, BRAND_OUT_DIR, name);
+
+  it('creates the folders and writes the file', () => {
+    const { app } = setup();
+    writeBrandArt(app, `${BRAND_OUT_DIR}/ranks/rank-gold.webp`, art);
+    expect(readFileSync(dest(app, 'ranks/rank-gold.webp'))).toEqual(art);
+    // A second build replaces its own earlier copy.
+    writeBrandArt(app, `${BRAND_OUT_DIR}/ranks/rank-gold.webp`, Buffer.from('RIFF....WEBP v2'));
+    expect(readFileSync(dest(app, 'ranks/rank-gold.webp'), 'latin1')).toBe('RIFF....WEBP v2');
+  });
+
+  it('replaces a symlink at the destination and never writes through it', () => {
+    const { app, victim } = setup();
+    mkdirSync(join(app, BRAND_OUT_DIR), { recursive: true });
+    symlinkSync(victim, dest(app, 'map-gobi.webp'));
+    writeBrandArt(app, `${BRAND_OUT_DIR}/map-gobi.webp`, art);
+    expect(readFileSync(victim, 'utf8')).toBe('must stay untouched');
+    expect(lstatSync(dest(app, 'map-gobi.webp')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(dest(app, 'map-gobi.webp'))).toEqual(art);
+  });
+
+  it('replaces a dangling symlink without creating its target', () => {
+    const { app } = setup();
+    mkdirSync(join(app, BRAND_OUT_DIR), { recursive: true });
+    const target = join(dir, 'created-elsewhere.webp');
+    symlinkSync(target, dest(app, 'map-gobi.webp'));
+    writeBrandArt(app, `${BRAND_OUT_DIR}/map-gobi.webp`, art);
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(dest(app, 'map-gobi.webp'))).toEqual(art);
+  });
+
+  it('does not change a file the destination is hard-linked to', () => {
+    const { app, victim } = setup();
+    mkdirSync(join(app, BRAND_OUT_DIR), { recursive: true });
+    linkSync(victim, dest(app, 'map-gobi.webp'));
+    writeBrandArt(app, `${BRAND_OUT_DIR}/map-gobi.webp`, art);
+    expect(readFileSync(victim, 'utf8')).toBe('must stay untouched');
+    expect(readFileSync(dest(app, 'map-gobi.webp'))).toEqual(art);
+  });
+
+  it('refuses a linked folder on the way and a destination that is not a file', () => {
+    const { app, victim } = setup();
+    // public/brand itself is a link to a folder outside the app.
+    mkdirSync(join(app, 'public'));
+    const outside = join(dir, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, join(app, BRAND_OUT_DIR));
+    expect(() => writeBrandArt(app, `${BRAND_OUT_DIR}/map-gobi.webp`, art)).toThrow(
+      /must be a real folder, not a link/,
+    );
+    expect(readdirSync(outside)).toEqual([]);
+    rmSync(join(app, BRAND_OUT_DIR));
+    // A folder where the file goes.
+    mkdirSync(dest(app, 'map-gobi.webp'), { recursive: true });
+    expect(() => writeBrandArt(app, `${BRAND_OUT_DIR}/map-gobi.webp`, art)).toThrow(
+      /not a regular file/,
+    );
+    // Paths that would leave the folder.
+    expect(() => writeBrandArt(app, '../victim.txt', art)).toThrow(/plain relative path/);
+    expect(() => writeBrandArt(app, victim, art)).toThrow(/plain relative path/);
+    expect(readFileSync(victim, 'utf8')).toBe('must stay untouched');
+  });
+
+  it('every copied name is a plain relative path under public/brand', () => {
+    for (const name of Object.keys(BRAND_ASSETS)) {
+      expect(
+        name.split('/').every((p) => p !== '' && p !== '.' && p !== '..'),
+        name,
+      ).toBe(true);
+    }
   });
 });
