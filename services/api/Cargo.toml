@@ -38,11 +38,10 @@ futures-util = "0.3"
 hex = "0.4"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "json", "derive"] }
 tokio = { version = "1", features = ["full"] }
-tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "limit", "timeout", "set-header", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
@@ -51,6 +50,8 @@ subtle = "2"
 [dev-dependencies]
 tokio-tungstenite = "0.29"
 http-body-util = "0.1"
+# Tests post HTML forms (login confirmation); the server itself never does.
+reqwest = { version = "0.13", default-features = false, features = ["form"] }
 
 [lints]
 workspace = true
