@@ -1,7 +1,7 @@
 # Security & Anti-Cheat
 
-Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06), status update after T2.13a
-2026-12-07; open items below and in `docs/reviews/security-2026-12-round2.md`. Companion documents:
+Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06), round 3 done 2026-12-07 at
+`bd37e77`; open items below and in `docs/reviews/security-2026-12-round3.md`. Companion documents:
 `docs/security/anti-cheat-analysis.md`, `docs/security/privacy-data-inventory.md`.
 
 ## Anti-cheat compatibility (Easy Anti-Cheat)
@@ -27,13 +27,13 @@ Owner: Agent 11. Status: audits round 1 and round 2 done (2026-12-06), status up
 | Realtime socket | Token in URLs/logs; socket floods | Token only in `Sec-WebSocket-Protocol` (or `Authorization`), `?access_token=` refused (SEC-013); upgrade rate limits per IP (before auth) and per user, concurrent socket caps per user and per IP (SEC-021) |
 | Steam login | OpenID spoofing | Server-side `check_authentication`, strict `openid.return_to`/realm checks, claimed_id regex |
 | Admin dashboard | Privilege escalation | RBAC enforced server-side on every route; audit log |
-| Local IPC | Other local users talking to recorder | Named pipe ACL to current user SID, remote clients rejected, single instance, 1 MiB frame limit; peer-PID checks still to add (SEC-205) |
-| Desktop WebView | XSS → local file/command abuse | Strict CSP, no FS/shell/HTTP JS APIs, commands take ids/enums not paths, asset scope = clips folder (SEC-206/210 open) |
+| Local IPC | Other local users or processes talking to the recorder | Named pipe DACL `GRGW` for the current user SID only, remote clients rejected, single instance, 1 MiB frame limit; the recorder accepts only its supervisor (client PID = `--parent-pid`, same session, created before the recorder) and the desktop accepts only the recorder it spawned (`GetNamedPipeServerProcessId`, `Hello.pid`); CSPRNG session id; `ClipSaved` paths are untrusted (SEC-205, verified statically; Windows run pending) |
+| Desktop WebView | XSS → local file/command abuse | Strict CSP, no FS/shell/HTTP JS APIs, commands take ids/enums not paths; asset scope = the current clips folder only (old folder forbidden, SEC-210); clips folder must be a local, non-UNC, non-device folder and the recorder confines `SaveClip` to it (`--clips-root`, SEC-206); server-supplied URLs checked (https, API origin / allowed storage hosts, no redirects, SEC-211) |
 | Uploads | Storage abuse | Size caps, per-user quota, rate limits, content-type pinning; global in-flight cap reserved in a short transaction, provider call outside any lock (M-1); thumbnails must be 128 B..512 KiB with a JPEG SOI + JFIF/Exif header, checked server-side by ranged read, and are deleted with a quarantined clip (SEC-209) |
 | Upload content | Client uploads bytes other than the ones it declared (`sha256`), e.g. a polyglot behind an MP4 header | At complete: part plan, size, MP4 header sniff (F-25). After: async verifier streams the object into SHA-256; mismatch → quarantine (object deleted, hidden from staff views and downloads, audit `clip.quarantine`, owner notified) (F-27). **`sha256` is client-declared until `sha256_verification = verified`**; do not rely on it before |
 | Revoked sessions | A stolen/revoked token keeps an open WebSocket | Logout, refresh reuse, role change and account deletion push `Goodbye{session_revoked}` to the session's sockets at once (in-process; other instances: periodic re-check, `CSL_WS_REVALIDATE_S`, default 60 s) (F-31). A socket also closes with `Goodbye{token_expired}` when the access token it was opened with expires (≤ 15 min; per-socket timer, F-45), so a leaked access token cannot keep a socket open past its lifetime |
-| Privacy | Voice/mic recorded unintentionally | Voice/mic off by default and not mixed (ADR-0013); Voice/Mic tracks stripped on upload unless opted in (gap: voice in the Mix, SEC-201); auto-upload off by default; local paths never sent; account export/deletion |
-| Supply chain | Malicious deps | cargo-audit, cargo-deny, pnpm audit in CI (non-blocking; desktop lockfile not yet covered, SEC-203); lockfiles committed |
+| Privacy | Voice/mic recorded unintentionally | Voice/mic off by default and not mixed (ADR-0013); the Mix is self-describing (`sources`, `hdlr` names) and the upload gate decides from the file, fails closed (SEC-201 fixed); staff see `contains_private_audio`; **gap SEC-301**: the Game track's system-loopback fallback carries Discord/other apps but is labelled Game only; **gaps SEC-302/303**: the upload queue is not bound to the account and ignores a withdrawn voice opt-in; auto-upload off by default; local paths never sent; account export/deletion |
+| Supply chain | Malicious deps | cargo-audit (root and desktop locks), cargo-deny (desktop without ignores), pnpm audit in a blocking CI job (SEC-203 fixed); lockfiles committed |
 
 Clip `sha256` trust (T2.9): the backend never sees clip bytes (direct-to-R2 multipart
 uploads), so the `sha256` in `ClipMetadata` is **what the client declared** until the
@@ -57,26 +57,27 @@ default 90 d) and the `matches`/`match_teams`/`match_players`/`rounds` rosters a
 retention rule yet: lead/CSL decision, see privacy-data-inventory rows 7/10/21). The export
 (`GET /v1/me/export`, format 2, SEC-208) lists those matches and the number of telemetry events.
 
-## Open findings summary (2026-12-07, after T2.13a at `d738d1f`)
+## Open findings summary (2026-12-07, round 3 at `bd37e77`)
 
-Detail and evidence: `docs/reviews/security-2026-12-round2.md` (see "Status update 2026-12-07").
-Re-verified with tests on 2026-12-07 (security_round1/round2, telemetry_realtime, e2e strict):
-SEC-013, 202, 208, 209, 219 **fixed**; SEC-204, 207, 021 **partly fixed**. Items marked "not
-re-checked" below are as reported on 2026-12-06 and have not changed in this task.
+Detail and evidence: `docs/reviews/security-2026-12-round3.md` (round-2 items re-verified against
+the code; tests listed in its §5). Windows-only controls (SEC-205 pipe peers, SEC-206 drive checks,
+SEC-301) are verified statically only; the hardware checklist is in round 3 §6.
 
 | Status | Findings | What is left |
 |---|---|---|
-| Open, Medium | SEC-201 (voice in the Mix reaches uploads; desktop, Agent 07), SEC-203 (desktop lockfile with known advisories, CI audits only the root lock; Agents 07/13) | not re-checked; SEC-201 and SEC-203 are the release blockers listed in the round-2 report |
-| Partly fixed | SEC-204 (server step-up done; desktop has an error message only, no re-sign-in flow) | Agent 07 |
-| Partly fixed | SEC-207 (highlights erased, editor anonymised; telemetry 90 d and match rosters/results kept on purpose; **no retention rule for rosters/results, CSL decision pending, F-46**; desktop delete copy `Settings.tsx:1318` does not mention kept match records) | CSL decision; Agent 07 copy |
-| Partly fixed | SEC-021 (rate limits and per-user/per-IP socket caps in place; a socket outlives the 15-min access token until the session is revoked or expires; caps are per process, F-08d; desktop does not back off on 429) | decision for the lead; Agents 08/07 |
-| Partly fixed (round 1) | SEC-005 (device-code phishing), SEC-017 (uploader URL checks), SEC-029 (tfstate) | not re-checked |
-| Open, Low/Info | SEC-205 (named-pipe peer PID), SEC-206 (UNC save paths), SEC-210 … SEC-218, SEC-019, SEC-027 | not re-checked |
-| Fixed since round 2 | SEC-013, SEC-202, SEC-208, SEC-209, SEC-219 | covered by `services/api/tests/security_round2.rs`, `telemetry_realtime.rs`, e2e |
+| **Open, Medium: release blocker (pilot)** | SEC-301: Game audio falls back to system loopback (all apps, including Discord) and is labelled Game only, so it passes the SEC-201 upload gate with default settings | Agent 03 (classify errors, stamp `{game, voice}` or make the fallback opt-in), Agent 02 (handler name), Agent 07 (UI) |
+| Open, Low (fix before the first public build) | SEC-302 (upload queue not bound to the account: survives sign-out and account deletion, uploads into the next account), SEC-303 (turning "Upload voice tracks" off does not stop uploads already queued with voice) | Agents 07, 06 |
+| Open, Info | SEC-304 … SEC-313 (SEC-211 wiring/wildcard, client-declared voice flag, admin badge, live engine counters, shutdown gap, activation timeout, brand-copy destination, partner claim on file, old refresh family after re-login, contract private-role rule), SEC-213, 217, 218 | see round 3 §2 |
+| Partly fixed | SEC-207 (roster/result retention: CSL decision, F-46), SEC-021 (caps per process, F-08d), SEC-027 (timeout path, SEC-309), SEC-005, SEC-029 | lead/CSL; Agents 08, 03 |
+| Fixed in T2.13b–T2.19 (verified in round 3) | SEC-201 (designed path), 203, 204, 205, 206/011, 210, 211/017, 212, 214, 215, 216, 019; earlier: 013, 202, 208, 209, 219 | covered by `security_round2/3` (integration and csl-api), `telemetry_realtime`, `t215`/`t217_backend`, crate unit tests |
+
+Hard rules re-checked: no game-memory access, injection, hooks or synthetic input in any product
+crate (pinned by `security_round3::sec3_ok_hard_rules_*`); the recorder opens no handle to the game;
+the installer and bundle texts carry "not affiliated with or endorsed by Facepunch Studios or Easy
+Anti-Cheat" and no approval wording (pinned). **We do not claim EAC/Facepunch approval.**
 
 Residual notes: the thumbnail check reads the first 11 bytes only (JPEG SOI + JFIF/Exif), so it is
-a type check, not content validation (the bytes are served as `image/jpeg` only, SEC-014); only the
-QA e2e exercises a staff WebSocket (no in-crate test yet); the export lists the number of telemetry
-events, not the events.
+a type check, not content validation (the bytes are served as `image/jpeg` only, SEC-014); the
+export lists the number of telemetry events, not the events.
 
 Findings log: `docs/reviews/security-*.md`.

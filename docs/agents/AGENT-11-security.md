@@ -278,3 +278,81 @@ Flaky test observed (not in my area): the first `cargo test --workspace` run fai
 
 ### Recommended next steps
 Fix SEC-201 and SEC-203 (release blockers), then a round 3 after the desktop changes.
+
+## 2026-12-07 — T3.1c security review round 3
+
+### Tasks completed
+* Verified each round-2 fix against the code at `bd37e77` (not the reports), with file:line
+  evidence in `docs/reviews/security-2026-12-round3.md` §1.
+  * **Fixed:** SEC-201 (designed path, end to end: recorder `sources` → desktop file-based gate,
+    fail closed → server `contains_private_audio`), 202, 203, 204, 205 (static), 206/011, 208,
+    209, 210, 211/017, 212, 214, 215 (both apps), 216, 219, 019.
+  * **Partly fixed:** SEC-207 (CSL retention decision), SEC-021 (per process), SEC-027.
+  * **Unchanged (Info):** SEC-213, 217, 218.
+* `dev-loopback`: only csl-uploader's own `[dev-dependencies]` enables it, and
+  `allow_loopback_http` is cfg-gated, so no release build can carry it. The desktop's own
+  loopback branch needs an http API base, which release builds refuse.
+* Reviewed the new surfaces:
+  * `GET /v1/admin/stats/telemetry`;
+  * the `sha256_verification` filter (bound enum, no injection);
+  * m-8 bounded account deletion (no object lost on cancel);
+  * shutdown goodbyes;
+  * `auth_restored` (no loop; cross-account leak = SEC-302);
+  * the NSIS and partner wording (no EAC/Facepunch claim);
+  * the brand-art copy.
+* New findings:
+  * **SEC-301 Medium, pilot blocker:** Game audio falls back to system loopback, which captures
+    Discord, but it is labelled Game only, so it passes every SEC-201 control with default
+    settings.
+  * **SEC-302 Low:** the upload queue is not bound to the account.
+  * **SEC-303 Low:** a withdrawn voice opt-in does not stop uploads that are already queued.
+  * **SEC-304 … SEC-313 Info.**
+* SECURITY.md: threat-model rows and the open-findings summary updated.
+
+### Files created/modified
+* Created `docs/reviews/security-2026-12-round3.md`, `tests/integration/tests/security_round3.rs`.
+* Modified `SECURITY.md`, this report.
+* Commits `49f654b` (tests) and `9711d62` (review, SECURITY.md); this report is a separate commit.
+
+### Tests performed
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: `Finished` (no warnings).
+* `cargo test -p csl-integration-tests --test security_round3`: `ok. 5 passed; 0 failed; 1 ignored`.
+  With `-- --ignored`: `sec3_313_*` FAILED as intended (reproduces SEC-313).
+* `cargo test -p csl-integration-tests --test security_round2 --test security_round1`:
+  `ok. 8 passed` / `ok. 5 passed`.
+* `cargo test -p csl-api` (PG 16, `csl_test`): `security_round1` 16, `security_round2` 12,
+  `telemetry_realtime` 18, `t215_backend` 12 and `t217_backend` 4 passed; 0 failed.
+* `csl-capture` `peer::tests` 1 and `remux_fails_closed_*` 1 passed; `csl-uploader` `url_policy`
+  5 and `e2e_f50` 7 passed.
+* `cargo audit --no-fetch`: root lock 0 vulnerabilities; desktop lock 0 vulnerabilities, 4
+  allowed unmaintained warnings.
+* `check-updater-config.sh`: OK.
+
+### Outstanding issues
+* Windows-only behaviour (pipe peer checks, drive-type checks, the SEC-301 fallback, NSIS pages) is
+  not verified at runtime: hardware checklist items 28–32 in round 3 §6.
+* `cargo deny` and `pnpm audit` were not re-run (they need the network); CI runs them.
+* `docs/security/privacy-data-inventory.md` row 13 should mention the system-loopback fallback
+  (SEC-301). That file was outside this task's owned paths, so I will update it next round.
+
+### Dependencies on other agents
+* **Agent 03 (+02, 07): SEC-301.** Classify only `E_NOTIMPL`/`REGDB_E_CLASSNOTREG`/build check
+  as Unsupported. Stamp system-loopback Game audio `{game, voice}` with a distinct `hdlr` name,
+  or make the fallback opt-in, and show a UI warning.
+* **Agent 07 (+06): SEC-302.** Bind queue items to the account; pause or cancel on sign-out,
+  deletion and revocation. **SEC-303:** re-prepare or cancel queued voice uploads when the opt-in
+  is turned off. **SEC-304:** wire `UrlPolicy::for_api(base, CSL_UPLOAD_HOSTS)`, then
+  `auth_restored()` once SEC-302 is fixed. **SEC-312:** revoke the old family after re-login.
+* **Agent 06: SEC-304.** `compile_error!` on `dev-loopback` in release; pin the R2 account host.
+* **Agent 08:** SEC-305 (derive the voice flag from the file's `hdlr` names in the verifier),
+  SEC-307 (coarsen per-server live counters), SEC-308 (hub `closing` flag).
+* **Agent 09: SEC-306.** Align `mayContainVoice` with `AudioTrackInfo::may_contain`.
+* **Agent 01: SEC-313.** A private role always counts; un-ignore the test.
+* **Agent 03: SEC-309.** Keep the activation params alive on the timeout path.
+* **Agents 07/09: SEC-310** (destination symlink in the brand copy).
+* **Lead/owner/Agent 13: SEC-311.** Written CSL partner confirmation in the release checklist.
+
+### Recommended next steps
+Fix SEC-301 before any pilot, then run checklist items 28–32 on a Windows PC with EAC. Fix
+SEC-302/303 before the first public build. Then do a short round-3 re-check of those three items.
