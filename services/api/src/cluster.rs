@@ -25,16 +25,23 @@
 //!   `CSLSINGL`. A guard connection failure logs `warn` with backoff and never affects serving.
 //!
 //! Phase 1 moves the `postgres`-mode check onto the leader session (the check is
-//! [`single_instance_live`], already here and tested). Phase 2 adds election on that session
-//! and the other `postgres`-mode role handling; the lock keys are defined here once.
+//! [`single_instance_live`], already here and tested). **Phase 2a ([`leader`], [`runtime`])**
+//! adds election, the lease check, the squatter check and the fenced writes on that session,
+//! and the `CSLSINGL` check on it every 60 s; the lock keys are defined here once. In
+//! `postgres` mode `serve` does not start the guard ([`start_guard`], R94-07), so an instance
+//! holds at most `CSL_DB_MAX_CONNECTIONS` + 2 connections (pool, listener, leader session). The
+//! `single`-mode guard sets and `SHOW`-checks the four TCP options of Decision 4 (T2.87 item
+//! 7), so the role locks it holds are released about 25 s after a silent loss of its host.
 
 pub mod bus;
 pub mod handlers;
+pub mod leader;
 pub mod runtime;
 pub mod txn;
 
 pub use bus::{Bus, LocalBus, Message, Notifier, PgBus};
 pub use handlers::{Handlers, StateHandlers};
+pub use leader::{LeaderError, Role, Roles};
 pub use runtime::{Cluster, ClusterConfig, ClusterError, ClusterStatus};
 pub use txn::BusTx;
 
@@ -128,6 +135,7 @@ pub struct GuardStatus {
     conflict_logs: AtomicU64,
     sessions: AtomicU64,
     pid: AtomicI32,
+    tcp_warnings: AtomicU64,
 }
 
 impl GuardStatus {
@@ -164,6 +172,11 @@ impl GuardStatus {
     pub fn backend_pid(&self) -> i32 {
         self.pid.load(Ordering::Relaxed)
     }
+    /// TCP options (Decision 4) that the `SHOW` read-back found 0 or different, summed over
+    /// sessions (T2.87 item 7).
+    pub fn tcp_warnings(&self) -> u64 {
+        self.tcp_warnings.load(Ordering::Relaxed)
+    }
 
     fn session_ended(&self) {
         self.connected.store(false, Ordering::Relaxed);
@@ -183,6 +196,10 @@ pub struct GuardConfig {
     pub url: String,
     /// Period of the lock attempts or checks; [`GUARD_INTERVAL`] in production, shorter in tests.
     pub interval: Duration,
+    /// DEV/TEST ONLY: SQL run right after connecting and before the `SHOW` read-back (a test
+    /// provokes a mismatch with `SET tcp_keepalives_idle = 0`). Compiled out of release builds.
+    #[cfg(debug_assertions)]
+    pub after_connect_sql: Option<String>,
 }
 
 impl GuardConfig {
@@ -191,8 +208,17 @@ impl GuardConfig {
             mode: cfg.cluster_mode,
             url: cfg.session_url().to_owned(),
             interval: GUARD_INTERVAL,
+            #[cfg(debug_assertions)]
+            after_connect_sql: None,
         }
     }
+}
+
+/// The guard of the binary's `serve` path (R94-07): `Some` in `single` mode only. In `postgres`
+/// mode the `CSLSINGL` check runs on the leader session (every 60 s, task 11), so no extra
+/// connection is held and an instance stays within `CSL_DB_MAX_CONNECTIONS` + 2.
+pub fn start_guard(cfg: &Config) -> Option<Guard> {
+    (cfg.cluster_mode == ClusterMode::Single).then(|| Guard::spawn(GuardConfig::from_config(cfg)))
 }
 
 /// The running guard task. Dropping the handle leaves it running; stop it with
@@ -247,7 +273,10 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 async fn connect(url: &str) -> Result<PgConnection, String> {
     let opts = PgConnectOptions::from_str(url)
         .map_err(|_| "the session URL is not a valid PostgreSQL URL".to_owned())?
-        .application_name(GUARD_APPLICATION_NAME);
+        .application_name(GUARD_APPLICATION_NAME)
+        // Decision 4 / T2.87 item 7: the guard holds the role locks of a `single` instance, so
+        // a silent loss of its host must release them as the leader session's are released.
+        .options(leader::TCP_OPTIONS);
     // The error text of a failed connect can carry the host but never the password.
     match tokio::time::timeout(GUARD_CONNECT_TIMEOUT, opts.connect()).await {
         Ok(Ok(c)) => Ok(c),
@@ -303,6 +332,27 @@ async fn session(
             Ok(p) => p,
             Err(e) => return SessionEnd::Failed(e),
         };
+    #[cfg(debug_assertions)]
+    if let Some(sql) = &cfg.after_connect_sql
+        && let Err(e) = timed(sqlx::query(sql).execute(&mut conn)).await
+    {
+        return SessionEnd::Failed(e);
+    }
+    // `SHOW` read-back of the TCP options (warn on a mismatch, never fail: Unix sockets and
+    // some platforms ignore them).
+    match tokio::time::timeout(
+        GUARD_OP_TIMEOUT * 4,
+        leader::check_tcp_settings(&mut conn, "guard"),
+    )
+    .await
+    {
+        Ok(bad) => {
+            status
+                .tcp_warnings
+                .fetch_add(bad.len() as u64, Ordering::Relaxed);
+        }
+        Err(_) => return SessionEnd::Failed("TCP settings read-back timed out".to_owned()),
+    }
     status.pid.store(pid, Ordering::Relaxed);
     status.connected.store(true, Ordering::Relaxed);
     let mut t = tokio::time::interval_at(Instant::now(), cfg.interval);

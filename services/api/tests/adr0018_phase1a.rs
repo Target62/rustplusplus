@@ -61,6 +61,8 @@ fn fast(app: &TestApp) -> ClusterConfig {
     c.connect_timeout = Duration::from_secs(2);
     c.readiness_echo_window = Duration::from_millis(500);
     c.peer_echo_window = Duration::from_secs(5);
+    c.peer_echo_lead = Duration::from_millis(500);
+    c.listener_down_window = Duration::from_millis(500);
     c.instance_upsert = Duration::from_millis(100);
     c.backoff_start = Duration::from_millis(50);
     c.restart_delay = Duration::from_millis(50);
@@ -1269,19 +1271,15 @@ async fn a_half_open_listener_is_detected_and_readiness_follows_the_echo() {
     // B is unaffected.
     assert!(b.status.ready().await);
 
-    // Resume: the listener reconnects and echoes again, but readiness waits for the catch-up.
+    // Resume: the listener reconnects and echoes again. A's own echo is then no longer earlier
+    // than B's by the lead, so condition 2 is false and readiness returns to 200 (T2.99: the
+    // latch never overrides condition 2, R94-02), not later than the first echo.
     let echoes = a.status.echoes();
     rl.paused.store(false, Ordering::SeqCst);
     wait_for("echo after the reconnect", async || {
-        a.status.echoes() > echoes + 1
+        a.status.echoes() > echoes
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !a.status.ready().await,
-        "stays 503 until the catch-up has finished"
-    );
-    assert_eq!(http_ready(&app).await, 503);
     h.block_catch_up.store(false, Ordering::SeqCst);
     wait_for("ready again", async || a.status.ready().await).await;
     assert_eq!(http_ready(&app).await, 200);
