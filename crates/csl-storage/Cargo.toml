@@ -19,11 +19,11 @@ tracing.workspace = true
 rusty-s3 = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 url = "2"
+sha2 = "0.10"
 jiff = { version = "1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 csl-storage = { path = ".", features = ["test-util"] }
 
 [lints]
