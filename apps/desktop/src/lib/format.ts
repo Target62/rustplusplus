@@ -3,6 +3,7 @@ import type {
   AudioTrackInfo,
   ClipMetadata,
   HighlightKind,
+  LatencyHistogram,
   Region,
   RecorderState,
   TeamFormat,
@@ -45,6 +46,43 @@ export function formatRate(bytesPerSec: number): string {
 export function formatKbps(kbps: number): string {
   if (kbps === 0) return 'Unlimited';
   return kbps >= 1000 ? `${(kbps / 1000).toFixed(kbps % 1000 === 0 ? 0 : 1)} Mbps` : `${kbps} kbps`;
+}
+
+/**
+ * Microseconds as milliseconds with one decimal: 1_790 → "1.8 ms", 4_000 → "4.0 ms". A non-zero
+ * value that would round to zero reads "<0.1 ms" rather than a misleading "0.0 ms".
+ */
+export function formatLatencyUs(us: number): string {
+  if (!Number.isFinite(us) || us <= 0) return '0.0 ms';
+  // Integer tenths first: avoids toFixed's binary rounding (e.g. 1.05 → "1.0").
+  const tenths = Math.round(us / 100);
+  if (tenths === 0) return '<0.1 ms';
+  return `${(tenths / 10).toFixed(1)} ms`;
+}
+
+/**
+ * P-H4 encode latency percentiles: "p50 1.8 ms · p95 3.1 ms · p99 4.0 ms". "—" when the recorder
+ * sent none (no frame encoded in the window, or an older recorder) or the values break the
+ * documented invariants (ordered percentiles, at least one sample), which the contract says to
+ * show as unavailable.
+ */
+export function formatLatencyHistogram(h: LatencyHistogram | null | undefined): string {
+  if (!h) return '—';
+  const { p50_us, p95_us, p99_us, max_us, samples } = h;
+  const values = [p50_us, p95_us, p99_us, max_us];
+  const consistent =
+    Number.isFinite(samples) &&
+    samples >= 1 &&
+    values.every((v) => Number.isFinite(v) && v >= 0) &&
+    p50_us <= p95_us &&
+    p95_us <= p99_us &&
+    p99_us <= max_us;
+  if (!consistent) return '—';
+  return [
+    `p50 ${formatLatencyUs(p50_us)}`,
+    `p95 ${formatLatencyUs(p95_us)}`,
+    `p99 ${formatLatencyUs(p99_us)}`,
+  ].join(' · ');
 }
 
 export function formatEta(remainingBytes: number, bytesPerSec: number): string {

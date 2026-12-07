@@ -7,6 +7,8 @@ import {
   formatDuration,
   formatEta,
   formatKbps,
+  formatLatencyHistogram,
+  formatLatencyUs,
   formatRelative,
   kindLabel,
   trackVoiceNote,
@@ -14,6 +16,43 @@ import {
   splitEncoder,
 } from './format';
 import type { AudioTrackInfo } from './contracts';
+
+describe('encode latency (P-H4)', () => {
+  it('formats microseconds as milliseconds with one decimal', () => {
+    expect(formatLatencyUs(1_790)).toBe('1.8 ms');
+    expect(formatLatencyUs(3_120)).toBe('3.1 ms');
+    expect(formatLatencyUs(4_000)).toBe('4.0 ms');
+    expect(formatLatencyUs(1_050)).toBe('1.1 ms');
+    expect(formatLatencyUs(1_049)).toBe('1.0 ms');
+    expect(formatLatencyUs(12_345)).toBe('12.3 ms');
+    expect(formatLatencyUs(50)).toBe('0.1 ms');
+    expect(formatLatencyUs(49)).toBe('<0.1 ms');
+    expect(formatLatencyUs(0)).toBe('0.0 ms');
+  });
+
+  const h = { p50_us: 1_790, p95_us: 3_120, p99_us: 4_010, max_us: 7_350, samples: 1_437 };
+
+  it('shows p50 · p95 · p99', () => {
+    expect(formatLatencyHistogram(h)).toBe('p50 1.8 ms · p95 3.1 ms · p99 4.0 ms');
+    expect(formatLatencyHistogram({ ...h, p50_us: 40, p95_us: 40, p99_us: 40, max_us: 40 })).toBe(
+      'p50 <0.1 ms · p95 <0.1 ms · p99 <0.1 ms',
+    );
+  });
+
+  it('is a dash when absent', () => {
+    expect(formatLatencyHistogram(undefined)).toBe('—');
+    expect(formatLatencyHistogram(null)).toBe('—');
+  });
+
+  it('is a dash when the values break the contract invariants', () => {
+    expect(formatLatencyHistogram({ ...h, samples: 0 })).toBe('—');
+    expect(formatLatencyHistogram({ ...h, p50_us: 5_000 })).toBe('—');
+    expect(formatLatencyHistogram({ ...h, p99_us: 2_000 })).toBe('—');
+    expect(formatLatencyHistogram({ ...h, max_us: 4_000 })).toBe('—');
+    expect(formatLatencyHistogram({ ...h, p50_us: -1 })).toBe('—');
+    expect(formatLatencyHistogram({ ...h, max_us: Number.NaN })).toBe('—');
+  });
+});
 
 describe('trackVoiceNote (SEC-201, SEC-301)', () => {
   const t = (role: AudioTrackInfo['role'], sources?: AudioTrackInfo['sources']) => ({
