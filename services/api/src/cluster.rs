@@ -31,10 +31,12 @@
 pub mod bus;
 pub mod handlers;
 pub mod runtime;
+pub mod txn;
 
 pub use bus::{Bus, LocalBus, Message, Notifier, PgBus};
 pub use handlers::{Handlers, StateHandlers};
 pub use runtime::{Cluster, ClusterConfig, ClusterError, ClusterStatus};
+pub use txn::BusTx;
 
 use crate::config::{ClusterMode, Config, ConfigResult, bail};
 use sqlx::postgres::PgConnectOptions;
