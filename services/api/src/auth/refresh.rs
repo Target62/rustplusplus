@@ -203,13 +203,59 @@ enum Unarmed {
     Format,
 }
 
+/// The in-memory side effect of one rotation (a counter, the local socket close). Applied once,
+/// after the final commit: ADR-0018 checklist item 15 (the transaction body may run twice when
+/// a `54000` at commit re-runs it, so nothing in memory may happen inside it).
+enum Effect {
+    Invalid,
+    Replayed,
+    Rotated(Option<Unarmed>),
+    Reuse(ReuseReason, Uuid),
+}
+
 pub async fn rotate_refresh(
     state: &AppState,
     refresh_token: &str,
     client_ip: &str,
 ) -> Result<RefreshOutcome, sqlx::Error> {
+    // ADR-0018 task 8: the reuse branch sends `rf` inside this transaction. The whole body
+    // runs again from `BEGIN` if a `54000` at commit makes the helper re-run it without
+    // notifications (the verdict reaches `Reuse` again: the database state is unchanged, the
+    // key ring is only read, and time only moves forward).
+    let (outcome, effect) = state
+        .bus
+        .transact_owned(&state.db, |mut tx| async move {
+            let r = rotate_refresh_tx(state, &mut tx, refresh_token, client_ip).await;
+            (tx, r)
+        })
+        .await?;
+    match effect {
+        Effect::Invalid => bump(&state.refresh_stats.invalid),
+        Effect::Replayed => bump(&state.refresh_stats.replays),
+        Effect::Rotated(cause) => match cause {
+            None => bump(&state.refresh_stats.armed),
+            Some(Unarmed::GraceOff) => bump(&state.refresh_stats.unarmed_grace_off),
+            Some(Unarmed::Address) => bump(&state.refresh_stats.unarmed_address),
+            Some(Unarmed::Format) => bump(&state.refresh_stats.unarmed_format),
+        },
+        Effect::Reuse(reason, family_id) => {
+            state.refresh_stats.reuse(reason);
+            // F-31: close the family's open sockets now. Direct in both modes.
+            state.hub.revoke_families(&[family_id]);
+        }
+    }
+    Ok(outcome)
+}
+
+/// The transaction body of [`rotate_refresh`]; the commit belongs to the caller's helper.
+async fn rotate_refresh_tx(
+    state: &AppState,
+    btx: &mut crate::cluster::BusTx,
+    refresh_token: &str,
+    client_ip: &str,
+) -> Result<(RefreshOutcome, Effect), sqlx::Error> {
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let tx: &mut sqlx::PgConnection = btx.conn();
     // The presented token row first (Decision 6). `FOR UPDATE OF t`: its re-check in READ
     // COMMITTED returns the newest version of `t`, which is what the columns below read.
     let Some(row) = sqlx::query(
@@ -223,8 +269,7 @@ pub async fn rotate_refresh(
     .fetch_optional(&mut *tx)
     .await?
     else {
-        bump(&state.refresh_stats.invalid);
-        return Ok(RefreshOutcome::Invalid);
+        return Ok((RefreshOutcome::Invalid, Effect::Invalid));
     };
     let token_id: Uuid = row.try_get("id")?;
     let family_id: Uuid = row.try_get("family_id")?;
@@ -256,18 +301,16 @@ pub async fn rotate_refresh(
     // Then the family, re-read after the locks (D17-04 (i), RE-4f): a family deleted under us
     // is 401, not a 500.
     // A player promoted to staff mid-session gets the staff lifetime from now on (SEC-005).
-    let Some((f_exp, _, revoked_at)) = clamp_staff_family_opt(&mut tx, family_id).await? else {
-        bump(&state.refresh_stats.invalid);
-        return Ok(RefreshOutcome::Invalid);
+    let Some((f_exp, _, revoked_at)) = clamp_staff_family_opt(&mut *tx, family_id).await? else {
+        return Ok((RefreshOutcome::Invalid, Effect::Invalid));
     };
 
     // (d): revoked or expired family, or expired token. 401 without revocation. RE-2: erase the
-    // family's nonce material (the rows a skipped revoker could not touch) and commit.
+    // family's nonce material (the rows a skipped revoker could not touch) and commit (the
+    // helper commits).
     if revoked_at.is_some() || t_exp <= now || f_exp <= now {
-        erase_family_nonces(&mut tx, &[family_id]).await?;
-        tx.commit().await?;
-        bump(&state.refresh_stats.invalid);
-        return Ok(RefreshOutcome::Invalid);
+        erase_family_nonces(&mut *tx, &[family_id]).await?;
+        return Ok((RefreshOutcome::Invalid, Effect::Invalid));
     }
 
     let Some(used_at) = used_at else {
@@ -276,7 +319,7 @@ pub async fn rotate_refresh(
 
     match evaluate_replay(
         state,
-        &mut tx,
+        &mut *tx,
         &row,
         &successor,
         refresh_token,
@@ -296,14 +339,15 @@ pub async fn rotate_refresh(
             .await?
             .rows_affected()
                 == 1;
-            tx.commit().await?;
-            bump(&state.refresh_stats.replays);
-            Ok(RefreshOutcome::Replayed {
-                pair,
-                user_id,
-                family_id,
-                first_replay_after_s: first.then(|| (now - used_at).max(0) / 1000),
-            })
+            Ok((
+                RefreshOutcome::Replayed {
+                    pair,
+                    user_id,
+                    family_id,
+                    first_replay_after_s: first.then(|| (now - used_at).max(0) / 1000),
+                },
+                Effect::Replayed,
+            ))
         }
         Verdict::Reuse(reason) => {
             sqlx::query(
@@ -318,30 +362,32 @@ pub async fn rotate_refresh(
                 .bind(family_id)
                 .execute(&mut *tx)
                 .await?;
-            erase_family_nonces(&mut tx, &[family_id]).await?;
-            tx.commit().await?;
-            state.refresh_stats.reuse(reason);
-            // F-31: close the family's open sockets now.
-            state.hub.revoke_families(&[family_id]);
-            Ok(RefreshOutcome::Reuse {
-                user_id,
-                family_id,
-                reason,
-            })
+            erase_family_nonces(&mut *tx, &[family_id]).await?;
+            // ADR-0018 task 8: `rf` inside the revoking transaction, before the helper commits.
+            btx.send_rf(&[family_id]).await?;
+            Ok((
+                RefreshOutcome::Reuse {
+                    user_id,
+                    family_id,
+                    reason,
+                },
+                Effect::Reuse(reason, family_id),
+            ))
         }
     }
 }
 
-/// An unused token: mark it used and issue its successor, derived when the window arms.
+/// An unused token: mark it used and issue its successor, derived when the window arms. The
+/// commit belongs to the caller's helper.
 async fn rotate(
     state: &AppState,
-    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    tx: &mut sqlx::PgConnection,
     row: sqlx::postgres::PgRow,
     refresh_token: &str,
     client_ip: &str,
     user_id: UserId,
     now: i64,
-) -> Result<RefreshOutcome, sqlx::Error> {
+) -> Result<(RefreshOutcome, Effect), sqlx::Error> {
     let token_id: Uuid = row.try_get("id")?;
     let family_id: Uuid = row.try_get("family_id")?;
     let allow_local = state.cfg.refresh_grace_allow_local_ip;
@@ -385,7 +431,7 @@ async fn rotate(
         .await?;
     let pair = issue_pair(
         state,
-        &mut tx,
+        &mut *tx,
         user_id,
         family_id,
         access,
@@ -413,15 +459,11 @@ async fn rotate(
     .execute(&mut *tx)
     .await?;
     // RC-4: this rotation ends the predecessor's window for good.
-    erase_predecessor_nonce(&mut tx, token_id).await?;
-    tx.commit().await?;
-    match cause {
-        None => bump(&state.refresh_stats.armed),
-        Some(Unarmed::GraceOff) => bump(&state.refresh_stats.unarmed_grace_off),
-        Some(Unarmed::Address) => bump(&state.refresh_stats.unarmed_address),
-        Some(Unarmed::Format) => bump(&state.refresh_stats.unarmed_format),
-    }
-    Ok(RefreshOutcome::Rotated { pair, user_id })
+    erase_predecessor_nonce(&mut *tx, token_id).await?;
+    Ok((
+        RefreshOutcome::Rotated { pair, user_id },
+        Effect::Rotated(cause),
+    ))
 }
 
 enum Verdict {
@@ -433,7 +475,7 @@ enum Verdict {
 /// Runs with the token row and the successor row locked and the family row held.
 async fn evaluate_replay(
     state: &AppState,
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    tx: &mut sqlx::PgConnection,
     row: &sqlx::postgres::PgRow,
     successor: &Successor,
     refresh_token: &str,
@@ -485,7 +527,7 @@ async fn evaluate_replay(
     let predecessor_replayed: Option<Option<i64>> =
         sqlx::query_scalar("SELECT replayed_at FROM refresh_tokens WHERE successor_id = $1")
             .bind(token_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?;
     if predecessor_replayed.flatten().is_some() {
         return Ok(Verdict::Reuse(ConsecutiveReplay));
@@ -512,7 +554,7 @@ async fn evaluate_replay(
     )
     .bind(hash_token(&derived.access))
     .bind(now)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await?
     else {
         return Ok(Verdict::Reuse(DerivationMismatch));

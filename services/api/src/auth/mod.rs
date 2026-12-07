@@ -344,10 +344,22 @@ pub async fn revoke_family(
     family_id: Uuid,
     reason: &str,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = state.db.begin().await?;
-    revoke_family_in(&mut tx, family_id, reason).await?;
-    tx.commit().await?;
-    // F-31: close the family's open sockets now (Goodbye { session_revoked }).
+    // ADR-0018 task 8: the `rf` goes out inside the revoking transaction (a no-op in `single`
+    // mode); a `54000` at commit re-runs it without notifications, so a full notification
+    // queue never fails the revocation open.
+    state
+        .bus
+        .transact_owned(&state.db, |mut tx| async move {
+            let r = async {
+                revoke_family_in(tx.conn(), family_id, reason).await?;
+                tx.send_rf(&[family_id]).await
+            }
+            .await;
+            (tx, r)
+        })
+        .await?;
+    // F-31: close the family's open sockets now (Goodbye { session_revoked }). Direct in both
+    // modes: the origin's sockets close even while its own listener is down.
     state.hub.revoke_families(&[family_id]);
     Ok(())
 }
@@ -385,24 +397,34 @@ pub async fn revoke_user_families(
     keep: Option<Uuid>,
     reason: &str,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let mut tx = state.db.begin().await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE token_families SET revoked_at = $2, revoked_reason = $3
-         WHERE user_id = $1 AND revoked_at IS NULL AND ($4::uuid IS NULL OR id <> $4)
-         RETURNING id",
-    )
-    .bind(user_id.0)
-    .bind(now_ms())
-    .bind(reason)
-    .bind(keep)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM access_tokens WHERE family_id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *tx)
+    // ADR-0018 task 8: `rf` (chunked) inside the transaction, through the commit helper.
+    let ids = state
+        .bus
+        .transact_owned(&state.db, |mut tx| async move {
+            let r = async {
+                let ids: Vec<Uuid> = sqlx::query_scalar(
+                    "UPDATE token_families SET revoked_at = $2, revoked_reason = $3
+                     WHERE user_id = $1 AND revoked_at IS NULL AND ($4::uuid IS NULL OR id <> $4)
+                     RETURNING id",
+                )
+                .bind(user_id.0)
+                .bind(now_ms())
+                .bind(reason)
+                .bind(keep)
+                .fetch_all(tx.conn())
+                .await?;
+                sqlx::query("DELETE FROM access_tokens WHERE family_id = ANY($1)")
+                    .bind(&ids)
+                    .execute(tx.conn())
+                    .await?;
+                erase_family_nonces(tx.conn(), &ids).await?;
+                tx.send_rf(&ids).await?;
+                Ok::<_, sqlx::Error>(ids)
+            }
+            .await;
+            (tx, r)
+        })
         .await?;
-    erase_family_nonces(&mut tx, &ids).await?;
-    tx.commit().await?;
     // F-31: close their open sockets now (Goodbye { session_revoked }).
     state.hub.revoke_families(&ids);
     Ok(ids)
