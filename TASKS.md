@@ -71,7 +71,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-28 (lead) Admin contracts.ts: `reauth_required` error code, `MatchContext.map`; messages for `upload_capacity` / `not_mp4` (Agent 09)
 - ✅ F-29 (T2.10 merged) Telemetry: `is_valid_map_name` in `csl_telemetry::batch::validate_batch`; plugin `server.level`/`levelurl` staging check (Agent 05)
 - ✅ F-30 (T2.10 merged; counter `EngineStats::ignored_stale`) Highlights: matches whose start is > 10 min old are dropped whole on backlog replay — document for plugin authors + stale-drop metric (QA-E2E-03, Agent 04)
-- ✅ F-31 (T2.9 merged; single-instance, see F-08d) Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
+- ✅ F-31 (T2.9 merged; cross-instance push via the ADR-0018 bus since T2.93) Realtime: push immediate `Goodbye{SessionRevoked}` on logout/delete instead of 60 s token re-check; document delay in API.md meanwhile (Agent 08)
 - ✅ obsolete (T2.61: SEC-207 deletes highlights with the account, `services/api/src/account.rs:374`) F-32 Privacy docs: highlight rows keep SteamID after account deletion until highlight retention expires (Agent 11)
 - ✅ F-33 (e2e job added; MinIO leg open) CI: `tools/qa/e2e.sh --strict` job (PG 16 + moto/botocore) once F-27 lands; MinIO leg for signature enforcement (Agent 13)
 - ✅ (T2.15) F-34 Backend: surface `EngineStats::ignored_stale`/`ignored_clock` from `EngineSink` (metrics/log warn), env var for `max_event_age_ms`; drop redundant map check in `backend_checks` once equivalence is tested (Agent 08)

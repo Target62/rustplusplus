@@ -20,8 +20,11 @@ round 3 has been closing the round-3 items and building the operational pieces a
 * Operations: stuck-upload reaper (F-77), every API variable documented in `env.example` (the CI
   reference check was failing and now passes), one `crashes` folder with an "Open crash folder"
   action in the desktop, replay-memory guidance per profile (P-H6, estimate until Windows data).
-* ADR-0018 (running more than one API instance) designed, reviewed three times by Agent 11 and
-  accepted; not implemented (F-82). The pilot runs one instance, which is the default.
+* ADR-0018 (running more than one API instance): phases 0-2 implemented and reviewed by Agent 11
+  after each phase (T2.86-T2.111); `CSL_CLUSTER_MODE=postgres` starts, but more than one instance
+  stays unsupported until phase 3 (two-instance CI suite, budget measurement, deployment
+  prerequisites, alerts, deploy docs; F-82). The pilot runs one instance in `single` mode, the
+  default.
 * Code-review minors closed: m-15, m-19, m-20, m-22, n-1 (new `crates/csl-clock`); TASKS.md was
   re-triaged against the code (T2.61: 16 stale entries confirmed done).
 * Benchmarks H1/H2/H8 re-run three times each on a quiet host: all reproduce (T2.71).
