@@ -104,6 +104,8 @@ struct Fault {
     status: u16,
     reason: Option<&'static str>,
     retry_after: Option<&'static str>,
+    /// Extra top-level fields of the error body (e.g. `tier`, `limit_bytes`).
+    extra: Option<serde_json::Value>,
 }
 
 pub struct Fake {
@@ -156,8 +158,25 @@ impl Fake {
                 status,
                 reason,
                 retry_after,
+                extra: None,
             },
         );
+    }
+
+    /// Like [`Self::inject_full`] with extra fields merged into the JSON error body.
+    pub fn inject_extra(
+        &self,
+        endpoint: &'static str,
+        status: u16,
+        times: u32,
+        reason: &'static str,
+        retry_after: Option<&'static str>,
+        extra: serde_json::Value,
+    ) {
+        self.inject_full(endpoint, status, times, Some(reason), retry_after);
+        if let Some(f) = self.faults.lock().unwrap().get_mut(endpoint) {
+            f.extra = Some(extra);
+        }
     }
 
     fn fault(&self, endpoint: &'static str) -> Option<Response> {
@@ -167,15 +186,17 @@ impl Fake {
             return None;
         }
         fault.left -= 1;
-        let mut resp = (
-            StatusCode::from_u16(fault.status).unwrap(),
-            Json(serde_json::json!({
-                "code": "injected",
-                "message": "injected failure",
-                "reason": fault.reason,
-            })),
-        )
-            .into_response();
+        let mut body = serde_json::json!({
+            "code": "injected",
+            "message": "injected failure",
+            "reason": fault.reason,
+        });
+        if let Some(serde_json::Value::Object(extra)) = &fault.extra {
+            for (k, v) in extra {
+                body[k] = v.clone();
+            }
+        }
+        let mut resp = (StatusCode::from_u16(fault.status).unwrap(), Json(body)).into_response();
         if let Some(ra) = fault.retry_after {
             resp.headers_mut()
                 .insert("retry-after", ra.parse().unwrap());

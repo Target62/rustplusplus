@@ -38,6 +38,8 @@ pub fn fast_config() -> UploaderConfig {
                 max_attempts: u32::MAX,
             },
         },
+        // Local http fixtures (moto / in-memory blob server): explicit dev-only allowance.
+        url_policy: csl_uploader::UrlPolicy::default().allow_loopback_http(),
         ..UploaderConfig::default()
     }
 }

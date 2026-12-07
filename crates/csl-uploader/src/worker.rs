@@ -17,6 +17,7 @@ use csl_contracts::desktop::UploadProgress;
 use csl_contracts::ids::ClipId;
 use csl_contracts::settings::UploadSettings;
 use csl_contracts::time::UnixMillis;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -25,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::{BackendClient, RegisterOutcome};
 use crate::config::UploaderConfig;
-use crate::error::{ApiReason, BackendError, UploadError};
+use crate::error::{ApiReason, BackendError, UploadError, is_auth_failure_text};
 use crate::limiter::BandwidthLimiter;
 use crate::state::{UploadItem, UploadSession, UploadStateStore};
 use crate::transfer::{PartRequest, PutOutcome, put_part, sha256_file};
@@ -52,7 +53,7 @@ pub enum UploadEvent {
 
 /// Why the last run of an upload failed (the typed counterpart of the `error` text of
 /// `UploadStatus::Failed`). Cleared when the item is queued again.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UploadFailure {
     /// The API error body's `reason` (e.g. `not_mp4`, `quarantined`, `quota_exceeded`).
     pub reason: Option<ApiReason>,
@@ -61,10 +62,21 @@ pub struct UploadFailure {
     /// `Retry-After` the server sent with it.
     pub retry_after: Option<Duration>,
     pub retryable: bool,
+    /// `limit_bytes` of a `quota_exceeded` / `daily_upload_cap` answer: the tier's stored-bytes
+    /// quota or per-24 h byte cap.
+    #[serde(default)]
+    pub limit_bytes: Option<u64>,
+    /// `tier` of a `quota_exceeded` / `daily_upload_cap` answer (e.g. `player`, `unverified`).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// The upload failed because the account was not authenticated (401 after a token refresh,
+    /// or no token available). [`Uploader::auth_restored`] re-queues such items.
+    #[serde(default)]
+    pub auth_failed: bool,
 }
 
 /// One row of [`Uploader::snapshot`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub clip_id: ClipId,
     pub status: UploadStatus,
@@ -73,6 +85,11 @@ pub struct QueueEntry {
     pub waiting_for_capacity: bool,
     /// Typed details of the last failure while `status` is `Failed`.
     pub failure: Option<UploadFailure>,
+    /// When the next attempt is due (Unix ms): while `waiting_for_capacity`, the end of the
+    /// current wait; for a failed item with a scheduled automatic retry (including the
+    /// `Retry-After` of a `daily_upload_cap`), that retry. `None` when nothing is scheduled.
+    #[serde(default)]
+    pub next_retry_at: Option<UnixMillis>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +107,10 @@ struct Entry {
     auto_retries: u32,
     waiting_for_capacity: bool,
     failure: Option<UploadFailure>,
+    /// Wall-clock counterpart of `retry_at` / the capacity wait, for [`QueueEntry`].
+    next_retry_ms: Option<UnixMillis>,
+    /// [`Uploader::auth_restored`] already re-queued this item since it last made progress.
+    auth_requeued: bool,
 }
 
 #[derive(Default)]
@@ -140,13 +161,16 @@ impl Uploader {
     ) -> Result<(Self, mpsc::Receiver<UploadEvent>), UploadError> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            // SEC-211: a presigned URL is never followed to another place.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("csl-uploader/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| UploadError::Fatal(format!("cannot build HTTP client: {e}")))?;
         Self::start_with_client(cfg, backend, store, limiter, http).await
     }
 
-    /// Like [`Self::start`] with a caller-supplied HTTP client for the part PUTs.
+    /// Like [`Self::start`] with a caller-supplied HTTP client for the part PUTs. The client
+    /// must not follow redirects (`redirect::Policy::none()`, SEC-211).
     pub async fn start_with_client(
         cfg: UploaderConfig,
         backend: Arc<dyn BackendClient>,
@@ -160,13 +184,15 @@ impl Uploader {
         items.sort_by_key(|i| i.queued_at);
         for mut item in items {
             // A restart is a natural retry point for transient failures.
-            if matches!(
-                item.status,
-                UploadStatus::Failed {
-                    retryable: true,
-                    ..
+            let requeue = match &item.status {
+                UploadStatus::Failed { retryable, error } => {
+                    // An authentication failure is re-tried once after a restart too: the user
+                    // may have signed in again; if not, it fails the same way (once, no loop).
+                    *retryable || is_auth_failure_text(error)
                 }
-            ) {
+                _ => false,
+            };
+            if requeue {
                 item.status = UploadStatus::Queued;
             }
             state.order.push(item.clip.id);
@@ -181,6 +207,8 @@ impl Uploader {
                     auto_retries: 0,
                     waiting_for_capacity: false,
                     failure: None,
+                    next_retry_ms: None,
+                    auth_requeued: false,
                 },
             );
         }
@@ -252,6 +280,8 @@ impl Uploader {
                     auto_retries: 0,
                     waiting_for_capacity: false,
                     failure: None,
+                    next_retry_ms: None,
+                    auth_requeued: false,
                 },
             );
         }
@@ -278,6 +308,7 @@ impl Uploader {
             ) {
                 e.item.status = UploadStatus::Paused;
                 e.retry_at = None;
+                e.next_retry_ms = None;
                 Some(e.item.clone())
             } else {
                 None
@@ -327,7 +358,9 @@ impl Uploader {
             if matches!(e.item.status, UploadStatus::Failed { .. }) && e.run.is_none() {
                 e.item.status = UploadStatus::Queued;
                 e.retry_at = None;
+                e.next_retry_ms = None;
                 e.auto_retries = 0;
+                e.auth_requeued = false;
                 e.failure = None;
                 Some(e.item.clone())
             } else {
@@ -339,6 +372,52 @@ impl Uploader {
             inner.emit_status(id, UploadStatus::Queued).await;
             inner.wake.notify_one();
         }
+    }
+
+    /// The account is authenticated again (the desktop calls this after a successful sign-in,
+    /// not on every token refresh): re-queue every upload that failed for lack of authentication.
+    ///
+    /// Policy (F-50): such uploads are re-queued automatically, but only once per failure
+    /// episode. An item that was re-queued here and fails authentication again without having
+    /// sent any data stays `Failed` until the user retries it (or the app restarts, which also
+    /// re-queues it once), so a revoked account cannot loop. Items failed for any other reason,
+    /// paused or running are untouched. Returns how many items were re-queued.
+    pub async fn auth_restored(&self) -> usize {
+        let inner = &self.inner;
+        let requeued: Vec<UploadItem> = {
+            let mut st = inner.lock();
+            let mut out = Vec::new();
+            for e in st.entries.values_mut() {
+                if e.run.is_some() || e.auth_requeued {
+                    continue;
+                }
+                let auth = match &e.item.status {
+                    UploadStatus::Failed { error, .. } => {
+                        e.failure.as_ref().is_some_and(|f| f.auth_failed)
+                            || is_auth_failure_text(error)
+                    }
+                    _ => false,
+                };
+                if auth {
+                    e.item.status = UploadStatus::Queued;
+                    e.retry_at = None;
+                    e.next_retry_ms = None;
+                    e.auto_retries = 0;
+                    e.auth_requeued = true;
+                    e.failure = None;
+                    out.push(e.item.clone());
+                }
+            }
+            out
+        };
+        for item in &requeued {
+            inner.persist(item).await;
+            inner.emit_status(item.clip.id, UploadStatus::Queued).await;
+        }
+        if !requeued.is_empty() {
+            inner.wake.notify_one();
+        }
+        requeued.len()
     }
 
     /// Cancel and forget an upload; aborts the multipart session on a best-effort basis.
@@ -391,6 +470,7 @@ impl Uploader {
                 status: e.live_status(),
                 waiting_for_capacity: e.waiting_for_capacity,
                 failure: e.failure.clone(),
+                next_retry_at: e.next_retry_ms,
             })
             .collect()
     }
@@ -628,6 +708,7 @@ impl Inner {
             e.sent = Some(Arc::clone(&sent));
             e.intent = None;
             e.retry_at = None;
+            e.next_retry_ms = None;
             e.item.status = UploadStatus::Queued;
             (e.item.clone(), e.item.clip.size_bytes)
         };
@@ -714,11 +795,28 @@ impl Inner {
                                 _ => None,
                             },
                             retryable,
+                            limit_bytes: match &err {
+                                UploadError::Backend(b) => b.limit_bytes(),
+                                _ => None,
+                            },
+                            tier: match &err {
+                                UploadError::Backend(b) => b.tier().map(str::to_owned),
+                                _ => None,
+                            },
+                            auth_failed: err.is_auth(),
                         });
+                        // The one-requeue guard of `auth_restored` resets once the run got
+                        // somewhere (or failed for another reason).
+                        if !err.is_auth() || sent.load(Ordering::Relaxed) > 0 {
+                            e.auth_requeued = false;
+                        }
                         if retryable && e.auto_retries < self.cfg.auto_retry.max_retries {
                             e.auto_retries += 1;
-                            e.retry_at = Some(
-                                Instant::now() + self.cfg.auto_retry.backoff.delay(e.auto_retries),
+                            let delay = self.auto_retry_delay(&err, e.auto_retries);
+                            e.retry_at = Some(Instant::now() + delay);
+                            e.next_retry_ms = Some(
+                                now_ms()
+                                    .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(0)),
                             );
                         }
                     }
@@ -727,6 +825,21 @@ impl Inner {
                 self.emit_status(id, status).await;
             }
         }
+    }
+
+    /// Delay before the queue's automatic retry number `n`. A `daily_upload_cap` answer carries
+    /// the moment the 24 h window frees up in `Retry-After`: the retry waits for it (plus one
+    /// second of margin, capped by `max_daily_cap_wait`) instead of the generic backoff.
+    fn auto_retry_delay(&self, err: &UploadError, n: u32) -> Duration {
+        if let UploadError::Backend(b) = err
+            && b.is_daily_cap()
+            && let Some(ra) = b.retry_after()
+        {
+            return ra
+                .saturating_add(Duration::from_secs(1))
+                .min(self.cfg.max_daily_cap_wait);
+        }
+        self.cfg.auto_retry.backoff.delay(n)
     }
 
     fn store_entry(&self, id: ClipId, item: UploadItem) {
@@ -851,9 +964,12 @@ impl Inner {
                         ?capacity_waited,
                         "server at upload capacity; waiting"
                     );
-                    self.set_waiting(id, true);
+                    self.set_waiting(id, true, Some(delay));
                     delay
                 }
+                // A spent daily cap frees up hours later: waiting here would only hold the
+                // worker; fail now and let the queue's auto-retry honour `Retry-After`.
+                Err(e) if e.is_daily_cap() => break Err(UploadError::Backend(e)),
                 Err(e) if e.is_retryable() && attempt + 1 < self.cfg.backoff.max_attempts => {
                     attempt += 1;
                     let backoff = self.cfg.backoff.delay(attempt);
@@ -871,14 +987,16 @@ impl Inner {
             }
         };
         if capacity_waits > 0 {
-            self.set_waiting(id, false);
+            self.set_waiting(id, false, None);
         }
         result
     }
 
-    fn set_waiting(&self, id: ClipId, waiting: bool) {
+    fn set_waiting(&self, id: ClipId, waiting: bool, next: Option<Duration>) {
         if let Some(e) = self.lock().entries.get_mut(&id) {
             e.waiting_for_capacity = waiting;
+            e.next_retry_ms =
+                next.map(|d| now_ms().saturating_add(i64::try_from(d.as_millis()).unwrap_or(0)));
         }
     }
 
@@ -1075,6 +1193,8 @@ impl Inner {
                             .await
                             .map_err(session_gone_on_404)?;
                         for p in parts {
+                            // SEC-211: refuse before any byte is sent.
+                            self.cfg.url_policy.check(&p.url)?;
                             if batch.contains(&p.part_number) {
                                 urls.insert(p.part_number, UrlEntry::new(p, margin));
                             }

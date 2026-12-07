@@ -16,7 +16,7 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::{ApiReason, BackendError};
+use crate::error::{ApiReason, BackendError, QuotaDetail};
 
 /// Result of `POST /v1/clips`.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +107,7 @@ impl ReqwestBackend {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("csl-uploader/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| BackendError::Transport(e.without_url().to_string()))?;
@@ -204,22 +205,38 @@ impl Response {
     }
 }
 
-/// Only the optional `reason` of an error body (`csl_contracts::ApiError` does not carry it).
-#[derive(serde::Deserialize)]
-struct ReasonBody {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
+/// The optional `reason` (and, for quota refusals, `tier` / `limit_bytes`) of an error body
+/// (`csl_contracts::ApiError` does not carry them). Parsed leniently from a JSON value so a
+/// malformed extra field never hides the reason.
 fn api_error(status: StatusCode, body: &[u8], retry_after: Option<Duration>) -> BackendError {
+    let json = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let reason = json
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(ApiReason::parse);
+    let sized = matches!(
+        reason,
+        Some(ApiReason::QuotaExceeded | ApiReason::DailyUploadCap)
+    );
+    let limit_bytes = json
+        .as_ref()
+        .filter(|_| sized)
+        .and_then(|v| v.get("limit_bytes"))
+        .and_then(|v| v.as_u64());
+    let tier = json
+        .as_ref()
+        .filter(|_| sized)
+        .and_then(|v| v.get("tier"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     BackendError::Api {
         status: status.as_u16(),
         error: serde_json::from_slice::<ApiError>(body).ok(),
-        reason: serde_json::from_slice::<ReasonBody>(body)
-            .ok()
-            .and_then(|b| b.reason)
-            .map(|r| ApiReason::parse(&r)),
+        reason,
         retry_after,
+        quota: (limit_bytes.is_some() || tier.is_some())
+            .then(|| Box::new(QuotaDetail { limit_bytes, tier })),
     }
 }
 
@@ -396,6 +413,37 @@ mod tests {
         assert_eq!(e.reason(), Some(&ApiReason::Other("future_thing".into())));
         assert_eq!(
             api_error(StatusCode::BAD_REQUEST, b"{}", None).reason(),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_details_are_typed_and_lenient() {
+        let b = br#"{"code":"too_large","message":"m","reason":"quota_exceeded","tier":"player","limit_bytes":5368709120,"used_bytes":5}"#;
+        let e = api_error(StatusCode::PAYLOAD_TOO_LARGE, b, None);
+        assert_eq!(e.reason(), Some(&ApiReason::QuotaExceeded));
+        assert_eq!(e.limit_bytes(), Some(5_368_709_120));
+        assert_eq!(e.tier(), Some("player"));
+        let b = br#"{"code":"rate_limited","message":"m","reason":"daily_upload_cap","tier":"unverified","limit_bytes":1000}"#;
+        let e = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            b,
+            Some(Duration::from_secs(3)),
+        );
+        assert_eq!(e.reason(), Some(&ApiReason::DailyUploadCap));
+        assert_eq!(
+            (e.limit_bytes(), e.tier()),
+            (Some(1000), Some("unverified"))
+        );
+        // Malformed extras never hide the reason.
+        let b = br#"{"code":"too_large","message":"m","reason":"quota_exceeded","tier":7,"limit_bytes":"x"}"#;
+        let e = api_error(StatusCode::PAYLOAD_TOO_LARGE, b, None);
+        assert_eq!(e.reason(), Some(&ApiReason::QuotaExceeded));
+        assert_eq!((e.limit_bytes(), e.tier()), (None, None));
+        // Other reasons do not carry them.
+        let b = br#"{"code":"x","message":"m","reason":"not_mp4","limit_bytes":1}"#;
+        assert_eq!(
+            api_error(StatusCode::BAD_REQUEST, b, None).limit_bytes(),
             None
         );
     }

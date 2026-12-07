@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::url_policy::UrlPolicy;
+
 /// Exponential backoff with jitter: delay(n) = uniform(0.5, 1.0) * min(max, base * 2^(n-1)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffPolicy {
@@ -59,6 +61,12 @@ pub struct UploaderConfig {
     /// these waits do not count against `backoff.max_attempts`). Afterwards the upload fails as
     /// retryable and the queue's auto-retry takes over.
     pub max_capacity_wait: Duration,
+    /// Upper bound of the automatic retry delay after a `daily_upload_cap` answer (which waits
+    /// for its `Retry-After`, up to 24 h).
+    pub max_daily_cap_wait: Duration,
+    /// SEC-211: hosts presigned part URLs may point at. The default allows R2 only (fail
+    /// closed): the desktop sets [`UrlPolicy::for_api`] with its API base and `CSL_UPLOAD_HOSTS`.
+    pub url_policy: UrlPolicy,
     pub content_type: String,
     /// Capacity of the event channel returned by `Uploader::start`.
     pub event_buffer: usize,
@@ -91,6 +99,8 @@ impl Default for UploaderConfig {
             },
             max_retry_after: Duration::from_secs(15 * 60),
             max_capacity_wait: Duration::from_secs(6 * 3600),
+            max_daily_cap_wait: Duration::from_secs(25 * 3600),
+            url_policy: UrlPolicy::default(),
             content_type: "video/mp4".into(),
             event_buffer: 512,
         }
