@@ -1,0 +1,143 @@
+/**
+ * Replay-buffer memory sizing (P-H6). Pure arithmetic shown in Settings → Replay so players can
+ * pick a memory limit that actually holds their buffer length.
+ *
+ * What is measured and what is not:
+ * - MEASURED: the ring keeps 1.06–1.09× the encoded payload resident (BENCHMARKS.md §1 "Replay
+ *   ring", synthetic H.264 at 60/144/240 fps, Linux container). That is {@link RING_OVERHEAD}.
+ * - SETTING: with CBR/VBR the video bitrate is what the player chose.
+ * - ESTIMATE (not measured): with CQP the bitrate depends on the picture. We scale a fixed
+ *   bits-per-pixel figure with width × height × fps, anchored at 40 Mbps for 1080p60 at QP 20
+ *   (the flat figure this screen used before; Media Foundation is also given 30/60 Mbps
+ *   mean/peak hints for CQP in `csl-capture`). Linear in frame rate errs high at high fps,
+ *   which is the safe side for a ceiling: the cap is a limit, not a reservation.
+ */
+import type { AppSettings } from './contracts';
+import { LIMITS } from './settingsValidation';
+
+/** Measured resident memory / encoded payload of the replay ring (BENCHMARKS.md §1). */
+export const RING_OVERHEAD = { low: 1.06, high: 1.09 } as const;
+
+/** The QP the CQP estimate is anchored at (also the UI's default when switching to CQP). */
+export const CQP_REFERENCE_QP = 20;
+
+/** ESTIMATE: CQP bits per pixel per frame at QP 20 (40 Mbps at 1920×1080×60). */
+export const CQP_BITS_PER_PIXEL = 40_000_000 / (1920 * 1080 * 60);
+
+/** Picture size assumed for "Native" when the recorder has not reported a capture size. */
+export const ASSUMED_NATIVE = { width: 1920, height: 1080 } as const;
+
+/** Memory limit slider step and rounding unit for suggestions, MiB. */
+export const CAP_STEP_MB = 256;
+
+const MIB = 1024 * 1024;
+
+export interface FrameSize {
+  width: number;
+  height: number;
+}
+
+export interface ReplayEstimate {
+  /** Average / peak video bitrate (kbps). Equal for CBR and CQP. */
+  videoKbps: { avg: number; peak: number };
+  /** True when the video bitrate is an estimate (CQP) rather than a setting. */
+  bitrateIsEstimate: boolean;
+  audioKbps: number;
+  /** Seconds of payload held: buffer length plus one keyframe interval kept for snapping. */
+  seconds: number;
+  /** Encoded payload, bytes, at the average and the peak bitrate. */
+  payloadBytes: { low: number; high: number };
+  /** Resident memory, bytes: payload × measured ring overhead (avg × 1.06 … peak × 1.09). */
+  residentBytes: { low: number; high: number };
+  /** Smallest memory limit (MiB, slider step) that holds the high figure. */
+  suggestedCapMb: number;
+  /** Frame size and rate the estimate used, and where the size came from. */
+  frame: FrameSize & { fps: number; source: 'settings' | 'capture' | 'assumed' };
+}
+
+/** ESTIMATE: CQP video bitrate (kbps) for a frame size and rate, at {@link CQP_REFERENCE_QP}. */
+export function cqpKbpsEstimate(width: number, height: number, fps: number): number {
+  return Math.round((width * height * fps * CQP_BITS_PER_PIXEL) / 1000);
+}
+
+/** Round resident bytes up to the memory-limit slider step, within the settings limits. */
+export function suggestedCapMb(residentBytes: number): number {
+  const mb = Math.ceil(residentBytes / MIB / CAP_STEP_MB) * CAP_STEP_MB;
+  return Math.min(LIMITS.bufferMemoryMb[1], Math.max(LIMITS.bufferMemoryMb[0], mb));
+}
+
+function frameFor(s: AppSettings, capture: FrameSize | null | undefined): ReplayEstimate['frame'] {
+  const fps = s.video.fps;
+  const r = s.video.resolution;
+  if (r.type === 'fit') return { width: r.width, height: r.height, fps, source: 'settings' };
+  if (capture && capture.width > 0 && capture.height > 0) {
+    return { width: capture.width, height: capture.height, fps, source: 'capture' };
+  }
+  return { ...ASSUMED_NATIVE, fps, source: 'assumed' };
+}
+
+/**
+ * Memory the replay buffer needs for `s`. `capture` is the recorder's reported capture size,
+ * used for a "Native" resolution (otherwise 1080p is assumed and flagged).
+ */
+export function estimateReplayMemory(s: AppSettings, capture?: FrameSize | null): ReplayEstimate {
+  const frame = frameFor(s, capture);
+  const rc = s.video.rate_control;
+  const videoKbps =
+    rc.type === 'cbr'
+      ? { avg: rc.kbps, peak: rc.kbps }
+      : rc.type === 'vbr'
+        ? { avg: rc.target_kbps, peak: Math.max(rc.max_kbps, rc.target_kbps) }
+        : (() => {
+            const k = cqpKbpsEstimate(frame.width, frame.height, frame.fps);
+            return { avg: k, peak: k };
+          })();
+  const audioKbps = s.audio.bitrate_kbps * (s.audio.separate_tracks ? 4 : 1);
+  const seconds = s.replay.buffer_seconds + s.video.keyframe_interval_ms / 1000;
+  const bytes = (kbps: number) => ((kbps + audioKbps) * 1000 * seconds) / 8;
+  const payloadBytes = { low: bytes(videoKbps.avg), high: bytes(videoKbps.peak) };
+  const residentBytes = {
+    low: payloadBytes.low * RING_OVERHEAD.low,
+    high: payloadBytes.high * RING_OVERHEAD.high,
+  };
+  return {
+    videoKbps,
+    bitrateIsEstimate: rc.type === 'cqp',
+    audioKbps,
+    seconds,
+    payloadBytes,
+    residentBytes,
+    suggestedCapMb: suggestedCapMb(residentBytes.high),
+    frame,
+  };
+}
+
+export interface SizingPreset {
+  label: string;
+  width: number;
+  height: number;
+  fps: number;
+}
+
+/** Profiles the sizing guide spells out (BENCHMARKS.md hotspot H6). */
+export const SIZING_PRESETS: readonly SizingPreset[] = [
+  { label: '1080p60', width: 1920, height: 1080, fps: 60 },
+  { label: '1440p144', width: 2560, height: 1440, fps: 144 },
+  { label: '4K60', width: 3840, height: 2160, fps: 60 },
+];
+
+/**
+ * Guide row for a profile at the player's buffer length and audio settings, at constant
+ * quality (CQP {@link CQP_REFERENCE_QP}, estimated bitrate).
+ */
+export function presetEstimate(s: AppSettings, p: SizingPreset): ReplayEstimate {
+  return estimateReplayMemory({
+    ...s,
+    video: {
+      ...s.video,
+      fps: p.fps,
+      resolution: { type: 'fit', width: p.width, height: p.height },
+      rate_control: { type: 'cqp', qp: CQP_REFERENCE_QP },
+    },
+  });
+}

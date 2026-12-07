@@ -1796,3 +1796,62 @@
   flex-wrap: wrap;
   gap: var(--s-3);
 }
+
+/* P-H6: memory limit slider plus the "Use <suggested>" shortcut. */
+.memory-limit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--s-2);
+  width: 100%;
+}
+
+.sizing-guide {
+  padding: var(--s-4) var(--s-5) var(--s-5);
+  border-top: 1px solid var(--line-1);
+}
+
+.sizing-guide__title {
+  font-family: var(--font-display);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.sizing-guide__table {
+  width: 100%;
+  max-width: 640px;
+  margin-top: var(--s-3);
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+
+.sizing-guide__table th,
+.sizing-guide__table td {
+  padding: 6px var(--s-3) 6px 0;
+  text-align: left;
+  border-bottom: 1px solid var(--line-1);
+}
+
+.sizing-guide__table thead th {
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.sizing-guide__table tbody th {
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.sizing-guide__table td {
+  color: var(--text-2);
+}
+
+.sizing-guide__note {
+  margin-top: var(--s-3);
+  max-width: 72ch;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}

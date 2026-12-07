@@ -53,6 +53,14 @@ import type {
 } from '../lib/contracts';
 import { formatBytes, formatDuration, formatKbps, formatLatencyHistogram } from '../lib/format';
 import { FALLBACK_HELP, FALLBACK_LABEL, gameAudioModeLabel } from '../lib/gameAudio';
+import {
+  CAP_STEP_MB,
+  CQP_REFERENCE_QP,
+  SIZING_PRESETS,
+  estimateReplayMemory,
+  presetEstimate,
+  type ReplayEstimate,
+} from '../lib/replayEstimate';
 import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
 import { navigate } from '../router';
 import {
@@ -810,11 +818,93 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
   );
 }
 
-function estimateBufferBytes(s: AppSettings): number {
+const MIB = 1024 * 1024;
+
+/** "1.3–1.4 GB", "797 MB–1.1 GB", or one figure when both ends print the same. */
+function formatByteRange(low: number, high: number): string {
+  const a = formatBytes(low);
+  const b = formatBytes(high);
+  if (a === b) return a;
+  const [av, au] = a.split(' ');
+  const [, bu] = b.split(' ');
+  return au === bu ? `${av ?? a}–${b}` : `${a}–${b}`;
+}
+
+/** P-H6: what the current settings need, and why (measured overhead vs estimated bitrate). */
+function MemoryEstimate({ est, s }: { est: ReplayEstimate; s: AppSettings }) {
+  const cap = s.replay.max_memory_mb * MIB;
   const rc = s.video.rate_control;
-  const kbps = rc.type === 'cbr' ? rc.kbps : rc.type === 'vbr' ? rc.target_kbps : 40_000;
-  const audioKbps = s.audio.bitrate_kbps * (s.audio.separate_tracks ? 4 : 1);
-  return ((kbps + audioKbps) * 1000 * s.replay.buffer_seconds) / 8;
+  const { frame } = est;
+  return (
+    <>
+      The buffer needs about{' '}
+      <strong className="tabular">
+        {formatByteRange(est.residentBytes.low, est.residentBytes.high)}
+      </strong>{' '}
+      (estimate: bitrate × length, plus the measured 1.06–1.09× buffer overhead).
+      {est.bitrateIsEstimate && (
+        <>
+          {' '}
+          CQP has no fixed bitrate, so this assumes about{' '}
+          <span className="tabular">{formatKbps(est.videoKbps.avg)}</span> for {frame.width}×
+          {frame.height} at {frame.fps} fps
+          {frame.source === 'assumed' && ' (Native: 1080p assumed until the recorder reports it)'}
+          {frame.source === 'capture' && ' (current capture size)'} — an estimate, not a
+          measurement.
+          {rc.type === 'cqp' && rc.qp < CQP_REFERENCE_QP && ' A QP below 20 needs more.'}
+          {rc.type === 'cqp' && rc.qp > CQP_REFERENCE_QP && ' A QP above 20 needs less.'}
+        </>
+      )}
+      {est.residentBytes.high > cap && (
+        <span className="warn-text">
+          {' '}
+          The limit is lower, so older footage is dropped sooner. Suggested limit:{' '}
+          <span className="tabular">{formatBytes(est.suggestedCapMb * MIB, 1)}</span>.
+        </span>
+      )}
+    </>
+  );
+}
+
+/** P-H6: suggested limits for the high-end profiles at the player's buffer length. */
+function SizingGuide({ s }: { s: AppSettings }) {
+  const titleId = useId();
+  return (
+    <div className="sizing-guide">
+      <p className="sizing-guide__title" id={titleId}>
+        Sizing guide for a {formatDuration(s.replay.buffer_seconds * 1000)} buffer
+      </p>
+      <table className="sizing-guide__table" aria-labelledby={titleId}>
+        <thead>
+          <tr>
+            <th scope="col">Profile</th>
+            <th scope="col">Bitrate (estimate)</th>
+            <th scope="col">Needs about</th>
+            <th scope="col">Suggested limit</th>
+          </tr>
+        </thead>
+        <tbody>
+          {SIZING_PRESETS.map((p) => {
+            const e = presetEstimate(s, p);
+            return (
+              <tr key={p.label}>
+                <th scope="row">{p.label}</th>
+                <td className="tabular">{formatKbps(e.videoKbps.avg)}</td>
+                <td className="tabular">{formatBytes(e.residentBytes.high)}</td>
+                <td className="tabular">{formatBytes(e.suggestedCapMb * MIB, 1)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="sizing-guide__note">
+        Bitrates are estimates for constant quality (CQP {CQP_REFERENCE_QP}), scaled with resolution
+        × frame rate — not measured, and on the high side at high frame rates. With CBR or VBR,
+        memory follows the bitrate you set, not the resolution. The limit is a ceiling: the buffer
+        only uses what the encoder produces.
+      </p>
+    </div>
+  );
 }
 
 function ReplaySection({
@@ -826,8 +916,15 @@ function ReplaySection({
   patch: Patch;
   errors: FieldErrors;
 }) {
-  const est = estimateBufferBytes(s);
-  const cap = s.replay.max_memory_mb * 1024 * 1024;
+  const status = useStore(statusStore);
+  const capture =
+    status?.recorder_connected === true
+      ? { width: status.recorder.capture_width, height: status.recorder.capture_height }
+      : null;
+  const est = estimateReplayMemory(s, capture);
+  const cap = s.replay.max_memory_mb * MIB;
+  const applySuggested = () =>
+    patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb: est.suggestedCapMb } }));
   return (
     <>
       <Group
@@ -871,37 +968,34 @@ function ReplaySection({
         </Row>
         <Row
           label="Memory limit"
-          description={
-            <>
-              At the current bitrate the buffer needs about{' '}
-              <strong className="tabular">{formatBytes(est)}</strong>.
-              {est > cap && (
-                <span className="warn-text">
-                  {' '}
-                  The limit is lower, so older footage is dropped sooner.
-                </span>
-              )}
-            </>
-          }
+          description={<MemoryEstimate est={est} s={s} />}
           error={errors['replay.max_memory_mb']}
           stacked
         >
           {({ id, describedBy }) => (
-            <Slider
-              id={id}
-              describedBy={describedBy}
-              label="Memory limit"
-              value={s.replay.max_memory_mb}
-              min={LIMITS.bufferMemoryMb[0]}
-              max={8192}
-              step={256}
-              format={(v) => formatBytes(v * 1024 * 1024, 1)}
-              onChange={(max_memory_mb) =>
-                patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb } }))
-              }
-            />
+            <div className="memory-limit">
+              <Slider
+                id={id}
+                describedBy={describedBy}
+                label="Memory limit"
+                value={s.replay.max_memory_mb}
+                min={LIMITS.bufferMemoryMb[0]}
+                max={LIMITS.bufferMemoryMb[1]}
+                step={CAP_STEP_MB}
+                format={(v) => formatBytes(v * MIB, 1)}
+                onChange={(max_memory_mb) =>
+                  patch((d) => ({ ...d, replay: { ...d.replay, max_memory_mb } }))
+                }
+              />
+              {est.residentBytes.high > cap && (
+                <Button size="sm" variant="secondary" onClick={applySuggested}>
+                  Use {formatBytes(est.suggestedCapMb * MIB, 1)}
+                </Button>
+              )}
+            </div>
           )}
         </Row>
+        <SizingGuide s={s} />
       </Group>
       <Group title="Startup">
         <Row

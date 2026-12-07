@@ -165,6 +165,74 @@ describe('Settings form', () => {
   });
 });
 
+describe('Replay memory sizing (P-H6)', () => {
+  beforeEach(async () => {
+    teardown = await setupApp('live');
+  });
+
+  const storeSettings = (fn: (s: AppSettings) => AppSettings) => {
+    const s = settingsStore.get();
+    if (!s) throw new Error('settings not loaded');
+    act(() => settingsStore.set(fn(s)));
+  };
+
+  it('defaults: estimate with the measured overhead, no warning, and the 1440p144 / 4K60 guide', async () => {
+    render(<Settings section="replay" />);
+    const slider = await screen.findByRole('slider', { name: 'Memory limit' });
+    expect(slider).toHaveAccessibleDescription(/measured 1\.06–1\.09× buffer overhead/);
+    expect(slider).not.toHaveAccessibleDescription(/limit is lower/);
+    expect(screen.queryByRole('button', { name: /^Use / })).not.toBeInTheDocument();
+
+    const guide = screen.getByRole('table', { name: /Sizing guide for a 2:30 buffer/ });
+    const rows = within(guide).getAllByRole('row');
+    const row = (label: string) => {
+      const r = rows.find((x) => within(x).queryByRole('rowheader', { name: label }));
+      if (!r) throw new Error(`${label} row missing`);
+      return r;
+    };
+    // Estimates (CQP 20, 150 s + 1 s keyframe, 4 × 160 kbps audio, × 1.09).
+    expect(row('1440p144')).toHaveTextContent('170.7 Mbps');
+    expect(row('1440p144')).toHaveTextContent('3.5 GB');
+    expect(row('4K60')).toHaveTextContent('160 Mbps');
+    expect(row('4K60')).toHaveTextContent('3.3 GB');
+    expect(row('1080p60')).toHaveTextContent('1.0 GB');
+    expect(screen.getByText(/not measured/)).toBeInTheDocument();
+  });
+
+  it('CQP: labels the bitrate as an estimate for the capture size and offers the suggested limit', async () => {
+    const user = userEvent.setup();
+    storeSettings((s) => ({ ...s, video: { ...s.video, rate_control: { type: 'cqp', qp: 20 } } }));
+    render(<Settings section="replay" />);
+    const slider = await screen.findByRole('slider', { name: 'Memory limit' });
+    // Native resolution: the live recorder reports a 2560×1440 capture at 60 fps.
+    // 71.1 Mbps + 4 × 160 kbps over 151 s = 1.26 GiB payload; × 1.06 … × 1.09.
+    expect(slider).toHaveAccessibleDescription(/needs about 1\.3–1\.4 GB \(estimate/);
+    expect(slider).toHaveAccessibleDescription(
+      /assumes about 71\.1 Mbps for 2560×1440 at 60 fps \(current capture size\) — an estimate, not a measurement/,
+    );
+    expect(slider).toHaveAccessibleDescription(/limit is lower.*Suggested limit: 1\.5 GB/);
+
+    await user.click(screen.getByRole('button', { name: 'Use 1.5 GB' }));
+    expect(slider).toHaveValue('1536');
+    expect(screen.getByRole('region', { name: 'Unsaved changes' })).toBeInTheDocument();
+    expect(slider).not.toHaveAccessibleDescription(/limit is lower/);
+    expect(screen.queryByRole('button', { name: /^Use / })).not.toBeInTheDocument();
+  });
+
+  it('CQP at Native without a capture size assumes 1080p and says so', async () => {
+    storeSettings((s) => ({ ...s, video: { ...s.video, rate_control: { type: 'cqp', qp: 24 } } }));
+    const s = statusStore.get();
+    if (!s) throw new Error('status not loaded');
+    act(() => emitEvent('app://status', { ...s, recorder_connected: false }));
+    render(<Settings section="replay" />);
+    const slider = await screen.findByRole('slider', { name: 'Memory limit' });
+    expect(slider).toHaveAccessibleDescription(
+      /40 Mbps for 1920×1080 at 60 fps \(Native: 1080p assumed until the recorder reports it\)/,
+    );
+    expect(slider).toHaveAccessibleDescription(/A QP above 20 needs less/);
+  });
+});
+
 /** Push a status as the core does when the recorder reports a new game audio mode. */
 function pushGameAudioMode(mode: GameAudioMode | null, connected = true): void {
   const s = statusStore.get();
