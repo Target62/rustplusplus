@@ -107,7 +107,9 @@ function filterQueue(p: URLSearchParams): AdminClipItem[] {
 }
 
 function findItem(id: string): AdminClipItem | undefined {
-  return world.items.find((i) => i.clip.id === id);
+  return (
+    world.items.find((i) => i.clip.id === id) ?? world.quarantined.find((i) => i.clip.id === id)
+  );
 }
 
 function collectionDetail(id: string) {
@@ -178,6 +180,14 @@ async function route(req: Request): Promise<Response> {
   if (m?.[1]) {
     const it = findItem(m[1]);
     if (!it) return err(404, 'not_found', 'clip not found');
+    if (it.quarantined_at != null) {
+      // API.md "Upload integrity": no download, review or assignment of a quarantined clip.
+      return json(409, {
+        code: 'conflict',
+        message: 'clip is quarantined (content did not match its sha256)',
+        reason: 'quarantined',
+      });
+    }
     if (m[2] === 'download') {
       return json(200, {
         url: `${window.location.origin}/admin/__fixture_video__/${it.clip.id}.mp4`,
@@ -258,6 +268,8 @@ async function route(req: Request): Promise<Response> {
       const list = world.collectionItems.get(m[1]);
       const c = world.collections.find((x) => x.id === m?.[1]);
       if (!list || !c) return err(404, 'not_found', 'collection not found');
+      if (!world.items.some((i) => i.clip.id === String(b.clip_id)))
+        return err(404, 'not_found', 'clip not found'); // unknown or quarantined (API.md)
       if (list.includes(String(b.clip_id)))
         return err(409, 'conflict', 'clip already in collection');
       list.push(String(b.clip_id));

@@ -1186,7 +1186,9 @@
       "tags": [],
       "title": "Long shot across the river",
       "upload": {
-        "type": "not_uploaded"
+        "error": "clip quarantined by CSL Capture cloud: sha256_mismatch (reason: quarantined)",
+        "retryable": false,
+        "type": "failed"
       },
       "video": {
         "bitrate_kbps": 30000,

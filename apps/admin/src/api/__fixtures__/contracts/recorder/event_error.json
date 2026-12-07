@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "device_removed",
+    "message": "sample error message",
+    "recoverable": true
+  },
+  "type": "error"
+}

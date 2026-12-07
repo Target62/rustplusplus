@@ -2,7 +2,7 @@
 //! emits `app://…` events (lib.rs), tests record them. [`StatusHub`] owns the single
 //! [`AppStatus`] and pushes it only when it changed (no polling anywhere).
 
-use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth};
+use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth, UploadDetail};
 use csl_contracts::clip::ClipMetadata;
 use csl_contracts::desktop::{AppStatus, ClipSavedNotice, Notice, NoticeLevel, UploadProgress};
 use csl_contracts::highlight::Highlight;
@@ -15,6 +15,8 @@ pub trait UiSink: Send + Sync + 'static {
     /// Library entry changed outside a UI command (upload state, server link).
     fn clip_updated(&self, clip: &ClipMetadata);
     fn upload_progress(&self, progress: &UploadProgress);
+    /// Typed upload state beyond `UploadStatus` changed (failure reason, capacity wait).
+    fn upload_detail(&self, detail: &UploadDetail);
     /// Toast; implementations also raise a native notification when the window is hidden.
     fn notice(&self, notice: &Notice);
     fn highlight(&self, highlight: &Highlight);
@@ -91,6 +93,7 @@ pub mod testing {
         ClipSaved(Box<ClipMetadata>),
         ClipUpdated(Box<ClipMetadata>),
         Progress(UploadProgress),
+        Detail(UploadDetail),
         Notice(Notice),
         Highlight(Box<Highlight>),
         Feed(FeedItem),
@@ -124,6 +127,9 @@ pub mod testing {
         }
         fn upload_progress(&self, p: &UploadProgress) {
             self.push(Ev::Progress(p.clone()));
+        }
+        fn upload_detail(&self, d: &UploadDetail) {
+            self.push(Ev::Detail(d.clone()));
         }
         fn notice(&self, n: &Notice) {
             self.push(Ev::Notice(n.clone()));

@@ -87,3 +87,24 @@ describe('dev fixtures respect the game rules (F-09c)', () => {
     }
   });
 });
+
+describe('dev fixtures model upload integrity like the backend (T2.9, F-40)', () => {
+  const world = buildWorld(1_800_000_000_000);
+
+  it('queue clips carry a verification state, mostly verified', () => {
+    const states = world.items.map((i) => i.sha256_verification);
+    expect(new Set(states)).toEqual(new Set(['verified', 'pending', 'error']));
+    expect(states.filter((s) => s === 'verified').length).toBeGreaterThan(world.items.length / 2);
+    expect(world.items.every((i) => i.quarantined_at == null)).toBe(true);
+  });
+
+  it('quarantined clips are kept out of the queue, deleted and dated', () => {
+    expect(world.quarantined.length).toBeGreaterThan(0);
+    for (const q of world.quarantined) {
+      expect(q.sha256_verification).toBe('mismatch');
+      expect(q.quarantined_at).toEqual(expect.any(Number));
+      expect(q.clip.upload).toEqual({ type: 'not_uploaded' });
+      expect(world.items.some((i) => i.clip.id === q.clip.id)).toBe(false);
+    }
+  });
+});

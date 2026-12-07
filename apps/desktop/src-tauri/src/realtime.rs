@@ -51,7 +51,7 @@ impl SessionSource for Auth {
         self.invalidate_access().await;
     }
     async fn revoked(&self) {
-        self.sign_out().await;
+        self.session_revoked().await;
     }
 }
 
@@ -60,6 +60,9 @@ pub trait RealtimeHandler: Send + Sync + 'static {
     fn connected(&self, connected: bool);
     /// `out` sends client messages (e.g. `HighlightAck`) on the current connection.
     fn message(&self, msg: ServerMessage, out: &mpsc::UnboundedSender<ClientMessage>);
+    /// The server ended the session (`Goodbye { session_revoked }`); the session source has
+    /// already signed out. The client then waits for a new sign-in: no reconnect attempts.
+    fn session_revoked(&self) {}
 }
 
 /// `https://host` → `wss://host/v1/realtime` (`http` → `ws` for local dev).
@@ -310,7 +313,9 @@ impl Client {
                             tracing::info!(?reason, "realtime goodbye");
                             return match reason {
                                 GoodbyeReason::SessionRevoked => {
+                                    let _ = ws.close(None).await;
                                     self.session.revoked().await;
+                                    self.handler.session_revoked();
                                     End::SignedOut
                                 }
                                 GoodbyeReason::TokenExpired => {
@@ -410,6 +415,9 @@ mod tests {
     impl RealtimeHandler for Handler {
         fn connected(&self, c: bool) {
             self.log.lock().unwrap().push(format!("connected:{c}"));
+        }
+        fn session_revoked(&self) {
+            self.log.lock().unwrap().push("revoked".into());
         }
         fn message(&self, msg: ServerMessage, out: &mpsc::UnboundedSender<ClientMessage>) {
             if let ServerMessage::MatchUpdate { live } = &msg {
@@ -543,7 +551,8 @@ mod tests {
         );
 
         // Connection 1 → TokenExpired → immediate reconnect with a fresh token → connection 2
-        // → SessionRevoked → signed out, no further connection.
+        // → SessionRevoked → signed out (handler told once), no further connection: the client
+        // waits for the next sign-in instead of reconnecting (F-31: the Goodbye is immediate).
         wait_for(|| !*session.signed_in.borrow()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(server.connections.load(Ordering::SeqCst), 2);
@@ -565,6 +574,7 @@ mod tests {
                 "connected:false",
                 "connected:true",
                 "match:2",
+                "revoked",
                 "connected:false"
             ]
         );

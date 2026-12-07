@@ -1,0 +1,25 @@
+{
+  "format": "2v2",
+  "map": "Procedural Map",
+  "match_id": "01920000-0000-7000-8000-000000000a7c",
+  "own_team_key": "t-alpha",
+  "region": "na",
+  "round": 4,
+  "started_at": 1796515200000,
+  "teams": [
+    {
+      "name": "Alpha Wolves",
+      "score": 2,
+      "size": 2,
+      "team_key": "t-alpha"
+    },
+    {
+      "alive": 2,
+      "name": "Bravo Squad",
+      "score": 1,
+      "size": 2,
+      "team_key": "t-bravo"
+    }
+  ],
+  "tournament_name": "CSL Winter Cup"
+}

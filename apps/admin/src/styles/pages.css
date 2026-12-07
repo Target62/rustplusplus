@@ -226,6 +226,18 @@
   margin-top: 3px;
   color: var(--st-info);
 }
+.notice-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--text-1);
+}
+.notice-danger svg {
+  color: var(--danger-text);
+}
+.state-icon-danger {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+}
 
 /* ---------- queue filters ---------- */
 .filters {

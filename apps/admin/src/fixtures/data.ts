@@ -77,6 +77,11 @@ export interface FixtureWorld {
   tournaments: AdminTournament[];
   matches: AdminMatch[];
   items: AdminClipItem[];
+  /**
+   * Clips whose uploaded file failed the server's SHA-256 check (T2.9). The backend hides them
+   * from the queue, collections and downloads; only `GET /v1/admin/clips/{id}` returns them.
+   */
+  quarantined: AdminClipItem[];
   users: AdminUser[];
   servers: GameServerInfo[];
   collections: Collection[];
@@ -232,6 +237,9 @@ export function buildWorld(now = Date.now()): FixtureWorld {
       assigned_editor_name: n % 4 === 0 ? ((n / 4) % 2 === 0 ? 'Jonas Keil' : 'Priya Anand') : null,
       tournament_name: match.tournament_name ?? null,
       thumbnail_url: n % 9 === 8 ? null : thumbnailFor(kinds, n),
+      // T2.9: most uploads are verified within a minute; a few are still queued for the
+      // verifier, one hit a storage error (stays available but unverified).
+      sha256_verification: n === 11 ? 'error' : n % 6 === 1 ? 'pending' : 'verified',
     };
   });
   // Manual clips keep `highlight.score` 0 in the contract; the UI shows the score only for telemetry.
@@ -326,7 +334,35 @@ export function buildWorld(now = Date.now()): FixtureWorld {
   ]);
   for (const c of collections) c.item_count = collectionItems.get(c.id)?.length ?? 0;
 
-  return { now, tournaments, matches, items, users, servers, collections, collectionItems };
+  // One quarantined clip, derived from a queue clip without touching the PRNG (stable shots).
+  const quarantined: AdminClipItem[] = items.slice(2, 3).map((src) => ({
+    ...src,
+    clip: {
+      ...src.clip,
+      id: uuid('0c11', 0xbad),
+      upload: { type: 'not_uploaded' },
+      created_at: src.clip.created_at - 3 * HOUR,
+    },
+    review_status: 'pending',
+    review_note: null,
+    assigned_editor: null,
+    assigned_editor_name: null,
+    thumbnail_url: null,
+    sha256_verification: 'mismatch',
+    quarantined_at: src.clip.created_at - 2 * HOUR,
+  }));
+
+  return {
+    now,
+    tournaments,
+    matches,
+    items,
+    quarantined,
+    users,
+    servers,
+    collections,
+    collectionItems,
+  };
 }
 
 export function buildStorage(w: FixtureWorld): StorageAnalytics {

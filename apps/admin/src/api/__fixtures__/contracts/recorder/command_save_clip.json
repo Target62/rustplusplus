@@ -1,0 +1,9 @@
+{
+  "request": {
+    "clip_id": "01920000-0000-7000-8000-000000000c11",
+    "end_us": 1250000000,
+    "output_path": "C:\\Clips\\2026\\clip.mp4",
+    "start_us": 1234567890
+  },
+  "type": "save_clip"
+}

@@ -46,10 +46,12 @@ function AccountCard() {
   const [copied, setCopied] = useState(false);
   const open = auth !== null;
 
-  // The core reports the outcome of the browser sign-in (`app://auth`).
+  // The core reports the outcome of the browser sign-in (`app://auth`). The effect runs after
+  // the dialog has opened, so an outcome may already be in the store by then (a fast core, a
+  // busy machine): handle the current value first, then every change (F-38).
   useEffect(() => {
     if (!open) return undefined;
-    return authEventStore.subscribe(() => {
+    const handle = () => {
       const ev = authEventStore.get();
       if (!ev || ev.state === 'pending') return;
       authEventStore.set(null);
@@ -77,7 +79,10 @@ function AccountCard() {
           pushToast({ level: 'error', title: 'Login failed', body: ev.message });
           break;
       }
-    });
+    };
+    const unsubscribe = authEventStore.subscribe(handle);
+    handle();
+    return unsubscribe;
   }, [open]);
 
   const signIn = async () => {

@@ -636,6 +636,10 @@
   color: var(--text-3);
 }
 
+.side-card__note {
+  margin-top: var(--s-2);
+}
+
 .side-card__error {
   margin-top: var(--s-2);
   font-size: var(--fs-sm);
@@ -1264,6 +1268,62 @@
 
 .upload-row__err {
   color: var(--warn-text);
+}
+
+/* F-35/F-41: reason-specific note (capacity wait, quota, quarantine…). */
+.upload-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--line-2);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.upload-note--info {
+  border-left-color: var(--info);
+  background: var(--info-soft);
+}
+
+.upload-note--warn {
+  border-left-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.upload-note--danger {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--text-1);
+}
+
+.upload-note__details > summary {
+  width: max-content;
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.upload-note__details > summary:hover {
+  color: var(--text-1);
+}
+
+.upload-note__raw {
+  display: block;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.upload-rejected {
+  margin-bottom: var(--s-5);
+  padding-bottom: var(--s-4);
+  border-bottom: 1px solid var(--line-1);
 }
 
 .upload-row__actions {

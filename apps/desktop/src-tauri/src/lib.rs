@@ -25,7 +25,7 @@ mod tray;
 mod uploads;
 mod util;
 
-use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth, events};
+use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth, UploadDetail, events};
 use crate::core::{ApiConfig, AppPaths, Core, CoreConfig};
 use crate::hub::{UiSink, notice};
 use crate::recorder::{Backoff, Launcher, ProcessLauncher};
@@ -112,6 +112,9 @@ impl UiSink for TauriSink {
     }
     fn upload_progress(&self, p: &UploadProgress) {
         self.emit(events::UPLOAD_PROGRESS, p);
+    }
+    fn upload_detail(&self, d: &UploadDetail) {
+        self.emit(events::UPLOAD_DETAIL, d);
     }
     fn notice(&self, n: &Notice) {
         self.emit(events::NOTIFICATION, n);
@@ -284,6 +287,7 @@ pub fn run() {
             commands::upload_clip,
             commands::cancel_upload,
             commands::pause_upload,
+            commands::get_upload_details,
             commands::sign_in,
             commands::sign_out,
             commands::get_me,

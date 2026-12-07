@@ -11,7 +11,7 @@ import {
   tagged,
   type Decoder,
 } from './decode';
-import { HIGHLIGHT_KIND_TAGS } from './contracts';
+import { HIGHLIGHT_KIND_TAGS, sha256Verification as toSha256Verification } from './contracts';
 import type {
   AdminClipItem,
   AdminMatch,
@@ -37,6 +37,7 @@ import type {
   ReviewStatus,
   Role,
   ServerSecret,
+  Sha256Verification,
   StorageAnalytics,
   TeamFormat,
   TokenPair,
@@ -173,6 +174,10 @@ export const decodeClip: Decoder<ClipMetadata> = obj<ClipMetadata>({
   tags: arr(str, true),
 });
 
+/** Forward compatible: an unknown verification state decodes as `unknown`. */
+export const decodeSha256Verification: Decoder<Sha256Verification> = (v, p = '') =>
+  toSha256Verification(str(v, p));
+
 export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   clip: decodeClip,
   owner_steam_id: str,
@@ -184,6 +189,8 @@ export const decodeAdminClipItem: Decoder<AdminClipItem> = obj<AdminClipItem>({
   tournament_name: opt(str),
   thumbnail_url: opt(str),
   assigned_editor_name: opt(str),
+  sha256_verification: opt(decodeSha256Verification),
+  quarantined_at: opt(num),
 });
 
 export const decodeQueuePage = page(decodeAdminClipItem);

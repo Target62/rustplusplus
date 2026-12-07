@@ -4,7 +4,7 @@
 
 use crate::contracts_ext::{
     AppInfo, AudioDeviceInfo, ClipThumbnail, CommandError, EncoderInfo, ExportResult,
-    FirstRunState, FolderKind, RecorderHealth, UpdateClipRequest,
+    FirstRunState, FolderKind, RecorderHealth, UpdateClipRequest, UploadDetail,
 };
 use crate::core::Core;
 use csl_contracts::api::{DeviceAuthStart, Me};
@@ -126,6 +126,12 @@ pub async fn cancel_upload(core: CoreState<'_>, id: ClipId) -> CmdResult<()> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn pause_upload(core: CoreState<'_>, id: ClipId) -> CmdResult<()> {
     core.pause_upload(id).await
+}
+
+/// Desktop addition (F-35/F-41): failure reasons and capacity waits of the upload queue.
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_upload_details(core: CoreState<'_>) -> Vec<UploadDetail> {
+    core.upload_details()
 }
 
 /// Starts the device-code flow, opens the browser and reports the outcome on `app://auth`.

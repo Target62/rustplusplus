@@ -266,6 +266,35 @@
   color: var(--text-3);
   font-size: var(--fs-xs);
 }
+/* SHA-256 content check (T2.9). Distinct from telemetry `.verified`: a check mark, not a shield. */
+.integrity {
+  display: inline-flex;
+  justify-self: start;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.integrity-verified {
+  color: var(--st-approved);
+  font-weight: 600;
+}
+.integrity-unverified {
+  color: var(--text-3);
+}
+.integrity-quarantined {
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  font-weight: 600;
+}
+.status-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
 .verified-ico {
   color: var(--st-approved);
   margin-left: 6px;

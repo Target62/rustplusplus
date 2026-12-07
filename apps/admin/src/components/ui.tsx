@@ -5,12 +5,13 @@ import {
   CheckCircle2,
   Copy,
   Loader2,
+  ShieldAlert,
   ShieldCheck,
   XCircle,
   Wrench,
   Clock,
 } from 'lucide-react';
-import type { HighlightKind, ReviewStatus } from '../api/contracts';
+import type { HighlightKind, ReviewStatus, Sha256Verification } from '../api/contracts';
 import { describeError } from '../api/errors';
 import { KIND_TAG_LABEL, STATUS_LABEL, kindLabel, scoreTier } from '../lib/format';
 import { OPERATOR_ART, brandAsset } from './brand/assets';
@@ -189,6 +190,53 @@ export function VerifiedBadge({ verified }: { verified: boolean }) {
   ) : (
     <span className="unverified" title="Not confirmed against server telemetry">
       Unverified
+    </span>
+  );
+}
+
+const INTEGRITY_TITLE: Record<Sha256Verification, string> = {
+  verified: 'Content hash verified: the stored file matches the SHA-256 the app declared',
+  pending: 'Content hash not checked yet: the SHA-256 is only what the app declared',
+  error: 'Content hash check failed (storage error): the clip stays available but unverified',
+  unknown: 'Unknown content-hash state from a newer backend: treat as unverified',
+  mismatch: 'Quarantined: the uploaded file did not match its SHA-256; it was deleted',
+};
+
+/**
+ * Server-side content check of the uploaded file (T2.9, F-40). Not the same as
+ * {@link VerifiedBadge} (telemetry, a shield): this one uses a check mark. Absent on older
+ * backends = pending. `compact` (queue table) leaves out why a clip is unverified.
+ */
+export function IntegrityBadge({
+  state,
+  compact = false,
+}: {
+  state: Sha256Verification | null | undefined;
+  compact?: boolean;
+}) {
+  const s = state ?? 'pending';
+  const title = INTEGRITY_TITLE[s];
+  if (s === 'verified') {
+    return (
+      <span className="integrity integrity-verified" title={title}>
+        <Check size={13} aria-hidden />
+        Hash verified
+      </span>
+    );
+  }
+  if (s === 'mismatch') {
+    return (
+      <span className="integrity integrity-quarantined" title={title}>
+        <ShieldAlert size={13} aria-hidden />
+        Quarantined
+      </span>
+    );
+  }
+  return (
+    <span className="integrity integrity-unverified" title={title}>
+      {compact
+        ? 'Hash unverified'
+        : `Hash unverified (${s === 'pending' ? 'check pending' : s === 'error' ? 'check failed' : 'unknown state'})`}
     </span>
   );
 }

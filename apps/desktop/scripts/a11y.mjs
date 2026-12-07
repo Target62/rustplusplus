@@ -25,6 +25,8 @@ const PAGES = [
   { name: 'tournament-live', hash: '/tournament' },
   { name: 'tournament-login', scenario: 'signed_out', hash: '/tournament' },
   { name: 'uploads', hash: '/uploads' },
+  // F-41: rejected upload note (danger tone) and the disabled Retry.
+  { name: 'clip-viewer-quarantined', hash: '/clips/0193a5f0-0000-7005-8000-00000000000c' },
   { name: 'settings-about', hash: '/settings/about' },
   { name: 'first-run', query: { first_run: '1' }, hash: '/' },
 ];

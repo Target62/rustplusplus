@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Check, Download, FolderPlus, Info, Pencil, UserCheck, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  Download,
+  FolderPlus,
+  Info,
+  Pencil,
+  ShieldAlert,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { useApi } from '../../api/ApiContext';
 import type { AdminClipItem, ClipMetadata, ReviewStatus } from '../../api/contracts';
 import { decodeDownloadUrl } from '../../api/decoders';
-import { describeError, isApiError } from '../../api/errors';
+import { QUARANTINED_MESSAGE, describeError, isApiError } from '../../api/errors';
 import {
   useAddToCollection,
   useAssign,
@@ -20,6 +30,7 @@ import { useToast } from '../../components/Toasts';
 import {
   Button,
   ErrorState,
+  IntegrityBadge,
   LoadingBlock,
   PageHeader,
   ScoreBadge,
@@ -83,9 +94,16 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
   }, [serverNote]);
 
   const title = clip.highlight?.title || clip.title;
+  // T2.9: the file failed the server's SHA-256 check and was deleted; nothing to play or download.
+  const quarantined = item?.sha256_verification === 'mismatch' || item?.quarantined_at != null;
+  const hashVerified = item?.sha256_verification === 'verified';
 
   const doReview = useCallback(
     (status: ReviewStatus) => {
+      if (quarantined) {
+        toast.push('error', QUARANTINED_MESSAGE);
+        return;
+      }
       review.mutate(
         { id: clip.id, status, note: note.trim() || null },
         {
@@ -98,10 +116,14 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
         },
       );
     },
-    [review, clip.id, note, toast],
+    [review, clip.id, note, toast, quarantined],
   );
 
   const download = useCallback(async () => {
+    if (quarantined) {
+      toast.push('error', QUARANTINED_MESSAGE);
+      return;
+    }
     setDownloading(true);
     try {
       // Always request a fresh URL so an expired presign never reaches the user.
@@ -118,7 +140,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
     } finally {
       setDownloading(false);
     }
-  }, [api, clip.id, title, toast]);
+  }, [api, clip.id, title, toast, quarantined]);
 
   useShortcuts('detail', (a) => {
     if (a.type === 'review') doReview(a.status);
@@ -141,6 +163,7 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
             <ScoreBadge score={clipScore(clip)} />
             <StatusBadge status={item?.review_status} />
             {item ? <VerifiedBadge verified={item.verified} /> : null}
+            {item ? <IntegrityBadge state={item.sha256_verification} /> : null}
             {hl ? <KindChips kinds={hl.kinds} max={6} /> : null}
           </span>
         }
@@ -150,6 +173,8 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
             icon={<Download size={14} aria-hidden />}
             kbd="d"
             loading={downloading}
+            disabled={quarantined}
+            title={quarantined ? QUARANTINED_MESSAGE : undefined}
             onClick={() => {
               void download();
             }}
@@ -165,74 +190,111 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
           to see them, or update the CSL Capture API.
         </p>
       ) : null}
+      {quarantined ? (
+        <p className="notice notice-danger" role="note">
+          <ShieldAlert size={14} aria-hidden />
+          <span>
+            <strong>Quarantined</strong>
+            {item.quarantined_at != null ? ` on ${formatWhenFull(item.quarantined_at)}` : ''}: the
+            uploaded file didn&apos;t match the SHA-256 fingerprint the player&apos;s app declared,
+            so CSL Capture cloud deleted it. It cannot be played, downloaded, reviewed or added to
+            collections, and the player&apos;s app was told it will not be retried.
+          </span>
+        </p>
+      ) : null}
       <div className="detail-grid">
         <div className="detail-main">
-          <VideoPlayer clipId={clip.id} poster={item?.thumbnail_url ?? undefined} />
+          {quarantined ? (
+            <div className="player player-state">
+              <div className="state-block">
+                <span className="state-icon state-icon-danger">
+                  <ShieldAlert size={26} aria-hidden />
+                </span>
+                <h3>File removed</h3>
+                <p>There is no video to show: the quarantined upload was deleted.</p>
+              </div>
+            </div>
+          ) : (
+            <VideoPlayer clipId={clip.id} poster={item?.thumbnail_url ?? undefined} />
+          )}
           <section className="panel" aria-labelledby="review-h">
             <h2 id="review-h">Review</h2>
-            <label htmlFor="review-note" className="label">
-              Note for the uploader / editors
-            </label>
-            <textarea
-              id="review-note"
-              ref={noteRef}
-              rows={3}
-              maxLength={2000}
-              value={note}
-              placeholder="e.g. trim the first 2 seconds, great clutch"
-              onChange={(e) => {
-                setNote(e.target.value);
-              }}
-            />
-            <div className="btn-row">
-              <Button
-                variant="success"
-                kbd="a"
-                icon={<Check size={14} aria-hidden />}
-                loading={review.isPending && review.variables.status === 'approved'}
-                disabled={review.isPending}
-                onClick={() => {
-                  doReview('approved');
-                }}
-              >
-                Approve
-              </Button>
-              <Button
-                variant="warn"
-                kbd="e"
-                icon={<Pencil size={14} aria-hidden />}
-                loading={review.isPending && review.variables.status === 'needs_edit'}
-                disabled={review.isPending}
-                onClick={() => {
-                  doReview('needs_edit');
-                }}
-              >
-                Needs edit
-              </Button>
-              <Button
-                variant="danger"
-                kbd="r"
-                icon={<X size={14} aria-hidden />}
-                loading={review.isPending && review.variables.status === 'rejected'}
-                disabled={review.isPending}
-                onClick={() => {
-                  doReview('rejected');
-                }}
-              >
-                Reject
-              </Button>
-            </div>
-            {review.isError ? (
-              <p className="field-error" role="alert">
-                {describeError(review.error)}
+            {quarantined ? (
+              <p className="muted">
+                Review, assignment and collections are closed for a quarantined clip: its file was
+                deleted. The player can delete it in the app and record or upload again.
               </p>
-            ) : null}
+            ) : (
+              <>
+                <label htmlFor="review-note" className="label">
+                  Note for the uploader / editors
+                </label>
+                <textarea
+                  id="review-note"
+                  ref={noteRef}
+                  rows={3}
+                  maxLength={2000}
+                  value={note}
+                  placeholder="e.g. trim the first 2 seconds, great clutch"
+                  onChange={(e) => {
+                    setNote(e.target.value);
+                  }}
+                />
+                <div className="btn-row">
+                  <Button
+                    variant="success"
+                    kbd="a"
+                    icon={<Check size={14} aria-hidden />}
+                    loading={review.isPending && review.variables.status === 'approved'}
+                    disabled={review.isPending}
+                    onClick={() => {
+                      doReview('approved');
+                    }}
+                  >
+                    Approve
+                  </Button>
+                  <Button
+                    variant="warn"
+                    kbd="e"
+                    icon={<Pencil size={14} aria-hidden />}
+                    loading={review.isPending && review.variables.status === 'needs_edit'}
+                    disabled={review.isPending}
+                    onClick={() => {
+                      doReview('needs_edit');
+                    }}
+                  >
+                    Needs edit
+                  </Button>
+                  <Button
+                    variant="danger"
+                    kbd="r"
+                    icon={<X size={14} aria-hidden />}
+                    loading={review.isPending && review.variables.status === 'rejected'}
+                    disabled={review.isPending}
+                    onClick={() => {
+                      doReview('rejected');
+                    }}
+                  >
+                    Reject
+                  </Button>
+                </div>
+                {review.isError ? (
+                  <p className="field-error" role="alert">
+                    {describeError(review.error)}
+                  </p>
+                ) : null}
+              </>
+            )}
           </section>
         </div>
 
         <aside className="detail-side">
-          <AssignPanel clipId={clip.id} item={item} />
-          <CollectionPanel clipId={clip.id} />
+          {quarantined ? null : (
+            <>
+              <AssignPanel clipId={clip.id} item={item} />
+              <CollectionPanel clipId={clip.id} />
+            </>
+          )}
           <section className="panel" aria-labelledby="ctx-h">
             <h2 id="ctx-h">Match context</h2>
             {mc ? (
@@ -285,8 +347,13 @@ function ClipDetail({ clip, item }: { clip: ClipMetadata; item: AdminClipItem | 
               <Row k="Size">{formatBytes(clip.size_bytes)}</Row>
               <Row k="Recorded">{formatWhenFull(clip.created_at)}</Row>
               {uploaded ? <Row k="Uploaded">{formatWhenFull(uploaded)}</Row> : null}
+              {item ? (
+                <Row k="Integrity">
+                  <IntegrityBadge state={item.sha256_verification} />
+                </Row>
+              ) : null}
               {clip.sha256 ? (
-                <Row k="SHA-256">
+                <Row k={hashVerified ? 'SHA-256' : 'SHA-256 (declared)'}>
                   <code className="hash" title={clip.sha256}>
                     {clip.sha256.slice(0, 16)}…
                   </code>

@@ -1,7 +1,7 @@
 import { CloudUpload, Gauge, Pause, Play, RotateCcw, Unplug, X } from 'lucide-react';
 import { useState } from 'react';
 import { ClipThumb } from '../components/ClipCard';
-import { UploadIndicator } from '../components/clipBits';
+import { UploadIndicator, UploadNote } from '../components/clipBits';
 import {
   Badge,
   Card,
@@ -13,13 +13,15 @@ import {
   cx,
 } from '../components/ui';
 import { api } from '../lib/api';
-import type { ClipMetadata, ClipQuery } from '../lib/contracts';
+import type { AppStatus, ClipMetadata, ClipQuery } from '../lib/contracts';
 import { formatBytes, formatEta, formatKbps, formatRate, formatRelative } from '../lib/format';
+import { describeUpload, type UploadIssue } from '../lib/uploadIssue';
 import {
   bumpLibrary,
   settingsStore,
   statusStore,
   toastError,
+  uploadDetailStore,
   uploadProgressStore,
   type TrackedUpload,
 } from '../state/app';
@@ -90,9 +92,27 @@ function BandwidthControl() {
   );
 }
 
-function UploadRow({ clip, live }: { clip: ClipMetadata; live: TrackedUpload | undefined }) {
+const selectSignedIn = (s: AppStatus | null) => s?.signed_in ?? false;
+
+/** Uploads the server will never accept: no retry, no queue entry to cancel. */
+function isRejected(issue: UploadIssue | null): boolean {
+  return issue?.kind === 'quarantined' || issue?.kind === 'not_mp4';
+}
+
+function UploadRow({
+  clip,
+  live,
+  issue,
+}: {
+  clip: ClipMetadata;
+  live: TrackedUpload | undefined;
+  issue: UploadIssue | null;
+}) {
   const [busy, setBusy] = useState(false);
+  const signedIn = useStore(statusStore, selectSignedIn);
   const u = clip.upload;
+  const waiting = issue?.waiting === true;
+  const canRetry = issue ? issue.canRetry && (issue.kind !== 'signed_out' || signedIn) : true;
   const sent = live?.bytes_total ? live.bytes_sent : u.type === 'uploading' ? u.bytes_sent : 0;
   const total = live?.bytes_total
     ? live.bytes_total
@@ -122,32 +142,46 @@ function UploadRow({ clip, live }: { clip: ClipMetadata; live: TrackedUpload | u
       </a>
       <div className="upload-row__main">
         <div className="upload-row__head">
-          <p className="upload-row__title">{clip.title}</p>
-          <UploadIndicator status={u} />
+          <p className="upload-row__title" title={clip.title}>
+            {clip.title}
+          </p>
+          <UploadIndicator status={u} issue={issue} />
         </div>
         {u.type === 'uploaded' ? (
           <p className="upload-row__meta subtle">
             {formatBytes(clip.size_bytes)} · uploaded {formatRelative(u.uploaded_at)}
           </p>
+        ) : isRejected(issue) && issue ? (
+          // Nothing is in flight: no progress bar, just what happened and why.
+          <>
+            <p className="upload-row__meta subtle tabular">
+              {formatBytes(clip.size_bytes)} · not in CSL Capture cloud
+            </p>
+            <UploadNote issue={issue} />
+          </>
         ) : (
           <>
             <ProgressBar
               label={`Upload progress for ${clip.title}`}
               value={total > 0 ? sent / total : 0}
-              tone={u.type === 'failed' ? 'danger' : u.type === 'paused' ? 'muted' : 'accent'}
+              tone={
+                waiting || u.type === 'paused' ? 'muted' : u.type === 'failed' ? 'danger' : 'accent'
+              }
             />
             <p className="upload-row__meta subtle tabular">
               {formatBytes(sent)} of {formatBytes(total)}
-              {u.type === 'uploading' && rate > 0 && (
+              {u.type === 'uploading' && !waiting && rate > 0 && (
                 <>
                   {' · '}
                   {formatRate(rate)} · {formatEta(total - sent, rate)}
                 </>
               )}
-              {u.type === 'queued' && ' · waiting for a slot'}
+              {waiting
+                ? ' · waiting for upload capacity'
+                : u.type === 'queued' && ' · waiting for a slot'}
               {u.type === 'paused' && ' · paused'}
-              {u.type === 'failed' && <span className="upload-row__err"> · {u.error}</span>}
             </p>
+            {issue && <UploadNote issue={issue} />}
           </>
         )}
       </div>
@@ -171,12 +205,16 @@ function UploadRow({ clip, live }: { clip: ClipMetadata; live: TrackedUpload | u
         {u.type === 'failed' && (
           <IconButton
             icon={RotateCcw}
-            label="Retry upload"
-            disabled={busy || !u.retryable}
+            label={
+              issue && !issue.canRetry
+                ? 'Retry upload (not available: will not be retried)'
+                : 'Retry upload'
+            }
+            disabled={busy || !canRetry}
             onClick={() => void act(() => api.uploadClip(clip.id), 'Could not retry')}
           />
         )}
-        {u.type !== 'uploaded' && (
+        {u.type !== 'uploaded' && !isRejected(issue) && (
           <IconButton
             icon={X}
             label="Cancel upload"
@@ -192,9 +230,14 @@ function UploadRow({ clip, live }: { clip: ClipMetadata; live: TrackedUpload | u
 export function Uploads() {
   const { data } = useClipQuery(ALL);
   const progress = useStore(uploadProgressStore);
+  const details = useStore(uploadDetailStore);
   const status = useStore(statusStore);
   const clips = data?.items ?? [];
-  const active = clips.filter((c) => ACTIVE.has(c.upload.type));
+  const issues = new Map(clips.map((c) => [c.id, describeUpload(c.upload, details[c.id])]));
+  const issueOf = (c: ClipMetadata) => issues.get(c.id) ?? null;
+  const rejected = clips.filter((c) => isRejected(issueOf(c)));
+  const active = clips.filter((c) => ACTIVE.has(c.upload.type) && !isRejected(issueOf(c)));
+  const waitingCount = active.filter((c) => issueOf(c)?.waiting).length;
   const done = clips
     .filter(
       (c): c is ClipMetadata & { upload: { type: 'uploaded'; uploaded_at: number } } =>
@@ -212,6 +255,7 @@ export function Uploads() {
           <h1 className="page__title display">Uploads</h1>
           <p className="page__sub">
             {uploading} uploading · {queued} queued
+            {waitingCount > 0 && ` · ${waitingCount} waiting for capacity`}
           </p>
         </div>
         <BandwidthControl />
@@ -245,12 +289,27 @@ export function Uploads() {
           ) : (
             <ul className="upload-list">
               {active.map((c) => (
-                <UploadRow key={c.id} clip={c} live={progress[c.id]} />
+                <UploadRow key={c.id} clip={c} live={progress[c.id]} issue={issueOf(c)} />
               ))}
             </ul>
           )}
         </Card>
         <Card aria-labelledby="done-title">
+          {rejected.length > 0 && (
+            <section className="upload-rejected" aria-labelledby="rejected-title">
+              <CardHeader
+                id="rejected-title"
+                eyebrow="Needs attention"
+                title="Rejected by CSL Capture cloud"
+                actions={<Badge tone="danger">{rejected.length}</Badge>}
+              />
+              <ul className="upload-list">
+                {rejected.map((c) => (
+                  <UploadRow key={c.id} clip={c} live={undefined} issue={issueOf(c)} />
+                ))}
+              </ul>
+            </section>
+          )}
           <CardHeader id="done-title" eyebrow="History" title="Recently uploaded" />
           {done.length === 0 ? (
             <EmptyState icon={CloudUpload} title="No uploads yet" compact>
@@ -259,7 +318,7 @@ export function Uploads() {
           ) : (
             <ul className="upload-list upload-list--done">
               {done.map((c) => (
-                <UploadRow key={c.id} clip={c} live={undefined} />
+                <UploadRow key={c.id} clip={c} live={undefined} issue={null} />
               ))}
             </ul>
           )}

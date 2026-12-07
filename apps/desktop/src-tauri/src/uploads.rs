@@ -11,9 +11,16 @@
 //!   hands a JPEG to `set_clip_thumbnail`; it is kept at `<data>/thumbnails/<id>.jpg` and sent
 //!   with `POST /v1/clips/{id}/thumbnail` → PUT → `…/complete` once the clip is uploaded.
 //! * While a match is live the in-match bandwidth limit applies (`throttle_during_match`).
+//! * F-35: what `UploadStatus` cannot say (the API `reason` of a failure, a wait for server
+//!   upload capacity) is read from `Uploader::snapshot()` and pushed as [`UploadDetail`]
+//!   (`app://upload-detail`, `get_upload_details`).
+//! * F-41: a realtime `clip_quarantined` marks the local clip failed for good (reason
+//!   `quarantined`, no retry) and tells the player.
 
 use crate::auth::{Auth, UploaderTokens};
-use crate::contracts_ext::{CommandError, MAX_THUMBNAIL_BYTES};
+use crate::contracts_ext::{
+    CommandError, ErrorCode, MAX_THUMBNAIL_BYTES, REASON_QUARANTINED, UploadDetail,
+};
 use crate::hub::{StatusHub, UiSink, notice};
 use crate::library::Library;
 use crate::media::{MediaTools, PRIVATE_ROLES};
@@ -26,10 +33,11 @@ use csl_contracts::settings::UploadSettings;
 use csl_contracts::time::UnixMillis;
 use csl_localdb::{LocalDb, UploadQueueState};
 use csl_uploader::{
-    BandwidthLimiter, ReqwestBackend, StateError, UploadEvent, UploadItem, UploadSession,
-    UploadStateStore, Uploader, UploaderConfig,
+    ApiReason, BandwidthLimiter, QueueEntry, ReqwestBackend, StateError, UploadEvent, UploadItem,
+    UploadSession, UploadStateStore, Uploader, UploaderConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +50,63 @@ fn item_key(id: ClipId) -> String {
 
 fn thumb_flag_key(id: ClipId) -> String {
     format!("thumb_uploaded:{id}")
+}
+
+/// The `(reason: x)` suffix `csl-uploader` puts on API failures (and the desktop on a
+/// quarantine), so a `Failed.error` read back from the library still names its reason.
+pub fn reason_in_error(error: &str) -> Option<&str> {
+    let start = error.rfind("(reason: ")? + "(reason: ".len();
+    let rest = &error[start..];
+    let reason = &rest[..rest.find(')')?];
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// API reasons after which uploading the same clip again cannot succeed.
+fn is_permanent_reason(reason: &str) -> bool {
+    reason == ApiReason::NotMp4.as_str() || reason == REASON_QUARANTINED
+}
+
+/// The `Failed.error` stored for a clip the server quarantined (F-41). `server_reason` is the
+/// realtime message's reason (today `sha256_mismatch`), reduced to a short snake_case token.
+pub fn quarantine_error(server_reason: &str) -> String {
+    let token: String = server_reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(64)
+        .collect();
+    let token = if token.is_empty() {
+        "unspecified"
+    } else {
+        &token
+    };
+    format!("clip quarantined by CSL Capture cloud: {token} (reason: {REASON_QUARANTINED})")
+}
+
+/// [`UploadDetail`] of a queue entry. `failed_at` is set when the failure is new (a status
+/// event): the `Retry-After` then becomes an absolute time; otherwise the previous one is kept.
+fn detail_for(
+    e: &QueueEntry,
+    prev: Option<&UploadDetail>,
+    failed_at: Option<UnixMillis>,
+) -> UploadDetail {
+    let Some(f) = &e.failure else {
+        return UploadDetail {
+            waiting_for_capacity: e.waiting_for_capacity,
+            ..UploadDetail::idle(e.clip_id)
+        };
+    };
+    let retry_after_at = f.retry_after.and_then(|d| match failed_at {
+        Some(at) => Some(at.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))),
+        None => prev.and_then(|p| p.retry_after_at),
+    });
+    UploadDetail {
+        clip_id: e.clip_id,
+        waiting_for_capacity: e.waiting_for_capacity,
+        reason: f.reason.as_ref().map(|r| r.as_str().to_owned()),
+        http_status: f.http_status,
+        retryable: f.retryable,
+        retry_after_at,
+    }
 }
 
 /// KV part of a persisted [`UploadItem`] (the rest lives in the queue tables).
@@ -274,6 +339,20 @@ pub fn prepare_for_upload(
     Ok(copy)
 }
 
+/// `upload_clip` on a clip the server will never accept again.
+fn permanent_failure(reason: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationFailed,
+        if reason == REASON_QUARANTINED {
+            "CSL Capture cloud quarantined this clip because its content did not match its \
+             fingerprint, so it will not be uploaded again."
+        } else {
+            "CSL Capture cloud rejected this file because it is not a valid video, so it will \
+             not be uploaded again."
+        },
+    )
+}
+
 /// Is this a JPEG we are willing to upload?
 pub fn check_thumbnail(bytes: &[u8]) -> Result<(), CommandError> {
     if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
@@ -306,6 +385,8 @@ pub struct UploadService {
     uploader: Option<Uploader>,
     settings: Mutex<UploadSettings>,
     match_live: AtomicBool,
+    /// Last [`UploadDetail`] pushed per clip (only non-idle ones are kept).
+    details: Mutex<HashMap<ClipId, UploadDetail>>,
 }
 
 impl UploadService {
@@ -347,6 +428,7 @@ impl UploadService {
             uploader,
             settings: Mutex::new(settings.clone()),
             match_live: AtomicBool::new(false),
+            details: Mutex::new(HashMap::new()),
         });
         svc.apply_settings(&settings);
         if let Some(mut rx) = rx {
@@ -412,6 +494,13 @@ impl UploadService {
 
     /// `upload_clip`: queue (or resume/retry) the upload of a library clip.
     pub async fn upload(&self, clip: ClipMetadata) -> Result<(), CommandError> {
+        // Not MP4 / quarantined: the server will refuse this clip again (F-35, F-41). The
+        // reason survives restarts in the library's `Failed.error`.
+        if let UploadStatus::Failed { error, .. } = &clip.upload
+            && let Some(reason) = reason_in_error(error).filter(|r| is_permanent_reason(r))
+        {
+            return Err(permanent_failure(reason));
+        }
         let uploader = self.uploader()?;
         let auth = self
             .deps
@@ -421,11 +510,19 @@ impl UploadService {
         if !auth.is_signed_in() {
             return Err(CommandError::not_signed_in());
         }
-        if let Some(entry) = uploader
+        let entry = uploader
             .snapshot()
             .into_iter()
-            .find(|e| e.clip_id == clip.id)
+            .find(|e| e.clip_id == clip.id);
+        if let Some(reason) = entry
+            .as_ref()
+            .and_then(|e| e.failure.as_ref())
+            .and_then(|f| f.reason.as_ref())
+            .filter(|r| is_permanent_reason(r.as_str()))
         {
+            return Err(permanent_failure(reason.as_str()));
+        }
+        if let Some(entry) = entry {
             match entry.status {
                 UploadStatus::Paused => uploader.resume(clip.id).await,
                 UploadStatus::Failed { .. } => uploader.retry(clip.id).await,
@@ -481,6 +578,7 @@ impl UploadService {
             u.cancel(id).await;
         }
         self.remove_staging(id);
+        self.lock_details().remove(&id);
         let _ = std::fs::remove_file(self.thumbnail_path(id));
         let _ = self.deps.library.db().delete_setting(&thumb_flag_key(id));
     }
@@ -540,6 +638,102 @@ impl UploadService {
         }
     }
 
+    fn lock_details(&self) -> std::sync::MutexGuard<'_, HashMap<ClipId, UploadDetail>> {
+        // INVARIANT: nothing panics while the lock is held.
+        self.details.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `get_upload_details`: every clip with something to report (failure reason, capacity
+    /// wait, quarantine).
+    pub fn details(&self) -> Vec<UploadDetail> {
+        let snapshot = self
+            .uploader
+            .as_ref()
+            .map(Uploader::snapshot)
+            .unwrap_or_default();
+        let mut cache = self.lock_details();
+        for e in &snapshot {
+            let next = detail_for(e, cache.get(&e.clip_id), None);
+            if next == UploadDetail::idle(e.clip_id) {
+                cache.remove(&e.clip_id);
+            } else {
+                cache.insert(e.clip_id, next);
+            }
+        }
+        let mut out: Vec<UploadDetail> = cache.values().cloned().collect();
+        out.sort_by_key(|d| d.clip_id.0);
+        out
+    }
+
+    /// Re-read the queue entry of `id` and push its [`UploadDetail`] if it changed.
+    /// `failed_at`: the entry just failed (fresh `Retry-After`).
+    fn sync_detail(&self, id: ClipId, failed_at: Option<UnixMillis>) {
+        let Some(u) = &self.uploader else { return };
+        let entry = u.snapshot().into_iter().find(|e| e.clip_id == id);
+        let next = {
+            let mut cache = self.lock_details();
+            let prev = cache.get(&id).cloned();
+            let next = match &entry {
+                Some(e) => detail_for(e, prev.as_ref(), failed_at),
+                // Left the queue. A quarantine note outlives the queue entry.
+                None if prev
+                    .as_ref()
+                    .is_some_and(|p| p.reason.as_deref() == Some(REASON_QUARANTINED)) =>
+                {
+                    return;
+                }
+                None => UploadDetail::idle(id),
+            };
+            let idle = next == UploadDetail::idle(id);
+            if prev.as_ref() == Some(&next) || (prev.is_none() && idle) {
+                return;
+            }
+            if idle {
+                cache.remove(&id);
+            } else {
+                cache.insert(id, next.clone());
+            }
+            next
+        };
+        self.deps.sink.upload_detail(&next);
+    }
+
+    /// Realtime `clip_quarantined` (F-41): the server deleted the uploaded object because its
+    /// bytes did not match the declared sha256. The local clip is marked failed with reason
+    /// `quarantined` (not retryable; `upload` refuses it from now on, also after a restart)
+    /// and the player is told. The local file is not touched.
+    pub fn on_quarantined(&self, id: ClipId, server_reason: &str) {
+        let failed = UploadStatus::Failed {
+            error: quarantine_error(server_reason),
+            retryable: false,
+        };
+        let clip = match self.deps.library.set_upload_status(id, failed) {
+            Ok(clip) => clip,
+            Err(e) => {
+                tracing::info!(clip = %id, error = %e.message, "quarantine for a clip not in this library");
+                return;
+            }
+        };
+        tracing::warn!(clip = %id, reason = server_reason, "clip quarantined by the server");
+        let detail = UploadDetail {
+            reason: Some(REASON_QUARANTINED.to_owned()),
+            ..UploadDetail::idle(id)
+        };
+        self.lock_details().insert(id, detail.clone());
+        let sink = &self.deps.sink;
+        sink.clip_updated(&clip);
+        sink.upload_detail(&detail);
+        sink.notice(&notice(
+            NoticeLevel::Warning,
+            "Upload rejected",
+            format!(
+                "\u{201c}{}\u{201d} was removed from CSL Capture cloud because its content did not \
+                 match its fingerprint. It will not be retried. The clip is still on this PC.",
+                clip.title
+            ),
+        ));
+    }
+
     async fn on_event(self: &Arc<Self>, ev: UploadEvent) {
         let lib = &self.deps.library;
         let sink = &self.deps.sink;
@@ -549,6 +743,8 @@ impl UploadService {
                     status,
                     UploadStatus::NotUploaded | UploadStatus::Uploaded { .. }
                 );
+                let failed_at =
+                    matches!(status, UploadStatus::Failed { .. }).then(crate::util::now_ms);
                 if let UploadStatus::Failed {
                     error,
                     retryable: false,
@@ -565,9 +761,15 @@ impl UploadService {
                 if terminal {
                     self.remove_staging(clip_id);
                 }
+                self.sync_detail(clip_id, failed_at);
                 self.refresh_counts();
             }
-            UploadEvent::Progress(p) => sink.upload_progress(&p),
+            UploadEvent::Progress(p) => {
+                sink.upload_progress(&p);
+                // A capacity wait starts and ends inside a run, without a status change;
+                // progress ticks (only while a run is active) are where it shows up.
+                self.sync_detail(p.clip_id, None);
+            }
             UploadEvent::Completed { clip: server } => {
                 let id = server.id;
                 if let Ok(Some(mut local)) = lib.get(id) {
@@ -781,6 +983,101 @@ mod tests {
         c.audio_tracks = vec![track(AudioRole::Voice)];
         let err = prepare_for_upload(&c, false, &crate::media::NativeMedia, &staging).unwrap_err();
         assert_eq!(err.code, crate::contracts_ext::ErrorCode::Internal);
+    }
+
+    #[test]
+    fn reasons_are_read_back_from_the_failure_text() {
+        assert_eq!(
+            reason_in_error(
+                "backend: backend returned 400: validation_failed: uploaded object is not an MP4 \
+                 video (reason: not_mp4)"
+            ),
+            Some("not_mp4")
+        );
+        assert_eq!(
+            reason_in_error("Connection reset while uploading part 3"),
+            None
+        );
+        assert_eq!(reason_in_error("broken (reason: )"), None);
+        assert_eq!(reason_in_error("broken (reason: x"), None);
+        let q = quarantine_error("sha256_mismatch");
+        assert_eq!(reason_in_error(&q), Some(REASON_QUARANTINED));
+        assert!(q.contains("sha256_mismatch"), "{q}");
+        // The server's reason is reduced to a short token; it cannot inject a second suffix.
+        let odd = quarantine_error("x) (reason: not_mp4");
+        assert_eq!(reason_in_error(&odd), Some(REASON_QUARANTINED));
+        assert!(quarantine_error("").contains("unspecified"));
+        assert!(is_permanent_reason("not_mp4") && is_permanent_reason("quarantined"));
+        for r in [
+            "quota_exceeded",
+            "daily_upload_cap",
+            "upload_capacity",
+            "brand_new",
+        ] {
+            assert!(!is_permanent_reason(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn details_carry_reason_capacity_wait_and_a_stable_retry_time() {
+        use csl_uploader::UploadFailure;
+        use std::time::Duration;
+        let id = ClipId::new();
+        let waiting = QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Uploading {
+                bytes_sent: 0,
+                bytes_total: 10,
+            },
+            waiting_for_capacity: true,
+            failure: None,
+        };
+        let d = detail_for(&waiting, None, None);
+        assert!(d.waiting_for_capacity && d.reason.is_none() && !d.retryable);
+        assert_ne!(d, UploadDetail::idle(id));
+
+        let failed = |reason: ApiReason, retryable: bool| QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Failed {
+                error: format!("x (reason: {reason})"),
+                retryable,
+            },
+            waiting_for_capacity: false,
+            failure: Some(UploadFailure {
+                reason: Some(reason),
+                http_status: Some(429),
+                retry_after: Some(Duration::from_secs(90)),
+                retryable,
+            }),
+        };
+        let cap = failed(ApiReason::DailyUploadCap, true);
+        let first = detail_for(&cap, None, Some(1_000));
+        assert_eq!(
+            first,
+            UploadDetail {
+                clip_id: id,
+                waiting_for_capacity: false,
+                reason: Some("daily_upload_cap".into()),
+                http_status: Some(429),
+                retryable: true,
+                retry_after_at: Some(91_000),
+            }
+        );
+        // Read again later without a new failure: the same absolute time, so no new event.
+        assert_eq!(detail_for(&cap, Some(&first), None), first);
+        // A new failure restarts the clock.
+        assert_eq!(
+            detail_for(&cap, Some(&first), Some(5_000)).retry_after_at,
+            Some(95_000)
+        );
+        // Unknown reasons pass through verbatim for the UI's generic message.
+        let other = detail_for(
+            &failed(ApiReason::Other("brand_new".into()), false),
+            None,
+            Some(0),
+        );
+        assert_eq!(other.reason.as_deref(), Some("brand_new"));
+        assert!(!other.retryable);
     }
 
     #[test]

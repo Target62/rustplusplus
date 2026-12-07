@@ -1,0 +1,12 @@
+{
+  "event_id": "01920000-0000-7000-8000-000000000e09",
+  "kind": {
+    "display_name": null,
+    "player": "76561198087654321",
+    "type": "player_connected"
+  },
+  "match_key": null,
+  "occurred_at": 1796515200000,
+  "round": null,
+  "seq": 4294967297
+}

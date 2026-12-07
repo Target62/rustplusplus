@@ -216,12 +216,58 @@ pub struct ClipThumbnail {
 /// Largest thumbnail the backend accepts.
 pub const MAX_THUMBNAIL_BYTES: usize = csl_contracts::api::MAX_THUMBNAIL_BYTES as usize;
 
+/// API `reason` the desktop records itself when the server quarantines an uploaded clip
+/// (`clip_quarantined`, F-41). Same string as the 409 `reason: quarantined` (API.md §1).
+pub const REASON_QUARANTINED: &str = "quarantined";
+
+/// `app://upload-detail` / `get_upload_details` (F-35, F-41; desktop addition, lead decision
+/// T2.12: `UploadStatus` in csl-contracts stays unchanged). What the upload queue knows about a
+/// clip beyond its `UploadStatus`: the typed API `reason` of the last failure and whether the
+/// item is waiting for server upload capacity. Built from `csl_uploader::Uploader::snapshot()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadDetail {
+    pub clip_id: ClipId,
+    /// Queued/uploading, but the server is at upload capacity (429 `upload_capacity`): the
+    /// queue waits and retries on its own. A waiting state, not a failure.
+    pub waiting_for_capacity: bool,
+    /// The API error body's `reason` of the last failure, verbatim (`not_mp4`,
+    /// `quota_exceeded`, `daily_upload_cap`, `upload_capacity`, `quarantined`, or a reason this
+    /// build does not know). `None` while nothing failed or when the failure had no reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// HTTP status of the failing backend call, when it was a backend answer.
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    /// Whether the failure is transient (the queue retries it). `false` while nothing failed.
+    pub retryable: bool,
+    /// The server's `Retry-After` as an absolute time (Unix ms): not before this moment will a
+    /// retry succeed (daily cap, capacity). `None` when the server sent none.
+    #[serde(default)]
+    pub retry_after_at: Option<UnixMillis>,
+}
+
+impl UploadDetail {
+    /// Nothing to report beyond the `UploadStatus`.
+    pub fn idle(clip_id: ClipId) -> Self {
+        Self {
+            clip_id,
+            waiting_for_capacity: false,
+            reason: None,
+            http_status: None,
+            retryable: false,
+            retry_after_at: None,
+        }
+    }
+}
+
 /// Event names emitted by the core (API.md §5 + desktop additions).
 pub mod events {
     pub const STATUS: &str = "app://status";
     pub const CLIP_SAVED: &str = "app://clip-saved";
     pub const CLIP_UPDATED: &str = "app://clip-updated";
     pub const UPLOAD_PROGRESS: &str = "app://upload-progress";
+    /// Desktop addition (F-35/F-41): [`super::UploadDetail`] whenever it changes.
+    pub const UPLOAD_DETAIL: &str = "app://upload-detail";
     pub const NOTIFICATION: &str = "app://notification";
     pub const HIGHLIGHT: &str = "app://highlight";
     pub const FEED: &str = "app://feed";

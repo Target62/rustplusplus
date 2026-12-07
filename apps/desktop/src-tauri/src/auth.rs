@@ -376,6 +376,18 @@ impl Auth {
         self.drop_session(&mut s).await;
     }
 
+    /// The server revoked this session (`Goodbye { session_revoked }`, F-31): forget it here.
+    /// Unlike [`Self::sign_out`] no logout request is sent: the refresh family is already
+    /// revoked server-side (logout elsewhere, refresh-token reuse, role change, account
+    /// deletion), so using its tokens again could only fail.
+    pub async fn session_revoked(&self) {
+        let mut s = self.session.lock().await;
+        if s.refresh.is_some() || self.is_signed_in() {
+            tracing::info!("session revoked by the server; signed out");
+        }
+        self.drop_session(&mut s).await;
+    }
+
     /// `GET /v1/me/export`: the account's data as JSON bytes.
     pub async fn export(&self) -> Result<Vec<u8>, AuthError> {
         let resp = self.authed(Method::GET, "/v1/me/export", None).await?;
@@ -484,6 +496,7 @@ pub(crate) mod tests {
         pub thumb_request: Mutex<Option<ThumbnailUploadRequest>>,
         pub thumb_put: Mutex<Option<(String, Vec<u8>)>>,
         pub thumb_completed: AtomicU32,
+        pub logouts: AtomicU32,
     }
 
     fn pair(n: u32, ttl_ms: i64) -> TokenPair {
@@ -602,7 +615,13 @@ pub(crate) mod tests {
                     StatusCode::NO_CONTENT
                 }),
             )
-            .route("/v1/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
+            .route(
+                "/v1/auth/logout",
+                post(|State(api): State<Arc<FakeApi>>| async move {
+                    api.logouts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }),
+            )
             .route("/unused", delete(|| async { StatusCode::NO_CONTENT }))
             .with_state(api.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -680,6 +699,34 @@ pub(crate) mod tests {
         });
         assert_eq!(busy.code, crate::contracts_ext::ErrorCode::Network);
         assert!(busy.message.contains("Try again"));
+    }
+
+    #[tokio::test]
+    async fn revoked_session_is_dropped_locally_without_calling_the_api() {
+        let api = Arc::new(FakeApi::default());
+        let base = serve(api.clone()).await;
+        let store = MemoryStore::default();
+        store.save("revoked-family").unwrap();
+        let auth = Auth::new(http_client().unwrap(), &base, Box::new(store));
+        assert!(auth.is_signed_in());
+        let mut rx = auth.subscribe();
+        rx.borrow_and_update();
+
+        crate::realtime::SessionSource::revoked(auth.as_ref()).await;
+        assert!(!auth.is_signed_in());
+        assert!(rx.has_changed().unwrap());
+        // No logout and no refresh with the revoked tokens; nothing left to resume from.
+        assert_eq!(api.logouts.load(Ordering::SeqCst), 0);
+        assert_eq!(api.refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(auth.access_token().await, Err(AuthError::NotSignedIn));
+
+        // A regular sign-out still tells the server.
+        let store = MemoryStore::default();
+        store.save("live-family").unwrap();
+        let auth = Auth::new(http_client().unwrap(), &base, Box::new(store));
+        auth.sign_out().await;
+        assert!(!auth.is_signed_in());
+        assert_eq!(api.logouts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

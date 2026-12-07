@@ -39,7 +39,21 @@ export class ApiRequestError extends Error {
   get isRateLimited(): boolean {
     return this.status === 429;
   }
+  /** Optional machine `reason` of the error body (API.md §1, e.g. `quarantined`). */
+  get reason(): string | null {
+    const b = this.body;
+    if (typeof b !== 'object' || b === null || !('reason' in b)) return null;
+    return typeof b.reason === 'string' ? b.reason : null;
+  }
+  /** 409 `reason: quarantined`: the clip's file failed the server's SHA-256 check (T2.9). */
+  get isQuarantined(): boolean {
+    return this.status === 409 && this.reason === 'quarantined';
+  }
 }
+
+export const QUARANTINED_MESSAGE =
+  "This clip is quarantined: its uploaded file didn't match the SHA-256 fingerprint the player's " +
+  'app declared, so CSL Capture cloud deleted it. It cannot be played or downloaded.';
 
 export function isApiError(e: unknown): e is ApiRequestError {
   return e instanceof ApiRequestError;
@@ -48,6 +62,7 @@ export function isApiError(e: unknown): e is ApiRequestError {
 /** Human readable message for toasts and error states. */
 export function describeError(e: unknown): string {
   if (e instanceof ApiRequestError) {
+    if (e.isQuarantined) return QUARANTINED_MESSAGE;
     switch (e.code) {
       case 'network':
         return 'Cannot reach the CSL Capture API. Check your connection and retry.';

@@ -22,6 +22,8 @@ const FIRST_CLIP = '0193a5f0-0000-7005-8000-000000000001';
 const MAP_CLIP = '0193a5f0-0000-7005-8000-000000000008';
 /** 2v2 match on a map without CSL art: format banner, map named as text. */
 const UNKNOWN_MAP_CLIP = '0193a5f0-0000-7005-8000-00000000000d';
+/** Uploaded, then quarantined by the server (F-41): rejected, never retried. */
+const QUARANTINED_CLIP = '0193a5f0-0000-7005-8000-00000000000c';
 
 /** @type {{name: string, scenario?: string, query?: Record<string, string>, hash: string, act?: (page: import('playwright').Page) => Promise<void>}[]} */
 const SHOTS = [
@@ -129,6 +131,16 @@ const SHOTS = [
   { name: '27-clip-viewer-map-art', hash: `/clips/${MAP_CLIP}` },
   { name: '28-clip-viewer-unknown-map', hash: `/clips/${UNKNOWN_MAP_CLIP}` },
   { name: '29-home-empty', scenario: 'empty', hash: '/' },
+  { name: '30-clip-viewer-quarantined', hash: `/clips/${QUARANTINED_CLIP}` },
+  {
+    name: '31-uploads-rejected',
+    hash: '/uploads',
+    act: async (page) => {
+      const rejected = page.getByRole('region', { name: 'Rejected by CSL Capture cloud' });
+      await rejected.scrollIntoViewIfNeeded();
+      await rejected.locator('details').first().locator('summary').click();
+    },
+  },
 ];
 
 async function settle(page) {

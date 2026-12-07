@@ -29,6 +29,7 @@ import type {
   Notice,
   RecorderHealth,
   UpdateClipRequest,
+  UploadDetail,
   UploadProgress,
 } from './contracts';
 
@@ -58,6 +59,7 @@ export interface CommandMap {
   get_app_info: { args: undefined; result: AppInfo };
   open_folder: { args: { kind: FolderKind }; result: null };
   pause_upload: { args: { id: ClipId }; result: null };
+  get_upload_details: { args: undefined; result: UploadDetail[] };
   get_recorder_health: { args: undefined; result: RecorderHealth };
   set_clip_thumbnail: { args: { thumbnail: ClipThumbnail }; result: null };
   export_account_data: { args: undefined; result: ExportResult };
@@ -77,6 +79,8 @@ export interface EventMap {
   /** A library entry changed outside a UI command (upload state, cloud link). */
   'app://clip-updated': ClipMetadata;
   'app://upload-progress': UploadProgress;
+  /** Failure reason / capacity wait of one upload changed (desktop addition, F-35/F-41). */
+  'app://upload-detail': UploadDetail;
   'app://notification': Notice;
   /** ADR-0012: only delivered after the round of the highlight has ended. */
   'app://highlight': Highlight;
@@ -199,6 +203,7 @@ export const api = {
   uploadClip: (id: ClipId) => call('upload_clip', { id }),
   cancelUpload: (id: ClipId) => call('cancel_upload', { id }),
   pauseUpload: (id: ClipId) => call('pause_upload', { id }),
+  getUploadDetails: () => call('get_upload_details', undefined),
   signIn: () => call('sign_in', undefined),
   signOut: () => call('sign_out', undefined),
   getMe: () => call('get_me', undefined),

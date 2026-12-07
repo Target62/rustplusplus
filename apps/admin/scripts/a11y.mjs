@@ -58,6 +58,12 @@ const SCREENS = [
     '/clips/01920c11-0000-7000-8000-000000000001',
     'h2:has-text("Review")',
   ],
+  [
+    'clip-quarantined',
+    'admin',
+    '/clips/01920c11-0000-7000-8000-000000000bad',
+    'h2:has-text("Review")',
+  ],
   ['storage', 'admin', '/storage', 'h2:has-text("Uploaded per day")'],
   ['users', 'admin', '/users', 'table.data-table tbody tr'],
   ['servers', 'admin', '/servers', 'table.data-table tbody tr'],
