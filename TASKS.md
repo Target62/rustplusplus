@@ -32,7 +32,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P3 Hardening (queued)
 - ✅ T3.1b Security audit round 2 (Agent 11) — 0C/0H/3M/9L/7I, docs/reviews/security-2026-12-round2.md; round-1: 20 fixed, 5 partial, 5 open
-- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ▶ T3.2 Benchmarks (Agent 10) · ✅ T3.3 Independent review (Agent 14) — 0 Blocker/4 Major/25 Minor/7 Nit, conditional GO for single-instance pilot, docs/reviews/code-review-2026-12.md
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ✅ T3.2 Benchmarks (Agent 10) — Linux measured (BENCHMARKS.md 2026-12-07), Windows plan docs/perf/windows-benchmark-plan.md (needs hardware) · ✅ T3.3 Independent review (Agent 14) — 0 Blocker/4 Major/25 Minor/7 Nit, conditional GO for single-instance pilot, docs/reviews/code-review-2026-12.md
 
 ## Follow-ups from P1 reports
 - ✅ F-06a (done; confirmed by T3.3 review) Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
@@ -99,6 +99,12 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ F-48 (merged) Privacy inventory + round-2 status updates for SEC-202/204/207/208/209/219/013/021 (Agent 11)
 - ☐ F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
 - ☐ T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
+- ▶ (T2.15) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
+- ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02)
+- ☐ P-H5 Highlights: prune ended-match state (Agent 04)
+- ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
+- ☐ P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
+- ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
