@@ -1376,12 +1376,21 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
 
 #[tokio::test]
 async fn no_token_material_in_logs_or_audit_rows() {
-    let buf = LogBuf::default();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(sub);
+    // A process-wide capture: a thread-local subscriber races with the callsite interest cache
+    // that concurrently running tests (no subscriber) populate. Other tests in this binary log
+    // into the same buffer; the secrets checked below belong to this test only.
+    static LOGS: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    let buf = LOGS
+        .get_or_init(|| {
+            let buf = LogBuf::default();
+            let sub = tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            tracing::subscriber::set_global_default(sub).expect("no other global subscriber");
+            buf
+        })
+        .clone();
 
     let app = window_app().await;
     let s = app.login(STEAM).await;
