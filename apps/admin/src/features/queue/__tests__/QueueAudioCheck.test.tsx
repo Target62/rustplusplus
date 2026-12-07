@@ -48,7 +48,7 @@ describe('QueuePage: file audio check indicator (SEC-305)', () => {
     expect(screen.getByText('Undeclared voice')).toBeInTheDocument();
   });
 
-  it('no indicator when not checked, clean, or could not be read', async () => {
+  it('no undeclared-voice indicator when not checked, clean, or could not be read', async () => {
     const unreadable: FileAudioCheck = {
       outcome: 'beyond_scan_limit',
       contains_private_audio: null,
@@ -72,5 +72,63 @@ describe('QueuePage: file audio check indicator (SEC-305)', () => {
     await screen.findByText('Both agree');
     expect(screen.getByText('May contain voice/mic')).toBeInTheDocument();
     expect(screen.queryByText('Undeclared voice')).toBeNull();
+  });
+
+  const unreadable = (outcome: FileAudioCheck['outcome']): FileAudioCheck => ({
+    outcome,
+    contains_private_audio: null,
+    declared_understates: false,
+    unrecognised_tracks: 0,
+  });
+
+  it.each(['beyond_scan_limit', 'no_moov', 'truncated', 'malformed', 'unknown'] as const)(
+    '%s with a clean declaration shows the Labels unreadable chip',
+    async (outcome) => {
+      renderSignedIn(<QueuePage />, {
+        roles: ['editor'],
+        handler: serve(item('Chip ' + outcome, unreadable(outcome))),
+      });
+      await screen.findByText('Chip ' + outcome);
+      expect(screen.getByText('Labels unreadable')).toBeInTheDocument();
+      expect(screen.queryByText('Undeclared voice')).toBeNull();
+    },
+  );
+
+  it('Labels unreadable chip also shows in the grid view', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      route: '/?view=grid',
+      handler: serve(item('Chip grid', unreadable('malformed'))),
+    });
+    await screen.findByText('Chip grid');
+    expect(screen.getByText('Labels unreadable')).toBeInTheDocument();
+  });
+
+  it('no Labels unreadable chip when declared private, checked, or absent', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: serve(item('Declared private', unreadable('truncated'), true)),
+    });
+    await screen.findByText('Declared private');
+    expect(screen.queryByText('Labels unreadable')).toBeNull();
+  });
+
+  it('no Labels unreadable chip for a checked clip or no check', async () => {
+    const { unmount } = renderSignedIn(<QueuePage />, {
+      roles: ['editor'],
+      handler: serve(
+        item('Checked clean', {
+          ...understated,
+          contains_private_audio: false,
+          declared_understates: false,
+        }),
+      ),
+    });
+    await screen.findByText('Checked clean');
+    expect(screen.queryByText('Labels unreadable')).toBeNull();
+    unmount();
+    renderSignedIn(<QueuePage />, { roles: ['editor'], handler: serve(item('No check')) });
+    await screen.findByText('No check');
+    expect(screen.queryByText('Labels unreadable')).toBeNull();
   });
 });

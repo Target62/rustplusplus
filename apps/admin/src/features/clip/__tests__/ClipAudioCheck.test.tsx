@@ -1,4 +1,4 @@
-/** SEC-305: the "Audio check" section on the clip detail (declared vs found in file). */
+/** SEC-305: the "Track labels in file" section on the clip detail (declared vs found in file). */
 import { describe, expect, it } from 'vitest';
 import { Route, Routes } from 'react-router-dom';
 import { screen, within } from '@testing-library/react';
@@ -30,7 +30,7 @@ async function renderWith(mutate: (i: AdminClipItem) => void) {
       },
     },
   );
-  const heading = await screen.findByRole('heading', { name: 'Audio check' });
+  const heading = await screen.findByRole('heading', { name: 'Track labels in file' });
   const section = heading.closest('section');
   if (!section) throw new Error('audio check section missing');
   return within(section);
@@ -44,9 +44,21 @@ const check = (c: Partial<FileAudioCheck> & Pick<FileAudioCheck, 'outcome'>): Fi
 });
 
 describe('clip detail: audio check (SEC-305)', () => {
-  it('absent field: Not checked yet, no warning', async () => {
+  it('absent field: Not checked with the note, no warning', async () => {
     const s = await renderWith(() => undefined);
-    expect(s.getByText('Not checked yet')).toBeInTheDocument();
+    expect(s.getByText('Not checked')).toBeInTheDocument();
+    expect(
+      s.getByText(
+        'Uploaded before this check existed or not yet verified; an operator can recheck older clips.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      s.getByText(
+        'These are the labels stored in the file. They help spot mistakes, but a modified file can carry wrong labels.',
+      ),
+    ).toBeInTheDocument();
+    expect(s.queryByText('Found in file')).toBeNull();
+    expect(s.getByText('Labels in file')).toBeInTheDocument();
     expect(s.getByText('game only')).toBeInTheDocument(); // declared
     expect(s.queryByText(UNDECLARED)).toBeNull();
   });
@@ -55,8 +67,9 @@ describe('clip detail: audio check (SEC-305)', () => {
     const s = await renderWith((i) => {
       i.file_audio_check = check({ outcome: 'checked', contains_private_audio: false });
     });
-    expect(s.getAllByText('game only')).toHaveLength(2);
-    expect(s.getByText(/recognised and game-only/)).toBeInTheDocument();
+    expect(s.getByText('game only')).toBeInTheDocument(); // declared
+    expect(s.getByText('game-only labels')).toBeInTheDocument();
+    expect(s.getByText(/label in the file is recognised and game-only/)).toBeInTheDocument();
     expect(s.queryByText(UNDECLARED)).toBeNull();
   });
 
@@ -70,7 +83,7 @@ describe('clip detail: audio check (SEC-305)', () => {
       });
     });
     expect(s.getByText('game only')).toBeInTheDocument(); // declared
-    expect(s.getByText('voice or mic')).toBeInTheDocument();
+    expect(s.getByText('voice or mic labels')).toBeInTheDocument();
     expect(s.getByText(UNDECLARED)).toBeInTheDocument();
   });
 
@@ -80,7 +93,7 @@ describe('clip detail: audio check (SEC-305)', () => {
       i.file_audio_check = check({ outcome: 'checked', contains_private_audio: true });
     });
     expect(s.getByText('may contain voice')).toBeInTheDocument();
-    expect(s.getByText('voice or mic')).toBeInTheDocument();
+    expect(s.getByText('voice or mic labels')).toBeInTheDocument();
     expect(s.queryByText(UNDECLARED)).toBeNull();
   });
 
@@ -94,23 +107,31 @@ describe('clip detail: audio check (SEC-305)', () => {
         unrecognised_tracks: 2,
       });
     });
-    expect(s.getByText('unrecognised tracks')).toBeInTheDocument();
+    expect(s.getByText('unrecognised labels')).toBeInTheDocument();
     expect(
-      s.getByText(/2 audio tracks have a name the recorder does not produce/),
+      s.getByText(/2 audio tracks have a label the recorder does not produce/),
     ).toBeInTheDocument();
   });
 
   it.each([
-    ['beyond_scan_limit', 'not a fast-start file'],
-    ['no_moov', 'no track metadata'],
-    ['truncated', 'file cut off'],
-    ['malformed', 'invalid file structure'],
-    ['unknown', 'unrecognised result'],
-  ] as const)("%s: couldn't check with a reason, no warning", async (outcome, reason) => {
-    const s = await renderWith((i) => {
-      i.file_audio_check = check({ outcome });
-    });
-    expect(s.getByText(`couldn't check (${reason})`)).toBeInTheDocument();
-    expect(s.queryByText(UNDECLARED)).toBeNull();
-  });
+    ['beyond_scan_limit', 'track metadata too large', /larger than 16 MiB or has no stated length/],
+    ['no_moov', 'no track metadata', /no top-level track metadata/],
+    ['truncated', 'file cut off', /ends part-way through a section/],
+    [
+      'malformed',
+      'invalid or unusual structure',
+      /no tracks, no video track, or a repeated section/,
+    ],
+    ['unknown', 'unrecognised result', /does not recognise/],
+  ] as const)(
+    '%s: labels unreadable with a reason, no warning',
+    async (outcome, reason, detail) => {
+      const s = await renderWith((i) => {
+        i.file_audio_check = check({ outcome });
+      });
+      expect(s.getByText(`labels unreadable (${reason})`)).toBeInTheDocument();
+      expect(s.getByText(detail)).toBeInTheDocument();
+      expect(s.queryByText(UNDECLARED)).toBeNull();
+    },
+  );
 });

@@ -29,8 +29,10 @@ import {
   VerifiedBadge,
   VoiceBadge,
   AudioUnderstatedBadge,
+  LabelsUnreadableBadge,
 } from '../../components/ui';
 import { formatWhen, formatWhenFull, STATUS_LABEL } from '../../lib/format';
+import { labelsUnreadable } from '../../lib/fileAudio';
 import { useShortcuts, type ShortcutAction } from '../../lib/shortcuts';
 import { useAssigneeNames } from '../useAssigneeNames';
 import { FilterBar } from './FilterBar';
@@ -386,6 +388,7 @@ function ClipTable({
                     {item.file_audio_check?.declared_understates ? (
                       <AudioUnderstatedBadge compact />
                     ) : null}
+                    {labelsUnreadable(item) ? <LabelsUnreadableBadge /> : null}
                   </span>
                 </td>
                 <td>{assignee ?? <span className="muted">Unassigned</span>}</td>
@@ -451,6 +454,7 @@ function ClipGrid({
               {item.file_audio_check?.declared_understates ? (
                 <AudioUnderstatedBadge compact />
               ) : null}
+              {labelsUnreadable(item) ? <LabelsUnreadableBadge /> : null}
               <div className="card-foot">
                 <StatusBadge status={item.review_status} />
                 <VerifiedBadge verified={item.verified} />

@@ -270,6 +270,19 @@ export function AudioUnderstatedBadge({ compact = false }: { compact?: boolean }
   );
 }
 
+/** R-02: the file's track labels could not be read while the app declared the clip clean. */
+export function LabelsUnreadableBadge() {
+  return (
+    <span
+      className="voice-badge audio-understated"
+      title="The server could not read this file's track labels, and the app declared no voice audio. Worth a second look."
+    >
+      <ShieldAlert size={12} aria-hidden />
+      Labels unreadable
+    </span>
+  );
+}
+
 export function CopyButton({
   value,
   label = 'Copy',
