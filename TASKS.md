@@ -100,14 +100,14 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.15) F-49 Backend test: staff-observer case in telemetry_realtime.rs (ADR-0012a; only e2e covers it) (Agents 08/12)
 - ✅ (docs/reviews/security-2026-12-round3.md: 14/19 round-2 fixed; new SEC-301 Medium blocker, SEC-302/303 Low, SEC-304..313 Info) T3.1c Security round 3 after SEC-201/203 + T2.13c land (Agent 11)
 - ✅ (T2.15; BENCHMARKS T2.22: H1 re-measured independently ~3× (5.6–12 k ev/s on loaded 4 vCPU, 14–26 % below self-report), H2 self-reported) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
-- ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
+- ▶ (T2.32 contract field running; capture plumbing next) P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
 - ✅ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
 - ✅ (T2.21; admin display of `expired_matches`/`state` → F-62) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
 - ▶ (docs T2.26: docs/release/installer-open-inputs.md; human inputs open) F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
 - ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
 - ✅ (T2.16 helpers; store.rs switch → F-60) F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
-- ☐ F-56 Agent 05: csl-telemetry (and tests/integration, tools/perf) → reqwest 0.13
+- ▶ (T2.34 running) F-56 Agent 05: csl-telemetry (and tests/integration, tools/perf) → reqwest 0.13
 - ✅ (T2.19 + lead) F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
 - ✅ (backend T2.17; runbook docs/release/ops-alerting.md + infra/deploy/poll-admin-alerts.sh T2.26; credential → F-64) F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
 - ✅ (T2.17: stored in JSONB; `AdminClipItem.contains_private_audio` flag, server does not reject) F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
@@ -154,4 +154,5 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.28) SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)
 - ✅ (T2.28 desktop, T2.31 admin) SEC-310 Brand-art copy: remove destination or `lstat` before `writeFileSync` (both vite configs) (Agents 07/09)
 - ▶ (T2.30: SEC-307 ✅ delayed stats, SEC-308 ✅ 503 after shutdown; SEC-305 parser only → F-65) SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)
-- ☐ F-65 SEC-305 wiring: chunk callback on csl-storage `streaming_sha256` (Agent 06), verifier runs `mp4_tracks::Mp4Scanner`, migration `clips.file_private_audio` + reason, admin item "declared vs found" (Agents 08/09); move handler-name vocabulary into csl-contracts (Agent 01)
+- ▶ (T2.33 running) SEC-304c csl-uploader `dev-loopback` needs the same release `compile_error!` guard as the desktop (Agent 06)
+- ▶ (phase 1 running: T2.32 contracts vocabulary + AdminClipItem.file_audio_check, T2.33 storage chunk hook) F-65 SEC-305 wiring: chunk callback on csl-storage `streaming_sha256` (Agent 06), verifier runs `mp4_tracks::Mp4Scanner`, migration `clips.file_private_audio` + reason, admin item "declared vs found" (Agents 08/09); move handler-name vocabulary into csl-contracts (Agent 01)
