@@ -20,6 +20,9 @@ hardware (see PROGRESS.md).
 - ADR-0016: read-only monitoring credentials (`/v1/monitor/storage`, `/v1/monitor/telemetry`),
   admin Monitoring page, alert poller `infra/deploy/poll-admin-alerts.sh` with `--self-test`
   (migration `20261215100001`).
+- ADR-0017 refresh retry window (migration `20261216100001`): a refresh retried after a lost
+  response gets the identical token pair instead of revoking the session. **Off by default**
+  (`CSL_REFRESH_GRACE_S=0`); enable only after the runbook gate in `infra/deploy/README.md`.
 - Admin: cross-tab refresh coordination (Web Locks + BroadcastChannel), "Labels unreadable" and
   "Undeclared voice" queue chips.
 
@@ -29,6 +32,9 @@ hardware (see PROGRESS.md).
 - Desktop: a rotated sign-in is kept even if the OS credential store write fails; transient
   refresh failures (timeouts, 408, 429, 5xx) no longer sign out or pause uploads as "sign in
   again".
+- Refresh-token reuse audit rows carry `{reason}` (`outside_window` for every reuse while the
+  window is off).
+- `infra/deploy/env.example` documents every variable the API reads; the CI reference check passes.
 - `tools/qa/e2e.sh` and `verify-all.sh` use a per-run database and a free moto port.
 
 ### Security

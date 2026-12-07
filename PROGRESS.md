@@ -14,14 +14,15 @@ round 3 has been closing the round-3 items and building the operational pieces a
 * ADR-0016 read-only monitoring credential: backend, admin page, alert poller and runbook.
 * Refresh-token hardening: family re-read after the row lock, no-store on token responses, desktop
   keeps rotated tokens when the credential store fails, admin cross-tab refresh coordination.
-  ADR-0017 (idempotent retry window, default off) was reviewed twice by Agent 11 and is being
-  implemented (T2.55).
+  ADR-0017 idempotent retry window implemented (T2.55), reviewed (T2.57: approve) and merged,
+  **default off**; follow-ups F-73/F-74 done; enabling it is gated by the runbook in
+  `infra/deploy/README.md` (verified client-IP resolution, API reachable only through the proxy).
 * Release guards: `dev-loopback` refused in any release-profile build (uploader and desktop);
   `serde_json` 1.0.157 (RUSTSEC-2026-0649).
 
 ## Verified state (lead re-runs, 2026-12-07; details in TESTING.md)
-* `CSL_REQUIRE_S3=1 cargo test --workspace` (PostgreSQL 16 + moto): 717 passed, 0 failed,
-  12 ignored; fmt and clippy `-D warnings` clean; Windows-target check for csl-capture/csl-audio OK.
+* `CSL_REQUIRE_S3=1 cargo test --workspace` (PostgreSQL 16 + moto): 755 passed, 0 failed,
+  12 ignored (csl-api 264 after T2.58); fmt and clippy `-D warnings` clean; Windows-target check for csl-capture/csl-audio OK.
 * `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0` (now safe to run concurrently).
 * apps/admin: 306 tests, build OK, a11y 0 violations on every page. apps/desktop: 390 tests,
   build OK (no dev fixtures in the bundle), a11y no serious/critical; desktop core 94 tests;

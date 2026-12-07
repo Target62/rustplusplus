@@ -195,3 +195,14 @@ After merging T2.42/T2.43/T2.44 (review fixes), T2.46 (monitoring credential bac
 After merging T2.48 (family re-read after the token lock; no-store) and T2.53 (admin monitoring page), plus lead `no_store` on the monitoring-credential routes: `cargo test -p csl-api` 225 passed, 0 failed (PG + moto); admin typecheck OK, `Tests 306 passed (306)`.
 
 Note (F-72, T2.56): `tools/qa/e2e.sh` and `verify-all.sh` are now safe to run concurrently (separate worktrees): each run uses its own database `csl_qa_<run>_<pid>_<epoch>_<rnd>` (dropped at exit; stale ones from dead pids are pruned after 6 h) and its own free moto port; `CSL_QA_E2E_DB` / `CSL_QA_E2E_PORT` / `CSL_QA_S3_PORT` override both. Agent proof: two concurrent `e2e.sh --strict` runs both `1 passed`, `findings reproduced: 0`.
+
+## 2026-12-07 — lead verification after T2.55-T2.60 (ADR-0017 retry window, follow-ups, env reference)
+
+After merging T2.55 (ADR-0017 refresh retry window, default `CSL_REFRESH_GRACE_S=0`) and T2.57 (Agent 11 implementation review: approve):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` (PG16 + moto): **755 passed, 0 failed, 12 ignored**; Windows-target check for csl-capture/csl-audio OK; desktop `cargo check` OK.
+- `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `test result: ok. 1 passed; 0 failed` (57.39 s; runs with G=0).
+- Admin `Tests 306 passed (306)`, build OK. Desktop typecheck/lint OK, `Tests 390 passed (390)`, build OK, no dev fixture data in the bundle, no serious/critical axe violations; desktop core 94 + 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` advisories/bans/licenses/sources ok; updater config OK; security_round2 8 passed; security_round3 16 passed.
+
+After merging T2.58 (F-73 two deterministic tests for the successor `FOR SHARE` lock order, mutation-checked; F-74 epoch keys unusable 2G after their draw, idle tick `clamp(G/4, 1, 5)` s; process-wide log capture fixes a pre-existing ~1-in-4 flake of `no_token_material_in_logs_or_audit_rows`): fmt/clippy clean; `cargo test -p csl-api` **264 passed, 0 failed, 1 ignored** (agent: `t255_refresh_window` 31 passed, 8 consecutive runs).
+
+After merging T2.59/T2.60 (runbook gate, env.example): `infra/deploy/check-env-reference.sh` → `env reference is in sync (71 variables)` (it failed before with 23 undocumented variables; it runs in CI).
