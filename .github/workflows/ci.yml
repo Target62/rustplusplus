@@ -59,7 +59,7 @@ jobs:
       # printing SKIP when the emulator or e2e environment is missing.
       CSL_REQUIRE_S3: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system packages (ffmpeg, postgres client, shellcheck)
         run: |
@@ -90,7 +90,7 @@ jobs:
       # moto must be up BEFORE the workspace tests: services/api/tests/r2_storage.rs reads
       # CSL_S3_TEST_ENDPOINT and skipped (and passed) here before M-2 was fixed.
       - name: Cache moto venv
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: tools/.venv
           key: moto-venv-${{ runner.os }}-${{ hashFiles('tools/qa/s3-emulator.sh') }}
@@ -151,7 +151,7 @@ jobs:
       CSL_REQUIRE_S3: "1"
       CSL_REQUIRE_E2E: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system packages (postgres client)
         run: |
@@ -165,7 +165,7 @@ jobs:
           prefix-key: v1-e2e
 
       # moto[server] + botocore (SigV4 oracle) live in tools/.venv, created by the emulator script.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: tools/.venv
           key: moto-venv-${{ runner.os }}-${{ hashFiles('tools/qa/s3-emulator.sh') }}
@@ -183,7 +183,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -206,7 +206,7 @@ jobs:
       - name: Build csl-recorder (release)
         run: cargo build --locked --release -p csl-capture --bin csl-recorder
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: csl-recorder-windows-x86_64
           path: target/release/csl-recorder.exe
@@ -218,7 +218,7 @@ jobs:
       # tauri-build needs `frontendDist` (../dist) and the externalBin sidecar file
       # `binaries/csl-recorder-<triple>.exe`: stage the csl-recorder.exe built above (same as
       # release.yml) and build the frontend. No placeholder is needed on this runner.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -256,7 +256,7 @@ jobs:
       matrix:
         app: [desktop, admin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Detect app
         id: detect
@@ -268,7 +268,7 @@ jobs:
             echo "::notice::apps/${{ matrix.app }} does not exist yet; skipping"
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.detect.outputs.present == 'true'
         with:
           node-version: 22
@@ -282,7 +282,7 @@ jobs:
           pnpm --version
           echo "STORE_PATH=$(pnpm store path --silent)" >>"$GITHUB_ENV"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: steps.detect.outputs.present == 'true'
         with:
           path: ${{ env.STORE_PATH }}
@@ -316,7 +316,7 @@ jobs:
         working-directory: apps/${{ matrix.app }}
         run: pnpm build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.detect.outputs.present == 'true' && matrix.app == 'admin'
         with:
           name: admin-dist
@@ -330,7 +330,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Detect desktop app
         id: detect
@@ -361,7 +361,7 @@ jobs:
           workspaces: apps/desktop/src-tauri
           prefix-key: v1-tauri-linux
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.detect.outputs.present == 'true'
         with:
           node-version: 22
@@ -410,7 +410,7 @@ jobs:
     timeout-minutes: 45
     continue-on-error: ${{ vars.CSL_PLUGIN_JOB_BLOCKING != 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Week key for the reference cache
         id: week
@@ -418,7 +418,7 @@ jobs:
 
       - name: Restore server reference assemblies
         id: refs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .plugin-refs
           key: rust-refs-${{ steps.week.outputs.key }}-${{ hashFiles('.github/scripts/fetch-plugin-refs.sh') }}
@@ -429,7 +429,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
 
@@ -447,7 +447,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -470,7 +470,7 @@ jobs:
           cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml
           --config .github/deny-desktop.toml check advisories licenses bans sources
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -494,7 +494,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: actionlint
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
@@ -508,7 +508,7 @@ jobs:
       - name: Versions consistent (workspace, tauri.conf.json, package.json)
         run: .github/scripts/sync-version.sh --check
       - name: hadolint
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: services/api/Dockerfile
 
@@ -521,7 +521,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
