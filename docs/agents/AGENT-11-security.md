@@ -1172,3 +1172,68 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Agent 08 fixes R102-01 and R102-02 at the start of phase 2b.
 2. Agent 01 rules on ambiguities 1–4.
 3. Phase-2b review: tasks 14–16, 19, 21, review §6, and the SECURITY.md revocation row.
+
+## 2026-12-07 — T2.105 ADR-0018 phase 2b implementation review (T2.104)
+
+### Tasks completed
+* Reviewed T2.104 (code at `3e6e406`, diff `ea32a40..3e6e406`) against ADR-0018 with the
+  T2.103 rulings, the phase-2a review §6 and Agent 08's six ambiguities; every report claim was
+  checked in the code. Review: `docs/reviews/review-2026-12-07-adr0018-phase2b.md`.
+* Findings: R105-01 **blocker** (the release build of `csl-api` does not compile:
+  `runtime.rs:2622` initialises a `cfg(debug_assertions)` field unconditionally; the Dockerfile
+  builds release; CI never does); R105-02 minor (outbox ids not in commit order across a
+  secret-epoch change, the feed's watermark skips the late row); R105-03 minor (a skipped
+  snapshot row is not re-marked dirty); R105-04 minor (detached tenure task on a timed-out
+  driver shutdown, new `AppState` cycle); R105-05 minor (serve e2e test asserts only part of
+  §6 item 4); R105-06..R105-11 nits.
+* Verdict: phase 2 complete once R105-01 is fixed (plus a release `cargo check` in CI);
+  R105-02..R105-05 before phase 3. Split-brain, handover watermark, `single` mode, shutdown
+  order and cancel safety verified (§4 of the review).
+
+### Files created/modified
+* Created `docs/reviews/review-2026-12-07-adr0018-phase2b.md`.
+* Created `services/api/tests/adr0018_review_t2105.rs`: three `#[ignore]`d demonstrations
+  (R105-01 release `cargo check`, R105-02 epoch-straddling batches, R105-03 skipped snapshot).
+* Modified: this file. No production code was changed.
+
+### Tests performed
+* Loops (PG 16, own moto on port 5419, stopped afterwards, `CSL_REQUIRE_S3=1`):
+  `adr0018_phase2b` 5/5 `ok. 19 passed`; `adr0018_phase2b_fenced` 5/5 `ok. 8 passed`;
+  `adr0018_phase2b_engine` 5/5 `ok. 6 passed`; `adr0018_phase2b_serve` 5/5 `ok. 1 passed`;
+  `adr0018_phase2a` 3/3 `ok. 24 passed`; `adr0018_review_t2102` 3/3 `ok. 7 passed`.
+* `cargo test -p csl-api --test adr0018_review_t2105 -- --ignored`: `FAILED. 0 passed;
+  3 failed` (expected: each fails at its assertion; R105-01 with E0560). Without `--ignored`:
+  `ok. 0 passed; 0 failed; 3 ignored`.
+* Revert checks (local only, restored with `git checkout --`): without the final fenced flush
+  the engine failover test failed 5 of 5 runs (guarded; serve test does not notice); without
+  the R102-06 ownership check `r102_06` failed (guarded).
+* `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`:
+  clean. Windows check and pnpm not run: no Windows-crate or frontend code changed.
+
+### Outstanding issues
+* R105-01 (blocker); R105-02..R105-05 (minor); R105-06..R105-11 (nits).
+* Still open: R94-08 (with R105-04), R94-13 (optional, root cause of R105-01), R102-10 (nit).
+  Closed in this round: R94-07, R94-11, R97-05, R102-01..R102-09, R102-11.
+* SECURITY.md "Revoked sessions" row: cross-instance revocation is now immediate in
+  `postgres` mode; proposed wording in review §4.6. Not edited (outside this task's paths).
+
+### Dependencies on other agents
+* **Agent 08:** R105-01 now (add `#[cfg(debug_assertions)]` at `runtime.rs:2622`, un-ignore
+  `r105_01`); R105-02 (per-server transaction lock before the seq guard in `postgres` mode),
+  R105-03 (re-mark skipped snapshot rows dirty), R105-04 (abort the tenure with the loop,
+  break the `EngineDriver` cycle), R105-05/06 test fixes, before phase 3; nits optional.
+* **Agent 13 (CI, `.github/`) and lead:** add `cargo check --release --locked -p csl-api` to the
+  `rust-linux` job (or build the API image in CI), and to the CLAUDE.md verification list.
+* **Agent 01:** ADR text: "a server without a snapshot" (ambiguity 2); `notify_queue_ppm` is
+  server-wide (ambiguity 4); stats age bound 60–85 s (R105-10); lease check "every fenced
+  write" or add it to the tenure (R105-07); leaderless-gap events and the SEC-307 counters.
+* **Agent 10:** N = 2 budget measurement and the 40 s failover on a real network cut.
+* **Agent 13:** deploy docs for N = 2 (`/health/ready`, rollout, rotation note for R105-02).
+* **Lead:** SECURITY.md revocation row (review §4.6).
+
+### Recommended next steps
+1. Fix R105-01 and add the release check to CI before any release or image build.
+2. Agent 08 fixes R105-02..R105-05 at the start of phase 3.
+3. Phase 3 per review §7: two-instance CI suite (frozen listener, leader overlap, full queue,
+   flood, all listeners blocked, graceful vs. killed handover), Agent 10's measurement, RC-5
+   prerequisites, alerts, deploy docs for N = 2.
