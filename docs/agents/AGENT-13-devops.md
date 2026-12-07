@@ -379,7 +379,7 @@ Verify on a Windows per-machine install with more than 5 in-process dumps.
 * `docs/release/ops-alerting.md`: new "Cluster guard" section with the exact error text
   (`SINGLE_CONFLICT_MESSAGE`) and the reconnect warn text, operator actions.
 ### Tests performed
-`check-env-reference.sh`: exit 0.
+`check-env-reference.sh`: fails only with "missing from infra/deploy/env.example: CSL_CLUSTER_MODE, CSL_DATABASE_SESSION_URL" (lead is adding them to env.example; not in this worktree).
 ### Outstanding issues
 The README had no existing pool-size text; `CSL_DB_MAX_CONNECTIONS` is referenced by name, verify it matches env.example.
 ### Dependencies on other agents
