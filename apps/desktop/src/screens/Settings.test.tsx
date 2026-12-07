@@ -85,6 +85,33 @@ describe('Settings form', () => {
     await waitFor(() => expect(settingsStore.get()?.upload.upload_voice_tracks).toBe(true));
   });
 
+  it('F-03d: the voice apps field explains names, the 4-app cap and the launcher exclusion', async () => {
+    const user = userEvent.setup();
+    render(<Settings section="audio" />);
+    const field = await screen.findByRole('textbox', { name: 'Voice apps' });
+    expect(field).toHaveValue('Discord.exe');
+    expect(field).toHaveAccessibleDescription(
+      /e\.g\. Discord\.exe, ts3client_win64\.exe \(TeamSpeak 3\) or mumble\.exe\./,
+    );
+    expect(field).toHaveAccessibleDescription(
+      /Up to 4 running apps are recorded at once, mixed into the Voice track\./,
+    );
+    expect(field).toHaveAccessibleDescription(
+      /An app that launched the game, such as Steam, is never recorded as voice/,
+    );
+
+    // Several apps are accepted; the existing executable-name check still applies.
+    await user.clear(field);
+    await user.type(field, 'Discord.exe, ts3client_win64.exe, mumble.exe');
+    expect(field).not.toHaveAttribute('aria-invalid');
+    await user.type(field, ', TeamSpeak');
+    expect(
+      await screen.findByText('Each voice app must be an executable name such as Discord.exe.'),
+    ).toBeInTheDocument();
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(field).toHaveAccessibleDescription(/Up to 4 running apps.*Each voice app must be/);
+  });
+
   it('exports data and deletes the account only after confirmation', async () => {
     const user = userEvent.setup();
     render(<Settings section="account" />);

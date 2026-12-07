@@ -565,6 +565,17 @@ function VideoSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
   );
 }
 
+/**
+ * The recorder captures at most this many voice apps at once (csl-audio `VOICE_SOURCE_CAP`,
+ * F-03d). More names may be listed; the settings contract allows up to 16.
+ */
+const VOICE_APPS_AT_ONCE = 4;
+const VOICE_APPS_HELP =
+  'Executable names of your voice chat apps, comma separated, e.g. Discord.exe, ' +
+  'ts3client_win64.exe (TeamSpeak 3) or mumble.exe. ' +
+  `Up to ${VOICE_APPS_AT_ONCE} running apps are recorded at once, mixed into the Voice track. ` +
+  'An app that launched the game, such as Steam, is never recorded as voice, so game audio stays out of the Voice track.';
+
 const SOURCES = [
   {
     key: 'game',
@@ -725,7 +736,7 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
       <Group title="Tracks & quality">
         <Row
           label="Voice apps"
-          description="Executables recorded as voice chat, comma separated."
+          description={VOICE_APPS_HELP}
           error={errors['audio.voice_process_names']}
         >
           {({ id, describedBy, invalid }) => (
