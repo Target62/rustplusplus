@@ -418,4 +418,7 @@ export const uploadDetailS = obj({
   http_status: nullable(int),
   retryable: bool,
   retry_after_at: nullable(int),
+  next_retry_at: nullable(int),
+  limit_bytes: nullable(int),
+  tier: nullable(str),
 });

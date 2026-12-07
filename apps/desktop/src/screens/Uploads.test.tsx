@@ -34,6 +34,8 @@ describe('Uploads: reasons and capacity waits (F-35)', () => {
     expect(
       within(r).getByText(/^Waiting for upload capacity: CSL Capture cloud is busy/),
     ).toBeInTheDocument();
+    // F-59: when the queue tries again (`next_retry_at`).
+    expect(within(r).getByText(/Next try in \d+ minutes\.$/)).toBeInTheDocument();
     expect(r.querySelector('.upload-ind--waiting')).not.toBeNull();
     expect(within(r).queryByText(/Upload failed/)).not.toBeInTheDocument();
     expect(screen.getByText(/1 waiting for capacity/)).toBeInTheDocument();
@@ -90,6 +92,9 @@ describe('clip_quarantined while the app runs (F-41)', () => {
         http_status: null,
         retryable: false,
         retry_after_at: null,
+        next_retry_at: null,
+        limit_bytes: null,
+        tier: null,
       });
       emitEvent('app://notification', {
         level: 'warning',
@@ -130,6 +135,9 @@ describe('clip_quarantined while the app runs (F-41)', () => {
         http_status: null,
         retryable: false,
         retry_after_at: null,
+        next_retry_at: null,
+        limit_bytes: null,
+        tier: null,
       });
     });
     expect(uploadDetailStore.get()[WAITING]).toBeUndefined();

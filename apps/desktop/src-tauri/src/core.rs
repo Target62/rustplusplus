@@ -817,9 +817,19 @@ impl Core {
         let sink = Arc::clone(&self.sink);
         let poll_start = start.clone();
         let poller = Arc::clone(&auth);
+        let uploads = Arc::clone(&self.uploads);
         let task = tokio::spawn(async move {
             let ev = poller.poll_device(&poll_start).await;
             sink.auth(&ev);
+            if ev == AuthEvent::Complete {
+                // Not part of the poll task (a new sign-in or a sign-out aborts that).
+                tokio::spawn(async move {
+                    // F-50: uploads that failed for lack of a session go again (once).
+                    uploads.auth_restored().await;
+                    // F-59: a re-login replaced a session; revoke it on the server.
+                    poller.revoke_replaced().await;
+                });
+            }
         });
         auth.set_poll_task(task);
         Ok(start)

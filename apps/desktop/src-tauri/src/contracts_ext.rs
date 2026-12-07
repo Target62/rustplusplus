@@ -246,6 +246,19 @@ pub struct UploadDetail {
     /// retry succeed (daily cap, capacity). `None` when the server sent none.
     #[serde(default)]
     pub retry_after_at: Option<UnixMillis>,
+    /// F-59: when the queue itself tries again (Unix ms): the end of the current capacity wait,
+    /// or the scheduled automatic retry of a failed upload (for `daily_upload_cap`, after the
+    /// server's `Retry-After`). `None` when nothing is scheduled (e.g. automatic retries are
+    /// used up): then only a manual retry starts it again.
+    #[serde(default)]
+    pub next_retry_at: Option<UnixMillis>,
+    /// F-59: `limit_bytes` the server sent with `quota_exceeded` (stored-bytes quota) or
+    /// `daily_upload_cap` (bytes per 24 h).
+    #[serde(default)]
+    pub limit_bytes: Option<u64>,
+    /// F-59: the account's upload `tier` the server sent with those two reasons, verbatim.
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 impl UploadDetail {
@@ -258,6 +271,9 @@ impl UploadDetail {
             http_status: None,
             retryable: false,
             retry_after_at: None,
+            next_retry_at: None,
+            limit_bytes: None,
+            tier: None,
         }
     }
 }

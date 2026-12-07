@@ -94,6 +94,8 @@ fn detail_for(
     let Some(f) = &e.failure else {
         return UploadDetail {
             waiting_for_capacity: e.waiting_for_capacity,
+            // The end of a capacity wait; nothing is scheduled otherwise.
+            next_retry_at: e.next_retry_at.filter(|_| e.waiting_for_capacity),
             ..UploadDetail::idle(e.clip_id)
         };
     };
@@ -108,6 +110,9 @@ fn detail_for(
         http_status: f.http_status,
         retryable: f.retryable,
         retry_after_at,
+        next_retry_at: e.next_retry_at,
+        limit_bytes: f.limit_bytes,
+        tier: f.tier.clone(),
     }
 }
 
@@ -490,8 +495,13 @@ impl UploadService {
                 let started = match ReqwestBackend::new(auth.base_url(), tokens) {
                     Ok(backend) => {
                         let store = Arc::new(LocalDbStateStore::new(deps.library.db().clone()));
+                        // SEC-211: presigned part URLs must be https on an allowed host.
+                        let config = UploaderConfig {
+                            url_policy: crate::url_policy::uploader_policy(auth.base_url()),
+                            ..UploaderConfig::default()
+                        };
                         Uploader::start(
-                            UploaderConfig::default(),
+                            config,
                             Arc::new(backend),
                             store,
                             BandwidthLimiter::unlimited(),
@@ -648,6 +658,18 @@ impl UploadService {
             .map_err(|e| CommandError::internal(format!("Could not queue the upload: {e}")))?;
         self.refresh_counts();
         Ok(())
+    }
+
+    /// A sign-in completed (first sign-in or the SEC-204 re-login; not a token refresh):
+    /// re-queue the uploads that failed for lack of a session. `csl-uploader` does this once
+    /// per failure episode, so a revoked account cannot loop.
+    pub async fn auth_restored(&self) {
+        let Some(u) = &self.uploader else { return };
+        let requeued = u.auth_restored().await;
+        if requeued > 0 {
+            tracing::info!(requeued, "uploads re-queued after sign-in");
+            self.refresh_counts();
+        }
     }
 
     pub async fn pause(&self, id: ClipId) -> Result<(), CommandError> {
@@ -1301,6 +1323,9 @@ mod tests {
                 http_status: Some(429),
                 retryable: true,
                 retry_after_at: Some(91_000),
+                next_retry_at: None,
+                limit_bytes: None,
+                tier: None,
             }
         );
         // Read again later without a new failure: the same absolute time, so no new event.
@@ -1318,6 +1343,75 @@ mod tests {
         );
         assert_eq!(other.reason.as_deref(), Some("brand_new"));
         assert!(!other.retryable);
+    }
+
+    #[test]
+    fn f59_details_carry_limit_tier_and_the_queues_next_retry() {
+        use csl_uploader::UploadFailure;
+        use std::time::Duration;
+        let id = ClipId::new();
+        // Capacity wait inside a run: the end of the wait.
+        let waiting = QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Queued,
+            waiting_for_capacity: true,
+            failure: None,
+            next_retry_at: Some(7_000),
+        };
+        assert_eq!(detail_for(&waiting, None, None).next_retry_at, Some(7_000));
+        // Not waiting and not failed: nothing to report, whatever the entry says.
+        let idle = QueueEntry {
+            waiting_for_capacity: false,
+            ..waiting.clone()
+        };
+        assert_eq!(detail_for(&idle, None, None), UploadDetail::idle(id));
+
+        // Daily cap: limit and tier as the server sent them; the queue's own retry time.
+        let cap = QueueEntry {
+            clip_id: id,
+            status: UploadStatus::Failed {
+                error: "daily upload limit reached (reason: daily_upload_cap)".into(),
+                retryable: true,
+            },
+            waiting_for_capacity: false,
+            failure: Some(UploadFailure {
+                reason: Some(ApiReason::DailyUploadCap),
+                http_status: Some(429),
+                retry_after: Some(Duration::from_secs(60)),
+                retryable: true,
+                limit_bytes: Some(21_474_836_480),
+                tier: Some("rostered".into()),
+                auth_failed: false,
+            }),
+            next_retry_at: Some(61_000),
+        };
+        let d = detail_for(&cap, None, Some(0));
+        assert_eq!(d.limit_bytes, Some(21_474_836_480));
+        assert_eq!(d.tier.as_deref(), Some("rostered"));
+        assert_eq!(d.retry_after_at, Some(60_000));
+        assert_eq!(d.next_retry_at, Some(61_000));
+        // Automatic retries used up: nothing scheduled, the rest stays.
+        let exhausted = QueueEntry {
+            next_retry_at: None,
+            ..cap.clone()
+        };
+        let e = detail_for(&exhausted, Some(&d), None);
+        assert_eq!(e.next_retry_at, None);
+        assert_eq!(e.limit_bytes, Some(21_474_836_480));
+        // Additive on the wire: an older payload without the new fields still decodes.
+        let old: UploadDetail = serde_json::from_value(serde_json::json!({
+            "clip_id": id,
+            "waiting_for_capacity": false,
+            "retryable": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            old,
+            UploadDetail {
+                retryable: true,
+                ..UploadDetail::idle(id)
+            }
+        );
     }
 
     fn jpeg(header: &[u8], len: usize) -> Vec<u8> {

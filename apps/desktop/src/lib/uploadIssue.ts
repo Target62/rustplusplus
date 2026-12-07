@@ -61,8 +61,9 @@ export function reasonFromError(error: string): string | null {
 }
 
 /**
- * Best effort: the backend's quota messages say "… X of Y bytes … (tier tier)". The typed
- * `limit_bytes`/`tier` are not carried by the uploader yet (see the agent report).
+ * Best effort: the backend's quota messages say "… X of Y bytes … (tier tier)". Used when the
+ * typed `limit_bytes`/`tier` of the {@link UploadDetail} are not there (e.g. after a restart:
+ * the error text is kept in the library, the detail is not).
  */
 export function quotaFromError(error: string): { limitBytes: number | null; tier: string | null } {
   const limit = /\bof (\d+) bytes\b/.exec(error);
@@ -84,11 +85,38 @@ export function retryWhen(at: UnixMillis, now: number): string {
   return sameDay ? `at ${formatTime(at)}` : `on ${formatDateTime(at)}`;
 }
 
-function limitText(error: string, per: string): string {
-  const { limitBytes, tier } = quotaFromError(error);
+/** The limit and tier the server sent: typed in the detail (F-59), else from its message. */
+function quotaOf(
+  detail: UploadDetail | undefined,
+  error: string,
+): { limitBytes: number | null; tier: string | null } {
+  const fromText = quotaFromError(error);
+  return {
+    limitBytes: detail?.limit_bytes ?? fromText.limitBytes,
+    tier: detail?.tier ?? fromText.tier,
+  };
+}
+
+/** " (5.0 GB per 24 h on the player tier)", or "" when the server named no limit. */
+function limitText(detail: UploadDetail | undefined, error: string, per: string): string {
+  const { limitBytes, tier } = quotaOf(detail, error);
   if (limitBytes === null) return '';
   const tierText = tier ? ` on the ${tier} tier` : '';
   return ` (${formatBytes(limitBytes)}${per}${tierText})`;
+}
+
+/**
+ * When the queue tries again on its own (F-59, `next_retry_at`). `undefined`: not known (no
+ * detail, e.g. after a restart). `null`: nothing is scheduled (automatic retries are used up),
+ * so only a manual retry starts the upload again.
+ */
+function autoRetryAt(detail: UploadDetail | undefined): UnixMillis | null | undefined {
+  return detail === undefined ? undefined : detail.next_retry_at;
+}
+
+/** " It retries automatically at 14:05." when a retry is scheduled, else "". */
+function autoRetryText(at: UnixMillis | null | undefined, now: number): string {
+  return typeof at === 'number' ? ` It retries automatically ${retryWhen(at, now)}.` : '';
 }
 
 /** What to tell the player about this upload, or `null` when the status says it all. */
@@ -98,16 +126,28 @@ export function describeUpload(
   now: number = Date.now(),
 ): UploadIssue | null {
   if ((status.type === 'queued' || status.type === 'uploading') && detail?.waiting_for_capacity) {
-    return capacity(null, now);
+    return capacity(detail.next_retry_at, now);
   }
   if (status.type !== 'failed') return null;
 
   const reason = detail?.reason ?? reasonFromError(status.error);
   const retryAt = detail?.retry_after_at ?? null;
+  const autoAt = autoRetryAt(detail);
   const raw = reason ? `reason: ${reason} · ${status.error}` : status.error;
   switch (reason) {
     case 'upload_capacity':
-      return capacity(retryAt, now);
+      if (autoAt === null) {
+        return {
+          kind: 'capacity',
+          waiting: false,
+          label: 'Cloud busy',
+          message: `CSL Capture cloud was busy for too long, so the upload stopped. Retry it ${retryAt !== null ? retryWhen(retryAt, now) : 'later'}.`,
+          canRetry: true,
+          tone: 'warn',
+          details: raw,
+        };
+      }
+      return capacity(autoAt ?? retryAt, now);
     case 'not_mp4':
       return {
         kind: 'not_mp4',
@@ -136,7 +176,7 @@ export function describeUpload(
         kind: 'quota_exceeded',
         waiting: false,
         label: 'Storage full',
-        message: `Your CSL Capture cloud storage is full${limitText(status.error, '')}. Free up space in your cloud library, then retry.`,
+        message: `Your CSL Capture cloud storage is full${limitText(detail, status.error, '')}. Free up space in your cloud library, then retry.`,
         canRetry: true,
         tone: 'warn',
         details: raw,
@@ -146,7 +186,7 @@ export function describeUpload(
         kind: 'daily_upload_cap',
         waiting: false,
         label: 'Daily limit reached',
-        message: `You hit today's upload limit${limitText(status.error, ' per 24 h')}. It retries automatically ${retryAt !== null ? retryWhen(retryAt, now) : 'later'}.`,
+        message: `You hit today's upload limit${limitText(detail, status.error, ' per 24 h')}.${dailyCapRetry(autoAt, retryAt, now)}`,
         canRetry: true,
         tone: 'warn',
         details: raw,
@@ -158,7 +198,13 @@ export function describeUpload(
         kind: 'unknown_reason',
         waiting: false,
         label: 'Upload failed',
-        message: `CSL Capture cloud refused this upload.${status.retryable ? ' It retries automatically.' : ''}`,
+        message: `CSL Capture cloud refused this upload.${
+          autoAt === undefined
+            ? status.retryable
+              ? ' It retries automatically.'
+              : ''
+            : autoRetryText(autoAt, now)
+        }`,
         canRetry: status.retryable,
         tone: status.retryable ? 'warn' : 'danger',
         details: raw,
@@ -180,13 +226,33 @@ export function describeUpload(
     kind: 'failed',
     waiting: false,
     label: 'Upload failed',
-    message: status.retryable
-      ? 'The connection or the server had a problem. CSL Capture retries automatically.'
-      : 'The upload could not finish.',
+    message: !status.retryable
+      ? 'The upload could not finish.'
+      : autoAt === undefined
+        ? 'The connection or the server had a problem. CSL Capture retries automatically.'
+        : autoAt === null
+          ? 'The connection or the server had a problem. Automatic retries are used up: use Retry to try again.'
+          : `The connection or the server had a problem. CSL Capture retries automatically ${retryWhen(autoAt, now)}.`,
     canRetry: status.retryable,
     tone: status.retryable ? 'warn' : 'danger',
     details: status.error,
   };
+}
+
+/**
+ * Daily cap: the queue waits for the server's `Retry-After` on its own while it has automatic
+ * retries left. When they are used up, say when a manual retry can work instead.
+ */
+function dailyCapRetry(
+  autoAt: UnixMillis | null | undefined,
+  retryAt: UnixMillis | null,
+  now: number,
+): string {
+  if (typeof autoAt === 'number') return autoRetryText(autoAt, now);
+  const when = retryAt !== null ? retryWhen(retryAt, now) : 'later';
+  // No detail (e.g. after a restart): the queue's plan is not known here.
+  if (autoAt === undefined) return ` It retries automatically ${when}.`;
+  return ` Retry it ${when}.`;
 }
 
 function capacity(retryAt: UnixMillis | null, now: number): UploadIssue {

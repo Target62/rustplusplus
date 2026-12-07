@@ -629,6 +629,16 @@ export interface UploadDetail {
   retryable: boolean;
   /** Server `Retry-After` as an absolute time (Unix ms). */
   retry_after_at: UnixMillis | null;
+  /**
+   * When the queue itself tries again (F-59): the end of the current capacity wait, or the
+   * scheduled automatic retry of a failed upload. `null`: nothing is scheduled (automatic
+   * retries used up); only a manual retry starts it again.
+   */
+  next_retry_at: UnixMillis | null;
+  /** `limit_bytes` the server sent with `quota_exceeded` / `daily_upload_cap` (F-59). */
+  limit_bytes: number | null;
+  /** The account's upload `tier` the server sent with those reasons, verbatim (F-59). */
+  tier: string | null;
 }
 
 /** `set_clip_thumbnail` argument (JPEG ≤ 512 KiB, base64). */
