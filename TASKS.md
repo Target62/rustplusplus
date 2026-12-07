@@ -102,7 +102,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ (T2.15; BENCHMARKS T2.22: H1 re-measured independently ~3× (5.6–12 k ev/s on loaded 4 vCPU, 14–26 % below self-report), H2 self-reported) P-H1/H2 Telemetry set-based persist; admin queue ILIKE seq scans → pg_trgm/prefix (Agent 08)
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
-- ▶ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
+- ✅ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
 - ✅ (T2.21; admin display of `expired_matches`/`state` → F-62) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
 - ☐ F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
 - ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
@@ -137,11 +137,13 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
 - ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
 - ✅ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
-- ▶ (T2.23) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
-- ▶ (T2.20) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
-- ▶ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
-- ▶ (T2.20 SEC-304/312; T2.23 SEC-313) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
+- ▶ (recorder/contracts ✅ T2.23 + lead integration 868c4f4; desktop toggle+warning ▶ T2.24; Windows hardware run pending) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
+- ✅ (T2.20, desktop-side owner record; uploader owner field optional) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
+- ✅ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
+- ▶ (✅ SEC-304 desktop, SEC-306, SEC-309, SEC-312, SEC-313; open SEC-305, 307, 308, 310, R2 wildcard host list) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
 - ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
-- ☐ F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
+- ▶ (T2.25; SEC-306 badge rule ✅ lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
+- ☐ SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
+- ☐ R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
