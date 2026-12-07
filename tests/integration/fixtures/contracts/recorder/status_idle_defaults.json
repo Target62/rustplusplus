@@ -8,6 +8,7 @@
   "encoder": null,
   "fps_actual": 0.0,
   "frames_dropped": 0,
+  "game_audio_mode": null,
   "state": "idle",
   "target_process": null
 }

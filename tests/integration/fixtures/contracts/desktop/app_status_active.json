@@ -50,6 +50,7 @@
     "encoder": "AMD AMF H.264",
     "fps_actual": 239.8,
     "frames_dropped": 3,
+    "game_audio_mode": "process_loopback",
     "state": "buffering",
     "target_process": "RustClient.exe"
   },

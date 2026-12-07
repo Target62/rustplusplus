@@ -1,6 +1,7 @@
 {
   "config": {
     "audio": {
+      "allow_system_loopback_fallback": false,
       "bitrate_kbps": 160,
       "game": {
         "device_id": null,

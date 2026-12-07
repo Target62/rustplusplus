@@ -438,20 +438,29 @@ fn recorder_status() -> impl Strategy<Value = RecorderStatus> {
         (any::<u32>(), any::<u32>(), finite_f32()),
         (any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>()),
         opt(text()),
+        opt(prop_oneof![
+            Just(GameAudioMode::ProcessLoopback),
+            Just(GameAudioMode::SystemLoopback),
+            Just(GameAudioMode::Unavailable),
+            Just(GameAudioMode::Unknown)
+        ]),
     )
         .prop_map(
-            |(state, encoder, (w, h, fps), (d, bm, bb, lat), target)| RecorderStatus {
-                state,
-                encoder,
-                capture_width: w,
-                capture_height: h,
-                fps_actual: fps,
-                frames_dropped: d,
-                buffered_ms: bm,
-                buffered_bytes: bb,
-                encode_latency_us: lat,
-                target_process: target,
-                audio: vec![],
+            |(state, encoder, (w, h, fps), (d, bm, bb, lat), target, game_audio_mode)| {
+                RecorderStatus {
+                    state,
+                    encoder,
+                    capture_width: w,
+                    capture_height: h,
+                    fps_actual: fps,
+                    frames_dropped: d,
+                    buffered_ms: bm,
+                    buffered_bytes: bb,
+                    encode_latency_us: lat,
+                    target_process: target,
+                    audio: vec![],
+                    game_audio_mode,
+                }
             },
         )
 }
@@ -538,6 +547,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
             any::<bool>(),
             any::<u32>(),
             any::<u32>(),
+            any::<bool>(),
         ),
         (any::<bool>(), any::<u32>(), any::<u32>()),
         (
@@ -570,6 +580,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
                     include_voice_in_mix,
                     sample_rate,
                     bitrate_kbps,
+                    allow_system_loopback_fallback,
                 ),
                 (re, bs, mm),
                 (ac, ms, pre, post, man, od),
@@ -587,6 +598,7 @@ fn app_settings() -> impl Strategy<Value = AppSettings> {
                     include_voice_in_mix,
                     sample_rate,
                     bitrate_kbps,
+                    allow_system_loopback_fallback,
                 },
                 replay: ReplaySettings {
                     enabled: re,

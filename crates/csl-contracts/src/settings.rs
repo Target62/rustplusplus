@@ -134,6 +134,15 @@ pub struct AudioSettings {
     pub include_voice_in_mix: bool,
     pub sample_rate: u32,
     pub bitrate_kbps: u32,
+    /// When per-process game audio capture (WASAPI process loopback, Windows 10 build 19041+)
+    /// is not supported, record the **whole default output device** into the Game track
+    /// instead: that captures every app's sound, including voice chat. Default `false`
+    /// (ADR-0013, SEC-301): the Game track then stays silent and the recorder reports
+    /// [`crate::recorder::GameAudioMode::Unavailable`]. When on and in use, the Game and Mix
+    /// tracks are labelled as possibly carrying voice (`sources: ["game","voice"]`), so the
+    /// upload gate removes them unless voice uploads are allowed.
+    #[serde(default)]
+    pub allow_system_loopback_fallback: bool,
 }
 
 impl Default for AudioSettings {
@@ -147,6 +156,7 @@ impl Default for AudioSettings {
             include_voice_in_mix: false,
             sample_rate: 48_000,
             bitrate_kbps: 160,
+            allow_system_loopback_fallback: false,
         }
     }
 }
@@ -411,6 +421,8 @@ impl AppSettings {
             );
         }
         e.range("audio.bitrate_kbps", a.bitrate_kbps, &l::AUDIO_KBPS);
+        // `audio.allow_system_loopback_fallback` (SEC-301) is a plain opt-in flag: both values
+        // are valid, and the privacy rule is its default (off), not a range.
 
         let r = &self.replay;
         e.range(
@@ -484,6 +496,29 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.validate(), Ok(()));
         assert_eq!(s.replay.buffer_seconds, 150);
+    }
+
+    /// SEC-301: capturing the whole output device for game audio is opt-in, and settings
+    /// files written before the field existed read as "off".
+    #[test]
+    fn system_loopback_fallback_is_opt_in() {
+        let s = AppSettings::default();
+        assert!(!s.audio.allow_system_loopback_fallback);
+        let mut v = serde_json::to_value(&s.audio).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("allow_system_loopback_fallback");
+        let old: AudioSettings = serde_json::from_value(v).unwrap();
+        assert!(!old.allow_system_loopback_fallback);
+        assert_eq!(old, s.audio);
+        let mut on = AppSettings::default();
+        on.audio.allow_system_loopback_fallback = true;
+        assert_eq!(on.validate(), Ok(()));
+        let json = serde_json::to_string(&on.audio).unwrap();
+        assert!(
+            json.contains(r#""allow_system_loopback_fallback":true"#),
+            "{json}"
+        );
     }
 
     #[test]

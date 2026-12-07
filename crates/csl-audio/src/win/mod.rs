@@ -30,14 +30,17 @@ pub fn create_sources(
 ) -> Result<Vec<Box<dyn CaptureSource>>> {
     let mut out: Vec<Box<dyn CaptureSource>> = Vec::new();
     for role in roles {
+        // SEC-301: system loopback captures every app (voice chat included), so it is used
+        // only for Game and only when the user opted in.
+        let fallback_to_system = crate::route::system_fallback_allowed(*role, settings);
         let target = match role {
             AudioRole::Game => StreamTarget::ProcessLoopback {
                 names: vec![options.game_process.clone()],
-                fallback_to_system: true,
+                fallback_to_system,
             },
             AudioRole::Voice => StreamTarget::ProcessLoopback {
                 names: settings.voice_process_names.clone(),
-                fallback_to_system: false,
+                fallback_to_system,
             },
             AudioRole::Microphone => StreamTarget::Endpoint {
                 device_id: settings.microphone.device_id.clone(),
@@ -69,6 +72,13 @@ pub fn windows_build() -> Option<u32> {
 pub fn process_loopback_supported() -> bool {
     windows_build().is_none_or(|b| b >= PROCESS_LOOPBACK_MIN_BUILD)
 }
+
+// The platform-independent activation classifier (`crate::route`) uses these HRESULTs.
+const _: () = assert!(
+    windows::Win32::Foundation::E_NOTIMPL.0 == crate::route::HRESULT_E_NOTIMPL
+        && windows::Win32::Foundation::REGDB_E_CLASSNOTREG.0
+            == crate::route::HRESULT_REGDB_E_CLASSNOTREG
+);
 
 /// Map a Windows error to an [`AudioError`] with context.
 pub(crate) fn win_err(context: &'static str) -> impl Fn(windows::core::Error) -> AudioError {

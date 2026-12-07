@@ -15,7 +15,9 @@ use csl_contracts::clip::{AudioCodec, AudioRole, UploadStatus, VideoCodec};
 use csl_contracts::desktop::{AudioDeviceInfo, AudioDeviceKind, EncoderInfo, EncoderVendor};
 use csl_contracts::highlight::{HighlightKind, HighlightSource};
 use csl_contracts::realtime::{ClientMessage, GoodbyeReason, ServerMessage};
-use csl_contracts::recorder::{RecorderCommand, RecorderErrorCode, RecorderEvent, RecorderState};
+use csl_contracts::recorder::{
+    GameAudioMode, RecorderCommand, RecorderErrorCode, RecorderEvent, RecorderState,
+};
 use csl_contracts::settings::{CaptureTarget, EncoderPreference, RateControl, Resolution};
 use csl_contracts::telemetry::{Region, TeamFormat, TelemetryEvent, TelemetryEventKind};
 use csl_integration_tests::contract_cases::{Case, all_cases};
@@ -322,6 +324,19 @@ fn every_recorder_message_has_a_fixture() {
         }
     }
     assert_eq!(covered::<RecorderState, _>("recorder/state_", st).len(), 4);
+    // SEC-301
+    fn gam(m: &GameAudioMode) -> &'static str {
+        match m {
+            GameAudioMode::ProcessLoopback => "process_loopback",
+            GameAudioMode::SystemLoopback => "system_loopback",
+            GameAudioMode::Unavailable => "unavailable",
+            GameAudioMode::Unknown => "unknown",
+        }
+    }
+    assert_eq!(
+        covered::<GameAudioMode, _>("recorder/game_audio_mode_", gam).len(),
+        4
+    );
 }
 
 #[test]

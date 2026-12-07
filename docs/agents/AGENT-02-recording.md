@@ -615,3 +615,206 @@ Branch base: merged `claude/csl-capture-multi-agent-9c4sq9` (fast-forward to b62
 1. Agent 07 applies items 1–5 above. The pilot is blocked on items 1 and 2 (SEC-201).
 2. Add a Windows CI job running `cargo test -p csl-capture -p csl-audio --features csl-capture/dev-synthetic`. It covers `win::pipe::tests` and `win::fs`.
 3. P-H4: add `RecorderStatus.encode_latency_us: Option<LatencyHistogram { p50, p95, p99 }>` (additive), fed from a fixed-size histogram on the encoder thread with no allocation per frame.
+
+## 2026-12-07 — T2.23 SEC-301 (pilot blocker): fail-closed game-audio fallback; SEC-313; SEC-309
+
+Scope: Agent 02, also owning `crates/csl-audio` for this task (as in T2.13b). The additive `csl-contracts` changes are lead-approved under ADR-0011. Base: `2d9c7b5`. Commits:
+
+| Commit | Summary |
+|---|---|
+| 06f9d46 | contracts: opt-in system-loopback fallback, GameAudioMode status, SEC-313 |
+| 6ca0641 | audio: opt-in system-loopback fallback labelled as voice; classify activation errors (SEC-301) |
+| e57c548 | capture: label system-loopback game audio as voice and report the game audio mode (SEC-301) |
+
+### Tasks completed
+
+**1. Activation errors are classified properly (`csl-audio/src/route.rs`, `win/capture.rs`).**
+- `route::classify_activation_error(hresult)`:
+  - Only `E_NOTIMPL` (0x80004001) and `REGDB_E_CLASSNOTREG` (0x80040154) count as `Unsupported`.
+  - Every other HRESULT is a transient `Failed`.
+  - It is applied both to the synchronous `ActivateAudioInterfaceAsync` error and to the activation-result HRESULT.
+  - A compile-time assert in `win/mod.rs` pins both constants to the `windows` crate values.
+- The OS build check (`RtlGetVersion` below 19041) is the third "unsupported" source, unchanged.
+- `route::LoopbackPolicy`:
+  - A transient failure never changes the route.
+  - `Unsupported` moves to system loopback only when the fallback is allowed; otherwise it moves to `Unavailable`.
+- Transient errors are retried with `route::Backoff`: 250 ms doubling to a 5 s cap, reset after a successful open. Nothing is sticky except a real "not supported".
+
+**2. The fallback is opt-in.**
+- Contract (additive): `AudioSettings.allow_system_loopback_fallback: bool`, `#[serde(default)]` = false. Older settings files read as off.
+- `route::system_fallback_allowed(role, settings)` is true only for Game and only when the user opted in. `win::create_sources` uses it, so Voice never falls back.
+- When the fallback is off and process loopback is unsupported, the source reports `SourceRoute::Unavailable`:
+  - it opens nothing, so the Game track and the Game share of the Mix are silent;
+  - it logs "this source records nothing" once;
+  - the status says `unavailable`.
+- Changing the setting restarts the audio feed (`requires_restart`).
+- `AppSettings::validate`: there is nothing to validate. The field is a plain bool, and the privacy rule is its default. A comment in `validate` and a test cover this.
+
+**3. Honest labels when the fallback is on.**
+- New `SourceEvent::Route(SourceRoute)` in `csl-audio`:
+  - It is sent before the first packet captured on a route, on the same channel, so the order is guaranteed.
+  - A source that never sends one is `Direct`.
+- On `SystemLoopback`, a source's blocks carry `{role, Game, Voice}`:
+  - The separate Game track is stamped `{Game, Voice}`.
+  - The Mix is stamped `{Game, Voice}` too, through the existing union of the mixed sources.
+- Every track, not only the Mix, now keeps the 8-block source history (`Track::stamp`), which covers encoder delay and overlap.
+- When a source leaves system loopback, the wide label stays on until that route's samples have left the FIFO and the resampler (production frontier + 2 blocks).
+- Hot path: one shift and one byte OR per track per 1024-sample block, no allocation.
+- csl-capture:
+  - A separate track's `sources` is now the union of its AU stamps plus its own role (`mux::track_sources`). If any AU in the clip came from system loopback, `ClipSaved.audio_tracks[i].sources` is `["game","voice"]`.
+  - `hdlr` name: such a Game track is written as **`Game (system loopback)`**, which parses as `[game, voice]`.
+  - Other separate tracks carrying more than their role are written `<Role> (<sources>)`. Nothing writes those today.
+  - Only canonical names parse; anything else is unidentified, and the strip drops it.
+  - The existing desktop gate (`probe_audio_tracks` + `remux_without_roles`) therefore drops Game and Mix. No audio is left, so the desktop refuses the upload unless "Upload voice tracks" is on. This is verified by the remux/probe tests below.
+
+**4. The mode is visible.**
+- `RecorderStatus.game_audio_mode: Option<GameAudioMode>` (additive, `#[serde(default)]`):
+  - Variants: `ProcessLoopback | SystemLoopback | Unavailable | Unknown`.
+  - `Unknown` is the `#[serde(other)]` catch-all; the desktop should treat it like `SystemLoopback`.
+  - `None` means no Game source is running, or the recorder is older.
+  - `ProcessLoopback` is also reported while waiting for the game and while retrying a transient error.
+- `AudioEngine::game_audio_mode()`:
+  - The engine thread publishes stats immediately when a route changes.
+  - The recorder pushes an unsolicited `Status` when the mode changes, and clears it when audio stops.
+
+**5. SEC-313.**
+- `AudioTrackInfo::may_contain(source)` is true whenever `self.role == source`, so a Voice or Microphone track is always private. `csl-capture`'s `AudioTrackLayout::may_contain` follows the same rule.
+- `security_round3::sec3_313_voice_role_track_is_private_whatever_its_sources_say` is un-ignored and passes.
+
+**6. SEC-309 (Info; same function, fixed because transient errors are now retried).**
+- The activation `PROPVARIANT` and params are now heap allocations owned by the completion handler (`ActivationBlob`: raw pointers from `Box::into_raw`, freed in `Drop`).
+- An activation timeout therefore no longer frees memory that the pending operation may still read.
+- This has only been type-checked.
+
+**7. Golden fixtures.**
+- Regenerated with `UPDATE_FIXTURES=1 cargo test -p csl-integration-tests --test contract_fixtures`. 11 fixtures changed:
+  - `desktop/app_status_{active,idle}`
+  - `recorder/{command_configure,config,event_status_solicited,event_status_unsolicited,status_full,status_idle_defaults}`
+  - `settings/{app_settings_custom,app_settings_default,audio_settings_default}`
+- 7 fixtures added:
+  - `recorder/game_audio_mode_{process_loopback,system_loopback,unavailable,unknown}`
+  - `recorder/status_game_audio_system_loopback`
+  - `settings/audio_settings_system_loopback_fallback`
+  - `clip/audio_track_info_game_system_loopback`
+- The fixture coverage test now requires all 4 `GameAudioMode` variants. The proptest generators cover both new fields.
+
+### Files created / modified
+- Created:
+  - `crates/csl-audio/src/route.rs`
+  - the 7 fixtures above
+- Modified:
+  - `crates/csl-contracts/src/{clip.rs, recorder.rs, settings.rs}`
+  - `crates/csl-audio/src/{engine.rs, lib.rs, win/mod.rs, win/capture.rs}`
+  - `crates/csl-capture/src/{audio.rs, engine/mod.rs, engine/tests.rs, mux/handler.rs, mux/mod.rs, mux/remux.rs, mux/tests.rs, testutil.rs}`
+  - `tests/integration/src/contract_cases.rs`
+  - `tests/integration/tests/{contract_fixtures.rs, contract_props.rs, security_round3.rs}`
+  - the 11 regenerated fixtures
+
+### Tests added
+- **csl-contracts:**
+  - `settings::tests::system_loopback_fallback_is_opt_in`
+  - `recorder::tests::game_audio_mode_wire_and_compat`
+  - SEC-313/301 cases in `clip::tests::sources_known_and_canonicalised`
+- **csl-audio `route::tests`:**
+  - `only_not_implemented_and_class_not_registered_are_unsupported` (10 transient HRESULTs)
+  - `fallback_is_opt_in_and_game_only`
+  - `transient_failures_are_not_sticky_and_unsupported_falls_back_only_when_allowed`
+  - `system_loopback_is_labelled_as_voice`
+  - `backoff_is_bounded_and_resets`
+- **csl-audio `engine::tests`:**
+  - `system_loopback_frames_are_stamped_as_voice_and_not_sticky`: process loopback, then system loopback, then process loopback, with an encoder delay of 1024. Every Game or Mix AU holding loopback samples is stamped `{Game, Voice}`, and the stamp is not sticky.
+  - `threaded_engine_labels_a_system_loopback_source_and_reports_the_mode`: a fake source reports system loopback. All Game and Mix frames are stamped `{Game, Voice}`, and `game_audio_mode()` returns `SystemLoopback`.
+  - `sources_default_to_the_direct_route`
+  - `restart_classification` (extended)
+- **csl-capture:**
+  - `mux::tests::system_loopback_game_track_is_labelled_and_stripped_like_voice`: the fallback starts mid-clip. The file gets `Game (system loopback)` and `Mix (Game + Voice)`, and the declared sources are private. `remux_without_roles` drops both tracks and leaves no audio.
+  - `mux::tests::layout_own_private_role_is_always_private`
+  - `mux::handler::tests::names_round_trip_and_unknown_names_are_rejected` (extended)
+  - `engine::tests::system_loopback_game_audio_is_reported_labelled_and_stripped`: end to end through the real csl-audio pipeline. It checks the status mode (solicited and pushed), the `ClipSaved` sources, the hdlr names, and the remux.
+
+### Tests performed and results (Linux dev container, 4 cores shared with other agents)
+- `cargo fmt --all --check`: clean.
+- `cargo clippy --workspace --all-targets -- -D warnings`: `Finished dev profile`, 0 warnings.
+- `cargo test --workspace` with `CSL_DATABASE_URL` and `CSL_QA_DATABASE_URL` set to `postgres://postgres:postgres@localhost:5432/csl_test` (PostgreSQL 16 online; `CSL_REQUIRE_S3` unset):
+  - exit 0
+  - **61 suites, 627 passed, 0 failed, 11 ignored**
+  - `contract_fixtures`: `ok. 15 passed`
+  - `security_round3`: `ok. 6 passed; 0 failed; 0 ignored`
+- `cargo test -p csl-capture --features dev-synthetic`:
+  - lib: `ok. 65 passed; 0 failed; 1 ignored`
+  - bin: `ok. 1 passed`
+  - `recorder_stdio`: `ok. 6 passed`
+- `cargo test -p csl-audio`: `ok. 58 passed; 0 failed; 1 ignored`.
+- Windows target:
+  - `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio --all-targets`: `Finished`.
+  - `cargo clippy` for the same target with `--features csl-capture/dev-synthetic -- -D warnings`: clean.
+- `apps/desktop/src-tauri`:
+  - `cargo check`: `Finished` (exit 0).
+  - `cargo check --tests`: **1 error**, the expected additive-field literal: `error[E0063]: missing field game_audio_mode in initializer of RecorderStatus --> tests/../fixtures/samples.rs:529:19`. The fix is listed under Agent 07 below. `apps/` was not edited.
+
+### Outstanding issues
+1. All Windows behaviour has only been type-checked: classification of real HRESULTs, the route events from the capture thread, the SEC-309 ownership change, and the actual content of system loopback. It needs checklist steps 33–35 below.
+2. The system-loopback stamp is `{Game, Voice}`, as the lead decided. If the user has Windows "Listen to this device" enabled, the microphone could also reach the render endpoint. That is still labelled private (voice), so every gate strips it, but the label would not say "microphone".
+3. A real `Unsupported` result is sticky until the recorder restarts, by design: it is an OS property.
+4. Toggling `allow_system_loopback_fallback` restarts the audio feed even when Game is disabled. This is harmless and rare.
+5. `ARCHITECTURE.md` §5 still says "Fallback: system loopback … (documented limitation: Discord then mixes in)". The ADR-0013 amendment does not mention the opt-in yet. Both are owned by the lead/Agent 01; proposed text is under "Dependencies".
+6. P-H4 is still open (unchanged from T2.13b).
+
+### Dependencies on other agents
+**Agent 07 (desktop). Required before the pilot:**
+1. *Compile fix* (additive field): in `apps/desktop/src-tauri/fixtures/samples.rs:529`, in `status_live()`'s `RecorderStatus { … }`:
+   - after `audio: meters(),` (line 540), add `game_audio_mode: Some(GameAudioMode::ProcessLoopback),`;
+   - extend the import on line 26 to `use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode, RecorderState, RecorderStatus};`.
+   - Then regenerate the desktop fixtures (`cargo run --example gen_fixtures`, or the repository's usual command). `AppSettings::default()` and the status samples now carry the new fields, so `tests/fixtures_up_to_date.rs` and `src/lib/__fixtures__/app_settings.default.json` will need it.
+   - `hub.rs:37` and `samples.rs:463` already use `..RecorderStatus::default()` and need no change.
+2. *Settings UI:*
+   - Add a toggle bound to `audio.allow_system_loopback_fallback`, default off, under the Game audio source in `src/screens/Settings.tsx`.
+   - Label: "Record all system audio if game-only capture is unavailable".
+   - Help text (required wording): "captures every app's sound, including voice chat".
+   - Mention that clips recorded this way are treated like voice clips: they are not uploaded unless "Upload voice tracks" is on.
+3. *Status warning:*
+   - When `status.recorder.game_audio_mode` is `"system_loopback"` or `"unknown"`, show a persistent warning, for example: "Game audio is being recorded from your whole PC, including voice chat. These clips are treated as voice clips."
+   - When it is `"unavailable"`, show an info notice, for example: "Game audio can't be recorded on this Windows version (needs Windows 10 2004 or later). Turn on 'Record all system audio' to record everything instead."
+   - `null` means show nothing.
+   - The recorder pushes an unsolicited `Status` when the mode changes.
+4. *TS mirrors* (`src/lib/contracts.ts` and the zod/contract schemas in `src/test/contractSchemas.ts`):
+   - `AudioSettings.allow_system_loopback_fallback: boolean`;
+   - `type GameAudioMode = 'process_loopback' | 'system_loopback' | 'unavailable' | 'unknown'`;
+   - `RecorderStatus.game_audio_mode: GameAudioMode | null` (optional on read).
+5. *Clip details:* `format.ts` `mixVoiceNote` only looks at Mix tracks. Also show "Game audio was recorded from the whole PC (may include voice chat)" when a Game track's `sources` contains `voice`.
+6. The upload gate needs **no code change**. It already decides from the file and fails closed. A clip from the fallback leaves no audio after the strip, so the upload is refused without voice opt-in; this was verified in csl-capture. Please add a desktop test equivalent to `sec_201_*` with a `Game (system loopback)` file.
+
+**Agent 09 (admin):**
+1. *SEC-306 / SEC-313:* in `apps/admin/src/lib/audio.ts:18-22`, change `mayContainVoice` to mirror the contract:
+   - `if (isPersonal(t.role)) return true;`
+   - `if (t.sources != null) return t.sources.some(isPersonal);`
+   - `return t.role === 'mix';`
+   - This way a Game track with `sources: ["game","voice"]` gets the voice badge.
+2. *TS mirrors:* none in admin for `AudioSettings`/`RecorderStatus`. Run `fixtures:sync` so `src/api/__fixtures__/contracts/` picks up the 11 changed and 7 new fixtures.
+
+**Lead / Agent 01 (docs):**
+- ARCHITECTURE §5: replace the fallback sentence with: "Fallback (opt-in, `allow_system_loopback_fallback`, default off): system loopback of the default render endpoint into the Game track. Its frames are labelled `[game, voice]` (`Game (system loopback)`), so they are stripped from uploads like voice. With the fallback off, Game records nothing on unsupported systems. Only E_NOTIMPL/REGDB_E_CLASSNOTREG and the build check count as unsupported; other activation errors are retried."
+- Add the same as an ADR-0013 amendment (SEC-301), and note `RecorderStatus.game_audio_mode`.
+- Agent 11: update `docs/security/privacy-data-inventory.md` row 13 (SEC-301 fix column) and the SEC-306 follow-up.
+
+### Windows hardware checklist (additions; numbered after both this file's 27–31 and the round-3 review's 28–32)
+33. **SEC-301, fallback off (default).** Use a pre-19041 VM, or force activation to fail with `E_NOTIMPL`/`REGDB_E_CLASSNOTREG`. Start buffering with Discord audio playing. Expected:
+    - log: "process loopback unsupported and the system-loopback fallback is off: this source records nothing";
+    - status: `game_audio_mode = unavailable`;
+    - the saved clip's Game track is silent and named `Game`, and the Mix is named `Mix (Game)`;
+    - no Discord audio can be heard anywhere in the clip.
+34. **SEC-301, fallback on** (covers review step 31). Same machine, with `allow_system_loopback_fallback = true`. Expected:
+    - status `system_loopback` and the desktop warning;
+    - MediaInfo shows `Mix (Game + Voice)` and `Game (system loopback)`;
+    - `ClipSaved` sources are `["game","voice"]` for both tracks;
+    - with "Upload voice tracks" off, the upload is refused (no audio left);
+    - with it on, the clip uploads and the admin shows the voice badge on both tracks (after the Agent 09 fix).
+35. **Transient errors are not sticky.** On build 19041 or later, with the game running and buffering, run `net stop audiosrv` and then `net start audiosrv`. Expected:
+    - the log shows "audio source open failed; retrying" with back-off, and then "process loopback of RustClient.exe" again;
+    - the status stays `process_loopback`;
+    - "system loopback" appears nowhere, with the fallback off or on.
+
+### Recommended next steps
+1. Agent 07 applies items 1–4 (compile fix, toggle, warning, mirrors); 5–6 are follow-ups. With this change the recorder side of SEC-301 is closed: by default, voice can no longer reach the Game or Mix tracks unlabelled.
+2. Run checklist steps 33–35 on Windows hardware before the pilot.
+3. A Windows CI job (`cargo test -p csl-capture -p csl-audio --features csl-capture/dev-synthetic`) would exercise the capture-thread route reporting on a real host. Without real activation failures it would still not reach the classifier, so steps 33–35 remain necessary.

@@ -13,6 +13,9 @@ use crate::engine::{CaptureSource, SourceEvent};
 use crate::error::{AudioError, Result};
 use crate::format::{Downmixer, InputFormat, SampleFormat};
 use crate::procs::select_first_running;
+use crate::route::{
+    ActivationFailure, Backoff, LoopbackPolicy, SourceRoute, classify_activation_error,
+};
 use crate::sync::{DevicePositionFilter, SourcePacket};
 use csl_contracts::clip::AudioRole;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,8 +63,10 @@ pub enum StreamTarget {
     /// running executable in `names`, including its process tree.
     ProcessLoopback {
         names: Vec<String>,
-        /// If process loopback is unavailable (older Windows), capture the default render
-        /// endpoint instead (all system audio, Discord included — documented limitation).
+        /// If the OS does not support process loopback, capture the default render endpoint
+        /// instead: all system audio, Discord included. Opt-in, Game only
+        /// ([`crate::route::system_fallback_allowed`], SEC-301); the source then reports
+        /// [`SourceRoute::SystemLoopback`] so its frames are labelled as possible voice.
         fallback_to_system: bool,
     },
     /// Shared-mode capture of an input endpoint (`None` = default console capture device).
@@ -127,8 +132,13 @@ enum RunEnd {
 }
 
 enum OpenError {
-    /// Nothing to capture yet (target process not running). Not reported as an error.
+    /// Nothing to capture yet (target process not running), or nothing can be captured on
+    /// this PC (route `Unavailable`). Not reported as an error.
     Waiting(String),
+    /// Process-loopback activation said the OS lacks the feature (`E_NOTIMPL`,
+    /// `REGDB_E_CLASSNOTREG`): the policy moves to another route.
+    Unsupported,
+    /// Transient: retried on the same route after back-off (SEC-301).
     Failed(AudioError),
 }
 
@@ -168,25 +178,49 @@ fn capture_thread(
             None
         }
     };
-    let mut process_loopback_supported = super::process_loopback_supported();
-    if !process_loopback_supported {
-        tracing::warn!(
-            build = ?super::windows_build(),
-            "Windows build < 19041: process loopback unavailable (game audio falls back to system loopback, voice capture disabled)"
-        );
-    }
-    let mut backoff = BACKOFF_MIN;
+    // SEC-301: which route a process-loopback source uses. Only a real "not supported" (the
+    // OS build check, E_NOTIMPL, REGDB_E_CLASSNOTREG) leaves process loopback; any other
+    // activation error is retried with bounded back-off on the same route.
+    let mut policy = match &target {
+        StreamTarget::ProcessLoopback {
+            fallback_to_system, ..
+        } => {
+            let supported = super::process_loopback_supported();
+            if !supported {
+                tracing::warn!(
+                    build = ?super::windows_build(),
+                    "Windows build < 19041: process loopback is not supported"
+                );
+            }
+            Some(LoopbackPolicy::new(supported, *fallback_to_system))
+        }
+        StreamTarget::Endpoint { .. } | StreamTarget::SystemLoopback => None,
+    };
+    let mut backoff = Backoff::new(BACKOFF_MIN, BACKOFF_MAX);
     let mut last_report: Option<String> = None;
+    let mut reported_route: Option<SourceRoute> = None;
     while !stop.load(Ordering::SeqCst) {
         reopen.store(false, Ordering::SeqCst);
-        let opened = open_stream(&target, &binding, &mut process_loopback_supported);
+        let route = match (&policy, &target) {
+            (Some(p), _) => p.route(),
+            (None, StreamTarget::SystemLoopback) => SourceRoute::SystemLoopback,
+            (None, _) => SourceRoute::Direct,
+        };
+        if reported_route != Some(route) {
+            log_route(role, route);
+            // Sent before any packet captured on this route, on the same channel, so the
+            // engine labels every one of them (SEC-301).
+            let _ = tx.send(SourceEvent::Route(route));
+            reported_route = Some(route);
+        }
+        let opened = open_stream(&target, route, &binding);
         match opened {
             Ok(mut stream) => {
                 tracing::info!(role = ?role, what = %stream.description, "audio capture started");
                 if last_report.take().is_some() {
                     tracing::info!(role = ?role, "audio source recovered");
                 }
-                backoff = BACKOFF_MIN;
+                backoff.reset();
                 match stream.run(&tx, &stop, &reopen) {
                     Ok(RunEnd::Stopped) => break,
                     Ok(RunEnd::Reopen(why)) => {
@@ -212,10 +246,25 @@ fn capture_thread(
                 sleep_unless_stopped(&stop, TARGET_CHECK_INTERVAL);
                 continue;
             }
+            Err(OpenError::Unsupported) => {
+                if policy
+                    .as_mut()
+                    .is_some_and(|p| p.on_activation_failure(ActivationFailure::Unsupported))
+                {
+                    // New route (system loopback if opted in, otherwise nothing): report it
+                    // and open it at once.
+                    continue;
+                }
+                let msg = "process loopback is not supported".to_owned();
+                if last_report.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!(role = ?role, "{msg}");
+                    last_report = Some(msg);
+                }
+            }
             Err(OpenError::Failed(e)) => {
                 let msg = e.to_string();
                 if last_report.as_deref() != Some(msg.as_str()) {
-                    tracing::warn!(role = ?role, error = %msg, "audio source open failed");
+                    tracing::warn!(role = ?role, error = %msg, "audio source open failed; retrying");
                     let _ = tx.send(SourceEvent::Error(AudioError::DeviceLost(format!(
                         "{role:?}: {msg}"
                     ))));
@@ -223,8 +272,24 @@ fn capture_thread(
                 }
             }
         }
-        sleep_unless_stopped(&stop, backoff);
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        sleep_unless_stopped(&stop, backoff.next_delay());
+    }
+}
+
+fn log_route(role: AudioRole, route: SourceRoute) {
+    match route {
+        SourceRoute::Direct => tracing::info!(role = ?role, "audio route: own source only"),
+        SourceRoute::SystemLoopback => tracing::warn!(
+            role = ?role,
+            "process loopback unsupported: capturing the whole default output device (opted-in \
+             system-loopback fallback); every app's sound, voice chat included, is recorded and \
+             labelled as possible voice"
+        ),
+        SourceRoute::Unavailable => tracing::warn!(
+            role = ?role,
+            "process loopback unsupported and the system-loopback fallback is off: this source \
+             records nothing"
+        ),
     }
 }
 
@@ -237,49 +302,37 @@ fn set_binding(binding: &Mutex<Binding>, b: Binding) {
 
 fn open_stream(
     target: &StreamTarget,
+    route: SourceRoute,
     binding: &Mutex<Binding>,
-    process_loopback_supported: &mut bool,
 ) -> std::result::Result<OpenStream, OpenError> {
     match target {
-        StreamTarget::ProcessLoopback {
-            names,
-            fallback_to_system,
-        } => {
-            if !*process_loopback_supported {
-                return if *fallback_to_system {
-                    open_system_loopback(binding).map_err(OpenError::from)
-                } else {
-                    Err(OpenError::Waiting(
-                        "process loopback unsupported on this Windows build (needs 19041+)".into(),
-                    ))
+        StreamTarget::ProcessLoopback { names, .. } => match route {
+            SourceRoute::Unavailable => Err(OpenError::Waiting(
+                "process loopback is not supported on this PC and the system-loopback fallback \
+                 is off: nothing is recorded"
+                    .into(),
+            )),
+            SourceRoute::SystemLoopback => open_system_loopback(binding).map_err(OpenError::from),
+            SourceRoute::Direct => {
+                let procs = snapshot()?;
+                let Some((name, pid)) = select_first_running(&procs, names) else {
+                    return Err(OpenError::Waiting(format!(
+                        "{} not running",
+                        names.join("/")
+                    )));
                 };
-            }
-            let procs = snapshot()?;
-            let Some((name, pid)) = select_first_running(&procs, names) else {
-                return Err(OpenError::Waiting(format!(
-                    "{} not running",
-                    names.join("/")
-                )));
-            };
-            set_binding(binding, Binding::default());
-            match open_process_loopback(pid) {
-                Ok(mut s) => {
-                    s.description = format!("process loopback of {name} (pid {pid}, tree)");
-                    s.watch = Some((TargetWatch { pid }, names.clone()));
-                    Ok(s)
-                }
-                Err(e) if is_unsupported(&e) => {
-                    tracing::warn!(error = %e, "process loopback unavailable; Windows 10 build 19041+ required");
-                    *process_loopback_supported = false;
-                    if *fallback_to_system {
-                        open_system_loopback(binding).map_err(OpenError::from)
-                    } else {
-                        Err(OpenError::Waiting("process loopback unsupported".into()))
+                set_binding(binding, Binding::default());
+                match open_process_loopback(pid) {
+                    Ok(mut s) => {
+                        s.description = format!("process loopback of {name} (pid {pid}, tree)");
+                        s.watch = Some((TargetWatch { pid }, names.clone()));
+                        Ok(s)
                     }
+                    Err(AudioError::Unsupported) => Err(OpenError::Unsupported),
+                    Err(e) => Err(OpenError::Failed(e)),
                 }
-                Err(e) => Err(OpenError::Failed(e)),
             }
-        }
+        },
         StreamTarget::Endpoint { device_id } => {
             open_endpoint(device_id.as_deref(), binding).map_err(OpenError::from)
         }
@@ -287,9 +340,17 @@ fn open_stream(
     }
 }
 
-/// Errors that mean "this OS cannot do process loopback" rather than a transient failure.
-fn is_unsupported(e: &AudioError) -> bool {
-    matches!(e, AudioError::Unsupported)
+/// Map an activation error (SEC-301): only "not implemented" / "class not registered" mean
+/// the OS lacks process loopback ([`AudioError::Unsupported`]); everything else is a transient
+/// [`AudioError::Backend`] that is retried.
+fn activation_error(context: &'static str) -> impl Fn(windows::core::Error) -> AudioError {
+    move |e| match classify_activation_error(e.code().0) {
+        ActivationFailure::Unsupported => {
+            tracing::warn!(error = %e, context, "process loopback is not supported by this OS");
+            AudioError::Unsupported
+        }
+        ActivationFailure::Failed => AudioError::Backend(format!("{context}: {e}")),
+    }
 }
 
 /// An initialised, not yet started capture stream.
@@ -571,9 +632,58 @@ fn open_device_stream(client: &IAudioClient, loopback: bool, what: &str) -> Resu
     Ok(s)
 }
 
+/// What `ActivateAudioInterfaceAsync` reads: the activation parameters and the `VT_BLOB`
+/// `PROPVARIANT` pointing at them. Both are heap allocations (stable addresses) owned by the
+/// completion handler, so they stay valid for as long as the asynchronous operation holds the
+/// handler, even after we stop waiting for it on an activation timeout (SEC-309). Kept as raw
+/// pointers from `Box::into_raw` (not as `Box`es) so the pointers handed to the API are never
+/// invalidated by moving their owner.
+struct ActivationBlob {
+    params: *mut AUDIOCLIENT_ACTIVATION_PARAMS,
+    prop: *mut PROPVARIANT,
+}
+
+impl ActivationBlob {
+    fn new(params: AUDIOCLIENT_ACTIVATION_PARAMS) -> Self {
+        let params = Box::into_raw(Box::new(params));
+        // PROPVARIANT{VT_BLOB} pointing at `params` (borrowed: never PropVariantClear'ed; the
+        // API only reads the blob).
+        let prop = Box::into_raw(Box::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: params.cast::<u8>(),
+                        },
+                    },
+                }),
+            },
+        }));
+        Self { params, prop }
+    }
+}
+
+impl Drop for ActivationBlob {
+    fn drop(&mut self) {
+        // SAFETY: both pointers come from `Box::into_raw` in `ActivationBlob::new` and are
+        // freed exactly once, here. The blob is dropped with the completion handler, i.e. once
+        // the asynchronous operation (and we) no longer reference it.
+        unsafe {
+            drop(Box::from_raw(self.prop));
+            drop(Box::from_raw(self.params));
+        }
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationHandler {
     done: Arc<(Mutex<bool>, Condvar)>,
+    _blob: ActivationBlob,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -593,7 +703,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
 
 /// `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, …)` + initialisation.
 fn open_process_loopback(pid: u32) -> Result<OpenStream> {
-    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+    let blob = ActivationBlob::new(AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -601,44 +711,27 @@ fn open_process_loopback(pid: u32) -> Result<OpenStream> {
                 ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             },
         },
-    };
-    // PROPVARIANT{VT_BLOB} pointing at `params` (borrowed: never PropVariantClear'ed).
-    let prop = PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_BLOB,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    blob: BLOB {
-                        cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: &params as *const _ as *mut u8,
-                    },
-                },
-            }),
-        },
-    };
+    });
+    let prop_ptr = blob.prop.cast_const();
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
         done: Arc::clone(&done),
+        _blob: blob,
     }
     .into();
-    // SAFETY: `prop` and `params` outlive the call (activation copies the blob synchronously
-    // per the documented sample usage, and we additionally keep both alive until completion).
+    // SAFETY: `prop_ptr` and the blob it points to are heap allocations owned by `handler`.
+    // The asynchronous operation holds a reference to `handler` until it has called
+    // `ActivateCompleted`, so both stay valid for every read of the operation, also after an
+    // activation timeout below (SEC-309).
     let op = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop),
+            Some(prop_ptr),
             &handler,
         )
     }
-    .map_err(|e| {
-        // E_NOTIMPL / class-not-registered style failures mean the OS lacks the feature.
-        tracing::warn!(error = %e, "ActivateAudioInterfaceAsync failed");
-        AudioError::Unsupported
-    })?;
+    .map_err(activation_error("ActivateAudioInterfaceAsync"))?;
     {
         let (m, c) = &*done;
         let guard = m
@@ -658,12 +751,11 @@ fn open_process_loopback(pid: u32) -> Result<OpenStream> {
     // SAFETY: valid out-pointers; called after the completion handler fired.
     unsafe { op.GetActivateResult(&mut hr, &mut unk) }.map_err(win_err("GetActivateResult"))?;
     hr.ok()
-        .map_err(|e| AudioError::Backend(format!("process loopback activation: {e}")))?;
+        .map_err(activation_error("process loopback activation"))?;
     let client: IAudioClient = unk
         .ok_or_else(|| AudioError::Backend("activation returned no interface".into()))?
         .cast()
         .map_err(win_err("cast IAudioClient"))?;
-    drop(prop);
     let wf = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
         nChannels: 2,

@@ -286,6 +286,7 @@ pub fn sample_recorder_status() -> RecorderStatus {
                 connected: false,
             },
         ],
+        game_audio_mode: Some(GameAudioMode::ProcessLoopback),
     }
 }
 
@@ -362,6 +363,7 @@ pub fn sample_app_settings_custom() -> AppSettings {
             include_voice_in_mix: true,
             sample_rate: 44_100,
             bitrate_kbps: 192,
+            allow_system_loopback_fallback: true,
         },
         replay: ReplaySettings {
             enabled: false,
@@ -817,6 +819,22 @@ pub fn all_cases() -> Vec<Case> {
         "recorder/status_idle_defaults",
         RecorderStatus::default(),
     ));
+    // SEC-301: how game audio is captured, and a status while the opt-in fallback is active.
+    for (n, m) in [
+        ("process_loopback", GameAudioMode::ProcessLoopback),
+        ("system_loopback", GameAudioMode::SystemLoopback),
+        ("unavailable", GameAudioMode::Unavailable),
+        ("unknown", GameAudioMode::Unknown),
+    ] {
+        c.push(case(&format!("recorder/game_audio_mode_{n}"), m));
+    }
+    c.push(case(
+        "recorder/status_game_audio_system_loopback",
+        RecorderStatus {
+            game_audio_mode: Some(GameAudioMode::SystemLoopback),
+            ..sample_recorder_status()
+        },
+    ));
     c.push(case(
         "recorder/audio_source_status",
         sample_recorder_status().audio.remove(0),
@@ -990,6 +1008,19 @@ pub fn all_cases() -> Vec<Case> {
                 AudioRole::Voice,
                 AudioRole::Microphone,
             ]),
+        },
+    ));
+    // SEC-301: a Game track recorded with the opt-in system-loopback fallback.
+    c.push(case(
+        "clip/audio_track_info_game_system_loopback",
+        AudioTrackInfo {
+            index: 1,
+            role: AudioRole::Game,
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 160,
+            sources: Some(vec![AudioRole::Game, AudioRole::Voice]),
         },
     ));
     c.push(case(
@@ -1189,6 +1220,13 @@ pub fn all_cases() -> Vec<Case> {
     c.push(case(
         "settings/audio_settings_default",
         AudioSettings::default(),
+    ));
+    c.push(case(
+        "settings/audio_settings_system_loopback_fallback",
+        AudioSettings {
+            allow_system_loopback_fallback: true,
+            ..AudioSettings::default()
+        },
     ));
     c.push(case(
         "settings/replay_settings_default",
