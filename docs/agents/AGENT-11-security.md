@@ -921,3 +921,110 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 ### Recommended next steps
 1. Agent 01 applies RE-18..RE-20, and I confirm. The lead then decides.
 2. Phase 0 (`single` unchanged) can proceed in parallel; none of these changes touches it.
+
+## 2026-12-07 — T2.94 ADR-0018 phase 0/1a implementation review (Agent 08, T2.86 and T2.89)
+
+### Tasks completed
+* I reviewed the merged ADR-0018 phase 0 (T2.86) and phase 1a (T2.89, Agent 08 tasks 4–7) at
+  `451ad00` against my design review §12 items 1–16 (with A.8 and B.8) and the T2.87
+  amendment. I verified Agent 08's report claims against the code. Phase 1b was not reviewed.
+* Review: `docs/reviews/review-2026-12-07-adr0018-phase0-1a.md` (findings R94-01..R94-14, the
+  §12 checklist, my position on each of Agent 08's 12 ambiguities, and the specific checks).
+* **Verdict:**
+  * Phase 0 is accepted.
+  * Phase 1a is accepted with fixes. Phase 1b may proceed now.
+  * Phase 1a may proceed to phase 2 after R94-01..R94-05 are fixed: the two `#[ignore]`d tests
+    un-ignored and green, and `adr0018_phase1a` passing 10 runs in a row.
+  * R94-06 is fixed together with the first 1b producer.
+* Findings: no blocker, 2 major, 6 minor, 6 nit.
+  * **R94-01 (major):** a handler error captures `t_lost` when the handler fails, not when the
+    message was received. After more than 60 s in the FIFO queue, for example with a slow main
+    pool while echoes continue, a failed `in` or `hl` is never delivered. Demonstrated.
+  * **R94-02 (major):** once readiness is latched at 503 it ignores condition 2. When the
+    healthy peer goes away, no instance is ready. Demonstrated.
+  * Minor:
+    * R94-03: releasing the latch also waits for no pending loss, which a flood can keep set.
+    * R94-04: failed listener reconnects report no loss, so catch-up does not poll.
+    * R94-05: flaky test, 1 failure in 10 runs; the racy "run finished" predicate is used in
+      five tests.
+    * R94-06: an encoder error aborts the fact transaction.
+    * R94-07: the connection budget in the report is +3, the ADR's is +2; phase 2 must not start
+      the guard in `postgres` mode.
+    * R94-08: shutdown leaks (the probe task and an `Arc` cycle).
+  * Nits R94-09..R94-14:
+    * R94-09: accept any `c >= 1`.
+    * R94-10: stale `hb` registrations after a reconnect.
+    * R94-11: catch-up step 3 repeats deliveries.
+    * R94-12: commit-helper details and test gaps.
+    * R94-13: the `cfg(debug_assertions)` gate is adequate.
+    * R94-14: the degraded log and readiness depend on who polls; Caddy and compose poll
+      `/health`.
+* Checked and correct:
+  * the `54000` commit helper: re-run once, same connection, no notifications, flag only after
+    the commit, other errors not re-run;
+  * `Ok(None)` and `Err` are losses; overflow does not reconnect;
+  * `hb` is handled inline before the queues;
+  * echo registration before `COMMIT`, and the first `hb` waits for the listener;
+  * the `hb` transaction (RE-19), and the RE-18 generation counters;
+  * RE-21 `t_lost`/`S` semantics, step 1 fails closed, step 2 bound cutoff (index used), step 3
+    in ms;
+  * `single` opens no connection besides the guard, and `postgres` still refuses in `serve`;
+  * `unsafe` is forbidden crate-wide; the two `expect`s carry `INVARIANT` comments.
+* Open point 8 (flagged `hb` delayed more than 55 s): I proposed `c` carrying the seconds since
+  the first un-announced re-run. Receivers then widen their window by that much. This needs
+  R94-09 and a one-line ADR amendment; the decision stays with phase 2.
+
+### Files created/modified
+* Created: `docs/reviews/review-2026-12-07-adr0018-phase0-1a.md`.
+* Created: `services/api/tests/adr0018_review_t294.rs`, with two `#[ignore]`d demonstration
+  tests (`R94-01`, `R94-02`). This is outside my owned paths, as the T2.94 task allows; it is a
+  separate file so it does not conflict with Agent 08's 1b edits.
+* Modified: this report.
+* No production code changed.
+
+### Tests performed + results
+* `cargo test -p csl-api --test adr0018_phase1a`, 10 runs: 9 × `ok. 29 passed; 0 failed`. Run 3
+  gave `FAILED. 28 passed; 1 failed` (`two_losses_within_the_interval_give_one_run`, index out
+  of bounds at line 1721) → R94-05.
+* `cargo test -p csl-api --test adr0018_phase0`: `ok. 11 passed; 0 failed`.
+* `cargo test -p csl-api --lib cluster`: `ok. 9 passed`.
+* `cargo test -p csl-api --test cli`: `ok. 6 passed`.
+* `cargo test -p csl-api --test adr0018_review_t294 -- --ignored`: `FAILED. 0 passed; 2 failed`.
+  This is expected: both tests fail at their requirement assertions. The R94-01 controls
+  (short queueing, with and without a failure) passed.
+* Without `--ignored`: `ok. 0 passed; 0 failed; 2 ignored`.
+* `cargo fmt --all --check`: clean. `cargo clippy -p csl-api --all-targets -- -D warnings`:
+  clean.
+* The Windows check and pnpm were not run: no desktop, admin or Windows-crate code changed.
+
+### Commits
+* `4abea2e` review: ADR-0018 phase 0/1a implementation review
+* (this section) security: T2.94 report section
+
+### Outstanding issues
+* R94-01..R94-14 are open (Agent 08).
+* Open point 8 is still to be decided in the phase-2 review.
+* SECURITY.md "Revoked sessions" row: I carry the Decision 2 revocation bound into it once
+  phase 1b wires `rf`; nothing is pushed across instances yet.
+
+### Dependencies on other agents
+* **Agent 08:**
+  * Before phase 2: fix R94-01..R94-05 and remove the `#[ignore]`s.
+  * With the first 1b producer: fix R94-06.
+  * In phase 2: R94-07 (no `Guard` in `postgres` mode; run `single_instance_live` on the leader
+    session; gate `sink.flush()`).
+  * Before phase 3: R94-08..R94-14.
+  * In task 10: write `resolved` in the `match_id` fixup, or add `event_matches` to the outbox
+    (ambiguity 7).
+* **Agent 01:** if the lead adopts the open-point-8 proposal, amend `c` (`c` ≥ 1 = seconds since
+  the first un-announced commit). API.md note for the 503 body "cluster bus unavailable".
+* **Agent 13:** use the ADR's connection budget (`postgres` mode: pool + 2), not the report's
+  +3. For N > 1, Caddy's `health_uri` and the compose health check must use `/health/ready`
+  (R94-14).
+* **Lead:** gate phase 2's removal of the `serve` refusal on R94-01..R94-05.
+
+### Recommended next steps
+1. Agent 08 fixes R94-01..R94-05, with the two demonstration tests green and 10 consecutive green
+   runs of `adr0018_phase1a`. I re-check those fixes before phase 2 removes the `serve` refusal.
+2. Phase 1b proceeds in parallel, with R94-06 in its first producer.
+3. Phase-2 review: §12 items 3, 5, 8 (demotion), 10 and 15 (call sites), and open point 8.
