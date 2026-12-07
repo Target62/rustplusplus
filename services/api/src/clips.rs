@@ -11,6 +11,7 @@ use crate::audit;
 use crate::auth::AuthUser;
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::page;
+use crate::ratelimit::Limit;
 use crate::state::{AppJson, AppState, ClientIp, now_ms};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -539,10 +540,7 @@ pub async fn thumbnail_upload(
     Path(id): Path<ClipId>,
     AppJson(req): AppJson<ThumbnailUploadRequest>,
 ) -> ApiResult<Json<DownloadUrl>> {
-    state.check_rate(
-        &format!("presign:{}", user.user_id),
-        state.cfg.rl_presign_user_per_min,
-    )?;
+    state.limit(Limit::PresignUser, user.user_id)?;
     if req.content_type != THUMBNAIL_CONTENT_TYPE {
         return Err(ApiErr::validation("content_type must be image/jpeg"));
     }

@@ -69,6 +69,15 @@ impl AppState {
         })))
     }
 
+    /// m-23: count one request of `subject` (client IP or user id) against `class`.
+    pub fn limit(
+        &self,
+        class: crate::ratelimit::Limit,
+        subject: impl std::fmt::Display,
+    ) -> ApiResult<()> {
+        self.check_rate(&class.key(subject), class.per_min(&self.cfg))
+    }
+
     pub fn check_rate(&self, key: &str, limit: u32) -> ApiResult<()> {
         self.limiter
             .check(key, limit, now_ms())

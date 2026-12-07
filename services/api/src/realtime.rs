@@ -31,6 +31,7 @@
 use crate::auth::{AuthUser, authenticate_token, bearer_from_headers};
 use crate::error::{ApiErr, ApiResult};
 use crate::hub::{CapExceeded, SocketCaps, SocketPermit};
+use crate::ratelimit::Limit;
 use crate::state::{AppState, ClientIp, now_ms};
 use crate::telemetry::IngestOutcome;
 use axum::Json;
@@ -93,18 +94,12 @@ pub async fn ws_handler(
     }
     let bucket = ip_bucket(&ip);
     // SEC-021: counted before the token lookup, so unauthenticated floods are limited too.
-    state.check_rate(
-        &format!("ws_upgrade_ip:{bucket}"),
-        state.cfg.rl_ws_upgrade_ip_per_min,
-    )?;
+    state.limit(Limit::WsUpgradeIp, &bucket)?;
     let token = token_from_subprotocol(&headers)
         .or_else(|| bearer_from_headers(&headers))
         .ok_or_else(|| ApiErr::unauthorized("missing bearer token"))?;
     let user = authenticate_token(&state, &token).await?;
-    state.check_rate(
-        &format!("ws_upgrade_user:{}", user.user_id),
-        state.cfg.rl_ws_upgrade_user_per_min,
-    )?;
+    state.limit(Limit::WsUpgradeUser, user.user_id)?;
     let caps = SocketCaps {
         per_user: state.cfg.ws_max_per_user,
         per_ip: state.cfg.ws_max_per_ip,

@@ -14,6 +14,7 @@
 
 use crate::error::{ApiErr, ApiResult};
 use crate::highlights::SinkBatch;
+use crate::ratelimit::Limit;
 use crate::realtime;
 use crate::state::{AppState, ClientIp, now_ms};
 use axum::Json;
@@ -153,7 +154,7 @@ pub async fn ingest(
     headers: HeaderMap,
     req: Request,
 ) -> ApiResult<Json<TelemetryAck>> {
-    state.check_rate(&format!("telemetry:{ip}"), 1200)?;
+    state.limit(Limit::TelemetryIp, &ip)?;
     let body = to_bytes(req.into_body(), state.cfg.telemetry_body_limit)
         .await
         .map_err(|_| ApiErr::too_large("telemetry batch too large"))?;

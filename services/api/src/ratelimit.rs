@@ -29,6 +29,103 @@ pub const SHARDS: usize = 64;
 /// Default bound on tracked keys per window (all shards together).
 pub const DEFAULT_MAX_KEYS: usize = 100_000;
 
+/// Every rate-limit class of the API in one place (T2.15, code review m-23): the bucket key
+/// prefix and where its per-minute budget comes from. Handlers call
+/// [`crate::state::AppState::limit`] with a class and the subject (client IP or user id), so
+/// a key or a budget cannot drift between call sites.
+///
+/// | class | key | budget / min |
+/// |---|---|---|
+/// | `AuthIp` | `auth:{ip}` | `CSL_RL_AUTH_IP_PER_MIN` (60) |
+/// | `DeviceStartIp` | `device_start:{ip}` | max(auth / 6, min(auth, 10)) |
+/// | `CodeMissIp` | `code_miss:{ip}` | auth / 3 |
+/// | `DevicePollIp` | `poll:{ip}` | `CSL_RL_DEVICE_POLL_IP_PER_MIN` (600) |
+/// | `PresignUser` | `presign:{user}` | `CSL_RL_PRESIGN_USER_PER_MIN` (120) |
+/// | `UploadCreateUser` | `upload_create:{user}` | `CSL_RL_UPLOAD_CREATE_PER_MIN` (30) |
+/// | `UploadCompleteUser` | `upload_complete:{user}` | `CSL_RL_UPLOAD_COMPLETE_PER_MIN` (60) |
+/// | `AccountExportUser` | `account_export:{user}` | 2 |
+/// | `AccountDeleteUser` | `account_delete:{user}` | 3 |
+/// | `TelemetryIp` | `telemetry:{ip}` | 1200 |
+/// | `WsUpgradeIp` | `ws_upgrade_ip:{ip bucket}` | `CSL_RL_WS_UPGRADE_IP_PER_MIN` (120) |
+/// | `WsUpgradeUser` | `ws_upgrade_user:{user}` | `CSL_RL_WS_UPGRADE_USER_PER_MIN` (30) |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Limit {
+    AuthIp,
+    DeviceStartIp,
+    CodeMissIp,
+    DevicePollIp,
+    PresignUser,
+    UploadCreateUser,
+    UploadCompleteUser,
+    AccountExportUser,
+    AccountDeleteUser,
+    TelemetryIp,
+    WsUpgradeIp,
+    WsUpgradeUser,
+}
+
+impl Limit {
+    pub const ALL: [Self; 12] = [
+        Self::AuthIp,
+        Self::DeviceStartIp,
+        Self::CodeMissIp,
+        Self::DevicePollIp,
+        Self::PresignUser,
+        Self::UploadCreateUser,
+        Self::UploadCompleteUser,
+        Self::AccountExportUser,
+        Self::AccountDeleteUser,
+        Self::TelemetryIp,
+        Self::WsUpgradeIp,
+        Self::WsUpgradeUser,
+    ];
+
+    /// Bucket key prefix (the key is `"{prefix}:{subject}"`; an IP subject is bucketed per
+    /// IPv4 address / IPv6 /64 by the limiter).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::AuthIp => "auth",
+            Self::DeviceStartIp => "device_start",
+            Self::CodeMissIp => "code_miss",
+            Self::DevicePollIp => "poll",
+            Self::PresignUser => "presign",
+            Self::UploadCreateUser => "upload_create",
+            Self::UploadCompleteUser => "upload_complete",
+            Self::AccountExportUser => "account_export",
+            Self::AccountDeleteUser => "account_delete",
+            Self::TelemetryIp => "telemetry",
+            Self::WsUpgradeIp => "ws_upgrade_ip",
+            Self::WsUpgradeUser => "ws_upgrade_user",
+        }
+    }
+
+    /// Requests per minute allowed for one subject.
+    pub fn per_min(self, cfg: &crate::config::Config) -> u32 {
+        let auth = cfg.rl_auth_ip_per_min;
+        match self {
+            Self::AuthIp => auth,
+            // SEC-005/008: device requests are cheap to create and fill a table.
+            Self::DeviceStartIp => (auth / 6).max(auth.min(10)).max(1),
+            // Unknown/expired user codes: codes cannot be enumerated.
+            Self::CodeMissIp => (auth / 3).max(1),
+            Self::DevicePollIp => cfg.rl_device_poll_ip_per_min,
+            Self::PresignUser => cfg.rl_presign_user_per_min,
+            Self::UploadCreateUser => crate::quota::POLICY.rl_create_per_min,
+            Self::UploadCompleteUser => crate::quota::POLICY.rl_complete_per_min,
+            Self::AccountExportUser => 2,
+            Self::AccountDeleteUser => 3,
+            Self::TelemetryIp => 1200,
+            Self::WsUpgradeIp => cfg.rl_ws_upgrade_ip_per_min,
+            Self::WsUpgradeUser => cfg.rl_ws_upgrade_user_per_min,
+        }
+    }
+
+    /// The limiter key for `subject`.
+    pub fn key(self, subject: impl std::fmt::Display) -> String {
+        format!("{}:{subject}", self.prefix())
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     /// Index of the current window (`now_ms / WINDOW_MS`).
@@ -351,6 +448,26 @@ pub fn resolve_client_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_classes_have_distinct_keys_and_the_documented_budgets() {
+        let prefixes: std::collections::HashSet<_> =
+            Limit::ALL.iter().map(|l| l.prefix()).collect();
+        assert_eq!(prefixes.len(), Limit::ALL.len());
+        let mut cfg =
+            crate::config::Config::with_defaults("postgres://x", "http://localhost", [0; 32]);
+        // The previous per-site formulas of the auth-derived budgets.
+        for auth in [1, 3, 10, 60, 600] {
+            cfg.rl_auth_ip_per_min = auth;
+            assert_eq!(Limit::AuthIp.per_min(&cfg), auth);
+            assert_eq!(
+                Limit::DeviceStartIp.per_min(&cfg),
+                (auth / 6).max(auth.min(10)).max(1)
+            );
+            assert_eq!(Limit::CodeMissIp.per_min(&cfg), (auth / 3).max(1));
+        }
+        assert_eq!(Limit::TelemetryIp.key("1.2.3.4"), "telemetry:1.2.3.4");
+    }
 
     #[test]
     fn limits_per_key_and_resets() {

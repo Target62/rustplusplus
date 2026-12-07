@@ -12,6 +12,7 @@ use super::{
 use crate::audit;
 use crate::crypto::{hash_token, normalize_user_code, random_token, random_user_code};
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
+use crate::ratelimit::Limit;
 use crate::ratelimit::bucket_key;
 use crate::state::{AppJson, AppState, ClientIp, html_escape, now_ms};
 use axum::Json;
@@ -37,13 +38,10 @@ pub async fn device_start(
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> ApiResult<Json<DeviceAuthStart>> {
-    state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min)?;
+    state.limit(Limit::AuthIp, &ip)?;
     // SEC-005/008: device requests are cheap to create and fill a table; a tighter per-IP
     // budget (per /64 for IPv6) plus a global cap on pending requests.
-    state.check_rate(
-        &format!("device_start:{ip}"),
-        device_start_limit(state.cfg.rl_auth_ip_per_min),
-    )?;
+    state.limit(Limit::DeviceStartIp, &ip)?;
     let now = now_ms();
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM device_auth_requests WHERE status = 'pending' AND expires_at > $1",
@@ -106,7 +104,7 @@ pub async fn device_token(
     ClientIp(ip): ClientIp,
     AppJson(req): AppJson<DeviceTokenRequest>,
 ) -> ApiResult<Json<DeviceTokenResponse>> {
-    state.check_rate(&format!("poll:{ip}"), state.cfg.rl_device_poll_ip_per_min)?;
+    state.limit(Limit::DevicePollIp, &ip)?;
     let now = now_ms();
     let hash = hash_token(&req.device_code);
     let Some(row) = sqlx::query(
@@ -223,10 +221,6 @@ struct PendingRequest {
 
 /// Per-IP device-flow starts per minute: a sixth of the auth budget, but at least
 /// `min(budget, 10)` (60/min → 10).
-fn device_start_limit(auth_per_min: u32) -> u32 {
-    (auth_per_min / 6).max(auth_per_min.min(10)).max(1)
-}
-
 /// Look up a pending request by user code. Unknown/expired codes count against a per-IP
 /// budget (`rl_auth_ip_per_min / 3`) so codes cannot be enumerated.
 async fn find_pending(
@@ -234,12 +228,7 @@ async fn find_pending(
     ip: &str,
     user_code: Option<&str>,
 ) -> ApiResult<PendingRequest> {
-    let miss = || {
-        state.check_rate(
-            &format!("code_miss:{ip}"),
-            (state.cfg.rl_auth_ip_per_min / 3).max(1),
-        )
-    };
+    let miss = || state.limit(Limit::CodeMissIp, ip);
     let Some(code) = user_code.and_then(normalize_user_code) else {
         miss()?;
         return Err(ApiErr::validation("invalid code"));
@@ -285,7 +274,7 @@ pub async fn steam_start(
     headers: HeaderMap,
     Query(q): Query<StartQuery>,
 ) -> Response {
-    if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
+    if let Err(e) = state.limit(Limit::AuthIp, &ip) {
         return e.into_response();
     }
     let req = match find_pending(&state, &ip, q.user_code.as_deref()).await {
@@ -338,7 +327,7 @@ pub async fn steam_confirm(
     headers: HeaderMap,
     Form(form): Form<ConfirmForm>,
 ) -> Response {
-    if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
+    if let Err(e) = state.limit(Limit::AuthIp, &ip) {
         return e.into_response();
     }
     let req = match find_pending(&state, &ip, form.user_code.as_deref()).await {
@@ -421,7 +410,7 @@ pub async fn steam_deny(
     headers: HeaderMap,
     Form(form): Form<ConfirmForm>,
 ) -> Response {
-    if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
+    if let Err(e) = state.limit(Limit::AuthIp, &ip) {
         return e.into_response();
     }
     let req = match find_pending(&state, &ip, form.user_code.as_deref()).await {
@@ -465,7 +454,7 @@ pub async fn steam_callback(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(e) = state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min) {
+    if let Err(e) = state.limit(Limit::AuthIp, &ip) {
         return e.into_response();
     }
     let login_cookie = cookie(&headers, LOGIN_COOKIE);
@@ -693,7 +682,7 @@ pub async fn refresh(
     ClientIp(ip): ClientIp,
     AppJson(req): AppJson<RefreshRequest>,
 ) -> ApiResult<Json<TokenPair>> {
-    state.check_rate(&format!("auth:{ip}"), state.cfg.rl_auth_ip_per_min)?;
+    state.limit(Limit::AuthIp, &ip)?;
     match rotate_refresh(&state, &req.refresh_token).await? {
         RefreshOutcome::Rotated { pair, .. } => Ok(Json(pair)),
         RefreshOutcome::Invalid => Err(ApiErr::unauthorized("invalid refresh token")),

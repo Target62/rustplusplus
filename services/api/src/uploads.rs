@@ -43,6 +43,7 @@ use crate::auth::AuthUser;
 use crate::clips::{fetch_clip, kind_tag, server_highlight};
 use crate::config::MIB;
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
+use crate::ratelimit::Limit;
 use crate::state::{AppJson, AppState, now_ms};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -241,10 +242,7 @@ pub async fn create(
     Path(clip_id): Path<ClipId>,
     AppJson(req): AppJson<CreateUploadRequest>,
 ) -> ApiResult<Json<CreateUploadResponse>> {
-    state.check_rate(
-        &format!("upload_create:{}", user.user_id),
-        crate::quota::POLICY.rl_create_per_min,
-    )?;
+    state.limit(Limit::UploadCreateUser, user.user_id)?;
     let clip_row = sqlx::query(
         "SELECT owner_id, size_bytes, sha256, upload_status, object_key, quarantined_at
          FROM clips WHERE id = $1",
@@ -500,10 +498,7 @@ pub async fn presign(
     Path(id): Path<UploadId>,
     AppJson(req): AppJson<PresignPartsRequest>,
 ) -> ApiResult<Json<PresignPartsResponse>> {
-    state.check_rate(
-        &format!("presign:{}", user.user_id),
-        state.cfg.rl_presign_user_per_min,
-    )?;
+    state.limit(Limit::PresignUser, user.user_id)?;
     let u = owned_upload(&state, &user, id.0).await?;
     if u.state != "created" && u.state != "uploading" {
         return Err(ApiErr::conflict("upload is not active"));
@@ -556,10 +551,7 @@ pub async fn complete(
     Path(id): Path<UploadId>,
     AppJson(req): AppJson<CompleteUploadRequest>,
 ) -> ApiResult<Json<ClipMetadata>> {
-    state.check_rate(
-        &format!("upload_complete:{}", user.user_id),
-        crate::quota::POLICY.rl_complete_per_min,
-    )?;
+    state.limit(Limit::UploadCompleteUser, user.user_id)?;
     let u = owned_upload(&state, &user, id.0).await?;
     match u.state.as_str() {
         "completed" => {
