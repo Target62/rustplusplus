@@ -687,14 +687,14 @@ fn sec3_309_activation_params_are_owned_by_the_completion_handler() {
 
 // ------------------------------------------------------------------ still open (2026-12-07)
 
-/// SEC-301, desktop part (T2.24, Agent 07, in progress): a Settings toggle for
-/// `allow_system_loopback_fallback` (with "captures every app's sound, including voice chat")
-/// and a warning while `game_audio_mode` is `system_loopback` or `unknown`. Today only the TS
-/// contract mirrors carry the names.
+/// SEC-301, desktop part (fixed in T2.24): a Settings toggle for
+/// `allow_system_loopback_fallback` (its copy, kept in a shared text module, says "captures every
+/// app's sound, including voice chat") and a warning while `game_audio_mode` is
+/// `system_loopback` or `unknown`.
 #[test]
-#[ignore = "SEC-301 desktop UI open (T2.24): no fallback toggle or system-loopback warning yet"]
 fn sec3_301_desktop_shows_the_fallback_toggle_and_warning() {
-    let mut toggle = false;
+    let mut toggle_ui = false;
+    let mut toggle_copy = false;
     let mut warning = false;
     let mut stack = vec![repo().join("apps/desktop/src")];
     while let Some(d) = stack.pop() {
@@ -712,15 +712,16 @@ fn sec3_301_desktop_shows_the_fallback_toggle_and_warning() {
                 continue;
             }
             let text = std::fs::read_to_string(&p).unwrap();
-            toggle |= n.ends_with(".tsx")
-                && text.contains("allow_system_loopback_fallback")
-                && text.contains("including voice chat");
-            warning |= text.contains("'system_loopback'") || text.contains("\"system_loopback\"");
+            toggle_ui |= n.ends_with(".tsx") && text.contains("allow_system_loopback_fallback");
+            toggle_copy |= text.contains("captures every app's sound, including voice chat");
+            // The desktop warns for every mode except `process_loopback`/`unavailable` (fail
+            // closed, so `system_loopback` and future modes), with this text.
+            warning |= text.contains("recorded from your whole PC, including voice chat");
         }
     }
     assert!(
-        toggle,
-        "no Settings toggle for the system-loopback fallback"
+        toggle_ui && toggle_copy,
+        "no Settings toggle for the system-loopback fallback with the required copy"
     );
     assert!(warning, "no warning while game audio is on system loopback");
 }

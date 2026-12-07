@@ -145,8 +145,12 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
 - ✅ (T2.25; SEC-306 badge rule lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
-- ☐ SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
+- ✅ (T2.27) SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
 - ✅ (T2.26: docs/release/dev-loopback.md, CI check-release-features.sh + assert-release-guard.sh) R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
 - ☐ F-63 SEC-304 residual: drop the `*.r2.cloudflarestorage.com` wildcard when `CSL_UPLOAD_HOSTS` is set at build time (desktop url_policy + csl-uploader) (Agents 07/06)
 - ☐ F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
 - ☐ (human) Set repository variable `CSL_UPLOAD_HOSTS` before the first release
+- ✅ (T2.24) SEC-314 System-loopback refusal message blamed "Voice in the mix"; desktop gate test with a `Game (system loopback)` file
+- ☐ SEC-315 Desktop: confirm before adopting owner-unknown (pre-T2.20) uploads; delete `upload_local` owner record on cancel, finished upload, account deletion (Agent 07)
+- ☐ SEC-310 Brand-art copy: remove destination or `lstat` before `writeFileSync` (both vite configs) (Agents 07/09)
+- ☐ SEC-305/307/308 Backend: server-side audio sniff vs client-declared sources; live per-server counters on stats endpoint; socket opened after shutdown goodbye (Agent 08)

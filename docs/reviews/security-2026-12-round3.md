@@ -271,3 +271,9 @@ only together with the warning. SEC-302 and SEC-303 are closed for the first pub
   SEC-301 capture loop and the SEC-309 `ActivationBlob`; type-check only).
 * Not run here: the admin and desktop TypeScript suites (SEC-306 test, SEC-302 UI tests);
   T2.20/T2.25 reported them passing.
+
+### Lead note (2026-12-07, after T2.24 merged)
+The status update above was written against `fc382d4`, before T2.24 landed. As of the T2.24 merge:
+* **SEC-301 desktop UI: fixed.** The Settings toggle is in `apps/desktop/src/screens/Settings.tsx`, off by default. Its copy, in `apps/desktop/src/lib/gameAudio.ts`, contains "captures every app's sound, including voice chat". `gameAudioNotice` shows a persistent warning for every mode except `process_loopback`/`unavailable`, so it fails closed. The core raises a toast once per change. `sec3_301_desktop_shows_the_fallback_toggle_and_warning` is un-ignored. It now checks the copy and the warning text wherever they live, not only in `.tsx` files.
+* **SEC-314: fixed.** `WHOLE_PC_AUDIO_REFUSED` covers whole-PC Game tracks, and `VOICE_IN_MIX_REFUSED` names both causes. There are two desktop tests: `sec_301_whole_pc_game_audio_is_never_uploaded_without_opt_in` (fake media) and `sec_301_system_loopback_file_is_refused_by_the_real_gate` (a real MP4 through the real probe/remux).
+* Still open: SEC-304(b), SEC-305, 307, 308, 310, 311, 315, and the Windows hardware run.
