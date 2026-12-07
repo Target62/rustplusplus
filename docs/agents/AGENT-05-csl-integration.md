@@ -130,3 +130,47 @@ QA's `burst_replay_of_an_old_match_start_drops_it` is unchanged and still passes
 
 ### Next steps
 Confirm `server.level`/`levelurl` in staging; decide whether ops want a larger replay window.
+
+## 2026-12-07 — F-56: csl-telemetry reqwest 0.12 -> 0.13
+
+### Tasks completed
+* `crates/csl-telemetry/Cargo.toml`: `reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }`.
+  Only `.json(body)` (request body) is used; no `.query`/`.form`, so `query`/`form` are not enabled.
+  No source changes were needed (no API breakage). Client config is unchanged and matches services/api
+  (`timeout`, `redirect(Policy::none())`, `user_agent`, same rustls feature, default-features off).
+* `Cargo.lock` updated.
+
+### `cargo tree -d -p csl-telemetry | grep reqwest`
+* Before: `reqwest v0.12.28` (csl-telemetry, with 0.13.x also in the graph via other crates).
+* After: only `reqwest v0.13.5`. The sole remaining 0.12.28 in the workspace is
+  `tests/integration` (dev-dependency); `tools/perf` is also still on 0.12.
+
+### Files modified
+`crates/csl-telemetry/Cargo.toml`, `Cargo.lock`, this report.
+
+### Tests
+* `cargo fmt --all --check`: clean
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean
+* `cargo test --workspace`: 653 passed, 0 failed, 11 ignored (PG 16 running)
+* `cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio`: Finished
+* `cargo check --target x86_64-pc-windows-msvc -p csl-telemetry`: FAILS in this Linux container while
+  building `aws-lc-sys` (C code, `unknown type name pthread_rwlock_t`: host `cc` is used, no Windows C
+  toolchain). Not caused by csl-telemetry code; `-p csl-uploader` (already on 0.13 rustls) fails identically.
+  reqwest 0.13's `rustls` feature uses aws-lc-rs, whereas 0.12 `rustls-tls` used ring. Needs a Windows
+  cross toolchain (e.g. clang-cl/xwin, or `CC_x86_64_pc_windows_msvc`) or CI on Windows to verify.
+
+### Outstanding issues
+* The windows cross-check gap above affects every crate on reqwest 0.13 with aws-lc; csl-capture does not
+  pull it, so the standard verification command still passes. Lead may want to decide on aws-lc vs
+  `rustls-no-provider` + ring, or a Windows build job.
+
+### Dependencies on other agents (not edited by me)
+* `tests/integration/Cargo.toml` line 40 (Agent 12):
+  `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }`
+  (add `"query"`/`"form"` if the tests use `.query(...)`/`.form(...)`).
+* `tools/perf/Cargo.toml` line 27 (Agent 10): same line:
+  `reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }`
+  (same note on `query`/`form`). After both, run `cargo update -p reqwest` and re-run the workspace tests.
+
+### Next steps
+Apply the two Cargo.toml lines, then confirm `cargo tree -d | grep reqwest` is empty.
