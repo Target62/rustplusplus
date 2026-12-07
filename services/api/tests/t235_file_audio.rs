@@ -238,12 +238,58 @@ async fn voice_track_declared_clean_is_flagged_not_rejected() {
     assert!(!c2.declared_understates);
 }
 
+/// Top-level boxes of a fixture as `(kind, bytes)`.
+fn top_boxes(f: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = vec![];
+    let mut at = 0;
+    while at < f.len() {
+        let n = u32::from_be_bytes(f[at..at + 4].try_into().unwrap()) as usize;
+        out.push((f[at + 4..at + 8].try_into().unwrap(), &f[at..at + n]));
+        at += n;
+    }
+    out
+}
+
+/// F-66: a non-faststart file (`ftyp`, `mdat`, then `moov`) is read. The fixtures' boxes are
+/// reordered as they are; the sample-table offsets (`stco`/`co64`) inside `moov` are left
+/// stale on purpose: the scanner only reads handler names, never the sample tables.
 #[tokio::test]
-async fn moov_beyond_the_scan_limit_keeps_the_declared_value() {
+async fn non_faststart_file_is_checked() {
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    for (i, (fixture, declared, want_private, understates)) in [
+        (CLEAN, declared_clean(), false, false),
+        (VOICE, declared_clean(), true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let boxes = top_boxes(fixture);
+        let get = |k: &[u8; 4]| boxes.iter().find(|(kind, _)| kind == k).unwrap().1;
+        let (ftyp, moov, mdat) = (get(b"ftyp"), get(b"moov"), get(b"mdat"));
+        let order: Vec<_> = boxes.iter().map(|(k, _)| *k).collect();
+        let pos = |k: &[u8; 4]| order.iter().position(|x| x == k).unwrap();
+        assert!(pos(b"moov") < pos(b"mdat"), "fixture is faststart");
+        let moved = [ftyp, mdat, moov].concat();
+        let user = app.login(P1 + 30 + i as u64).await;
+        let clip = upload_object(&app, &user, &moved, moved.len() as u64, declared).await;
+        verify(&app).await;
+        let item = admin_item(&app, &admin, &clip).await;
+        assert_eq!(item.sha256_verification, Sha256Verification::Verified);
+        let check = item.file_audio_check.expect("recorded");
+        assert_eq!(check.outcome, FileAudioCheckOutcome::Checked, "{i}");
+        assert_eq!(check.contains_private_audio, Some(want_private), "{i}");
+        assert_eq!(check.declared_understates, understates, "{i}");
+        assert_eq!(item.contains_private_audio, want_private, "{i}");
+    }
+}
+
+/// A big `mdat` (past the old 16 MiB limit) with no `moov` at all: now fully walked, `no_moov`.
+#[tokio::test]
+async fn big_mdat_without_moov_is_no_moov_and_keeps_the_declared_value() {
     let app = TestApp::spawn().await;
     let p1 = app.login(P1).await;
     let admin = app.login_as(ADMIN, &[Role::Admin]).await;
-    // ftyp, then an `mdat` of 20 MiB (past the 16 MiB scan limit), no faststart `moov`.
     let size = 20 * MIB;
     let mut head = b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00".to_vec();
     head.extend_from_slice(&u32::try_from(size - 16).unwrap().to_be_bytes());
@@ -254,10 +300,31 @@ async fn moov_beyond_the_scan_limit_keeps_the_declared_value() {
     let item = admin_item(&app, &admin, &clip).await;
     assert_eq!(item.sha256_verification, Sha256Verification::Verified);
     let check = item.file_audio_check.expect("recorded");
-    assert_eq!(check.outcome, FileAudioCheckOutcome::BeyondScanLimit);
+    assert_eq!(check.outcome, FileAudioCheckOutcome::NoMoov);
     assert_eq!(check.contains_private_audio, None);
     assert!(!check.declared_understates);
     // Could not tell: the declared value (clean) stays.
+    assert!(!item.contains_private_audio);
+}
+
+/// A `moov` larger than the 16 MiB buffer cap is not read: `beyond_scan_limit`.
+#[tokio::test]
+async fn oversized_moov_is_beyond_the_scan_limit() {
+    let app = TestApp::spawn().await;
+    let p1 = app.login(P1).await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let size = 18 * MIB;
+    let mut head = b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00".to_vec();
+    head.extend_from_slice(&u32::try_from(size - 16).unwrap().to_be_bytes());
+    head.extend_from_slice(b"moov");
+    let clip = upload_object(&app, &p1, &head, size, declared_clean()).await;
+
+    verify(&app).await;
+    let item = admin_item(&app, &admin, &clip).await;
+    assert_eq!(item.sha256_verification, Sha256Verification::Verified);
+    let check = item.file_audio_check.expect("recorded");
+    assert_eq!(check.outcome, FileAudioCheckOutcome::BeyondScanLimit);
+    assert_eq!(check.contains_private_audio, None);
     assert!(!item.contains_private_audio);
 }
 

@@ -26,7 +26,7 @@
 //!    with [`crate::store::Store::hash_object_with`]: one presigned `GET` streamed chunk by
 //!    chunk into SHA-256 (constant memory, never the whole object; at most `size + 1` bytes
 //!    are read). SEC-305: the same chunks feed a fresh [`crate::mp4_tracks::Mp4Scanner`] per
-//!    attempt (it buffers only the `moov` box, within the first 16 MiB); on a hash match the
+//!    attempt (it skips every box by length up to the object size and buffers only a `moov` of at most 16 MiB, so non-faststart files are read, F-66); on a hash match the
 //!    resulting [`FileAudioCheck`] is stored with the verdict (`file_audio_*` columns, staff-only
 //!    on the admin item). It never rejects or quarantines (ADR-0013 amendment 3): a warning is
 //!    logged when the declaration understates what the file carries. Each object has a timeout of 120 s + size / 4 MiB/s.
@@ -71,7 +71,7 @@
 //! that lies can only make *its own* later registration collide, and the lie is undone once
 //! the verifier quarantines the clip (the hash stops counting).
 
-use crate::mp4_tracks::{DEFAULT_SCAN_LIMIT, Layout, Mp4Scanner, UnknownReason, file_audio_check};
+use crate::mp4_tracks::{Layout, MAX_MOOV_BYTES, Mp4Scanner, UnknownReason, file_audio_check};
 use crate::state::{AppState, now_ms};
 use csl_contracts::api::FileAudioCheck;
 use csl_contracts::ids::{ClipId, UserId};
@@ -248,9 +248,10 @@ fn declared_private(metadata: serde_json::Value) -> bool {
 }
 
 async fn hash(state: &AppState, c: &Claimed) -> Outcome {
-    // SEC-305: a fresh scanner per attempt (a retry restarts at byte 0). It sees the same
+    // SEC-305: a fresh scanner per attempt (a retry restarts at byte 0), walking up to the
+    // object size (F-66; the tap never sees more). It sees the same
     // stream as the hash and stops buffering once `moov` has been read.
-    let mut scanner = Some(Mp4Scanner::new(DEFAULT_SCAN_LIMIT));
+    let mut scanner = Some(Mp4Scanner::new(c.size, MAX_MOOV_BYTES));
     let mut tap = |chunk: &[u8]| {
         if let Some(s) = scanner.as_mut() {
             s.push(chunk);
