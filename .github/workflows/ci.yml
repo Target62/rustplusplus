@@ -512,11 +512,37 @@ jobs:
         with:
           dockerfile: services/api/Dockerfile
 
+  # ------------------------------------------------------------------ Release compile gate (R105-01)
+  # services/api/Dockerfile builds `--release`; debug-only code (cfg(debug_assertions) test hooks)
+  # compiled in the debug jobs above but broke the release image (E0560). `check` is enough to
+  # catch cfg/type errors and is much cheaper than a full optimised build.
+  rust-release-check:
+    name: rust release compile gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-linux-release
+
+      # Superset of the Dockerfile build (`cargo build --release --locked -p csl-api --bin csl-api`).
+      - name: Check workspace, release profile, all targets
+        run: cargo check --release --workspace --all-targets --locked
+
+      - name: Check Windows-only code, release profile (cross target)
+        run: cargo check --release --locked --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio
+
   # Single required check for branch protection.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [rust-linux, e2e, rust-windows, web, desktop-check, plugin, security, lint-meta]
+    needs: [rust-linux, rust-release-check, e2e, rust-windows, web, desktop-check, plugin, security, lint-meta]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if a job failed or was cancelled
