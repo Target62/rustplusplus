@@ -12,9 +12,12 @@ pub mod process;
 
 use crate::engine::{CaptureSource, EngineOptions};
 use crate::error::{AudioError, Result};
+use crate::procgroup::ProcessGroup;
 use capture::{StreamTarget, WasapiSource};
 use csl_contracts::clip::AudioRole;
 use csl_contracts::settings::AudioSettings;
+use std::sync::Arc;
+use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
@@ -22,7 +25,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
-/// Build the capture sources for the enabled roles.
+/// How often the voice-app group re-reads the process list (shared by its slots, whose
+/// capture threads check their assignment every 2 s).
+const VOICE_GROUP_REFRESH: Duration = Duration::from_secs(1);
+
+/// Build the capture sources for the enabled roles. Voice gets one source per voice-app slot
+/// ([`crate::procgroup`]); the other roles one source each.
 pub fn create_sources(
     settings: &AudioSettings,
     roles: &[AudioRole],
@@ -38,10 +46,29 @@ pub fn create_sources(
                 names: vec![options.game_process.clone()],
                 fallback_to_system,
             },
-            AudioRole::Voice => StreamTarget::ProcessLoopback {
-                names: settings.voice_process_names.clone(),
-                fallback_to_system,
-            },
+            AudioRole::Voice => {
+                // F-03d: every running voice app (distinct process-tree root), up to the cap,
+                // one capture source per slot; the engine sums them into the Voice track.
+                // SEC-301: `fallback_to_system` is always false for Voice.
+                debug_assert!(!fallback_to_system);
+                let names = settings.voice_process_names.clone();
+                let slots = crate::procgroup::voice_slot_count(&names);
+                let group = Arc::new(ProcessGroup::new(
+                    names,
+                    vec![options.game_process.clone()],
+                    slots,
+                    VOICE_GROUP_REFRESH,
+                    Box::new(process::snapshot),
+                ));
+                for slot in 0..slots {
+                    let target = StreamTarget::ProcessSlot {
+                        group: Arc::clone(&group),
+                        slot,
+                    };
+                    out.push(Box::new(WasapiSource::spawn(*role, target)?));
+                }
+                continue;
+            }
             AudioRole::Microphone => StreamTarget::Endpoint {
                 device_id: settings.microphone.device_id.clone(),
             },

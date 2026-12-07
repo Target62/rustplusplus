@@ -14,7 +14,8 @@ use crate::clock::{hns_to_us, now_us};
 use crate::engine::{CaptureSource, SourceEvent, SourceWaker};
 use crate::error::{AudioError, Result};
 use crate::format::{Downmixer, InputFormat, SampleFormat};
-use crate::procs::select_first_running;
+use crate::procgroup::ProcessGroup;
+use crate::procs::{ProcessTarget, select_first_running};
 use crate::route::{
     ActivationFailure, Backoff, LoopbackPolicy, SourceRoute, classify_activation_error,
 };
@@ -61,10 +62,18 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const RECYCLED_BUFFERS: usize = 32;
 
 /// What a WASAPI source captures.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum StreamTarget {
+    /// Process loopback (tree) of the process the group assigns to `slot` (F-03d: one slot
+    /// per voice app). The source reports [`SourceEvent::Detached`] while the slot has no
+    /// process (or its stream cannot be opened) and [`SourceEvent::Attached`] before the
+    /// first packet of a stream. Never falls back to system loopback (SEC-301).
+    ProcessSlot {
+        group: Arc<ProcessGroup>,
+        slot: usize,
+    },
     /// Process loopback (Windows 10 2004+ / build 19041) of the root process of the first
-    /// running executable in `names`, including its process tree.
+    /// running executable in `names`, including its process tree (Game).
     ProcessLoopback {
         names: Vec<String>,
         /// If the OS does not support process loopback, capture the default render endpoint
@@ -101,8 +110,12 @@ impl WasapiSource {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let name = match &target {
+            StreamTarget::ProcessSlot { slot, .. } => format!("csl-audio-{role:?}-{slot}"),
+            _ => format!("csl-audio-{role:?}"),
+        };
         let thread = std::thread::Builder::new()
-            .name(format!("csl-audio-{role:?}").to_lowercase())
+            .name(name.to_lowercase())
             .spawn(move || capture_thread(role, target, link, stop_thread))
             .map_err(|e| AudioError::Backend(format!("spawn capture thread: {e}")))?;
         Ok(Self {
@@ -246,7 +259,26 @@ fn capture_thread(role: AudioRole, target: StreamTarget, link: EngineLink, stop:
             }
             Some(LoopbackPolicy::new(supported, *fallback_to_system))
         }
+        StreamTarget::ProcessSlot { .. } => {
+            let supported = super::process_loopback_supported();
+            // SEC-301: voice never falls back to system loopback.
+            Some(LoopbackPolicy::new(supported, false))
+        }
         StreamTarget::Endpoint { .. } | StreamTarget::SystemLoopback => None,
+    };
+    // F-03d: a voice-app slot tells the engine whether it has a stream, so an empty slot
+    // never holds up the Voice track. Other sources stay attached (engine default).
+    let slot_source = matches!(target, StreamTarget::ProcessSlot { .. });
+    let mut attached = true;
+    let mut set_attached = |now: bool| {
+        if slot_source && attached != now {
+            attached = now;
+            let _ = link.send(if now {
+                SourceEvent::Attached
+            } else {
+                SourceEvent::Detached
+            });
+        }
     };
     let mut backoff = Backoff::new(BACKOFF_MIN, BACKOFF_MAX);
     let mut last_report: Option<String> = None;
@@ -266,6 +298,8 @@ fn capture_thread(role: AudioRole, target: StreamTarget, link: EngineLink, stop:
             reported_route = Some(route);
         }
         let opened = open_stream(&target, route, &binding);
+        // Before the first packet of a new stream / after the last packet of the ended one.
+        set_attached(opened.is_ok());
         match opened {
             Ok(mut stream) => {
                 tracing::info!(role = ?role, what = %stream.description, "audio capture started");
@@ -280,6 +314,8 @@ fn capture_thread(role: AudioRole, target: StreamTarget, link: EngineLink, stop:
                         continue;
                     }
                     Err(e) => {
+                        // No stream during the back-off below.
+                        set_attached(false);
                         let msg = e.to_string();
                         if last_report.as_deref() != Some(msg.as_str()) {
                             let _ = link.send(SourceEvent::Error(AudioError::DeviceLost(format!(
@@ -377,7 +413,40 @@ fn open_stream(
                 match open_process_loopback(pid) {
                     Ok(mut s) => {
                         s.description = format!("process loopback of {name} (pid {pid}, tree)");
-                        s.watch = Some((TargetWatch { pid }, names.clone()));
+                        s.watch = Some(Watch::First {
+                            target: TargetWatch { pid },
+                            names: names.clone(),
+                        });
+                        Ok(s)
+                    }
+                    Err(AudioError::Unsupported) => Err(OpenError::Unsupported),
+                    Err(e) => Err(OpenError::Failed(e)),
+                }
+            }
+        },
+        StreamTarget::ProcessSlot { group, slot } => match route {
+            SourceRoute::Unavailable | SourceRoute::SystemLoopback => Err(OpenError::Waiting(
+                "process loopback is not supported on this PC: voice apps are not recorded".into(),
+            )),
+            SourceRoute::Direct => {
+                let Some(target) = group.target(*slot) else {
+                    return Err(OpenError::Waiting(format!(
+                        "no voice app ({}) for capture slot {slot}",
+                        group.names().join("/")
+                    )));
+                };
+                set_binding(binding, Binding::default());
+                match open_process_loopback(target.pid) {
+                    Ok(mut s) => {
+                        s.description = format!(
+                            "process loopback of {} (pid {}, tree; voice slot {slot})",
+                            target.exe_name, target.pid
+                        );
+                        s.watch = Some(Watch::Slot {
+                            group: Arc::clone(group),
+                            slot: *slot,
+                            target,
+                        });
                         Ok(s)
                     }
                     Err(AudioError::Unsupported) => Err(OpenError::Unsupported),
@@ -417,7 +486,22 @@ struct OpenStream {
     positions: DevicePositionFilter,
     description: String,
     /// Process-loopback target to watch for exit / restart.
-    watch: Option<(TargetWatch, Vec<String>)>,
+    watch: Option<Watch>,
+}
+
+/// The process a process-loopback stream captures, watched for exit / replacement.
+enum Watch {
+    /// The first running executable of `names` (Game).
+    First {
+        target: TargetWatch,
+        names: Vec<String>,
+    },
+    /// The process a [`ProcessGroup`] assigned to a voice slot (F-03d).
+    Slot {
+        group: Arc<ProcessGroup>,
+        slot: usize,
+        target: ProcessTarget,
+    },
 }
 
 impl OpenStream {
@@ -485,12 +569,27 @@ impl OpenStream {
     /// SEC-019: decided from a Toolhelp snapshot (every [`TARGET_CHECK_INTERVAL`]); no handle
     /// to the target (game / voice app) is ever opened.
     fn check_target(&self) -> Option<RunEnd> {
-        let (watch, names) = self.watch.as_ref()?;
-        let procs = snapshot().ok()?;
-        match select_first_running(&procs, names) {
-            None => Some(RunEnd::Reopen("target process exited")),
-            Some((_, pid)) if pid != watch.pid => Some(RunEnd::Reopen("target process changed")),
-            Some(_) => None,
+        match self.watch.as_ref()? {
+            Watch::First { target, names } => {
+                let procs = snapshot().ok()?;
+                match select_first_running(&procs, names) {
+                    None => Some(RunEnd::Reopen("target process exited")),
+                    Some((_, pid)) if pid != target.pid => {
+                        Some(RunEnd::Reopen("target process changed"))
+                    }
+                    Some(_) => None,
+                }
+            }
+            // The group refreshes its snapshot at most once per interval for all slots.
+            Watch::Slot {
+                group,
+                slot,
+                target,
+            } => match group.target(*slot) {
+                None => Some(RunEnd::Reopen("voice app exited")),
+                Some(t) if t != *target => Some(RunEnd::Reopen("voice app changed")),
+                Some(_) => None,
+            },
         }
     }
 
