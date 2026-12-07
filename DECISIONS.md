@@ -895,9 +895,9 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94) · 2026-12-07
 
-Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74.
+Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment.
 
 Lead decision (2026-12-07): accepted. I checked the T2.74 text of RE-18, RE-19 and RE-20 against addendum B.6 of the review; it matches. The default stays `CSL_CLUSTER_MODE=single` and the deploy files keep exactly one instance until phase 3, whose gate is review §12 items 1-16 plus an Agent 11 implementation review of each phase. Open point carried into the phase-2 implementation review (not a condition): a flagged `hb` delayed more than about 55 s after the queue drains can let catch-up steps 2-3 miss an un-notified `hl`/`in` (T2.74 report); `rf` is unaffected. Agent 08 should either make the receiver use a `t_lost` no later than the sender's first un-notified commit, or Agent 11 accepts the backstops in that review.
 
@@ -982,10 +982,10 @@ Clarifications (4–6 change no behaviour of the earlier text; 7 adds one phase-
    `secret_epoch integer`, `seqs bigint[]`, `touched uuid[]` (match ids whose live state
    changed, `IngestOutcome.touched`) and `ended jsonb` (a JSON array of `[match id, winner team
    key or null]`, `IngestOutcome.ended`); no foreign keys. `api_instances` and
-   `maintenance_runs` carry no foreign keys either (`UNLOGGED` or pruned). Whether
-   `telemetry_events.match_id` always equals `IngestOutcome.event_matches` is still decided in
-   phase 1 (task 10); if it does not, phase 1 adds `event_matches uuid[]` in a later
-   expand-only migration.
+   `maintenance_runs` carry no foreign keys either (`UNLOGGED` or pruned). Phase 1 found that
+   `telemetry_events.match_id` is not provably equal to `IngestOutcome.event_matches`, so
+   migration `20261220100001_adr0018_outbox_event_matches.sql` adds a nullable
+   `event_matches uuid[]` parallel to `seqs` (T2.96, amendment item 9).
 7. **Keepalive options and the guard.** The phase-0 guard does not set the Decision 4 TCP
    options (`tcp_keepalives_*`, `tcp_user_timeout`); they are specified for the leader
    session, which holds the `postgres`-mode roles from phase 2. So after a silent loss of the
@@ -1001,6 +1001,195 @@ Lead decision on the T2.87 amendment (2026-12-07): accepted, including the phase
 item 7 (the `single`-mode guard sets and `SHOW`-checks the four TCP options from phase 2 on); a
 wait of hours at the mode switch is not acceptable. The phase-0 prune (`maintenance.rs`) still
 compares with an inline `clock_timestamp()` and moves to `now()` with an `EXPLAIN` test in phase 1.
+
+Amendment (2026-12-07, from T2.89/T2.93/T2.94; Agent 01, T2.96): the phase-1 implementation
+(`services/api/src/cluster/{bus,txn,runtime,handlers}.rs`, migration
+`20261220100001_adr0018_outbox_event_matches.sql`; Agent 08 reports T2.89 "ADR
+ambiguities/defects" 1–12 and T2.93 "Ambiguities and decisions") raised the points below, and
+Agent 11's implementation review T2.94 (`docs/reviews/review-2026-12-07-adr0018-phase0-1a.md`,
+§4 and R94-01..R94-14) gave a verdict on most of them. Where Agent 11 took a position, this text
+adopts it and says so. Items 1–14 record how phase 1 is built and settle readings the earlier
+text left open; they change no decision. Item 15 resolves the open point of the lead decision
+above with a phase-2 task (task 19), and item 16 makes R94-07 a task line (task 11). In-place
+edits are marked "(T2.96)". No public wire or contract change (item 17).
+
+*Bus and commit helper*
+1. **The startup probe is an `hb` with `n = 0`** and `i` = the own instance id, without `c`,
+   sent over the main pool and matched by its random `m` (T2.89 item 1). The periodic `hb`
+   counts from 1, so `n = 0` is never taken for an echo. Other instances ignore it (not their
+   `i`, no `c`); a forged probe cannot match without `m`. Agent 11 agrees (T2.94 §4.1). Fixed
+   in Decision 1.
+2. **Commit helper API (T2.93).** The RE-9 helper has two entry points with one policy:
+   `Bus::transact(pool, body)` (an `AsyncFnMut` body) and `Bus::transact_owned(pool, body)`,
+   whose body receives an owned transaction handle `BusTx` and hands it back with its result.
+   Producers inside axum handlers use `transact_owned`, because rustc cannot prove `Send` for
+   the future of an `AsyncFnMut` body that captures references. In `single` mode both run the
+   body once and send nothing. In `postgres` mode both re-run the body once from `BEGIN` on the
+   same connection, without notifications, on a commit-time `54000`, and raise the RE-18 flag
+   after the re-run commits. A body may run twice, so in-memory side effects (hub calls,
+   counters, the refresh `Effect`) follow the helper's return (review §12 item 15). Fixed in
+   Decision 2 ("A notification never decides …").
+3. **An encoder error never aborts the fact (R94-06, built in T2.93).** `BusTx::send` and
+   `Notifier::send` chunk `rf` themselves. Any other encode error is logged at `error` and
+   counted, raises the RE-18 flag (the fact is un-notified, as after a `54000` re-run) and
+   returns `Ok`. Fixed in Decision 2.
+4. **Read-only early returns commit (T2.93).** `rotate_refresh` runs in `transact_owned`, so
+   its early returns for an invalid or replayed token end with the `COMMIT` of a transaction
+   that wrote nothing, where they rolled back before. Accepted, also in `single` mode: nothing
+   was written, the row locks end with the transaction either way, and the response is
+   unchanged, so the observable behaviour is today's (Constraints).
+5. **The decoder treats any integer `c ≥ 1` as set (R94-09)**, and `c` absent or `0` as not
+   set. Required in phase 1, before `postgres` mode can start, because item 15 sends `c > 1`
+   from phase 2. Fixed in the `hb` row of Decision 2.
+
+*Listener, heartbeat and catch-up*
+6. **Echo registration and the first `hb` (T2.89 item 2).** A send is registered as awaiting
+   its echo before its `COMMIT`, because the echo can arrive before the commit call returns; a
+   failed send removes its entry. The first `hb` of a leader session waits, at most the connect
+   timeout, until the listener has run `LISTEN`; otherwise its echo can be lost and, with a long
+   interval, no later `hb` follows. Registrations made while the listener reconnects are
+   cleared when `LISTEN` is re-established (R94-10), so they cannot make the watchdog drop the
+   fresh listener. Agent 11 agrees (§4.2). Fixed in Decision 2 (Heartbeat).
+7. **Losses around a reconnect (T2.89 items 3 and 6; R94-04).** After `LISTEN` is
+   re-established the listener reports a second loss, so catch-up covers the gap up to the new
+   `LISTEN`. Catch-up is never gated on the listener; it also runs while the listener is down.
+   Every failed reconnect attempt is a loss too (R94-04), so catch-up polls every 5 s while
+   only the listener is down, as it does while the leader session is down (every interval
+   without a session counts as a failed `hb` send). Agent 11 agrees (§4.3, §4.6). Fixed in
+   Decision 2 ("Every listener error is a loss").
+8. **A handler error captures `t_lost` as of the message's receipt (R94-01).** For a handler
+   error, RE-21's "when it is detected" means when the listener received the message: the
+   dispatcher reads `t_lost` when it queues the message, and the failure captures the earlier of
+   that value and the current `t_lost`. Otherwise a message that waited in the FIFO queue longer
+   than the 60 s margin falls outside the window once its handler fails (demonstrated in
+   T2.94). Fixed in Decision 2 ("Other losses").
+9. **`realtime_outbox.event_matches` (T2.89 item 7, T2.93).** `telemetry_events.match_id`
+   (pre-insert lookup plus fix-up) is not provably equal to `IngestOutcome.event_matches`: a
+   `MatchStarted` upsert can resolve to another id (T2.94 §4.7). So the expand-only migration
+   `20261220100001_adr0018_outbox_event_matches.sql` adds `event_matches uuid[]`, nullable and
+   parallel to `seqs` (an element is NULL for an event without a match; a NULL column means no
+   per-event match). Handlers take each event's match id from this column and never read
+   `telemetry_events.match_id`; from phase 2 the engine leader's feed does the same (task 14).
+   Fixed in Decision 2 (outbox) and T2.87 item 6.
+10. **A minimal `api_instances` row in phase 1 (T2.89 item 4).** Readiness condition 2 reads
+    other instances' `echo_at`, so phase 1 already upserts `id`, `started_at`, `last_seen_at`,
+    `version`, `leader_pid` and `echo_at` every 15 s, and `Cluster::shutdown` deletes the row.
+    Phase 2 (task 16) extends this upsert and adds no second writer. Agent 11 agrees (§4.4).
+    Fixed in Decision 2 (Readiness) and task 16.
+11. **Readiness details (T2.89 items 11 and 12; R94-02, R94-03, R94-14).**
+    * The 503 is decided on each `/health/ready` request, not by a timer; Agent 11 agrees for
+      Fly. The "cluster bus degraded" log comes from the watchdog, so it does not depend on who
+      polls (R94-14). With N > 1 behind Caddy, `health_uri` must be `/health/ready` (Agent 13,
+      phase-3 deploy docs).
+    * The hysteresis never overrides condition 2 (R94-02): while latched, the instance
+      re-evaluates condition 2 and answers 200 as soon as no other instance's bus works.
+    * The latch is released when an echo has arrived and a catch-up that started after the
+      latest listener reconnect has finished, whatever losses are pending by then (R94-03): a
+      flood or a peer's repeated `c` can keep a loss pending indefinitely.
+    * The 503 body is `{"code":"unavailable","message":"cluster bus unavailable"}` with
+      `Retry-After: 5`, the shape of the database case. Agent 11 agrees (§4.12). API.md's
+      `/health/ready` row says so (additive, `postgres` mode only).
+    Fixed in Decision 2 (Readiness).
+12. **Settings read-back and the listener's pool (T2.89 items 5 and 10).** The leader session
+    reads its four TCP options back from `pg_settings`, which is the same session state as
+    `SHOW` and meets Decision 4. The listener cannot read back (`PgListener` has no query API);
+    it uses the same startup options on the same URL, so the leader session's check stands in
+    for it, with a code comment saying so. The listener runs on a private one-connection pool
+    (`max_lifetime` and `idle_timeout` off, dropped on every loss); that is the listener
+    connection of the budget, not an extra one. Agent 11 agrees (§4.5, §4.10).
+13. **Listener outage (T2.93).** The RE-6 rule is checked by a 1 s poll, so the
+    `Goodbye{server_shutdown}` goes out 30–31 s after the listener failed. It is sent once per
+    outage (a new outage begins only after the listener has listened again). The instance keeps
+    serving and the hub is not marked closing, unlike a graceful shutdown; readiness steers new
+    clients away. Fixed in Decision 2 (Listener outage).
+14. **Phase-1 producers, `cq`, and the test hooks.**
+    * Phase 1 sends `rf`, `cq`, `in` and `hb`. The `hl` producer is the engine leader's fenced
+      highlight insert (tasks 13–14), so until phase 2 `run_highlights` and the direct
+      `HighlightDetected` delivery are unchanged, and in `postgres` mode every instance would
+      still feed its own engine. That is harmless only because `serve` refuses `postgres` until
+      phase 2, and phase 2 lifts the refusal only together with tasks 13–14. The `hl` handler
+      and catch-up step 3 exist from phase 1. Fixed in Migration and rollout.
+    * **`cq` has no local delivery and no catch-up in `postgres` mode (T2.93).** As for every
+      kind but `rf`, the origin delivers `cq` through its own listener. A quarantine notice is
+      therefore lost when the quarantine commits through a `54000` re-run, or when the owner's
+      instance loses the notification (listener gap, overflow, handler error). Consequence: the
+      desktop does not mark the clip failed or tell the player at that moment. The server state
+      is unaffected and authoritative: the object is already deleted, and the clip carries
+      `quarantined_at`, reads as not uploaded, and an upload attempt gets 409 `reason:
+      quarantined`, which the desktop treats as a permanent failure. That is today's outcome
+      for an owner who is offline at quarantine time, and no security property depends on the
+      notice. **Accepted; no catch-up path is added.** If F-41 ever needs reliable delivery,
+      the path would be a catch-up step over `clips.quarantined_at` like step 3 (partial
+      index, 10 min horizon). Fixed in Decision 2 (end of catch-up).
+    * The test hooks gated by `cfg(debug_assertions)` (T2.89 item 9) are adequate, because the
+      release image is built without debug assertions (R94-13). A `cluster-test-hooks` feature,
+      guarded like `dev-memory-store`, is optional before phase 3.
+
+*Phase-2 decisions*
+
+15. **A flagged `hb` delayed more than about 55 s (open point of the lead decision above;
+    T2.89 item 8): resolved, as phase-2 task 19, with one change to Agent 11's proposal (T2.94
+    §4 item 8).**
+    * *Problem.* A receiver that decodes `c` captures its current `t_lost`, and steps 2 and 3
+      look back 60 s from it. If the sender's flagged `hb` goes out more than about 55 s after
+      its first un-notified commit, that fact is older than the window. `rf` is still found
+      (step 1 has no window; revalidation), `hl` and `in` are not. Realistic triggers: a
+      full-queue incident ends while the sender's leader session is down or reconnecting (its
+      session endpoint unreachable while its main pool commits), or the sender is paused.
+    * *Proposal evaluated:* `c` carries the whole seconds since the first un-announced re-run,
+      and receivers widen their window by that much. It is sound: the window then follows the
+      fact's measured age instead of the `hb`'s timeliness. It needs no new field and no
+      timestamp in the payload, and it is additive to the internal bus payload: a receiver that
+      treats `c ≥ 1` only as a flag (item 5) stays correct and merely does not widen. Agent
+      08's alternative ("a `t_lost` no later than the sender's first un-notified commit") is
+      the same rule, stated at the receiver.
+    * *Change:* the age is measured in **database time**, not on the sender's monotonic clock.
+      A VM pause is one way a flagged `hb` gets late, and `CLOCK_MONOTONIC` may not advance
+      across a pause (Decision 4), so a monotonic age would fall short by exactly the delay it
+      must cover.
+    * *Sender.* When the RE-18 flag goes from clear to set, the instance records as its anchor
+      the database time of its last successful lease statement (Decision 4), which is no later
+      than the re-run's commit up to the commit latency; with no successful lease statement
+      yet, the anchor is unknown. While the flag stays set the anchor is kept, also when a
+      flagged send announces only part of the re-runs (conservative). Each flagged `hb` carries
+      `c = min(600, max(1, ⌈T_L − anchor⌉))` seconds, where `T_L` is the database time of the
+      lease statement just before this `hb`, and `c = 600` when the anchor is unknown. 600 s is
+      the outbox lifetime: steps 2 and 3 find nothing older.
+    * *Receiver.* On decoding an `hb` with `c ≥ 1` (any sender, its own included), the
+      instance clamps `c` to 600 and reports a loss whose captured value is `t_lost − c`
+      seconds, instead of `t_lost`. Merged losses keep the earliest (RE-21), so the next run's
+      window starts at `t_lost − c − 60 s`. Still no database call in the receive loop: its
+      current `t_lost` is database time no later than the receipt.
+    * *Why this covers the fact:* the receiver's `t_lost − c` ≤ receipt − c ≤ anchor + (receipt
+      − `T_L`), and receipt − `T_L` is the `hb` transaction plus delivery (bounded by the 3 s
+      client timeout plus delivery), well inside the 60 s margin; the anchor is at most the
+      commit latency after the fact's `created_at`.
+    * *Cost and spoofing.* Step 2 reads ids through the index and loads only unprocessed rows,
+      and step 3 keeps its `$now_ms − 300000` bound. A spoofed `hb` with `c = 600` therefore
+      costs one instance one index range over at most 10 min of outbox ids per 5 s, plus
+      re-sends of the last 5 min of highlights to their owners, which the desktop drops
+      (R94-11's optional delivered-here set removes even those). Security considerations
+      updated.
+    * *Compatibility.* `c` stays an optional integer of `v: 1`; its meaning widens from a flag
+      to a flag with an age. No deployment runs `postgres` mode before phase 2, and item 5
+      lands in phase 1, so no build that accepts only `c == 1` ever meets a sender of `c > 1`.
+    With this the open point is resolved for `hl` and `in`; Agent 11 checks task 19 in the
+    phase-2 implementation review instead of accepting the backstops.
+16. **Connection budget and the guard in `postgres` mode (R94-07).** The budget stays
+    N × (`CSL_DB_MAX_CONNECTIONS` + 2) in `postgres` mode: the listener (its private
+    one-connection pool) and the leader session; the startup and background probes use the main
+    pool. Phase 2 starts the phase-0 guard in `single` mode only, and runs the `CSLSINGL`
+    existence check (`cluster::single_instance_live`) on the leader session at startup and every
+    60 s (T2.87 item 5). The T2.89 report's "+2 plus the guard" is superseded; Agent 13 uses
+    this figure. Fixed in the Performance budget and task 11.
+17. **Bus payloads are not covered by `PROTOCOL_VERSION` or ADR-0003.** They are internal to
+    `services/api` (both ends are the same binary, Decision 2), never reach the desktop, the
+    plugin, the recorder or the admin app, and do not live in `csl-contracts`. Their
+    compatibility across versions is governed by `v` and Decision 8 (an unknown `v` or `k` is
+    ignored and counted; the backstops cover a newer sender), and a changed field meaning
+    within `v: 1` must stay readable by the previous build, as item 15's `c` does. The public
+    changes are the `/health/ready` 503 body in `postgres` mode (item 11, additive) and, from
+    phase 2, the optional `cluster` health object (Decision 7).
 
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
@@ -1060,6 +1249,8 @@ Decision:
      message never echoes the URL (T2.87). At startup in
      `postgres` mode the instance runs `LISTEN` on the listener connection, sends a probe
      notification **over the main pool**, and fails startup if it does not arrive within 5 s.
+     The probe is an `hb` with `n = 0`, its own `i` and no `c`, matched by its random `m`; the
+     periodic `hb` counts from 1, and other instances ignore it (T2.96).
      The probe must use a different connection: through a transaction pooler, a `LISTEN` and a
      `NOTIFY` sent on the listener's own connection can run on one server connection, and a
      backend receives its own notifications. The probe says nothing about the leader session;
@@ -1126,7 +1317,7 @@ Decision:
      | `hl` | `h`: highlight id | in the transaction that inserts the highlight, on the leader session (Decision 4; `ON CONFLICT DO NOTHING`, no notification when nothing was inserted) | If any local socket exists: load `user_id, body, status, created_at` by `h`. Ignore the row unless `status IN ('detected','delivered')` and `created_at > $now_ms − 300000` (`created_at` is `bigint` ms from the writer's clock, `init.sql:267`; RE-14). Deliver `HighlightDetected` to the local sockets of the row's `user_id`; if one was sent, `UPDATE … SET status='delivered' WHERE id=$1 AND status='detected'`. |
      | `cq` | `c`: clip id | inside the quarantine transaction (`verifier.rs:568-579`), so a rolled-back quarantine sends nothing | If any local socket exists: load `owner_id, quarantined_at` by `c`. Ignore the row unless `quarantined_at > $now_ms − 600000` (`bigint` ms, migration `20261209100001`; RE-14). Send `ClipQuarantined` to the local sockets of the row's owner. |
      | `in` | `o`: outbox row id | in the ingest transaction (`telemetry::persist_batch`), right after the outbox row | Realtime: if any local socket exists, skip `o` if it is in the processed set; otherwise load the outbox row (its `server_id` is authoritative) and, outside catch-up, ignore it unless `created_at > clock_timestamp() − 10 min` (RE-15: the row can outlive the processed set by up to one prune interval); then load its events and run today's `publish_inner` against the local hub (ADR-0012 views computed per recipient exactly as now). Engine leader: also feed the engine (Decision 4). |
-     | `hb` | `i`: instance id, `n`: counter, optional `c`: `1` while the sender has a fact committed without its notification to announce (RE-18) | every 5 s by each instance, on its leader session, in its own short transaction (Decision 4; RE-14, RE-19) | Handled **inline in the receive loop**, at decode time and before any queue (RE-10): the sender records the echo of its own latest `n` (liveness, below). If `c` is set, every instance that decodes it, the sender included, schedules catch-up (at most one run per 5 s; RE-18). Otherwise other instances ignore it. |
+     | `hb` | `i`: instance id, `n`: counter (from 1; `n = 0` is the startup probe, T2.96), optional `c`: an integer ≥ 1 while the sender has a fact committed without its notification to announce (RE-18); phase 1 sends `1`, from phase 2 it is the age of the oldest such fact in seconds, 1..600 (T2.96, amendment item 15) | every 5 s by each instance, on its leader session, in its own short transaction (Decision 4; RE-14, RE-19) | Handled **inline in the receive loop**, at decode time and before any queue (RE-10): the sender records the echo of its own latest `n` (liveness, below). If `c ≥ 1` (any integer ≥ 1 counts as set, R94-09; T2.96), every instance that decodes it, the sender included, schedules catch-up (at most one run per 5 s; RE-18) and, from phase 2, captures `t_lost − c` seconds as the loss (amendment item 15). Otherwise other instances ignore it. |
 
      No payload names a user or a game server (RE-1): the routing owner and server come from the
      row, never the payload. Every instance with sockets therefore reads one row per `hl` and
@@ -1134,16 +1325,18 @@ Decision:
    * **Outbox for anything that does not fit.** A batch can hold 500 events
      (`MAX_BATCH_EVENTS`), and its accepted `seq`s alone can exceed 8,000 bytes, so the ingest
      fan-out always goes through a row: `realtime_outbox (id identity, created_at,
-     server_id, secret_epoch, seqs bigint[], touched uuid[], ended jsonb)`, written in the same
+     server_id, secret_epoch, seqs bigint[], touched uuid[], ended jsonb, event_matches
+     uuid[])` (`event_matches` from phase 1, T2.96), written in the same
      transaction as the events. A listener reloads the accepted events by the primary key
-     `(server_id, secret_epoch, seq = ANY(seqs))` and the per-event match id from
-     `telemetry_events.match_id` (Agent 08 confirms in phase 1 that this column always equals
-     `IngestOutcome.event_matches`; otherwise phase 1 adds an `event_matches uuid[]` column in a
-     later expand-only migration). Column types as built in phase 0 (T2.87): `id bigint
-     GENERATED ALWAYS AS IDENTITY PRIMARY KEY`, `created_at timestamptz DEFAULT
-     clock_timestamp()`, `server_id uuid`, `secret_epoch integer`, `touched` the match ids whose
-     live state changed (`IngestOutcome.touched`), `ended` a JSON array of `[match id, winner
-     team key or null]` (`IngestOutcome.ended`); no foreign keys (rows live 10 min).
+     `(server_id, secret_epoch, seq = ANY(seqs))` and the per-event match id from the outbox
+     column `event_matches uuid[]` (`IngestOutcome.event_matches`, parallel to `seqs`; an
+     element is NULL for an event without a match, a NULL column means no per-event match;
+     expand-only migration `20261220100001`). It never reads `telemetry_events.match_id`, which
+     is not provably equal (T2.96, amendment item 9). Column types as built in phase 0
+     (T2.87): `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`, `created_at timestamptz
+     DEFAULT clock_timestamp()`, `server_id uuid`, `secret_epoch integer`, `touched` the match
+     ids whose live state changed (`IngestOutcome.touched`), `ended` a JSON array of `[match id,
+     winner team key or null]` (`IngestOutcome.ended`); no foreign keys (rows live 10 min).
      * The outbox row is the **last statement** of the ingest transaction before the `in`
        notification: after the seq-guard row lock (`seqguard.rs:200`), so one server's outbox
        ids are in commit order, and with `created_at = clock_timestamp()`, so `created_at` is
@@ -1171,6 +1364,12 @@ Decision:
        sites, including the refresh-reuse branch), quarantine (`cq`), the highlight insert
        (`hl`) and ingest (`in`). Revocation and theft detection therefore never fail open
        because of the bus.
+     * The helper is `Bus::transact` (an `AsyncFnMut` body) or, inside axum handlers,
+       `Bus::transact_owned` (the body gets an owned `BusTx` and hands it back), with one
+       policy. A body may run twice, so in-memory side effects follow the helper's return. An
+       encode error is never a body error: `rf` is chunked by the sender, and any other encode
+       error is logged, counted and raises the RE-18 flag, and the fact commits (R94-06)
+       (T2.96, amendment items 2–3).
      * For the engine leader a `54000` on the highlight transaction is not a leader-session
        error and does not demote.
      * The revoking instance still closes its own sockets directly. Other instances find the
@@ -1205,7 +1404,12 @@ Decision:
        Decision 4) and expects the echo of its own message on its listener within 10 s. The
        receive loop records an `hb` at decode time, before any queue, so a flood can neither
        delay nor drop the echo (RE-10). A spoofed echo can only arrive over a working listener
-       connection, so it cannot hide a dead one.
+       connection, so it cannot hide a dead one. A send is registered as awaiting its echo
+       before its `COMMIT` (the echo can arrive before the commit call returns), and a failed
+       send removes its entry; the first `hb` of a leader session waits, at most the connect
+       timeout, until the listener has run `LISTEN`; registrations made while the listener
+       reconnects are cleared when `LISTEN` is re-established (R94-10) (T2.96, amendment
+       item 6).
      * **`t_lost` is in database time (RE-14).** It is the database time of the send of the
        last `hb` whose echo arrived, or the database time at which the last completed catch-up
        started, whichever is later. Outbox `created_at` is the database clock too, so the
@@ -1220,18 +1424,25 @@ Decision:
        a FATAL `57P01` from `pg_terminate_backend` come back as `Err`, and a loop that ends on
        `Err` would stop the listener for good. On a loss the listener drops the `PgListener`,
        reconnects, sets `t_lost`, and runs catch-up. These three are the only reasons to
-       reconnect.
+       reconnect. After `LISTEN` is re-established the listener reports a second loss, so
+       catch-up covers the reconnect gap; every failed reconnect attempt is also a loss
+       (R94-04), so catch-up polls every 5 s while the listener is down. Catch-up is never
+       gated on the listener (T2.96, amendment item 7).
      * **Other losses run catch-up without a reconnect (RE-10, RE-12).**
        * A queue overflow sets `t_lost` and schedules catch-up. It is not a reconnect and not a
          readiness event: the connection has just proved alive.
        * A handler whose database read or write fails does not drop its message: it sets
          `t_lost` and schedules catch-up, which retries when the database answers. For `rf`
          this is required, because revalidation also keeps the socket on a database error.
+         The loss captures `t_lost` as of the message's receipt (read when it was queued), or
+         the current value if that is earlier, not as of the failure (R94-01; T2.96, amendment
+         item 8): a message can wait in the FIFO queue longer than the 60 s margin.
        * A failed `hb` send (any SQL error of the `hb` transaction, such as a full queue or a
          lock timeout, RE-19; or the leader session is down or reconnecting) sets `t_lost` and
          schedules catch-up, so while the bus is down every instance polls by catch-up every
          5 s. It is not a readiness event (below).
-       * An `hb` with `c` (RE-18) schedules catch-up on every instance that decodes it.
+       * An `hb` with `c` (RE-18) schedules catch-up on every instance that decodes it. From
+         phase 2 the loss captures `t_lost − c` seconds (T2.96, amendment item 15).
      * **Supervision.** The listener task is supervised: if it exits or panics it is restarted,
        and the restart runs catch-up.
      * The listener session sets the TCP settings of Decision 4, `tcp_user_timeout` included.
@@ -1275,7 +1486,11 @@ Decision:
           RE-22).
 
        Clip quarantine notices have no catch-up. A lost `cq` is like today's notice to an owner
-       who was offline: the clip's state is in the clips list.
+       who was offline: the clip's state is in the clips list. In `postgres` mode `cq` is also
+       the origin's only path (no direct local delivery), so a quarantine that commits through
+       a `54000` re-run, or a `cq` lost on the owner's instance, is never pushed: the desktop
+       learns it at the next upload attempt (409 `reason: quarantined`, a permanent failure).
+       Accepted; no catch-up path is added (T2.96, amendment item 14).
      The in-process queues are bounded (4,096 entries). The receive loop never blocks on the
      database: on overflow it drops, sets `t_lost`, and schedules catch-up without
      reconnecting, so the server-side notification queue is always drained (a listener that
@@ -1296,6 +1511,18 @@ Decision:
      condition 2 cannot be evaluated (the main pool fails), it counts as false. Hysteresis:
      after a 503 the instance returns to 200 only when an echo has arrived again **and** the
      post-reconnect catch-up has finished.
+     * The hysteresis never overrides condition 2: while latched, the instance re-evaluates it
+       and answers 200 as soon as no other instance's bus works (R94-02). "The post-reconnect
+       catch-up has finished" means a run that started after the latest listener reconnect
+       completed, whatever losses are pending by then (R94-03).
+     * The 503 body is `{"code":"unavailable","message":"cluster bus unavailable"}` with
+       `Retry-After: 5`, the shape of the database case (API.md).
+     * The decision is made on each `/health/ready` request; the "cluster bus degraded" log
+       comes from the echo watchdog, so it does not depend on who polls (R94-14).
+     * Phase 1 already writes a minimal `api_instances` row (`id`, `started_at`,
+       `last_seen_at`, `version`, `leader_pid`, `echo_at`) every 15 s for condition 2 and
+       deletes it on shutdown; phase 2 extends the same upsert (Decision 7, task 16).
+     (T2.96, amendment items 10–11.)
    * **Listener outage (RE-6, adopted in part; condition from RE-10).** If the listener has
      failed for more than 30 s while the main pool still answers, and condition 2 of Readiness
      holds (another live instance's `echo_at` is less than 30 s old), the instance sends
@@ -1305,7 +1532,10 @@ Decision:
      reach the database at all keeps its sockets: nothing reaches them meanwhile, because every
      delivery path reads the database; catch-up step 1 closes the revoked ones as soon as the
      database answers; and closing every socket in a cluster-wide database outage would only
-     cause a reconnect storm.
+     cause a reconnect storm. The rule is checked by a 1 s poll (so the `Goodbye` goes out
+     30–31 s after the failure), once per outage (a new outage begins after the listener has
+     listened again); the instance keeps serving and the hub is not marked closing (T2.96,
+     amendment item 13).
    * **Revocation bound.** After this design, `Goodbye{session_revoked}` reaches every instance
      within:
 
@@ -1635,6 +1865,7 @@ Failure modes:
 | A handler's database read or write fails | That message is not delivered on that instance | Counts as a loss: `t_lost` and catch-up, which retries when the database answers (2, RE-12). |
 | Notification flood (any `CONNECT` role) | In-process queue overflows on every instance | Overflow schedules catch-up (at most one per 5 s), no reconnect; `hb` is handled before the queue, so readiness is unaffected (2, RE-10). |
 | Cluster-wide bus fault (session endpoint down while the main URL works, full queue) | No instance receives notifications | Readiness stays 200 and logs "cluster bus degraded"; no `Goodbye{server_shutdown}`; failed `hb` sends make every instance poll by catch-up every 5 s; facts committed without their notification are announced by the `hb` flag `c` once a send succeeds (RE-18); revalidation backstop (2, RE-10). |
+| A flagged `hb` is late (the sender's leader session is down or the sender is paused as a full-queue incident ends) | Its un-notified facts are older than the receivers' catch-up window | From phase 2 `c` carries the age of the oldest un-announced fact, in database time, and receivers widen the window by it (2; T2.96, amendment item 15); `rf` is also covered by step 1 and revalidation. |
 | WAL flush or synchronous-standby stall | Durable commits wait | The `hb` commits with `synchronous_commit = off` and `lock_timeout = '1s'`, and any SQL error there is only a failed send; only the lease statement, a connection failure or the 3 s client timeout demote, so a stall does not demote every leader at once (4, RE-19). |
 | Crash between a revocation's commit and its notification | None: `rf` is sent inside the transaction | The origin's own sockets close directly after the commit (2). |
 | Listener stalls (process frozen, connection alive), or any session (any role that can `CONNECT`) that `LISTEN`s inside a long transaction | The server-side queue cannot be cleaned up. A `CONNECT`-only role can fill it in minutes (review A.4: about 3·10^5 notifications/s, about 4 min to 8 GB). Once full, every commit that sent a `NOTIFY` fails with `54000`; `pg_notify/` holds about 8 GB of disk at the limit | The fact's transaction is re-run once without notifications, so revocation (including theft detection), quarantine, highlights and ingest still commit; the engine leader keeps its role (2, RE-9); the `hb` flag `c` announces the un-notified facts (RE-18). New instances still start: a `54000` on the startup probe logs `error` and the probe repeats in the background every 60 s (1, RE-20). Receive loop never blocks. Agent 13 alerts at queue usage > 1 % and on any growth for 5 min. Runbook: from half full, PostgreSQL's log names the PID that blocks queue cleanup; terminate it. Size the database volume for the 8 GB `pg_notify/` worst case, or alert on disk. |
@@ -1658,7 +1889,8 @@ Failure modes:
 Security considerations:
 * **No secrets or token material in payloads, ever.** Payloads carry only `v`, `k`, the message
   id `m`, UUIDs (families, highlights, clips) and an outbox row id; `hb` carries an instance id,
-  a counter and the optional catch-up flag `c` (RE-18). They never carry tokens, token hashes,
+  a counter and the optional catch-up flag `c` (RE-18; from phase 2 an age in whole seconds,
+  1..600, T2.96). They never carry tokens, token hashes,
   nonces, MACs, epoch keys or epoch ids, IP addresses, user or server ids, telemetry content or
   round state.
   * Reason: PostgreSQL has no per-channel privileges, payloads pass through the on-disk
@@ -1683,7 +1915,10 @@ Security considerations:
     engine.
   * A spoofed `hb` echo arrives only over a working listener, so it cannot hide a dead one.
   * A spoofed `hb` with `c` is equivalent to a spoofed overflow: at most one catch-up per 5 s
-    per instance (RE-18).
+    per instance (RE-18). From phase 2 a spoofed `c = 600` widens that run to the outbox
+    lifetime: one index range over at most 10 min of outbox ids (processed rows are not
+    reloaded) and re-sends of the last 5 min of highlights to their owners, which the desktop
+    drops (T2.96, amendment item 15).
   * A flood costs each instance with sockets one read per `in`, `hl` or `cq`; queue overflow
     triggers at most one catch-up per 5 s and never a reconnect or a readiness change, because
     `hb` is handled before the queue (RE-10).
@@ -1745,7 +1980,9 @@ before multi-instance is documented as supported; nothing here is a measured cla
 * Connections: N × (`CSL_DB_MAX_CONNECTIONS` (20) + 2) in `postgres` mode (listener and leader
   session; the guard check uses the leader session), which must fit PostgreSQL's
   `max_connections` with reserve (N = 3: 66 of the default 100). `single` mode: one more for
-  the guard.
+  the guard. The listener's private one-connection pool is the listener connection, the
+  probes use the main pool, and the phase-0 guard is not started in `postgres` mode (R94-07;
+  T2.96, amendment item 16).
 
 Migration and rollout:
 * **Phase 0, `single` unchanged.**
@@ -1761,6 +1998,11 @@ Migration and rollout:
 * **Phase 1, transport.** Bus with the `54000` re-run, listener with heartbeat and supervision,
   catch-up and readiness behind `postgres` mode, for `rf`, `hl`, `cq`, `in` and `hb`. The
   leader-session connection is opened here to carry `hb` (RE-14); election uses it in phase 2.
+  Phase 1 has the `hl` handler and catch-up step 3 but no `hl` producer: `run_highlights` and
+  the direct `HighlightDetected` delivery stay as they are until the engine leader (tasks
+  13–14), and phase 2 lifts the `serve` refusal of `postgres` only together with them (T2.96,
+  amendment item 14). Phase 1 also writes the minimal `api_instances` row for readiness
+  (amendment item 10).
 * **Phase 2, singleton roles.** Leader session and election, fencing, lease check, engine
   leader, maintenance leader with `last_success_at`, the cluster-wide counters, the
   configuration fingerprint and the cluster health fields.
@@ -1928,11 +2170,16 @@ migration.
     `pg_advisory_unlock_all()`; the pid recorded in `api_instances`; the `CSLSINGL` check every
     60 s as a read-only `pg_locks` existence check that never takes the lock (RE-13), filtered
     to the current database (T2.87; reuse `cluster::single_instance_live`); a `watch` of roles;
-    the four TCP options also on the `single`-mode guard (T2.87). Tests: two electors give one
-    leader per role; killing the leader's session moves the role within 40 s; a lock taken
-    twice is released by `pg_advisory_unlock_all()`; a `SHOW` mismatch logs `warn`, on the
-    leader session and on the `single` guard; two `postgres` instances checking `CSLSINGL` at
-    the same moment (repeated many times) never log the guard `error`.
+    the four TCP options also on the `single`-mode guard (T2.87). **Connection budget (R94-07;
+    T2.96):** in `postgres` mode `serve` does not start the phase-0 `Guard`; the `CSLSINGL`
+    check runs on the leader session at startup and every 60 s, so an instance holds at most
+    `CSL_DB_MAX_CONNECTIONS` + 2 connections (pool, listener, leader session). Tests: two
+    electors give one leader per role; a `postgres`-mode `serve` opens no guard connection
+    (`pg_stat_activity` shows only pool connections, the listener and the leader session,
+    T2.96); killing the leader's session moves the role within 40 s; a lock taken twice is
+    released by `pg_advisory_unlock_all()`; a `SHOW` mismatch logs `warn`, on the leader
+    session and on the `single` guard; two `postgres` instances checking `CSLSINGL` at the same
+    moment (repeated many times) never log the guard `error`.
 12. Heartbeat, lease check and squatter check (4): the 5 s/3 s lease heartbeat
     (`SELECT clock_timestamp()`); demote then close on any error or timeout of the lease
     statement, and on a connection failure or the 3 s client timeout of the `hb` transaction;
@@ -1956,9 +2203,10 @@ migration.
     and the engine leader keeps its role.
 14. Engine leader (4): ingest stops calling `sink.process` in `postgres` mode; the leader feeds
     gap-free from the outbox per server (`watermark_S < id ≤ X`, in id order) with each event's
-    stored `received_at`, restores on acquisition (starting watermarks read in the restore's
-    snapshot), feeds above the watermarks in catch-up and every 1 s while its `hb` sends fail,
-    keeps the restore replay out of `EngineStats` (RE-22), and writes the stats row;
+    stored `received_at` and its match id from `event_matches` (T2.96), restores on
+    acquisition (starting watermarks read in the restore's snapshot), feeds above the
+    watermarks in catch-up and every 1 s while its `hb` sends fail, keeps the restore replay
+    out of `EngineStats` (RE-22), and writes the stats row;
     non-leaders' `sink.stats()` reads the row. Tests: SEC-307, the stats row never holds
     counters younger than 60 s, and a newly elected leader writes the empty result until its
     ring ages; a delayed feed still detects with `max_event_age_ms` measured from
@@ -1971,22 +2219,35 @@ migration.
     instance that is not the maintenance leader, the key ring still erases expired keys within
     one tick; `last_success_at` advances only on success; the jobs do not run on a
     non-leader; two concurrent reaper runs reap each stuck upload once.
-16. `api_instances` heartbeat and cluster health (7): the 15 s upsert with `echo_at`, the summed
-    `maintenance_job_panics`, `config_fp`/`key_check` with the mismatch `error` every 60 s, and
-    the values of the `cluster` health object: leader present only when a live row lists the
-    role and its `leader_pid` holds the lock (RE-16), job ages with the missing-row and
-    disabled-job rules of Decision 5, queue usage in parts per million. Tests: the summed
-    counter; a different `CSL_TRUSTED_PROXIES` or `CSL_SECRET_KEY` on a second state logs the
-    mismatch and names which one; a unit test pins the list of fingerprinted settings and that
-    none is a secret (RE-17); a squatter on `CSLLDENG` gives "engine leader present" false; a
-    job without a row is stale after 3 × its interval of leader tenure; a job with interval `0`
-    is reported disabled.
+16. `api_instances` heartbeat and cluster health (7): the 15 s upsert with `echo_at` (phase 1
+    already writes a minimal row; this task extends that upsert and adds no second writer,
+    T2.96), the summed `maintenance_job_panics`, `config_fp`/`key_check` with the mismatch
+    `error` every 60 s, and the values of the `cluster` health object: leader present only when
+    a live row lists the role and its `leader_pid` holds the lock (RE-16), job ages with the
+    missing-row and disabled-job rules of Decision 5, queue usage in parts per million. Tests:
+    the summed counter; a different `CSL_TRUSTED_PROXIES` or `CSL_SECRET_KEY` on a second state
+    logs the mismatch and names which one; a unit test pins the list of fingerprinted settings
+    and that none is a secret (RE-17); a squatter on `CSLLDENG` gives "engine leader present"
+    false; a job without a row is stale after 3 × its interval of leader tenure; a job with
+    interval `0` is reported disabled.
 17. Listener outage (2, RE-6 in part, condition from RE-10): `Goodbye{server_shutdown}` once
     after 30 s of listener failure while the pool answers and another live instance's
     `echo_at` is less than 30 s old. Tests: closed in that case; not closed when the database is
     unreachable, when no other instance is live, or when every instance's listener is down.
 18. Module docs in `hub.rs`, `ratelimit.rs`, `realtime.rs` and `highlights.rs`, and README
     "Operations notes". Send API.md wording requests to Agent 01.
+19. Catch-up age in `c` (phase 2; T2.96, amendment item 15; needs R94-09 from phase 1). Sender:
+    when the RE-18 flag goes from clear to set, record as anchor the database time of the last
+    successful lease statement (unknown if there is none); keep it while the flag stays set;
+    each flagged `hb` carries `c = min(600, max(1, ⌈T_L − anchor⌉))` seconds, `T_L` being the
+    database time of the lease statement before that `hb`, or `600` with an unknown anchor.
+    Receiver: an `hb` with `c ≥ 1` reports a loss that captures `t_lost − min(c, 600)` seconds.
+    Tests: with the leader session of A blocked for 90 s (relay) after a `54000` re-run of an
+    `in` and an `hl` on A, while B's echoes keep arriving, B delivers both once A's flagged
+    `hb` arrives, and that `hb` carries `c ≥ 90`, computed from database times only (no
+    monotonic clock is read for it); an unknown anchor sends `600`; a spoofed `c = 600000` is
+    clamped and the run reloads no processed outbox row; a phase-1 decoder (`c ≥ 1` as a flag)
+    reads every new `c` as set.
 
 *Agent 13 (deploy):*
 1. `env.example` and `check-env-reference.sh`: the two new variables, and the note that

@@ -37,7 +37,7 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 
 | Method & path | Auth | Request → Response |
 |---|---|---|
-| `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 with `Retry-After: 5` otherwise; no `/v1`) |
+| `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 with `Retry-After: 5` and `{code:"unavailable", message:"database unavailable"}` otherwise; no `/v1`). Additive, `CSL_CLUSTER_MODE=postgres` only (ADR-0018 Decision 2, Readiness; never in the default `single` mode): ready also answers 503 with `Retry-After: 5` and `{code:"unavailable", message:"cluster bus unavailable"}` while this instance's own cluster heartbeat gets no echo for 15 s **and** another instance's bus works, so the fault is local; a cluster-wide bus fault leaves every instance at 200. `/health` is unchanged |
 | `GET /v1/time` | public | → `ServerTime` |
 | `POST /v1/auth/device` | public, IP-limited | → `DeviceAuthStart` |
 | `GET /auth/steam/start?user_code=` (also `GET /auth/steam/deny`) | public (browser) | HTML confirmation page (code, request age, requester IP/app, different-network warning); sets the `__Host-csl_csrf` cookie. Never changes state |
