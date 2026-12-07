@@ -44,6 +44,10 @@ pub struct UploadItem {
     /// Parts confirmed uploaded for `session` (part number + ETag).
     #[serde(default)]
     pub completed_parts: Vec<CompletedPart>,
+    /// Account that queued the item (SEC-302): user id or SteamID, chosen by the caller.
+    /// `None` for items persisted before this field existed or queued without an owner.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// Where queue state is persisted.
@@ -233,6 +237,7 @@ pub(crate) fn sample_item(path: &str) -> UploadItem {
         registered: false,
         session: None,
         completed_parts: vec![],
+        owner: None,
     }
 }
 

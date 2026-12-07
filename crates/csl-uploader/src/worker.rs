@@ -245,6 +245,16 @@ impl Uploader {
 
     /// Queue a clip (`clip.local_path` must be set). Returns `false` if it is already queued.
     pub async fn enqueue(&self, clip: ClipMetadata) -> Result<bool, UploadError> {
+        self.enqueue_for(clip, None).await
+    }
+
+    /// Like [`Uploader::enqueue`], recording `owner` (the signed-in account, SEC-302) on the item
+    /// so [`Uploader::auth_restored_for`] can re-queue only that account's uploads.
+    pub async fn enqueue_for(
+        &self,
+        clip: ClipMetadata,
+        owner: Option<String>,
+    ) -> Result<bool, UploadError> {
         let inner = &self.inner;
         if clip.local_path.is_none() {
             return Err(UploadError::Fatal("clip has no local_path".into()));
@@ -260,6 +270,7 @@ impl Uploader {
             registered: false,
             session: None,
             completed_parts: Vec::new(),
+            owner,
         };
         inner.store.save(&item).await?;
         let id = item.clip.id;
@@ -383,12 +394,22 @@ impl Uploader {
     /// re-queues it once), so a revoked account cannot loop. Items failed for any other reason,
     /// paused or running are untouched. Returns how many items were re-queued.
     pub async fn auth_restored(&self) -> usize {
+        self.auth_restored_for(None).await
+    }
+
+    /// [`Uploader::auth_restored`] limited to one account (SEC-302). With `Some(owner)` only
+    /// items whose [`UploadItem::owner`] equals `owner` are re-queued; items of another account
+    /// and items without an owner stay failed. With `None` nothing is filtered.
+    pub async fn auth_restored_for(&self, owner: Option<&str>) -> usize {
         let inner = &self.inner;
         let requeued: Vec<UploadItem> = {
             let mut st = inner.lock();
             let mut out = Vec::new();
             for e in st.entries.values_mut() {
                 if e.run.is_some() || e.auth_requeued {
+                    continue;
+                }
+                if owner.is_some() && e.item.owner.as_deref() != owner {
                     continue;
                 }
                 let auth = match &e.item.status {
