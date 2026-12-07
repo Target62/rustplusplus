@@ -214,3 +214,7 @@ After merging T2.64 (F-77 upload reaper, 7 new tests in `services/api/tests/f77_
 After merging T2.67 (desktop F-81 crash folder, P-H6 replay estimate): desktop typecheck/lint OK, `Test Files 23 passed (23)`, `Tests 405 passed (405)`, no dev fixture data in the bundle, no serious/critical axe violations (15 pages); desktop core fmt/clippy clean, `97 passed` + fixtures 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` ok; updater config OK; security_round2 8 passed.
 
 T2.71 (P-RERUN, Agent 10): H1 telemetry ingest medians 8648 / 15248 / 17385 / 14228 events/s (1x1x500, 4x4x500, 16x16x500, 16x16x100; 3 runs each, ranges in BENCHMARKS.md), H2 admin queue p50 1.5-5.3 ms at 1 in flight, H8 idle Home 0.8 % of a core in headless Chromium; all reproduce the earlier "after" figures. `cpusplit.sh` self-check passes; tools/perf fmt/clippy and shellcheck clean.
+
+## 2026-12-07 — lead full verification after T2.58-T2.74 (HEAD 35fbc5f)
+
+fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` (PG16 + moto): **765 passed, 0 failed, 8 ignored** (ignored down from 12: the four e2e placeholders were removed in T2.66); Windows-target check OK; `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `1 passed` (56.07 s); desktop `cargo check` OK. Admin `Tests 315 passed (315)`, build OK. Desktop typecheck/lint OK, `Tests 405 passed (405)`, build OK, no dev fixtures in the bundle, no serious/critical axe violations; desktop core 97 + 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` ok; updater config OK; security_round2 8 passed; security_round3 16 passed.
