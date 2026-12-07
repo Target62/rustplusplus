@@ -790,8 +790,13 @@ pub struct StorageAnalytics {
     /// not running (disabled, or failing on every instance): alert on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256_oldest_pending_at: Option<i64>,
-    /// Maintenance job runs that panicked since this API process started (F-58, additive;
-    /// missing reads as 0). Process-local; any increase is worth an alert.
+    /// Maintenance job runs that panicked (F-58, additive; missing reads as 0). In the default
+    /// `single` cluster mode: this process's own count since it started, reset on restart. In
+    /// `CSL_CLUSTER_MODE=postgres` (ADR-0018 Decision 7): the sum over live instances
+    /// (`api_instances` rows seen within 60 s on the database clock, the same window as
+    /// [`ClusterHealth::live_instances`]), so a restarted or departed instance's count drops
+    /// out. In both modes a decrease means a restart, not a recovery; any increase is worth an
+    /// alert.
     #[serde(default)]
     pub maintenance_job_panics: u64,
     /// Cluster health (ADR-0018 Decision 7, RE-7). Present only in `CSL_CLUSTER_MODE=postgres`;
@@ -856,14 +861,19 @@ pub struct ClusterHealth {
 }
 
 /// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game
-/// server was created; they survive restarts through the engine snapshot. In the default
-/// `single` cluster mode they are process-local: with several API instances each would report
-/// the servers whose telemetry it received (F-08d). In `postgres` cluster mode (ADR-0018
-/// Decision 7) every instance serves the engine leader's counters. The restore replay after a
-/// leader change is not counted, so events that arrive while no engine leader exists are
-/// missing from them (about 45 s of a server's ingest per failover at most on a direct
-/// connection; ADR-0018 T2.110). Additive; unknown fields are ignored and missing ones read
-/// as 0.
+/// server was created; they survive restarts through the engine snapshot. Served at least 60 s
+/// old (SEC-307) in both cluster modes:
+/// * default `single` mode: the counters of this process's own engine, 60–75 s old for a
+///   steady poller. One instance runs in this mode (ADR-0018).
+/// * `CSL_CLUSTER_MODE=postgres` (ADR-0018 Decision 7): every instance serves the engine
+///   leader's counters from its stats row in the database, so every instance gives the same
+///   answer, 60–85 s old for a steady poller. After a leader change the answer is the empty
+///   result for the first 60 s. The restore replay after a leader change is not counted, so
+///   events that arrive while no engine leader exists are missing from them (R105-10: about
+///   45 s of a server's ingest per failover at most on a direct connection; ADR-0018 T2.110).
+///
+/// Counters can come out low, never high. Additive; unknown fields are ignored and missing ones
+/// read as 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HighlightEngineCounters {
@@ -896,7 +906,9 @@ pub struct ServerEngineCounters {
     pub counters: HighlightEngineCounters,
 }
 
-/// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health.
+/// `GET /v1/admin/stats/telemetry` (admin; T2.15, F-34): highlight-engine health. Where the
+/// numbers come from in each cluster mode, and how old they are, is on
+/// [`HighlightEngineCounters`]; in `postgres` mode "all engines" are the engine leader's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryEngineStats {
     /// The engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`).
