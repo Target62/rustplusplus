@@ -75,6 +75,10 @@ pub struct MemStore {
     pub fail_complete: AtomicBool,
     /// Make `hash_object` fail with a transport error (F-27 retry tests).
     pub fail_hash: AtomicBool,
+    /// Delay of `create_multipart` in milliseconds (a slow provider; M-1 tests).
+    pub create_delay_ms: std::sync::atomic::AtomicU64,
+    /// Make `create_multipart` fail with a backend error (after the delay).
+    pub fail_create: AtomicBool,
 }
 
 impl MemStore {
@@ -218,6 +222,16 @@ impl ObjectStore for MemStore {
         key: &str,
         content_type: &str,
     ) -> Result<String, StorageError> {
+        let delay = self.create_delay_ms.load(Ordering::Relaxed);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if self.fail_create.load(Ordering::Relaxed) {
+            return Err(StorageError::Backend {
+                status: Some(503),
+                message: "injected create failure".into(),
+            });
+        }
         let mut g = self.lock();
         g.counter += 1;
         let id = format!("mp-{}", g.counter);

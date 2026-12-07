@@ -106,7 +106,8 @@ impl MaintenanceConfig {
     }
 }
 
-/// Delete expired access tokens, old Steam nonces and long-dead device requests.
+/// Delete expired access tokens, old Steam nonces and long-dead device requests; abort upload
+/// reservations left in `creating` (M-1).
 pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
     let now = now_ms();
     let mut n = 0;
@@ -133,6 +134,8 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .rows_affected();
     // Sequence numbers that fell out of the replay window can never be accepted again.
     n += crate::seqguard::prune(&state.db).await?;
+    // M-1: upload reservations orphaned between reserve and provider call.
+    n += crate::uploads::abort_stale_reservations(state).await?;
     Ok(n)
 }
 
