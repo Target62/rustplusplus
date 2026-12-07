@@ -524,3 +524,17 @@ All values in ms. The other indexed variants (oldest, score, status, kind, min_s
 | H2 | Fixed. **Re-measured 3× with plans. The self-reported "Fixed" reproduces**: no-match 1.5-1.6 ms p50 via the trigram indexes; GIN pending list adds ≤ ~2.5 ms in-DB after bulk inserts | this section |
 | H8 | Fixed in the Chromium proxy. **Re-measured 3×; reproduces** (home 0.8 %, tournament-live 0.6 % of a core, 0 infinite animations). WebView2 still unconfirmed (F-36) | this section |
 | P-WIN | **Not measured.** No FPS-impact, GPU or encoder number exists | `docs/perf/windows-benchmark-plan.md` |
+
+## T2.75/T2.76 recorder and audio efficiency (review m-19, m-20; Linux only, self-reported by Agents 02/03)
+
+* m-20 encoded payload pool (`csl_capture::arena::PacketArena`): allocation count only, 168
+  allocations for 3,600 packets vs 3,600 with one `Vec` per packet (`crates/csl-capture/tests/arena_alloc.rs`,
+  counting allocator). CPU time not measured. Memory can exceed the replay buffer's byte count by
+  about two 2 MiB buffers plus < 1/8 of each buffer.
+* m-19 event-driven audio engine: release-build temporary test, three real-time synthetic sources,
+  test encoder (no AAC), two 20 s runs per mode, engine-thread on-CPU time from
+  `/proc/self/task/<tid>/schedstat` on the 4-vCPU container. Event-driven: 101-102 wake-ups/s,
+  1.49-1.50 % of one core; 5 ms polling: 192 wake-ups/s, 1.62-1.71 %. Resampling and mixing dominate.
+  Says nothing about Windows, WASAPI or AAC; check `AudioStats::engine_wakeups` (~100/s) on the
+  hardware run.
+

@@ -91,7 +91,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ✅ R-M1 (T2.13a merged) Upload create holds global lock + pooled conn across R2 call (Agent 08)
 - ✅ (T2.14 merged; MinIO leg of F-33 open; `security` job unblocked by T2.13c) R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
 - ✅ R-M4 (T2.12 merged) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
-- ▶ (backend part ✅ T2.15; m-9 needs ADR; rest per owners below) R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
+- ▶ (m-15 ✅ T2.66, m-19 ✅ T2.76, m-20 ✅ T2.75, m-22 ✅ T2.75, n-1 ✅ F-80; open: m-21 pacer grace needs hardware data, n-6 plugin HMACSHA256 (plugin cannot compile here); Windows paths type-checked only) R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
 - ⛔ R-CI Branch protection requiring `ci-ok`; move signing secrets to a protected `release` environment (repo settings — human, after GitHub access)
 - ✅ (T2.15) F-45 Realtime: close sockets at access-token expiry with `Goodbye{token_expired}` (desktop already refreshes + reconnects) — lead default: yes (Agent 08)
 - ⛔ F-46 Retention rule for match rosters/results kept after account deletion (CSL / owner decision)

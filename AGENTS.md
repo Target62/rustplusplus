@@ -7,8 +7,8 @@ final approval of milestones. Agents work in isolated git worktrees and hand bac
 | # | Agent | Owned paths | Model tier |
 |---|---|---|---|
 | 01 | Systems Architecture | `crates/csl-contracts`, ARCHITECTURE.md, DECISIONS.md, API.md | High (opus) |
-| 02 | Recording Engine | `crates/csl-capture` | High (opus) |
-| 03 | Audio Engineering | `crates/csl-audio` | High (opus) |
+| 02 | Recording Engine | `crates/csl-capture`, `crates/csl-clock` (shared QPC clock, T2.75) | High (opus) |
+| 03 | Audio Engineering | `crates/csl-audio`; co-owner of `crates/csl-clock` | High (opus) |
 | 04 | Highlight Detection | `crates/csl-highlights` | High (opus) |
 | 05 | CSL Integration | `crates/csl-telemetry`, `plugins/`, `docs/csl-integration-spec.md` | Balanced (sonnet) |
 | 06 | Cloud & R2 | `crates/csl-storage`, `crates/csl-uploader`, `infra/terraform` | Balanced (sonnet) |

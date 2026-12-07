@@ -52,6 +52,7 @@ admin dashboard for content production.
 | `crates/csl-contracts` | Shared wire types | 01 Architecture | Rust |
 | `crates/csl-capture` | Recorder engine + `csl-recorder` binary | 02 Recording | Rust (+`windows` crate) |
 | `crates/csl-audio` | Audio capture/mix/encode | 03 Audio | Rust (+`windows`) |
+| `crates/csl-clock` | One shared capture clock (QPC on Windows, one process anchor elsewhere) for video and audio stamps (T2.75, review m-22) | 02 Recording, 03 Audio | Rust (+`windows`) |
 | `crates/csl-highlights` | Highlight detection & scoring | 04 Highlights | Rust (pure) |
 | `crates/csl-telemetry` | Telemetry signing/verify, CSL adapters | 05 CSL Integration | Rust |
 | `plugins/oxide-csl-telemetry` | Rust server plugin | 05 CSL Integration | C# (Oxide/Carbon) |

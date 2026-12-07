@@ -218,3 +218,5 @@ T2.71 (P-RERUN, Agent 10): H1 telemetry ingest medians 8648 / 15248 / 17385 / 14
 ## 2026-12-07 — lead full verification after T2.58-T2.74 (HEAD 35fbc5f)
 
 fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` (PG16 + moto): **765 passed, 0 failed, 8 ignored** (ignored down from 12: the four e2e placeholders were removed in T2.66); Windows-target check OK; `tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `1 passed` (56.07 s); desktop `cargo check` OK. Admin `Tests 315 passed (315)`, build OK. Desktop typecheck/lint OK, `Tests 405 passed (405)`, build OK, no dev fixtures in the bundle, no serious/critical axe violations; desktop core 97 + 2 passed; `cargo audit` 0 vulnerabilities; `cargo deny` ok; updater config OK; security_round2 8 passed; security_round3 16 passed.
+
+After merging T2.75 (csl-clock, packet arena) and T2.76 (event-driven audio engine): fmt/clippy clean; `cargo test -p csl-clock -p csl-capture -p csl-audio` 152 passed, 0 failed, 3 ignored; Windows-target check and clippy for csl-capture/csl-audio/csl-clock clean; desktop `cargo check` OK. The Windows code paths are type-checked only.
