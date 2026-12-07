@@ -17,9 +17,9 @@ use axum::http::StatusCode;
 use csl_contracts::api::{
     AddCollectionItemRequest, AdminClipItem, AdminMatch, AdminMatchTeam, AdminTournament,
     AdminUser, AssignRequest, Collection, CollectionDetail, CreateCollectionRequest, DownloadUrl,
-    GameServerInfo, Page, RegisterServerRequest, ReorderCollectionRequest, ReviewRequest,
-    ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification, StorageAnalytics,
-    StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
+    GameServerInfo, Page, PageQuery, RegisterServerRequest, ReorderCollectionRequest,
+    ReviewRequest, ReviewStatus, Role, ServerSecret, SetRolesRequest, Sha256Verification,
+    StorageAnalytics, StorageByDay, StorageByStatus, StorageByUser, UpdateCollectionRequest,
 };
 use csl_contracts::ids::{ClipId, MatchId, ServerId, SteamId, TournamentId, UserId};
 use serde::Deserialize;
@@ -46,33 +46,18 @@ fn steam_id_arg(s: &str) -> Option<i64> {
         .flatten()
 }
 
-fn review_str(s: ReviewStatus) -> &'static str {
-    match s {
-        ReviewStatus::Pending => "pending",
-        ReviewStatus::Approved => "approved",
-        ReviewStatus::Rejected => "rejected",
-        ReviewStatus::NeedsEdit => "needs_edit",
-    }
+/// `clips.review_status` (names from csl-contracts, [`crate::wire`]).
+fn review_str(s: ReviewStatus) -> String {
+    crate::wire::as_wire(&s)
 }
 
 pub(crate) fn parse_review(s: &str) -> ReviewStatus {
-    match s {
-        "approved" => ReviewStatus::Approved,
-        "rejected" => ReviewStatus::Rejected,
-        "needs_edit" => ReviewStatus::NeedsEdit,
-        _ => ReviewStatus::Pending,
-    }
+    crate::wire::from_wire(s).unwrap_or(ReviewStatus::Pending)
 }
 
 /// `clips.sha256_verified` (F-27).
 pub(crate) fn parse_sha256_state(s: &str) -> Sha256Verification {
-    match s {
-        "pending" => Sha256Verification::Pending,
-        "verified" => Sha256Verification::Verified,
-        "mismatch" => Sha256Verification::Mismatch,
-        "error" => Sha256Verification::Error,
-        _ => Sha256Verification::Unknown,
-    }
+    crate::wire::from_wire(s).unwrap_or(Sha256Verification::Unknown)
 }
 
 const ITEM_COLS: &str = "c.created_at, c.highlight_score, c.review_status, c.review_note, \
@@ -465,12 +450,6 @@ fn collection_from_row(r: &PgRow) -> ApiResult<Collection> {
 const COLLECTION_SELECT: &str = "SELECT c.id, c.name, c.description, c.created_by, c.created_at, \
     (SELECT count(*) FROM collection_items i WHERE i.collection_id = c.id) AS item_count \
     FROM collections c";
-
-#[derive(Deserialize)]
-pub struct PageQuery {
-    cursor: Option<String>,
-    limit: Option<u32>,
-}
 
 /// `GET /v1/admin/collections`
 pub async fn collections_list(
@@ -1246,7 +1225,7 @@ pub async fn user_roles_set(
         .ok_or_else(|| ApiErr::not_found("user not found"))?;
     let before = admin_user(&before)?;
 
-    let names: Vec<String> = wanted.iter().map(|r| role_str(*r).to_owned()).collect();
+    let names: Vec<String> = wanted.iter().map(|r| role_str(*r)).collect();
     let mut tx = state.db.begin().await?;
     sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND NOT (role = ANY($2))")
         .bind(id.0)
@@ -1268,11 +1247,7 @@ pub async fn user_roles_set(
     tx.commit().await?;
     // Existing sessions of the target were issued under the old roles (and the old lifetime
     // policy): end them so the new role set and SEC-005 lifetimes apply from the next login.
-    let mut before_names: Vec<String> = before
-        .roles
-        .iter()
-        .map(|r| role_str(*r).to_owned())
-        .collect();
+    let mut before_names: Vec<String> = before.roles.iter().map(|r| role_str(*r)).collect();
     before_names.sort();
     before_names.dedup();
     let mut after_sorted = names.clone();

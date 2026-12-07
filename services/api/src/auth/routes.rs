@@ -751,7 +751,7 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
             &user
                 .roles
                 .iter()
-                .map(|r| super::role_str(*r).to_owned())
+                .map(|r| super::role_str(*r))
                 .collect::<Vec<_>>(),
         ),
         csl_account: None,

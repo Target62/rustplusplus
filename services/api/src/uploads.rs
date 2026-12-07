@@ -41,7 +41,7 @@
 
 use crate::auth::AuthUser;
 use crate::clips::{fetch_clip, kind_tag, server_highlight};
-use crate::config::{MAX_PARTS, MIB, MIN_PART_SIZE};
+use crate::config::MIB;
 use crate::error::{ApiErr, ApiResult, is_unique_violation};
 use crate::state::{AppJson, AppState, now_ms};
 use axum::Json;
@@ -109,24 +109,26 @@ pub async fn check_capacity(
 /// Plan a multipart upload: `(part_size, part_count)`.
 ///
 /// Every part except the last has exactly `part_size` bytes, `part_size >= 5 MiB`
-/// (S3/R2 minimum) and `part_count <= 10_000`.
-pub fn plan_parts(size: u64, default_part_size: u64) -> (u64, u32) {
-    let min_for_count = size.div_ceil(MAX_PARTS);
-    let mut part_size = default_part_size.max(MIN_PART_SIZE).max(min_for_count);
-    // Round up to whole MiB so part boundaries are tidy.
-    part_size = part_size.div_ceil(MIB) * MIB;
-    let count = size.div_ceil(part_size).max(1);
-    (part_size, u32::try_from(count).unwrap_or(u32::MAX))
+/// (S3/R2 minimum) and `part_count <= 10_000`. T2.15 (m-11): the planning itself is
+/// csl-storage's ([`csl_storage::plan_parts_with`], the one copy of the R2 part rules); the
+/// configured size is rounded up to whole MiB first, as the API always did. Fails only for an
+/// empty object or one beyond the multipart limit, both refused before planning.
+pub fn plan_parts(size: u64, default_part_size: u64) -> ApiResult<(u64, u32)> {
+    let p = csl_storage::plan_parts_with(size, default_part_size.div_ceil(MIB) * MIB)
+        .map_err(|e| ApiErr::validation(e.to_string()))?;
+    Ok((p.part_size, p.part_count))
 }
 
 /// Planned size of part `n` (1-based) of a `size`-byte object split into `count` parts of
-/// `part_size`: all parts are equal except the last, which holds the remainder.
+/// `part_size`: all parts are equal except the last, which holds the remainder. 0 for a part
+/// number outside the plan (no such part can be valid).
 pub fn part_len(size: u64, part_size: u64, count: u32, n: u32) -> u64 {
-    if n < count {
-        part_size
-    } else {
-        size.saturating_sub(part_size.saturating_mul(u64::from(count.saturating_sub(1))))
-    }
+    let plan = csl_storage::PartPlan {
+        part_size,
+        part_count: count,
+        total_size: size,
+    };
+    plan.range(n).map_or(0, |(start, end)| end - start)
 }
 
 fn norm_etag(e: &str) -> &str {
@@ -337,7 +339,7 @@ pub async fn create(
     // the advisory lock (SEC-007, SEC-023, F-25), in a short transaction that reserves the
     // upload as a `creating` row and commits. No network call while the locks are held; a
     // failed check costs no storage operation.
-    let (part_size, part_count) = plan_parts(req.size_bytes, state.cfg.default_part_size);
+    let (part_size, part_count) = plan_parts(req.size_bytes, state.cfg.default_part_size)?;
     let upload_id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     crate::quota::check_upload(&mut tx, &state, &user, clip_id.0, req.size_bytes).await?;
@@ -828,7 +830,7 @@ fn storage_err(e: StorageError) -> ApiErr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GIB;
+    use crate::config::{GIB, MAX_PARTS, MIN_PART_SIZE};
 
     #[test]
     fn part_lengths_cover_the_object() {
@@ -840,7 +842,7 @@ mod tests {
             100 * MIB + 7,
             4 * GIB,
         ] {
-            let (ps, count) = plan_parts(size, 16 * MIB);
+            let (ps, count) = plan_parts(size, 16 * MIB).unwrap();
             let total: u64 = (1..=count).map(|n| part_len(size, ps, count, n)).sum();
             assert_eq!(total, size, "size {size}");
             for n in 1..count {
@@ -865,7 +867,7 @@ mod tests {
             100 * GIB,
             4_999_999_999_999,
         ] {
-            let (ps, count) = plan_parts(size, 16 * MIB);
+            let (ps, count) = plan_parts(size, 16 * MIB).unwrap();
             assert!(ps >= MIN_PART_SIZE, "size {size}");
             assert!(u64::from(count) <= MAX_PARTS, "size {size}");
             assert!(u64::from(count) >= 1);
@@ -876,12 +878,18 @@ mod tests {
                 "size {size}: last part empty"
             );
         }
-        assert_eq!(plan_parts(4 * GIB, 16 * MIB), (16 * MIB, 256));
-        assert_eq!(plan_parts(10, 16 * MIB), (16 * MIB, 1));
+        assert_eq!(plan_parts(4 * GIB, 16 * MIB).unwrap(), (16 * MIB, 256));
+        assert_eq!(plan_parts(10, 16 * MIB).unwrap(), (16 * MIB, 1));
         // tiny configured part size is lifted to the 5 MiB minimum
-        assert_eq!(plan_parts(50 * MIB, MIB).0, 5 * MIB);
+        assert_eq!(plan_parts(50 * MIB, MIB).unwrap().0, 5 * MIB);
         // huge object forces larger parts to stay within 10k
-        let (ps, count) = plan_parts(500 * GIB, 16 * MIB);
+        let (ps, count) = plan_parts(500 * GIB, 16 * MIB).unwrap();
         assert!(u64::from(count) <= MAX_PARTS && ps > 16 * MIB);
+        // A configured size that is not a whole number of MiB is rounded up (as before m-11).
+        assert_eq!(plan_parts(100 * MIB, 10_000_000).unwrap().0, 10 * MIB);
+        // Outside the plan: no valid length.
+        assert_eq!(part_len(10, 16 * MIB, 1, 0), 0);
+        assert_eq!(part_len(10, 16 * MIB, 1, 2), 0);
+        assert!(plan_parts(0, 16 * MIB).is_err());
     }
 }

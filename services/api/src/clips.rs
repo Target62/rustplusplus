@@ -16,13 +16,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use csl_contracts::api::{
-    DownloadUrl, MAX_THUMBNAIL_BYTES, Page, RegisterClipRequest, THUMBNAIL_CONTENT_TYPE,
+    DownloadUrl, MAX_THUMBNAIL_BYTES, Page, PageQuery, RegisterClipRequest, THUMBNAIL_CONTENT_TYPE,
     ThumbnailUploadRequest,
 };
 use csl_contracts::clip::{ClipMetadata, MatchContext, UploadStatus};
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource};
 use csl_contracts::ids::{ClipId, MatchId, TournamentId, UserId};
-use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -392,17 +391,11 @@ async fn fetch_clip_by_sha(
     row.as_ref().map(clip_from_row).transpose()
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    cursor: Option<String>,
-    limit: Option<u32>,
-}
-
 /// `GET /v1/clips`
 pub async fn list(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(q): Query<ListQuery>,
+    Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<Page<ClipMetadata>>> {
     let limit = page::limit(q.limit);
     let (cur_ts, cur_id) = page::decode_i64(q.cursor.as_deref())?;

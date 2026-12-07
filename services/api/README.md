@@ -70,7 +70,7 @@ the same device flow.
 | `CSL_ACCESS_TTL_S` / `CSL_REFRESH_TTL_S` | no | 900 / 5184000 | Token lifetimes (15 min / 60 days) |
 | `CSL_MAX_CLIP_BYTES` | no | 4 GiB | Max clip size |
 | `CSL_USER_QUOTA_BYTES` | no | 50 GiB | Per-user storage quota (uploaded + in-flight) |
-| `CSL_PART_SIZE_BYTES` | no | 16 MiB | Preferred multipart part size (min 5 MiB; raised automatically to stay <= 10 000 parts) |
+| `CSL_PART_SIZE_BYTES` | no | 16 MiB | Preferred multipart part size (5 MiB..=5 GiB, rounded up to whole MiB; raised automatically to stay <= 10 000 parts) |
 | `CSL_PRESIGN_TTL_S` | no | 900 | Presigned PUT lifetime (1..=900) |
 | `CSL_RL_AUTH_IP_PER_MIN` | no | 60 | Per-IP limit on public auth endpoints |
 | `CSL_RL_PRESIGN_USER_PER_MIN` | no | 120 | Per-user limit on part presigning |

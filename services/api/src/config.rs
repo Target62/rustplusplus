@@ -470,8 +470,8 @@ impl Config {
         if url.path() != "/" && !url.path().is_empty() {
             bail!("CSL_PUBLIC_BASE_URL must not contain a path");
         }
-        if self.default_part_size < MIN_PART_SIZE {
-            bail!("CSL_PART_SIZE_BYTES must be at least 5 MiB");
+        if self.default_part_size < MIN_PART_SIZE || self.default_part_size > 5 * GIB {
+            bail!("CSL_PART_SIZE_BYTES must be 5 MiB..=5 GiB (the S3/R2 part size limits)");
         }
         if self.presign_ttl_s == 0 || self.presign_ttl_s > MAX_PRESIGN_TTL_S {
             bail!("CSL_PRESIGN_TTL_S must be 1..=900");

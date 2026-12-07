@@ -43,21 +43,16 @@ fn rank(r: Role) -> u8 {
     }
 }
 
-pub fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Player => "player",
-        Role::Editor => "editor",
-        Role::Admin => "admin",
-    }
+/// `user_roles.role` (names from csl-contracts, [`crate::wire`]).
+pub fn role_str(r: Role) -> String {
+    crate::wire::as_wire(&r)
 }
 
 pub fn parse_roles(names: &[String]) -> Vec<Role> {
     let mut roles = vec![Role::Player];
     for n in names {
-        let r = match n.as_str() {
-            "editor" => Role::Editor,
-            "admin" => Role::Admin,
-            _ => continue,
+        let Some(r) = crate::wire::from_wire::<Role>(n) else {
+            continue;
         };
         if !roles.contains(&r) {
             roles.push(r);
