@@ -251,6 +251,53 @@ async fn restored_engine_uses_the_configured_max_event_age() {
     assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
 }
 
+/// T2.21: a snapshot written before `restore_with_config` existed (pinned fixture of the
+/// engine's own tests, stored config with the old defaults) is restored under the deployment's
+/// config: `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` takes effect, and the stats expose the new
+/// `expired_matches` / `state` fields.
+#[tokio::test]
+async fn old_snapshot_restores_under_the_deployment_config() {
+    let app = TestApp::spawn().await;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/snapshot_v1_2026-12-07.json")).unwrap();
+    let sid = csl_contracts::ids::ServerId(uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO highlight_engine_snapshots (server_id, snapshot, taken_at) VALUES ($1,$2,$3)",
+    )
+    .bind(sid.0)
+    .bind(&fixture["snapshot"])
+    .bind(now_ms())
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let mut cfg = csl_highlights::EngineConfig::default();
+    cfg.ingest.max_event_age_ms = 60_000;
+    let sink = EngineSink::new(app.db.clone(), cfg).unwrap();
+    sink.restore().await.unwrap();
+    assert_eq!(sink.engine_count(), 1);
+
+    let old = aged(kill(2, Some("m1"), P1, P2), 120_000);
+    let ids = std::collections::HashMap::new();
+    sink.process(csl_api::highlights::SinkBatch {
+        server_id: sid,
+        events: std::slice::from_ref(&old),
+        match_ids: &ids,
+        now_ms: now_ms(),
+    })
+    .await;
+    let s = sink.stats().unwrap();
+    assert_eq!(s.max_event_age_ms, 60_000);
+    assert_eq!(s.totals.ignored_stale, 1, "{s:?}");
+    assert_eq!(s.expired_matches, Some(0));
+    assert_eq!(s.state.expect("state summary").servers, 1);
+    sqlx::query("DELETE FROM highlight_engine_snapshots WHERE server_id = $1")
+        .bind(sid.0)
+        .execute(&app.db)
+        .await
+        .unwrap();
+}
+
 #[test]
 fn max_event_age_env_is_validated() {
     let base = |extra: &[(&str, &str)]| {

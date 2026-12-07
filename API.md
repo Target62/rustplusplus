@@ -37,7 +37,7 @@ Cursor pagination: `PageQuery` `?cursor=&limit=` (default 50, max 200) → `Page
 
 | Method & path | Auth | Request → Response |
 |---|---|---|
-| `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 otherwise; no `/v1`) |
+| `GET /health`, `GET /health/ready` | public | `Health` `{status:"ok"}` (ready checks DB; 503 with `Retry-After: 5` otherwise; no `/v1`) |
 | `GET /v1/time` | public | → `ServerTime` |
 | `POST /v1/auth/device` | public, IP-limited | → `DeviceAuthStart` |
 | `GET /auth/steam/start?user_code=` (also `GET /auth/steam/deny`) | public (browser) | HTML confirmation page (code, request age, requester IP/app, different-network warning); sets the `__Host-csl_csrf` cookie. Never changes state |
@@ -108,7 +108,7 @@ Admin (`editor` or `admin` role):
 | `PUT /v1/admin/collections/{id}/items` | editor | `ReorderCollectionRequest {clip_ids}` (a permutation of the current items, else 400) → `CollectionDetail` |
 | `DELETE /v1/admin/collections/{id}/items/{clip_id}` | editor | 204 (positions renumbered, order kept); 404 not in collection |
 | `GET /v1/admin/storage` | admin | → `StorageAnalytics` (T2.15, additive: `sha256_pending` = uploaded clips awaiting sha256 verification, `sha256_oldest_pending_at` = the oldest one's `uploaded_at`, Unix ms, omitted when none; F-58: `maintenance_job_panics` = maintenance job runs that panicked since the process started, process-local) |
-| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local (F-08d); 404 when no engine is attached |
+| `GET /v1/admin/stats/telemetry` | admin | → `TelemetryEngineStats` (T2.15, F-34): highlight-engine counters per game server and totals (`received`, `accepted`, `ignored_clock`, `ignored_stale`, `ignored_late`, `ignored_duplicate`, `ignored_outside_match`, `pending`) and the engine's `max_event_age_ms` (`CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`); T2.21, additive and optional: `expired_matches` (matches and scrim sessions closed after `match_idle_timeout_ms` without an event, summed over engines) and `state` (retained engine state summed over engines: `servers`, `matches`, `ended_matches`, `scrims`, `players`, `pending`, `buffered`, `dedupe_ids`, `bound_match_ids`, `floors`; unbounded growth with no traffic means a leak). `ignored_stale` counts events older than that window at receive time (their highlights are lost; a dropped `match_started` loses the match); every increase is also logged at warn. Process-local (F-08d); 404 when no engine is attached |
 | `GET /v1/admin/servers`, `POST /v1/admin/servers` | admin (POST: recent login) | → `[GameServerInfo]`; `RegisterServerRequest` (strict `region`) → 201 `ServerSecret` (secret shown once) |
 | `POST /v1/admin/servers/{id}/rotate` | admin, recent login | → `ServerSecret`; the previous secret stays valid for `CSL_SECRET_ROTATION_GRACE_S` (900 s); `active` is unchanged (SEC-028) |
 | `DELETE /v1/admin/servers/{id}` | admin | 204 deactivate |

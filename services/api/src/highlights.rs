@@ -17,8 +17,9 @@
 //! * **Health (F-34).** Events the engine drops for their timestamps are counted in
 //!   `EngineStats::ignored_clock` / `ignored_stale` (older than `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS`,
 //!   default 10 min, at receive time). Every increase is logged at `warn` with the server, and
-//!   [`HighlightSink::stats`] feeds `GET /v1/admin/stats/telemetry`. A restored snapshot keeps
-//!   its stored engine config except `max_event_age_ms`, which always follows the environment.
+//!   [`HighlightSink::stats`] feeds `GET /v1/admin/stats/telemetry`. A restored snapshot is
+//!   loaded with the deployment's engine config (`HighlightEngine::restore_with_config`), so
+//!   the environment wins over whatever config the snapshot was taken with.
 //! * **Output.** Only `Finalized` highlights are stored (`highlights`, server-authored per
 //!   ADR-0014: kinds, score, window, event ids, player SteamID, match, round) and pushed as
 //!   `HighlightDetected` to the owning user (looked up by SteamID). A player without an account
@@ -27,7 +28,9 @@
 
 use crate::state::{AppState, now_ms};
 use async_trait::async_trait;
-use csl_contracts::api::{HighlightEngineCounters, ServerEngineCounters, TelemetryEngineStats};
+use csl_contracts::api::{
+    EngineStateSummary, HighlightEngineCounters, ServerEngineCounters, TelemetryEngineStats,
+};
 use csl_contracts::highlight::Highlight;
 use csl_contracts::ids::{MatchId, ServerId, UserId};
 use csl_contracts::realtime::ServerMessage;
@@ -144,19 +147,6 @@ fn warn_on_clock_drops(server: ServerId, before: (u64, u64), after: &EngineStats
     }
 }
 
-/// Override `config.ingest.max_event_age_ms` of a stored snapshot (JSON) with `max_age`, so the
-/// environment wins over the value the snapshot was taken with. A snapshot without that field
-/// (other format) is left untouched; `from_snapshot` then validates it as usual.
-fn override_max_event_age(snap: &mut serde_json::Value, max_age: i64) {
-    if let Some(v) = snap
-        .get_mut("config")
-        .and_then(|c| c.get_mut("ingest"))
-        .and_then(|i| i.get_mut("max_event_age_ms"))
-    {
-        *v = serde_json::Value::from(max_age);
-    }
-}
-
 impl EngineSink {
     pub fn new(db: PgPool, cfg: EngineConfig) -> Result<Self, csl_highlights::ConfigError> {
         // Fail at startup, not on the first batch, if the engine config is invalid.
@@ -201,12 +191,14 @@ impl EngineSink {
         for row in rows {
             let server = ServerId(row.try_get("server_id")?);
             let taken_at: i64 = row.try_get("taken_at")?;
-            let mut snap: serde_json::Value = row.try_get("snapshot")?;
-            override_max_event_age(&mut snap, self.cfg.ingest.max_event_age_ms);
+            let snap: serde_json::Value = row.try_get("snapshot")?;
+            // The deployment's whole engine config wins over the one stored in the snapshot
+            // (tuning changes, `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` included, apply after a restart).
             let engine = match serde_json::from_value::<EngineSnapshot>(snap)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
-                    HighlightEngine::from_snapshot(s).map_err(|e: SnapshotError| e.to_string())
+                    HighlightEngine::restore_with_config(s, self.cfg.clone())
+                        .map_err(|e: SnapshotError| e.to_string())
                 }) {
                 Ok(e) => e,
                 Err(e) => {
@@ -328,6 +320,23 @@ impl HighlightSink for EngineSink {
                 counters: counters(s.engine.stats(), s.engine.pending_count()),
             })
             .collect();
+        let mut expired_matches = 0u64;
+        let mut state = EngineStateSummary::default();
+        for s in g.values() {
+            expired_matches += s.engine.stats().expired_matches;
+            let c = s.engine.state_counts();
+            let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+            state.servers += n(c.servers);
+            state.matches += n(c.matches);
+            state.ended_matches += n(c.ended_matches);
+            state.scrims += n(c.scrims);
+            state.players += n(c.players);
+            state.pending += n(c.pending);
+            state.buffered += n(c.buffered);
+            state.dedupe_ids += n(c.dedupe_ids);
+            state.bound_match_ids += n(c.bound_match_ids);
+            state.floors += n(c.floors);
+        }
         drop(g);
         servers.sort_by_key(|s| s.server_id);
         let mut totals = HighlightEngineCounters::default();
@@ -346,6 +355,8 @@ impl HighlightSink for EngineSink {
             max_event_age_ms: self.cfg.ingest.max_event_age_ms,
             totals,
             servers,
+            expired_matches: Some(expired_matches),
+            state: Some(state),
         })
     }
 
