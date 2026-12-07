@@ -103,17 +103,17 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ P-H4 Recorder per-frame encode latency histogram in RecorderStatus (Agent 02; needs a contract field — shape proposed in AGENT-02 report 2026-12-07)
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
 - ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
-- ☐ F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
+- ▶ (T2.16; store.rs switch later by Agent 08) F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
 - ☐ F-56 Agent 05: csl-telemetry (and tests/integration, tools/perf) → reqwest 0.13
-- ☐ F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
-- ☐ F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
-- ☐ F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
-- ☐ P-H5 Highlights: prune ended-match state (Agent 04)
+- ▶ (T2.19) F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
+- ▶ (T2.17 backend part) F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
+- ▶ (T2.17) F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
+- ▶ (T2.18) P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
 - ▶ (T2.13c) P-H8 Home screen infinite CSS animations ~15 % core in software-GL Chromium — reduce; confirm on WebView2 (F-36) (Agent 07)
 - ⛔ P-WIN Run docs/perf/windows-benchmark-plan.md on NVIDIA/AMD/Intel hardware (human: hardware)
-- ☐ F-50 Uploader: typed `limit_bytes`/`tier` on UploadFailure; expose capacity-wait next-retry time in QueueEntry; auto-retry honours Retry-After for `daily_upload_cap`; decide auto re-queue of auth-failed uploads after re-login (Agent 06)
-- ☐ F-51 Backend: optional `sha256_verification=` filter on /v1/admin/highlights (Agent 08)
+- ▶ (T2.16) F-50 Uploader: typed `limit_bytes`/`tier` on UploadFailure; expose capacity-wait next-retry time in QueueEntry; auto-retry honours Retry-After for `daily_upload_cap`; decide auto re-queue of auth-failed uploads after re-login (Agent 06)
+- ▶ (T2.17 backend, T2.19 admin UI) F-51 Backend: optional `sha256_verification=` filter on /v1/admin/highlights (Agent 08)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
