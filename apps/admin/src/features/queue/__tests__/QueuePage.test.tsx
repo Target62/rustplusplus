@@ -279,3 +279,46 @@ describe('QueuePage: CSL brand', () => {
     );
   });
 });
+
+describe('QueuePage: content-hash verification badges (F-40)', () => {
+  const mixed = [
+    { ...item(1, 'Verified clip'), sha256_verification: 'verified' as const },
+    { ...item(2, 'Pending clip'), sha256_verification: 'pending' as const },
+    item(3, 'Old backend clip'), // no field: pending
+    { ...item(4, 'Errored clip'), sha256_verification: 'error' as const },
+  ];
+  const queue = (c: Call) =>
+    c.path === '/v1/admin/highlights'
+      ? jsonResponse(200, { items: mixed, next_cursor: null })
+      : undefined;
+  const rowOf = (title: string) => {
+    const row = screen.getByText(title).closest('tr, li');
+    if (!(row instanceof HTMLElement)) throw new Error(`no row for ${title}`);
+    return row;
+  };
+
+  it('table: a check for verified, "unverified" for pending, absent and error', async () => {
+    renderSignedIn(<QueuePage />, { roles: ['player', 'editor'], handler: handler(queue) });
+    await screen.findByText('Verified clip');
+    const v = rowOf('Verified clip').querySelector('.integrity');
+    expect(v).toHaveClass('integrity-verified');
+    expect(v).toHaveTextContent('Hash verified');
+    for (const t of ['Pending clip', 'Old backend clip', 'Errored clip']) {
+      expect(within(rowOf(t)).getByText('Hash unverified')).toHaveClass('integrity-unverified');
+    }
+  });
+
+  it('grid shows the same badges', async () => {
+    renderSignedIn(<QueuePage />, {
+      roles: ['player', 'editor'],
+      handler: handler(queue),
+      route: '/?view=grid',
+    });
+    await screen.findByText('Verified clip');
+    expect(rowOf('Verified clip').tagName).toBe('LI');
+    expect(rowOf('Verified clip').querySelector('.integrity-verified')).not.toBeNull();
+    expect(
+      within(rowOf('Errored clip')).getByText('Hash unverified (check failed)'),
+    ).toBeInTheDocument();
+  });
+});

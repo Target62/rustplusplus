@@ -24,6 +24,7 @@ import {
   PageHeader,
   ScoreBadge,
   SkeletonRows,
+  IntegrityBadge,
   StatusBadge,
   VerifiedBadge,
 } from '../../components/ui';
@@ -376,7 +377,10 @@ function ClipTable({
                   {formatWhen(item.clip.created_at)}
                 </td>
                 <td>
-                  <StatusBadge status={item.review_status} />
+                  <span className="status-stack">
+                    <StatusBadge status={item.review_status} />
+                    <IntegrityBadge state={item.sha256_verification} compact />
+                  </span>
                 </td>
                 <td>{assignee ?? <span className="muted">Unassigned</span>}</td>
                 <td className="col-actions">
@@ -436,6 +440,7 @@ function ClipGrid({
                 {m.round ? ` · ${m.round}` : ''}
               </span>
               <KindChips kinds={item.clip.highlight?.kinds ?? []} max={2} />
+              <IntegrityBadge state={item.sha256_verification} />
               <div className="card-foot">
                 <StatusBadge status={item.review_status} />
                 <VerifiedBadge verified={item.verified} />

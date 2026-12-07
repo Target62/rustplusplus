@@ -124,6 +124,13 @@ try {
     await page.waitForTimeout(400);
     await shot(page, '16-clip-deep-link');
 
+    // F-40: a clip whose upload failed the server's SHA-256 check (fixture world.quarantined)
+    await page.goto(`${BASE}/clips/01920c11-0000-7000-8000-000000000bad`);
+    await page.getByRole('heading', { name: 'Review' }).waitFor();
+    await page.locator('.format-banner img').evaluate((img) => img.decode());
+    await page.waitForTimeout(400);
+    await shot(page, '19-clip-quarantined');
+
     await page.goto(`${BASE}/?sort=score`);
     await page.locator('table.data-table tbody tr').first().waitFor();
     await page.locator('table.data-table tbody tr').nth(1).hover();
