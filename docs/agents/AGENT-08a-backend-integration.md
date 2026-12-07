@@ -587,3 +587,42 @@ reqwest 0.12 still via csl-telemetry, tests/integration, tools/perf; `store.rs` 
 
 ### Recommended next steps
 Consolidate HTTP clients/in-memory stores (Agent 06); ADR for m-9; alerts on `sha256_oldest_pending_at` age and on `ignored_stale` growth.
+
+## 2026-12-07 — T2.17 backend: F-51, F-53, F-58
+
+### Tasks completed
+* **F-51**: `GET /v1/admin/highlights?sha256_verification=pending|verified|mismatch|error`. Values are the `Sha256Verification` serde names (parsed through `wire::from_wire`, so the contract enum stays the source of truth). Anything else, including `unknown` and wrong case, is 400 `validation_failed` with an extra body field `field: "sha256_verification"`. `mismatch` is always empty in the queue because quarantined clips are excluded. Documented in API.md.
+* **F-53**: `audio_tracks` is stored in the `metadata` JSONB column, so `AudioTrackInfo.sources` already round-tripped; proven by a test across register response, `GET /v1/clips/{id}`, `GET /v1/clips`, `GET /v1/admin/clips/{id}` and the queue (absent `sources` stays absent, never `null`). New additive field `AdminClipItem.contains_private_audio` (true when `tracks_may_contain_private_audio`, derived at read time from stored metadata so it also covers older clips; omitted when false). Registration logs a warn (`clip_id`, `user_id`).
+  * **Choice, no rejection:** ADR-0013 and its amendment define no server-side `private_audio` error. Voice/Mic tracks are allowed in uploads when the user opts in ("upload voice tracks"), and that opt-in is not visible to the server. The gate is client-side, checked on the remuxed file. A 409/422 would therefore break legitimate opted-in uploads and invent an API code. So: record, log, flag to staff.
+* **F-58 (backend)**: no metrics stack exists, so `GET /v1/admin/storage` gained `maintenance_job_panics` (`maintenance::job_panics()`), next to the existing `sha256_pending` / `sha256_oldest_pending_at`. The F-34 `ignored_*` counters were already exported at `GET /v1/admin/stats/telemetry` (T2.15), so nothing new was needed there. Recommended alert thresholds are in `services/api/README.md` ("Monitoring and alert thresholds"): oldest pending age warn > 10 min / page > 30 min; any job panic warns, 3 or more per hour pages; any `ignored_stale` increase warns, page above 1 % of `received` over 15 min; `ignored_clock` sustained increase warns.
+* csl-storage helper switch: skipped as instructed.
+
+### Files created/modified
+* `crates/csl-contracts/src/api.rs` (additive, see below)
+* `tests/integration/src/contract_cases.rs`, `tests/integration/tests/contract_props.rs` (one-line `contains_private_audio: false` in struct literals, see Dependencies)
+* `services/api/src/admin.rs`, `services/api/src/clips.rs`
+* `services/api/tests/t217_backend.rs` (new, 4 tests)
+* `API.md`, `services/api/README.md`
+
+### Contract changes (additive only, all `#[serde(default)]`)
+* `AdminClipItem.contains_private_audio: bool` (`skip_serializing_if` false, so golden fixtures are unchanged).
+* `StorageAnalytics.maintenance_job_panics: u64`.
+No fixtures regenerated. Lead: note these under ADR-0011 / the ADR-0013 amendment in DECISIONS.md (I do not edit it).
+
+### Tests performed
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: finished, no warnings.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5182 cargo test --workspace` (own moto, stopped afterwards): 428 passed, 0 failed, 8 ignored across 43 test binaries with results. New: `t217_backend` 4 passed (filter values, bad values 400 + `field` + 403 for players, sources round trip + flag across 4 clip shapes, storage counters).
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: `findings reproduced: 0`, `ok`, `1 passed`; it dropped `csl_qa_e2e` itself.
+* Leftover databases `csl_a08_*` (8) and `csl_qa_verify` were already present with no active connections; I did not create or drop them (my runs dropped their own).
+
+### Outstanding issues
+* `maintenance_job_panics` is process-local and resets on restart; alert on increase, not absolute value. No test forces a panic through the new field (the m-4 test in `t215_backend.rs` covers `job_panics()`; the field is a direct read).
+
+### Dependencies on other agents
+* Agent 01 / lead: contract fields above; tests/integration literals (Agent 10/12 area) were edited by me because the new struct fields otherwise break compilation of the workspace. Please accept or redo.
+* Agent 09 (admin UI): query param is exactly `sha256_verification`; may show a badge from `contains_private_audio` (absent = false); `maintenance_job_panics` on storage stats (F-57).
+* Agent 13 (ops): wire the thresholds in services/api/README.md into alerting.
+
+### Recommended next steps
+Mark F-51 and F-53 done and F-58 backend part done; Agent 06 csl-storage helper switch (F-55); admin UI for the new flag.
