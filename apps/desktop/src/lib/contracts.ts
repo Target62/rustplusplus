@@ -181,6 +181,27 @@ export interface RecorderStatus {
    * older; `unknown` is a mode from a newer recorder.
    */
   game_audio_mode?: GameAudioMode | null;
+  /**
+   * P-H4: per-frame encode latency distribution over the rolling 10 s window (same measurement
+   * as `encode_latency_us`, which stays the smoothed mean). Omitted when no frame was encoded in
+   * the window or the recorder is older.
+   */
+  encode_latency_histogram?: LatencyHistogram | null;
+}
+
+/**
+ * P-H4: a latency distribution in microseconds. Percentiles are nearest-rank, possibly rounded up
+ * to the producer's bucket bound; `max_us` is exact. Producers guarantee
+ * `p50_us <= p95_us <= p99_us <= max_us` and `samples >= 1`; anything else is shown as
+ * unavailable.
+ */
+export interface LatencyHistogram {
+  p50_us: number;
+  p95_us: number;
+  p99_us: number;
+  max_us: number;
+  /** Encoded frames in the rolling 10 s window. */
+  samples: number;
 }
 
 export type GameAudioMode = 'process_loopback' | 'system_loopback' | 'unavailable' | 'unknown';

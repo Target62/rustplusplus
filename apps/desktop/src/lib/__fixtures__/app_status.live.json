@@ -44,6 +44,13 @@
     "buffered_ms": 96400,
     "capture_height": 1440,
     "capture_width": 2560,
+    "encode_latency_histogram": {
+      "max_us": 7350,
+      "p50_us": 1790,
+      "p95_us": 3120,
+      "p99_us": 4010,
+      "samples": 1437
+    },
     "encode_latency_us": 1850,
     "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
     "fps_actual": 143.8000030517578,

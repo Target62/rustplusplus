@@ -119,6 +119,33 @@ describe('Settings form', () => {
     expect(screen.getByText('Running')).toBeInTheDocument();
     expect(screen.getByText('0 since the app started')).toBeInTheDocument();
   });
+
+  it('shows encode latency percentiles in the About recorder details (P-H4)', async () => {
+    render(<Settings section="about" />);
+    const term = await screen.findByText('Encode latency');
+    const row = term.closest('div');
+    if (!row) throw new Error('Encode latency row not found');
+    // Live fixture: p50 1_790 / p95 3_120 / p99 4_010 µs.
+    expect(within(row).getByRole('definition')).toHaveTextContent(
+      'p50 1.8 ms · p95 3.1 ms · p99 4.0 ms',
+    );
+
+    const s = statusStore.get();
+    if (!s) throw new Error('status not loaded');
+    // No frame encoded in the window (or an older recorder): the field is omitted.
+    const withoutHistogram = { ...s.recorder };
+    delete withoutHistogram.encode_latency_histogram;
+    act(() => emitEvent('app://status', { ...s, recorder: withoutHistogram }));
+    await waitFor(() => expect(within(row).getByRole('definition')).toHaveTextContent('—'));
+
+    // A stale histogram from a disconnected recorder is not shown.
+    act(() => emitEvent('app://status', { ...s, recorder_connected: false }));
+    await waitFor(() => expect(within(row).getByRole('definition')).toHaveTextContent('—'));
+    act(() => emitEvent('app://status', s));
+    await waitFor(() =>
+      expect(within(row).getByRole('definition')).toHaveTextContent('p50 1.8 ms'),
+    );
+  });
 });
 
 /** Push a status as the core does when the recorder reports a new game audio mode. */

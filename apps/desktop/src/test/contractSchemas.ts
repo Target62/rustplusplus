@@ -170,25 +170,41 @@ export const clientMessageS = tagged({
 
 // ---------------------------------------------------------------- recorder / status
 
+export const recorderState = lit('idle', 'waiting_for_target', 'buffering', 'error');
+export const gameAudioMode = lit('process_loopback', 'system_loopback', 'unavailable', 'unknown');
+export const audioSourceStatusS = obj({
+  role: audioRole,
+  level_db: num,
+  peak_db: num,
+  drift_ppm: num,
+  connected: bool,
+});
+export const latencyHistogramS = obj({
+  p50_us: int,
+  p95_us: int,
+  p99_us: int,
+  max_us: int,
+  samples: int,
+});
+
+export const recorderStatusS = obj({
+  state: recorderState,
+  encoder: nullable(str),
+  capture_width: int,
+  capture_height: int,
+  fps_actual: num,
+  frames_dropped: int,
+  buffered_ms: int,
+  buffered_bytes: int,
+  encode_latency_us: int,
+  target_process: nullable(str),
+  audio: arr(audioSourceStatusS),
+  game_audio_mode: opt(nullable(gameAudioMode)),
+  encode_latency_histogram: opt(nullable(latencyHistogramS)),
+});
+
 export const appStatus = obj({
-  recorder: obj({
-    state: lit('idle', 'waiting_for_target', 'buffering', 'error'),
-    encoder: nullable(str),
-    capture_width: int,
-    capture_height: int,
-    fps_actual: num,
-    frames_dropped: int,
-    buffered_ms: int,
-    buffered_bytes: int,
-    encode_latency_us: int,
-    target_process: nullable(str),
-    audio: arr(
-      obj({ role: audioRole, level_db: num, peak_db: num, drift_ppm: num, connected: bool }),
-    ),
-    game_audio_mode: opt(
-      nullable(lit('process_loopback', 'system_loopback', 'unavailable', 'unknown')),
-    ),
-  }),
+  recorder: recorderStatusS,
   recorder_connected: bool,
   signed_in: bool,
   realtime_connected: bool,

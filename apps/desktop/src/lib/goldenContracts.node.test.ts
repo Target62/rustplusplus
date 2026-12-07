@@ -85,6 +85,12 @@ const MIRRORED: [RegExp, Validator][] = [
   [/^api\/register_clip_request(_\w+)?\.json$/, S.registerClipRequestS],
   [/^api\/role_\w+\.json$/, S.role],
   [/^api\/token_pair\.json$/, S.tokenPairS],
+  // recorder/ types the desktop mirrors inside AppStatus.recorder (not the IPC envelopes)
+  [/^recorder\/status_\w+\.json$/, S.recorderStatusS],
+  [/^recorder\/latency_histogram\.json$/, S.latencyHistogramS],
+  [/^recorder\/audio_source_status\.json$/, S.audioSourceStatusS],
+  [/^recorder\/game_audio_mode_\w+\.json$/, S.gameAudioMode],
+  [/^recorder\/state_\w+\.json$/, S.recorderState],
   // telemetry/ enums the desktop mirrors
   [/^telemetry\/region_\w+\.json$/, S.region],
   [/^telemetry\/team_format_\w+\.json$/, S.teamFormat],
@@ -92,14 +98,17 @@ const MIRRORED: [RegExp, Validator][] = [
 
 /** Golden files the desktop UI deliberately has no TypeScript mirror for. */
 const NOT_MIRRORED: [RegExp, string][] = [
-  [/^recorder\//, 'recorder IPC: core <-> csl-recorder only (Rust on both ends)'],
+  [/^recorder\//, 'recorder IPC envelopes: core <-> csl-recorder only (Rust on both ends)'],
   [/^time\//, 'clock mapping: recorder/core only'],
   [/^telemetry\//, 'game-server telemetry: backend only (ADR-0012)'],
   [
     /^api\/(complete_upload_request|completed_part|create_upload_\w+|presign\w*|presigned_part|refresh_request|device_token_request|server_time|telemetry_ack|page_clips_with_cursor|page_empty_last)\.json$/,
     'upload / auth / paging plumbing used only by the Rust core (csl-uploader, csl-api-client)',
   ],
-  [/^api\/(admin_clip_item_\w+|sha256_verification_\w+)\.json$/, 'staff API: apps/admin only'],
+  [
+    /^api\/(admin_clip_item_\w+|sha256_verification_\w+|file_audio_check_\w+)\.json$/,
+    'staff API: apps/admin only (file_audio_check is staff-only, SEC-305)',
+  ],
   [/^realtime\/client_unknown\.json$/, 'the desktop never receives client messages'],
 ];
 

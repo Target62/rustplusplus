@@ -51,7 +51,7 @@ import type {
   RateControl,
   VideoCodec,
 } from '../lib/contracts';
-import { formatBytes, formatDuration, formatKbps } from '../lib/format';
+import { formatBytes, formatDuration, formatKbps, formatLatencyHistogram } from '../lib/format';
 import { FALLBACK_HELP, FALLBACK_LABEL, gameAudioModeLabel } from '../lib/gameAudio';
 import { LIMITS, validateSettings, type FieldErrors } from '../lib/settingsValidation';
 import { navigate } from '../router';
@@ -1504,6 +1504,14 @@ function AboutSection() {
             <dd>
               {gameAudioModeLabel(
                 status?.recorder_connected ? status.recorder.game_audio_mode : null,
+              )}
+            </dd>
+          </div>
+          <div>
+            <dt>Encode latency</dt>
+            <dd className="tabular">
+              {formatLatencyHistogram(
+                status?.recorder_connected ? status.recorder.encode_latency_histogram : null,
               )}
             </dd>
           </div>
