@@ -67,6 +67,41 @@ describe('Uploads: reasons and capacity waits (F-35)', () => {
   });
 });
 
+describe('uploads queued by another account (SEC-302)', () => {
+  it('says so and offers Cancel, not Resume', async () => {
+    teardown = await setupApp('live');
+    render(<Uploads />);
+    await screen.findByText('Headshot from 212 m');
+    await act(async () => {
+      await api.pauseUpload(FAILED);
+      bumpLibrary();
+    });
+    // What the core pushes for an upload held after another account signed in.
+    act(() => {
+      emitEvent('app://upload-detail', {
+        clip_id: FAILED,
+        waiting_for_capacity: false,
+        reason: 'other_account',
+        http_status: null,
+        retryable: false,
+        retry_after_at: null,
+        next_retry_at: null,
+        limit_bytes: null,
+        tier: null,
+      });
+    });
+    const resume = await screen.findByRole('button', {
+      name: /Resume upload \(not available: queued by another account\)/,
+    });
+    expect(resume).toBeDisabled();
+    const r = row('Headshot from 212 m');
+    expect(within(r).getByText('Another account')).toBeInTheDocument();
+    expect(within(r).getByText(/queued while another account was signed in/)).toBeInTheDocument();
+    expect(within(r).queryByRole('button', { name: /Retry upload/ })).not.toBeInTheDocument();
+    expect(within(r).getByRole('button', { name: 'Cancel upload' })).toBeEnabled();
+  });
+});
+
 describe('clip_quarantined while the app runs (F-41)', () => {
   it('marks the clip, keeps a note on it and tells the player', async () => {
     teardown = await setupApp('live');

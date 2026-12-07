@@ -17,6 +17,10 @@ export type UploadIssueKind =
   | 'quarantined'
   /** The session ended while uploading (logout, revocation). */
   | 'signed_out'
+  /** SEC-302: queued while another account was signed in; it never uploads into this one. */
+  | 'other_account'
+  /** SEC-302: queued by an older build (owner not recorded); held until the player resumes it. */
+  | 'owner_unknown'
   /** A reason this build does not know. */
   | 'unknown_reason'
   /** No reason: network or server trouble. */
@@ -125,6 +129,34 @@ export function describeUpload(
   detail: UploadDetail | undefined,
   now: number = Date.now(),
 ): UploadIssue | null {
+  // SEC-302: the core holds uploads that the signed-in account did not queue, whatever
+  // their status was.
+  if (status.type !== 'uploaded' && detail?.reason === 'other_account') {
+    return {
+      kind: 'other_account',
+      waiting: false,
+      label: 'Another account',
+      message:
+        'This upload was queued while another account was signed in, so it will not upload to ' +
+        'your account. Cancel it, then upload the clip again to send it with your account.',
+      canRetry: false,
+      tone: 'warn',
+      details: null,
+    };
+  }
+  if (status.type !== 'uploaded' && detail?.reason === 'owner_unknown') {
+    return {
+      kind: 'owner_unknown',
+      waiting: false,
+      label: 'Paused',
+      message:
+        'This upload was queued by an earlier version of CSL Capture, which did not record the ' +
+        'account. It waits for you: resume it to upload it to your account, or cancel it.',
+      canRetry: true,
+      tone: 'info',
+      details: null,
+    };
+  }
   if ((status.type === 'queued' || status.type === 'uploading') && detail?.waiting_for_capacity) {
     return capacity(detail.next_retry_at, now);
   }

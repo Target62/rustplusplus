@@ -293,6 +293,34 @@ describe('describeUpload: limit, tier and the next retry (F-59)', () => {
   });
 });
 
+describe('describeUpload: uploads of another account (SEC-302)', () => {
+  const paused: UploadStatus = { type: 'paused' };
+
+  it('says a held upload belongs to another account and offers no resume', () => {
+    for (const status of [paused, failed('backend: unauthorized', true)]) {
+      const issue = describeUpload(status, detail({ reason: 'other_account' }), NOW);
+      expect(issue?.kind).toBe('other_account');
+      expect(issue?.label).toBe('Another account');
+      expect(issue?.message).toMatch(/queued while another account was signed in/);
+      expect(issue?.message).toMatch(/will not upload to your account/);
+      expect(issue?.canRetry).toBe(false);
+      expect(issue?.waiting).toBe(false);
+    }
+  });
+
+  it('lets the player resume an upload of an older build whose account is unknown', () => {
+    const issue = describeUpload(paused, detail({ reason: 'owner_unknown' }), NOW);
+    expect(issue?.kind).toBe('owner_unknown');
+    expect(issue?.canRetry).toBe(true);
+    expect(issue?.message).toMatch(/resume it to upload it to your account, or cancel it/);
+  });
+
+  it('keeps a plain pause without a note', () => {
+    expect(describeUpload(paused, detail({}), NOW)).toBeNull();
+    expect(describeUpload(paused, undefined, NOW)).toBeNull();
+  });
+});
+
 describe('retryWhen', () => {
   it('phrases near, same-day and later times', () => {
     expect(retryWhen(NOW + 20_000, NOW)).toBe('shortly');
