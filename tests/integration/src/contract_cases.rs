@@ -1131,6 +1131,7 @@ pub fn all_cases() -> Vec<Case> {
             assigned_editor_name: None,
             sha256_verification: Sha256Verification::Verified,
             quarantined_at: None,
+            contains_private_audio: false,
         },
     ));
     let mut quarantined = uploaded;
@@ -1150,6 +1151,7 @@ pub fn all_cases() -> Vec<Case> {
             assigned_editor_name: None,
             sha256_verification: Sha256Verification::Mismatch,
             quarantined_at: Some(T0 + 600_000),
+            contains_private_audio: false,
         },
     ));
     for (n, v) in [

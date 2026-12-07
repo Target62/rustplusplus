@@ -572,6 +572,17 @@ pub struct AdminClipItem {
     /// stored bytes; the object was deleted). Omitted when not quarantined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_at: Option<UnixMillis>,
+    /// F-53 (additive, ADR-0013 amendment): the registered audio tracks may carry Voice or
+    /// Microphone audio ([`AudioTrackInfo::may_contain_private_audio`] on any track: a Voice or
+    /// Microphone track, or a Mix whose `sources` are unknown or include them). Staff-visible
+    /// only; the backend records it and never rejects on it (the user may have opted in to
+    /// upload voice tracks). Omitted when `false`; absent from older backends = `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub contains_private_audio: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `POST /v1/admin/clips/{id}/review`
@@ -675,6 +686,10 @@ pub struct StorageAnalytics {
     /// not running (disabled, or failing on every instance): alert on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256_oldest_pending_at: Option<i64>,
+    /// Maintenance job runs that panicked since this API process started (F-58, additive;
+    /// missing reads as 0). Process-local; any increase is worth an alert.
+    #[serde(default)]
+    pub maintenance_job_panics: u64,
 }
 
 /// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game
@@ -1215,6 +1230,7 @@ mod tests {
             assigned_editor_name: None,
             sha256_verification: Sha256Verification::Mismatch,
             quarantined_at: Some(5),
+            contains_private_audio: false,
         };
         let mut v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["sha256_verification"], "mismatch");

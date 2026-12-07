@@ -810,6 +810,7 @@ fn admin_clip_item() -> impl Strategy<Value = AdminClipItem> {
                     assigned_editor_name: None,
                     sha256_verification: sha,
                     quarantined_at,
+                    contains_private_audio: false,
                 }
             },
         )
