@@ -493,7 +493,56 @@ async fn quarantine_from(
     from: &str,
 ) -> Result<bool, sqlx::Error> {
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    // ADR-0018 task 9: the `cq` goes out inside this transaction (a rolled-back quarantine
+    // sends nothing) through the commit helper; a `54000` at commit re-runs the whole body
+    // without notifications, so a full notification queue never stops a quarantine.
+    let Some(keys) = state
+        .bus
+        .transact_owned(&state.db, |mut tx| async move {
+            let r =
+                quarantine_tx(&mut tx, clip, owner, key, size, declared, actual, from, now).await;
+            (tx, r)
+        })
+        .await?
+    else {
+        return Ok(false);
+    };
+
+    if crate::account::delete_queued(state, &keys).await? > 0 {
+        tracing::warn!(clip = %clip, "quarantined object deletion queued for retry");
+    }
+    // `single`: the direct hub call, as always. `postgres`: exactly one delivery path, the
+    // listener's `cq` handler (Decision 2), which reads the owner from the row.
+    let delivered = if state.bus.is_cluster() {
+        0
+    } else {
+        state.hub.send(
+            owner,
+            &ServerMessage::ClipQuarantined {
+                clip_id: clip,
+                reason: REASON_SHA256_MISMATCH.into(),
+            },
+        )
+    };
+    tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
+    Ok(true)
+}
+
+/// The transaction body of [`quarantine_from`]: `Some(object keys queued for deletion)` when
+/// the clip was quarantined, `None` when it no longer qualifies (nothing was written; the
+/// helper commits the empty transaction).
+#[allow(clippy::too_many_arguments)]
+async fn quarantine_tx(
+    tx: &mut crate::cluster::BusTx,
+    clip: ClipId,
+    owner: UserId,
+    key: &str,
+    size: u64,
+    declared: &str,
+    actual: &str,
+    from: &str,
+    now: i64,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
     // Lock order as the collection endpoints: collections first, then their items.
     let collections: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM collections WHERE id IN
@@ -501,7 +550,7 @@ async fn quarantine_from(
          ORDER BY id FOR UPDATE",
     )
     .bind(clip.0)
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.conn())
     .await?;
     let changed = sqlx::query(
         "UPDATE clips SET sha256_verified = 'mismatch', sha256_checked_at = $2,
@@ -515,19 +564,18 @@ async fn quarantine_from(
     .bind(clip.0)
     .bind(now)
     .bind(from)
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await?
     .rows_affected();
     if changed == 0 {
-        tx.rollback().await?;
-        return Ok(false);
+        return Ok(None);
     }
     sqlx::query("DELETE FROM collection_items WHERE clip_id = $1")
         .bind(clip.0)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await?;
     for c in &collections {
-        crate::admin::compact_positions(&mut tx, *c).await?;
+        crate::admin::compact_positions(tx.conn(), *c).await?;
     }
     // SEC-209: the uploader-supplied thumbnail goes with the bytes it claimed to depict.
     let keys = vec![
@@ -543,7 +591,7 @@ async fn quarantine_from(
     .bind(&keys)
     .bind(REASON_SHA256_MISMATCH)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await?;
     // System action (no actor); `owner` is anonymised with the account (SEC-009).
     sqlx::query(
@@ -563,22 +611,11 @@ async fn quarantine_from(
         "thumbnail_deleted": true,
         "collections_removed": collections.iter().map(Uuid::to_string).collect::<Vec<_>>(),
     }))
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await?;
-    tx.commit().await?;
-
-    if crate::account::delete_queued(state, &keys).await? > 0 {
-        tracing::warn!(clip = %clip, "quarantined object deletion queued for retry");
-    }
-    let delivered = state.hub.send(
-        owner,
-        &ServerMessage::ClipQuarantined {
-            clip_id: clip,
-            reason: REASON_SHA256_MISMATCH.into(),
-        },
-    );
-    tracing::info!(clip = %clip, notified_sockets = delivered, "clip quarantined");
-    Ok(true)
+    tx.send(crate::cluster::Message::Cq { clip: clip.0 })
+        .await?;
+    Ok(Some(keys))
 }
 
 // ------------------------------------------------------------------ F-67: file audio recheck
