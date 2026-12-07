@@ -1,8 +1,10 @@
 import {
   HIGHLIGHT_FILTER_TAGS,
   REVIEW_STATUSES,
+  SHA256_FILTER_VALUES,
   type HighlightKindTag,
   type ReviewStatus,
+  type Sha256FilterValue,
 } from '../../api/contracts';
 import type { QueryValue } from '../../api/client';
 
@@ -19,6 +21,8 @@ export interface QueueFilters {
   minScore: number | null;
   status: ReviewStatus | 'all';
   verified: VerifiedFilter;
+  /** Server-side `sha256_verification` filter (T2.15); '' = any. Older servers ignore it. */
+  integrity: Sha256FilterValue | '';
   /** Inclusive UTC dates `YYYY-MM-DD` (sent as `created_from`/`created_to` Unix ms; `to` is exclusive of the next day). */
   from: string;
   to: string;
@@ -35,6 +39,7 @@ export const DEFAULT_FILTERS: QueueFilters = {
   minScore: null,
   status: 'all',
   verified: 'any',
+  integrity: '',
   from: '',
   to: '',
   sort: 'newest',
@@ -65,6 +70,10 @@ export function parseFilters(p: URLSearchParams): QueueFilters {
   if (st && (REVIEW_STATUSES as readonly string[]).includes(st)) f.status = st as ReviewStatus;
   const v = p.get('verified');
   if (v === 'yes' || v === 'no') f.verified = v;
+  const integrity = p.get('integrity');
+  if (integrity && (SHA256_FILTER_VALUES as readonly string[]).includes(integrity)) {
+    f.integrity = integrity as Sha256FilterValue;
+  }
   const from = p.get('from');
   if (from && DATE_RE.test(from)) f.from = from;
   const to = p.get('to');
@@ -86,6 +95,7 @@ export function serializeFilters(f: QueueFilters): URLSearchParams {
   if (f.minScore !== null) p.set('min_score', String(f.minScore));
   if (f.status !== 'all') p.set('status', f.status);
   if (f.verified !== 'any') p.set('verified', f.verified);
+  if (f.integrity) p.set('integrity', f.integrity);
   if (f.from) p.set('from', f.from);
   if (f.to) p.set('to', f.to);
   if (f.sort !== 'newest') p.set('sort', f.sort);
@@ -118,6 +128,8 @@ export function toApiQuery(f: QueueFilters): Record<string, QueryValue> {
     min_score: f.minScore,
     status: f.status === 'all' ? undefined : f.status,
     verified: f.verified === 'any' ? undefined : f.verified === 'yes',
+    /** F-27 server-side hash check state; older servers ignore the unknown param. */
+    sha256_verification: f.integrity || undefined,
     /** Inclusive lower bound on `clips.created_at` (Unix ms). */
     created_from: dayStartMs(f.from),
     /** Exclusive upper bound: start of the day after `to`, so the whole `to` day is included. */
@@ -137,6 +149,7 @@ export function activeFilterCount(f: QueueFilters): number {
     f.minScore !== null,
     f.status !== 'all',
     f.verified !== 'any',
+    f.integrity,
     f.from,
     f.to,
   ].filter(Boolean).length;

@@ -270,6 +270,19 @@ export function FilterBar({
           <option value="yes">Verified only</option>
           <option value="no">Unverified only</option>
         </SelectField>
+        <SelectField
+          label="File hash"
+          value={filters.integrity}
+          onChange={(v) => {
+            onChange({ integrity: v as QueueFilters['integrity'] });
+          }}
+        >
+          <option value="">Any</option>
+          <option value="pending">Check pending</option>
+          <option value="verified">Hash verified</option>
+          <option value="mismatch">Mismatch (quarantined)</option>
+          <option value="error">Check failed</option>
+        </SelectField>
         <DebouncedInput
           label="From (UTC)"
           type="date"

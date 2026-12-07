@@ -27,6 +27,7 @@ describe('filters <-> URL', () => {
       minScore: 70,
       status: 'needs_edit' as const,
       verified: 'yes' as const,
+      integrity: 'mismatch' as const,
       from: '2026-12-01',
       to: '2026-12-06',
       sort: 'score' as const,
@@ -89,6 +90,23 @@ describe('filters <-> URL', () => {
         minScore: 0,
       }),
     ).toBe(2);
+  });
+});
+
+describe('sha256_verification filter (T2.19)', () => {
+  it('is sent under the exact query param name, omitted when unset', () => {
+    expect(toApiQuery({ ...DEFAULT_FILTERS, integrity: 'mismatch' }).sha256_verification).toBe(
+      'mismatch',
+    );
+    expect(toApiQuery(DEFAULT_FILTERS).sha256_verification).toBeUndefined();
+    expect(activeFilterCount({ ...DEFAULT_FILTERS, integrity: 'pending' })).toBe(1);
+  });
+  it('accepts every filterable contract value and rejects others from the URL', () => {
+    for (const v of ['pending', 'verified', 'mismatch', 'error']) {
+      expect(parseFilters(new URLSearchParams(`integrity=${v}`)).integrity).toBe(v);
+    }
+    expect(parseFilters(new URLSearchParams('integrity=rehashing')).integrity).toBe('');
+    expect(parseFilters(new URLSearchParams('integrity=unknown')).integrity).toBe('');
   });
 });
 
