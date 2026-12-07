@@ -12,6 +12,24 @@ tests; non-Windows dev builds use `$XDG_STATE_HOME/csl-capture/crashes`). The WE
 same folder (`apps/desktop/src-tauri/windows/installer-hooks.nsh`). Earlier drafts said
 `crashdumps`; that name is no longer used.
 
+Two mechanisms therefore share this folder, and they do not know about each other:
+
+| | In-process handler (items 1, 2) | WER LocalDumps (item 3) |
+|---|---|---|
+| Files | `crash-<ms>-<pid>.json` / `.dmp` | `csl-recorder.exe.<pid>.dmp` |
+| Rotation | `prune()`: newest 10 `crash-*` files, 100 MB | WER `DumpCount` = 5 dumps |
+| Honours `CSL_CRASH_DIR` | yes | **no** (fixed path) |
+
+* **Rotation is separate per mechanism.** `prune()` matches only `crash-*`; WER rotates only the
+  files it wrote. Whether WER's `DumpCount` also counts or deletes the handler's `crash-*.dmp`
+  files in the same folder is **unverified** (Windows-only; needs the P-WIN check). Until then,
+  do not assume the "10 files / 100 MB" and "5 dumps" caps are independent.
+* **`CSL_CRASH_DIR` affects only the in-process handler.** The installer writes the WER
+  `DumpFolder` as the fixed value `%LOCALAPPDATA%\CSL Capture\crashes` at install time. With the
+  override set (tests, dev), in-process files go to the override folder while WER dumps still go
+  to the default one, and "Open crash folder" shows only the former. Production installs do not
+  set the override, so there is one folder.
+
 ## Principles (privacy first)
 
 * Crash data stays **local**. A future upload must be **opt-in, per crash**, with a preview.

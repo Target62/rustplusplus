@@ -337,3 +337,34 @@ literal plus comments. `grep crashdumps` over the repo now hits only the privacy
 
 ### Recommended next steps
 Verify on a Windows per-machine install that a forced `abort()` in the recorder yields a dump in `crashes`.
+
+## 2026-12-07 - T2.83 (review nits T77-09 script part, T77-10)
+
+### Tasks completed
+* T77-09: `infra/deploy/check-env-reference.sh` now scans `services/api/src` plus every `csl-*` crate the API
+  links (transitive, `[dependencies]` only: contracts, highlights, storage, telemetry), so `csl-storage`'s
+  `CSL_R2_*` consts are covered. Checks: (1) every read name is in env.example, (2) every env.example name is
+  read, (3) new non-failing warning for `CSL_*` names that occur only in source comments or `infra/*.md` and are
+  neither read nor documented. The build-time variable exclusion is kept. No new env.example entries were needed
+  (all R2 names were already documented; `CSL_RL_DEVICE_POLL_IP_PER_MIN` is now read by config.rs:447). Scanning
+  all of `docs/` was tried and dropped: it flagged ~25 desktop/QA/test-only names (not backend settings).
+* T77-10: `docs/release/crash-reporting.md` documents the shared folder, separate rotation per mechanism
+  (`prune()` 10 files/100 MB vs WER `DumpCount` 5), that WER's effect on `crash-*.dmp` is unverified, and that
+  `CSL_CRASH_DIR` affects only the in-process handler. Comment added above `NSIS_HOOK_POSTINSTALL`.
+
+### Files modified
+`infra/deploy/check-env-reference.sh`, `docs/release/crash-reporting.md`,
+`apps/desktop/src-tauri/windows/installer-hooks.nsh` (comment only), this report.
+
+### Tests performed
+`infra/deploy/check-env-reference.sh`: exit 0, "env reference is in sync (75 variables; scanned
+services/api/src,crates/csl-contracts/src,crates/csl-highlights/src,crates/csl-storage/src,crates/csl-telemetry/src)".
+
+### Outstanding issues
+WER `DumpCount` vs in-process `crash-*.dmp` interaction still needs a Windows check (P-WIN checklist, with 02).
+
+### Dependencies on other agents
+None new. Lead: add the WER/`crash-*.dmp` rotation check to the P-WIN checklist.
+
+### Recommended next steps
+Verify on a Windows per-machine install with more than 5 in-process dumps.
