@@ -669,6 +669,7 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
     }
     let names = display_names(state, &steam_ids).await?;
 
+    let mut ended_rounds: HashMap<(Uuid, i32), bool> = HashMap::new();
     // Kills in this batch are never sent live. A kill of a round that had already ended before
     // this batch (late delivery) is sent now; kills of a round ending in this batch go out with
     // its dump below; everything else waits for its `RoundEnded`.
@@ -691,13 +692,21 @@ async fn publish_inner(state: &AppState, outcome: &IngestOutcome) -> Result<(), 
         let Some(r) = round.and_then(|r| i32::try_from(r).ok()) else {
             continue; // unknown round: withhold (never leak)
         };
-        let ended: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rounds WHERE match_id = $1 AND round = $2 AND ended_at IS NOT NULL)",
-        )
-        .bind(mid)
-        .bind(r)
-        .fetch_one(&state.db)
-        .await?;
+        // m-6: one lookup per (match, round) of the batch, not one per kill.
+        let ended = match ended_rounds.get(&(*mid, r)) {
+            Some(e) => *e,
+            None => {
+                let e: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM rounds WHERE match_id = $1 AND round = $2 AND ended_at IS NOT NULL)",
+                )
+                .bind(mid)
+                .bind(r)
+                .fetch_one(&state.db)
+                .await?;
+                ended_rounds.insert((*mid, r), e);
+                e
+            }
+        };
         if ended {
             for rc in rs {
                 rc.send(state, &msg);
