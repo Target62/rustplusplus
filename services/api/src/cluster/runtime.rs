@@ -66,6 +66,12 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+/// One meaning of "live" everywhere in ADR-0018 (T2.103 clarification 6): an `api_instances`
+/// row is live when its `last_seen_at` is within this of the database clock (four 15 s
+/// upserts). Used by the squatter check, `live_instances`, leader presence, the summed panics
+/// and the configuration-mismatch check.
+pub const INSTANCE_LIVE: Duration = Duration::from_secs(60);
+
 /// `application_name` prefixes of the two dedicated connections.
 pub const LISTENER_APPLICATION_NAME: &str = "csl-api-listener";
 pub const LEADER_APPLICATION_NAME: &str = "csl-api-leader";
@@ -128,8 +134,7 @@ pub struct ClusterConfig {
     /// A role-lock holder session younger than this is not reported as a squatter (it may be
     /// a peer that has just won the lock and not written its pid yet; 10 s).
     pub squatter_grace: Duration,
-    /// An `api_instances` row seen within this is live for the squatter check (45 s, three
-    /// upserts).
+    /// An `api_instances` row seen within this is live (60 s, [`INSTANCE_LIVE`]).
     pub instance_live: Duration,
     /// DEV/TEST ONLY: SQL run on the leader session right after connecting and before the
     /// `SHOW` read-back (a test provokes a mismatch). Compiled out of release builds.
@@ -165,7 +170,7 @@ impl ClusterConfig {
             single_check_interval: Duration::from_secs(60),
             squatter_interval: Duration::from_secs(60),
             squatter_grace: Duration::from_secs(10),
-            instance_live: Duration::from_secs(45),
+            instance_live: INSTANCE_LIVE,
             #[cfg(debug_assertions)]
             leader_after_connect_sql: None,
         }
