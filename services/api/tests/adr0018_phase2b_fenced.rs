@@ -4,6 +4,10 @@
 //! and the TCP options are applied with `SET` after connect (R102-08).
 //!
 //! Each test has its own fresh database, so advisory locks never collide.
+
+// These tests drive the debug-only test hooks (`cfg(debug_assertions)`); a release build of
+// the test targets compiles them out (R105-01).
+#![cfg(debug_assertions)]
 mod common;
 
 use common::*;

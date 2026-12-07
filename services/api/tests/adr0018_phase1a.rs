@@ -7,6 +7,10 @@
 //! through [`ClusterConfig`] (milliseconds instead of seconds); the `54000` / `55P03` failures
 //! come from a test-only deferred constraint trigger created in the test database (never in a
 //! migration) and armed through the bus's debug-only test hook.
+
+// These tests drive the debug-only test hooks (`cfg(debug_assertions)`); a release build of
+// the test targets compiles them out (R105-01).
+#![cfg(debug_assertions)]
 mod common;
 
 use async_trait::async_trait;

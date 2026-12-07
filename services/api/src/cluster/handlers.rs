@@ -104,6 +104,8 @@ pub struct StateHandlers {
     /// resulting re-send is harmless (the desktop drops repeats).
     delivered: Mutex<HashMap<(Uuid, u64), Instant>>,
     delivered_ttl: Duration,
+    /// When the delivered-here set was last pruned by the delivery path (R105-11).
+    last_prune: Mutex<Instant>,
 }
 
 /// Entries of the delivered-here set live this long (task 21): a little longer than the 5 min
@@ -118,6 +120,7 @@ impl StateHandlers {
             margin_us: CATCH_UP_MARGIN_US,
             delivered: Mutex::new(HashMap::new()),
             delivered_ttl: DELIVERED_TTL,
+            last_prune: Mutex::new(Instant::now()),
         }
     }
 
@@ -139,6 +142,21 @@ impl StateHandlers {
             .retain(|(_, conn), at| {
                 open.contains(conn) && now.saturating_duration_since(*at) < ttl
             });
+    }
+
+    /// The delivery path's prune (R105-11): at most once per `min(ttl / 4, 10 s)` instead of a
+    /// scan of the whole map (and of the hub's connection set) per delivery. An entry that
+    /// outlives its TTL by that much is harmless: the TTL already exceeds the 5 min age limit.
+    fn maybe_prune_delivered(&self, now: Instant) {
+        let every = (self.delivered_ttl / 4).min(Duration::from_secs(10));
+        {
+            let mut last = self.last_prune.lock().unwrap_or_else(|p| p.into_inner());
+            if now.saturating_duration_since(*last) < every {
+                return;
+            }
+            *last = now;
+        }
+        self.prune_delivered_at(now);
     }
 
     /// Entries in the delivered-here set after dropping expired ones and those of closed
@@ -271,7 +289,7 @@ impl StateHandlers {
         if !self.state.hub.is_connected(UserId(user)) {
             return Ok(());
         }
-        self.prune_delivered_at(Instant::now());
+        self.maybe_prune_delivered(Instant::now());
         let Ok(highlight) = serde_json::from_value::<Highlight>(body) else {
             tracing::warn!(highlight = %id, "cluster: highlight body does not decode; not pushed");
             return Ok(());

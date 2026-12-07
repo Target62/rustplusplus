@@ -1808,3 +1808,81 @@ Lead review of the engine leader; then plan multi-instance rollout and BENCHMARK
 4. The ppm notification queue measure is server-wide, not per database.
 5. Catch-up of the engine runs after step 3 of `run_catch_up`.
 6. Stats row (`engine_stats_snapshots`) refresh cadence: leader writes every 5 s, non-leaders read cached.
+
+## 2026-12-07 - T2.107
+
+Fixes for the Agent 11 review T2.105 (`docs/reviews/review-2026-12-07-adr0018-phase2b.md`).
+Commits `api: fix R105-0x ...` (one per item).
+
+### Tasks completed
+* **R105-01 (blocker)**: `inject_leader_panic` initialiser gated with `#[cfg(debug_assertions)]`.
+  Audit of every `debug_assertions`/`inject_`/test hook in `services/api/src`: all other use sites
+  were already gated; `OpOutput::Done` (built only by the debug-only `TestSql`) got
+  `cfg_attr(not(debug_assertions), allow(dead_code))`. The integration test targets that drive the
+  hooks (`adr0018_phase0, 1a, 1b, 2a, 2b, 2b_fenced, review_t2102`) are now `#![cfg(debug_assertions)]`
+  so `cargo check --release -p csl-api --all-targets` is clean. R105-01 demo un-ignored. R94-13
+  (dedicated feature with `compile_error!`) NOT done: kept `cfg(debug_assertions)`; it would touch
+  every test file's invocation (needs `--features`), so it is left for a decision.
+* **R105-02**: `seqguard::check_and_record_batch` takes `pg_advisory_xact_lock(hashtext('CSLSRV'),
+  hashtext(server_id))` first (transaction-scoped, per server). It is taken in both modes (one cheap
+  statement in `single`, no behaviour change) because the demo, and every caller, goes through the
+  guard. Demo un-ignored.
+* **R105-03**: `snapshots_op` reports skipped server ids (`OpOutput::SnapshotsPartial`, new
+  `ClusterStatus::fenced_snapshots_skipped`; `fenced_snapshots` unchanged), the driver `mark_dirty`s
+  them. Demo un-ignored.
+* **R105-04**: the tenure task is wrapped in an abort-on-drop guard, so aborting the leader loop on a
+  timed-out `EngineDriver::shutdown` aborts it. `EngineDriver` holds only the `PgPool`, not
+  `AppState`. `AppState.cluster`/`engine` are `RwLock<Option<Arc<..>>>` (accessors return owned
+  `Option<Arc<..>>`) with `uninstall_cluster()`, called by `ClusterRuntime::shutdown`: the
+  `AppState -> ClusterStatus -> StateHandlers -> AppState` cycle is broken. R94-08: `Cluster::shutdown`
+  aborts a task that misses the 6 s wait; `probe_task`'s probe is stop-aware. New test
+  `tests/adr0018_t2107.rs`: runtime metrics `num_alive_tasks` back to baseline and `Weak`
+  `ClusterStatus`/`EngineDriver` dead after `ClusterRuntime::shutdown` (verified to fail with the
+  uninstall removed).
+* **R105-05/06**: serve e2e now asserts pool connections 1..=3 per instance (pool's connections named
+  through `PGAPPNAME`) plus 4 dedicated, readiness 200 on both, recovery (roles re-elected, ready 200)
+  after both leader sessions are `pg_terminate_backend`ed, and an orderly teardown on SIGTERM
+  (A's `api_instances` row deleted, handover under 20 s); a kill leaves the row. Engine failover
+  test uses `snapshot_every = 1 h` (only the final flush can write the row; asserted 0 rows before the
+  stop). Stats-row test: every read showing counters asserts age >= delay (no "if fast enough"); the
+  post-failover read asserts 0 unconditionally. ppm assertion brackets the reported value between
+  `pg_notification_queue_usage()` readings before/after the request (rounded up).
+* **R105-11 (cheap ones)**: restore/tenure loop backoff 1 s doubling to 60 s (reset after a 60 s-long
+  tenure or a lost role); `cluster_health_or_omit` (warn log, `cluster` omitted) in both storage
+  routes; delivery-path prune of the delivered set throttled to min(ttl/4, 10 s)
+  (`prune_delivered_at` itself unchanged for tests).
+* **README** `CSL_CLUSTER_MODE` row and operations note updated (postgres starts, >1 instance
+  unsupported until phase 3, budget pool+1 single / pool+2 postgres).
+
+### Tests and results
+* `cargo fmt --all --check` ok; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `cargo clippy --release -p csl-api -- -D warnings` clean; `cargo check --release -p csl-api
+  --all-targets` clean; `cargo build --release -p csl-api` ok.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=<own moto> cargo test -p csl-api`: 183 passed, 0 ignored in
+  the final runs. In one of four full runs
+  `adr0018_phase2b_fenced::a_class_23_error_of_the_highlight_insert_is_skipped_logged_and_counted`
+  failed at `.expect("one error line")` (log capture via a thread-default tracing subscriber; 
+  likely the known callsite-interest race between parallel tests in one process, not touched by this
+  work); it passed in all 5 isolated loops and the other runs.
+* Loops 5x: `adr0018_review_t2105`, `adr0018_phase2b`, `_fenced`, `_engine`, `_serve`,
+  `adr0018_t2107`: all passed every time.
+* `CSL_QA_E2E_DB=csl_qa_t2107 CSL_QA_E2E_PORT=18807 tools/qa/e2e.sh --strict`: "findings reproduced:
+  0", ok, 1 passed.
+
+### Outstanding issues
+* R105-07..10 not done (ADR wording for Agent 01 / nits). R94-13 feature not done (see above).
+* The flaky log-capture assertion above (suggest asserting on the `fenced_row_errors` counter or a
+  global subscriber).
+* No dedicated test for the restore backoff or for the `cluster_health` omission (hard to provoke
+  without a hook); the serve e2e does not drive an `in` into B's engine end to end.
+* `/health/ready` does not go 503 when only the leader session dies (not required by the ADR text
+  I checked); the serve test therefore asserts recovery, not a 503.
+
+### Dependencies on other agents
+* Agent 13: add `cargo check --release --locked -p csl-api --all-targets` to the `rust-linux` CI job
+  (or build the image). Lead: add the same to the CLAUDE.md verification list.
+* Agent 01: ADR wording for R105-07 and R105-10; note that `single` mode now also takes the
+  per-server advisory transaction lock in the seq guard.
+
+### Recommended next steps
+Phase 3 review items R105-07..09; decide R94-13.

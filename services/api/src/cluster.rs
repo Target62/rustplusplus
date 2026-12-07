@@ -110,6 +110,7 @@ pub fn check_startup(cfg: &Config, memory_store: bool) -> ConfigResult<()> {
 /// the engine leader's last fenced flush first, while the leader session is open, then the
 /// cluster (which releases the roles).
 pub struct ClusterRuntime {
+    state: AppState,
     cluster: Cluster,
     driver: Arc<engine::EngineDriver>,
 }
@@ -136,7 +137,11 @@ impl ClusterRuntime {
         let status = cluster.status();
         state.install_cluster(status.clone());
         let driver = engine::EngineDriver::start(state, sink, status);
-        Ok(Self { cluster, driver })
+        Ok(Self {
+            state: state.clone(),
+            cluster,
+            driver,
+        })
     }
 
     /// The runtime's status (readiness, roles).
@@ -153,6 +158,8 @@ impl ClusterRuntime {
     pub async fn shutdown(self, timeout: Duration) {
         self.driver.shutdown(timeout).await;
         self.cluster.shutdown().await;
+        // R105-04: break the state -> status/driver -> state cycle.
+        self.state.uninstall_cluster();
     }
 }
 

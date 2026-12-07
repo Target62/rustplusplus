@@ -70,9 +70,22 @@ struct DriverStats {
     stats_rows: std::sync::atomic::AtomicU64,
 }
 
+/// Ceiling of the pause between failed tenures (R105-11).
+const RESTORE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// A task that is aborted when its owner is dropped or aborted.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// See the module docs.
 pub struct EngineDriver {
-    state: AppState,
+    /// Only the pool (not the whole state: the state holds the driver).
+    db: sqlx::PgPool,
     sink: Arc<EngineSink>,
     status: Arc<ClusterStatus>,
     cfg: DriverConfig,
@@ -100,7 +113,7 @@ impl EngineDriver {
         cfg: DriverConfig,
     ) -> Arc<EngineDriver> {
         let d = Arc::new(EngineDriver {
-            state: state.clone(),
+            db: state.db.clone(),
             sink,
             status,
             cfg,
@@ -165,7 +178,7 @@ impl EngineDriver {
         let server: Option<Uuid> =
             sqlx::query_scalar("SELECT server_id FROM realtime_outbox WHERE id = $1")
                 .bind(outbox)
-                .fetch_optional(&self.state.db)
+                .fetch_optional(&self.db)
                 .await?;
         let Some(server) = server else {
             return Ok(()); // pruned: nothing to feed
@@ -232,13 +245,13 @@ impl EngineDriver {
         let steam = i64::try_from(h.player.0).unwrap_or(0);
         let user: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE steam_id = $1")
             .bind(steam)
-            .fetch_optional(&self.state.db)
+            .fetch_optional(&self.db)
             .await?;
         let match_id: Option<Uuid> = match h.match_id {
             Some(m) => {
                 sqlx::query_scalar("SELECT id FROM matches WHERE id = $1")
                     .bind(m.0)
-                    .fetch_optional(&self.state.db)
+                    .fetch_optional(&self.db)
                     .await?
             }
             None => None,
@@ -256,6 +269,10 @@ impl EngineDriver {
 
     async fn leader_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut roles = self.status.subscribe_roles();
+        // R105-11: a tenure that keeps failing (a deterministic engine panic, a restore that
+        // always fails) backs off from `restore_retry` (1 s) doubling to 60 s; a tenure that
+        // lasted at least a minute resets it.
+        let mut backoff = self.cfg.restore_retry;
         loop {
             // Wait for the role.
             let acquired = tokio::select! {
@@ -269,8 +286,12 @@ impl EngineDriver {
             // The tenure runs in its own task so that a panic still ends it cleanly.
             let me = self.clone();
             let (stop_c, roles_c) = (stop.clone(), roles.clone());
-            let h = tokio::spawn(async move { me.tenure(roles_c, stop_c).await });
-            let r = h.await;
+            // R105-04: aborting this loop (a timed-out shutdown) aborts the tenure with it.
+            let mut h = AbortOnDrop(tokio::spawn(
+                async move { me.tenure(roles_c, stop_c).await },
+            ));
+            let started = tokio::time::Instant::now();
+            let r = (&mut h.0).await;
             self.sink.end_tenure().await;
             if r.is_err() {
                 tracing::error!("engine leader tenure panicked; the engines were dropped");
@@ -280,11 +301,20 @@ impl EngineDriver {
             }
             // A tenure that ended while the role is still held (a failed write, a failed
             // restore) starts over after a pause; the roles watch tells when it is lost.
+            // A lost role is not a failure: no escalation.
+            if !self.status.holds(Role::Engine) {
+                backoff = self.cfg.restore_retry;
+            }
             tokio::select! {
                 biased;
                 () = super::stopped(&mut stop) => return,
-                () = tokio::time::sleep(self.cfg.restore_retry) => {}
+                () = tokio::time::sleep(backoff) => {}
             }
+            backoff = if started.elapsed() >= RESTORE_BACKOFF_MAX {
+                self.cfg.restore_retry
+            } else {
+                (backoff * 2).min(RESTORE_BACKOFF_MAX)
+            };
         }
     }
 
@@ -376,8 +406,14 @@ impl EngineDriver {
             return true;
         }
         let servers: Vec<Uuid> = rows.iter().map(|r| r.server_id).collect();
-        match self.status.fenced_snapshots(rows).await {
-            Ok(_) => true,
+        match self.status.fenced_snapshots_skipped(rows).await {
+            Ok((_, skipped)) => {
+                // R105-03: a row skipped as a row error is retried at the next flush.
+                if !skipped.is_empty() {
+                    self.sink.mark_dirty(&skipped);
+                }
+                true
+            }
             Err(e) => {
                 self.sink.mark_dirty(&servers);
                 tracing::warn!(error = %e, "engine leader: snapshot write failed");
@@ -428,7 +464,7 @@ impl EngineDriver {
     /// Read the stats row now (tests; the reader does it every few seconds).
     pub async fn refresh_stats(&self) -> Result<(), sqlx::Error> {
         let row = sqlx::query("SELECT stats FROM engine_stats_snapshots WHERE id = 1")
-            .fetch_optional(&self.state.db)
+            .fetch_optional(&self.db)
             .await?;
         let parsed: Option<TelemetryEngineStats> = match row {
             Some(r) => {

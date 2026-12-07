@@ -7,6 +7,10 @@
 //! `test_advance_clock`; `54000` / `55P03` come from a test-only deferred trigger created in the
 //! test database (never in a migration) and armed through the bus's debug-only test hook. Each
 //! test has its own fresh database, so advisory locks never collide between tests.
+
+// These tests drive the debug-only test hooks (`cfg(debug_assertions)`); a release build of
+// the test targets compiles them out (R105-01).
+#![cfg(debug_assertions)]
 mod common;
 
 use common::*;

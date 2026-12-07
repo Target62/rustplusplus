@@ -5,6 +5,10 @@
 //! Like the earlier phases, everything is exercised by constructing the components: `serve`
 //! still refuses `postgres` mode. Timings are shortened through [`ClusterConfig`]; each test has
 //! its own fresh database, so advisory locks never collide.
+
+// These tests drive the debug-only test hooks (`cfg(debug_assertions)`); a release build of
+// the test targets compiles them out (R105-01).
+#![cfg(debug_assertions)]
 mod common;
 
 use common::*;
@@ -668,16 +672,30 @@ async fn the_cluster_object_reports_the_cluster() {
     .await;
     fake_instance(&app.db, 50.0, &[], 0, None).await; // live (50 s)
     fake_instance(&app.db, 70.0, &[], 0, None).await; // not live (70 s)
+    let usage = || async {
+        let u: f64 = sqlx::query_scalar("SELECT pg_notification_queue_usage()")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        (u * 1_000_000.0).ceil() as u64
+    };
+    let ppm_before = usage().await;
     let c = cluster_obj(&app, &admin).await;
+    let ppm_after = usage().await;
     assert_eq!(c["live_instances"], 2, "{c}");
     assert_eq!(c["engine_leader_present"], true);
     assert_eq!(c["maintenance_leader_present"], true);
     assert_eq!(c["config_mismatch"], false);
-    // The notification queue is server-wide: other tests that run in parallel on the same
-    // PostgreSQL server fill it a little. Almost empty is what is asserted.
+    // R105-06: the queue is server-wide (parallel tests fill it a little), so the reported ppm
+    // is bracketed by a reading just before and one just after the request (rounded up, as
+    // `health.rs` does); a constant 0 or a wrong scale factor fails. The queue is not
+    // drained by readers, but the two readings may differ by concurrent notifies: allow
+    // the reading to fall between min and max of both, with the pg page granularity slack.
+    let reported = c["notify_queue_ppm"].as_u64().expect("notify_queue_ppm");
+    let (lo, hi) = (ppm_before.min(ppm_after), ppm_before.max(ppm_after));
     assert!(
-        c["notify_queue_ppm"].as_u64().is_some_and(|v| v < 100_000),
-        "{c}"
+        reported + 1 >= lo.saturating_sub(1) && reported <= hi + 1,
+        "reported {reported} ppm outside the readings {ppm_before}..{ppm_after}: {c}"
     );
     assert!(
         c.get("engine_stats_age_s").is_none(),

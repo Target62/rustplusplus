@@ -124,13 +124,23 @@ impl Inst {
         cfg: ClusterConfig,
         handlers: Arc<dyn Handlers>,
     ) -> Inst {
+        Self::start_with(state, sink, cfg, handlers, driver_cfg()).await
+    }
+
+    async fn start_with(
+        state: &AppState,
+        sink: Arc<EngineSink>,
+        cfg: ClusterConfig,
+        handlers: Arc<dyn Handlers>,
+        dcfg: DriverConfig,
+    ) -> Inst {
         let bus = state.bus.pg().expect("postgres state").clone();
         let cluster = Cluster::start(cfg, state.db.clone(), bus, handlers)
             .await
             .expect("cluster starts");
         let status = cluster.status();
         assert!(state.install_cluster(status.clone()));
-        let driver = EngineDriver::start_with(state, sink.clone(), status.clone(), driver_cfg());
+        let driver = EngineDriver::start_with(state, sink.clone(), status.clone(), dcfg);
         Inst {
             cluster,
             status,
@@ -143,6 +153,21 @@ impl Inst {
     async fn plain(state: &AppState, sink: Arc<EngineSink>, cfg: ClusterConfig) -> Inst {
         let h = Arc::new(StateHandlers::new(state.clone()));
         Self::start(state, sink, cfg, h).await
+    }
+
+    /// A driver whose periodic snapshot flush never fires during the test (an hour): only the
+    /// final fenced flush at the stop can write the snapshot row (deterministic).
+    async fn plain_no_periodic_flush(
+        state: &AppState,
+        sink: Arc<EngineSink>,
+        cfg: ClusterConfig,
+    ) -> Inst {
+        let h = Arc::new(StateHandlers::new(state.clone()));
+        let dcfg = DriverConfig {
+            snapshot_every: Duration::from_secs(3600),
+            ..driver_cfg()
+        };
+        Self::start_with(state, sink, cfg, h, dcfg).await
     }
 
     /// The order of the real shutdown: the engine's last fenced flush, then the cluster.
@@ -404,7 +429,7 @@ async fn a_delayed_feed_uses_received_at_for_the_age_limit() {
 #[tokio::test]
 async fn a_restore_leaves_the_engine_counters_unchanged_and_the_old_leader_drops_its_engines() {
     let (app, sink_a) = engine_app(None, Duration::ZERO).await;
-    let a = Inst::plain(&app.state, sink_a.clone(), fast(&app)).await;
+    let a = Inst::plain_no_periodic_flush(&app.state, sink_a.clone(), fast(&app)).await;
     wait_for("leader", async || a.status.holds(Role::Engine)).await;
     wait_for("tenure", async || sink_a.tenure_active()).await;
     let admin = app.login_as(76561198000000099, &[UserRole::Admin]).await;
@@ -414,6 +439,12 @@ async fn a_restore_leaves_the_engine_counters_unchanged_and_the_old_leader_drops
     send(&app, sid, &secret, scenario(base)).await;
     wait_for("fed", async || totals(&sink_a).0 >= 4).await;
     let before = totals(&sink_a);
+    // R105-05: nothing but the final flush can write the snapshot (periodic flush: 1 h).
+    assert_eq!(
+        count(&app.db, "SELECT count(*) FROM highlight_engine_snapshots").await,
+        0,
+        "no periodic flush ran"
+    );
 
     let sink_b = new_sink(&app.db, None, Duration::ZERO);
     let b_state = second_state(&app, sink_b.clone());
@@ -469,8 +500,10 @@ async fn the_stats_row_is_delayed_served_everywhere_and_empty_after_a_new_electi
     let (sid, secret) = app.register_server(&admin, "eu-1").await;
     let _owner = app.login(P1).await;
     let base = now_ms() - 3_000;
+    // Counters are never visible in the row before `delay` after the events were sent (the
+    // events are fed no earlier than that instant): asserted on every read, unconditionally.
+    let sent_at = Instant::now();
     send(&app, sid, &secret, scenario(base)).await;
-    let fed_at = Instant::now();
     wait_for("fed", async || totals(&leader.sink).0 >= 4).await;
     wait_for("a stats row exists", async || {
         count(&app.db, "SELECT count(*) FROM engine_stats_snapshots").await == 1
@@ -484,17 +517,16 @@ async fn the_stats_row_is_delayed_served_everywhere_and_empty_after_a_new_electi
                 .unwrap();
         serde_json::from_value::<TelemetryEngineStats>(v).unwrap()
     };
-    // Younger than the delay: empty, whatever the engine holds.
-    if fed_at.elapsed() < delay {
-        assert_eq!(
-            read_row().await.totals.received,
-            0,
-            "never younger counters"
-        );
-    }
-    // Older: the counters, served by the leader and by the other instance alike.
+    // Younger than the delay: empty, whatever the engine holds. Every read that shows counters
+    // must come at least `delay` after the send.
     wait_for("the aged counters are in the row", async || {
-        read_row().await.totals.received >= 4
+        let r = read_row().await.totals.received;
+        let age = sent_at.elapsed();
+        assert!(
+            r == 0 || age >= delay,
+            "counters ({r}) visible {age:?} after the send, younger than the {delay:?} delay"
+        );
+        r >= 4
     })
     .await;
     wait_for("both serve it", async || {
@@ -512,17 +544,16 @@ async fn the_stats_row_is_delayed_served_everywhere_and_empty_after_a_new_electi
         other_status.holds(Role::Engine)
     })
     .await;
-    let t0 = Instant::now();
     wait_for("the new leader's first stats write", async || {
         other.driver.stats_rows_written() >= 1
     })
     .await;
-    if t0.elapsed() < delay {
-        assert_eq!(
-            read_row().await.totals.received,
-            0,
-            "a newly elected leader writes the empty result until its ring ages"
-        );
-    }
+    // The restore replay is not counted (RE-22) and no event arrives afterwards: the new
+    // leader's row is empty (unconditional).
+    assert_eq!(
+        read_row().await.totals.received,
+        0,
+        "a newly elected leader writes the empty result until its ring ages"
+    );
     other.stop().await;
 }

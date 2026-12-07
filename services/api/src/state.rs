@@ -34,10 +34,10 @@ pub struct Inner {
     /// ADR-0018 phase 1a: the running cluster runtime of a `postgres`-mode instance, installed
     /// by [`AppState::install_cluster`]. Empty in `single` mode, where `/health/ready` is
     /// unchanged.
-    cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterStatus>>,
+    cluster: std::sync::RwLock<Option<Arc<crate::cluster::ClusterStatus>>>,
     /// ADR-0018 task 14: the engine driver of a `postgres`-mode instance (the `in` handler and
     /// catch-up reach the engine leader through it).
-    engine: std::sync::OnceLock<Arc<crate::cluster::engine::EngineDriver>>,
+    engine: std::sync::RwLock<Option<Arc<crate::cluster::engine::EngineDriver>>>,
 }
 
 /// Building [`AppState`] failed (m-12: typed; only the binary uses `anyhow`).
@@ -92,30 +92,53 @@ impl AppState {
             refresh_keys,
             refresh_stats: Default::default(),
             bus,
-            cluster: std::sync::OnceLock::new(),
-            engine: std::sync::OnceLock::new(),
+            cluster: std::sync::RwLock::new(None),
+            engine: std::sync::RwLock::new(None),
         })))
     }
 
     /// Hand the running cluster runtime to the state so `/health/ready` follows its readiness
     /// (RE-10). Returns `false` if one is installed already.
     pub fn install_cluster(&self, status: Arc<crate::cluster::ClusterStatus>) -> bool {
-        self.cluster.set(status).is_ok()
+        let mut slot = self.cluster.write().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(status);
+        true
+    }
+
+    /// R105-04: drop the state's references to the cluster runtime and the engine driver (both
+    /// hold this state: a reference cycle otherwise). Called by the runtime's shutdown.
+    pub fn uninstall_cluster(&self) {
+        *self.cluster.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.engine.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Hand the engine driver to the state (called by [`crate::cluster::engine::EngineDriver`]).
     pub fn install_engine(&self, d: Arc<crate::cluster::engine::EngineDriver>) -> bool {
-        self.engine.set(d).is_ok()
+        let mut slot = self.engine.write().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(d);
+        true
     }
 
     /// The engine driver, `None` in `single` mode.
-    pub fn engine(&self) -> Option<&Arc<crate::cluster::engine::EngineDriver>> {
-        self.engine.get()
+    pub fn engine(&self) -> Option<Arc<crate::cluster::engine::EngineDriver>> {
+        self.engine
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// The installed cluster runtime, `None` in `single` mode.
-    pub fn cluster(&self) -> Option<&Arc<crate::cluster::ClusterStatus>> {
-        self.cluster.get()
+    pub fn cluster(&self) -> Option<Arc<crate::cluster::ClusterStatus>> {
+        self.cluster
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// m-23: count one request of `subject` (client IP or user id) against `class`.

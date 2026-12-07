@@ -150,7 +150,6 @@ async fn raw(app: &TestApp) -> PgConnection {
 /// image (`services/api/Dockerfile`: `cargo build --release --locked -p csl-api`) cannot be
 /// built. This test runs `cargo check --release` on the library in its own target directory
 /// (slow on a cold cache).
-#[ignore = "R105-01: the release build of csl-api does not compile"]
 #[test]
 fn r105_01_the_release_build_of_csl_api_compiles() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -186,7 +185,6 @@ fn r105_01_the_release_build_of_csl_api_compiles() {
 /// meanwhile. The ADR needs T2 to wait for T1 at the seq guard. It does not: it takes a higher
 /// id and commits first, the leader's feed moves the watermark past T1's row, and T1's row,
 /// committed afterwards, is never fed.
-#[ignore = "R105-02: outbox ids of one server are not in commit order across an epoch change"]
 #[tokio::test]
 async fn r105_02_one_servers_outbox_ids_commit_in_order_across_a_secret_rotation() {
     let (app, sink) = engine_app().await;
@@ -268,7 +266,6 @@ async fn r105_02_one_servers_outbox_ids_commit_in_order_across_a_secret_rotation
 ///
 /// Here the first snapshot of a server is rejected (a test trigger, SQLSTATE 22023), the
 /// trigger is then removed, and no further event arrives: the next flushes never write it.
-#[ignore = "R105-03: a skipped snapshot row is not retried at the next flush"]
 #[tokio::test]
 async fn r105_03_a_skipped_snapshot_row_is_retried_at_the_next_flush() {
     let (app, sink) = engine_app().await;
