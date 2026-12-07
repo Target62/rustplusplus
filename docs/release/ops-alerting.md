@@ -1,19 +1,19 @@
-# Ops runbook: alerting on the admin endpoints (F-58)
+# Ops runbook: alerting on the monitor endpoints (F-58, F-64)
 
-The backend has no metrics stack (no Prometheus). Two admin endpoints expose everything needed;
+The backend has no metrics stack (no Prometheus). Two read-only monitor endpoints expose everything needed;
 this runbook turns the thresholds from `services/api/README.md` ("Monitoring and alert
 thresholds") into polls and actions. Poller: `infra/deploy/poll-admin-alerts.sh` (curl + jq, no
 dependencies, no secrets in the file).
 
 ## What to poll
 
-Every 1 to 5 minutes, with an admin bearer token:
+Every 1 to 5 minutes, with a read-only monitoring credential (see Credential):
 
 | Endpoint | Field | Meaning |
 |---|---|---|
-| `GET /v1/admin/storage` | `sha256_oldest_pending_at`, `sha256_pending` | oldest clip still waiting for server-side SHA-256 verification, and how many are waiting |
-| `GET /v1/admin/storage` | `maintenance_job_panics` | panics of background maintenance jobs since process start (resets on restart) |
-| `GET /v1/admin/stats/telemetry` | `totals.ignored_stale`, `totals.ignored_clock`, `totals.received` (and per `servers[]`) | telemetry events dropped as too old or with a wrong clock, versus accepted. Served 60–75 s delayed (SEC-307, ADR-0012a addendum); empty right after an API restart |
+| `GET /v1/monitor/storage` | `sha256_oldest_pending_at`, `sha256_pending` | oldest clip still waiting for server-side SHA-256 verification, and how many are waiting |
+| `GET /v1/monitor/storage` | `maintenance_job_panics` | panics of background maintenance jobs since process start (resets on restart) |
+| `GET /v1/monitor/telemetry` | `totals.ignored_stale`, `totals.ignored_clock`, `totals.received` (and per `servers[]`) | telemetry events dropped as too old or with a wrong clock, versus accepted. Served 60–75 s delayed (SEC-307, ADR-0012a addendum); empty right after an API restart |
 
 Counters are per process (F-08d). With several API instances poll each instance, or sum; treat a
 decrease as a restart, not a recovery. Run exactly one machine today (`fly.toml.example`).
@@ -26,25 +26,62 @@ decrease as a restart, not a recovery. Run exactly one machine today (`fly.toml.
 | `maintenance_job_panics` | any increase | 3 or more within 1 h | Search the log for `maintenance job panicked` (level `error`); the job retries at its next interval. A repeating panic: capture the message, roll back the last deploy |
 | `ignored_stale` | any increase | 15-minute increase > 1 % of `received` | Highlights are being lost (a dropped `match_started` loses the whole match). Check the game server plugin clock/queue and `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (default 600000). Find the server in `servers[]` |
 | `ignored_clock` | sustained increase | none | A game server clock is wrong (NTP). Contact the server owner |
-| Poll failure (HTTP error, timeout) | n/a | any | API down, token expired or admin role revoked: see Credential below |
+| Poll failure | 429 (polling faster than 30 requests per credential per minute; the poller backs off for `Retry-After`) | 401 (credential revoked, expired or mistyped), 403 (script calls the wrong route), timeout, 5xx | 401: create a replacement (Credential below). 403: an old script is using the credential on an `/v1/admin/*` or other route. Timeout or 5xx: API down |
+| Credential expiry (`X-CSL-Credential-Expires-At`) | < 14 days left | expired (becomes 401) | Rotate (Credential below) |
 
 `contains_private_audio` on admin queue items is not an alert (ADR-0013); it marks clips staff
 review before publishing.
 
 ## Credential
 
-The API issues opaque bearer **access tokens** with a 15 min lifetime (`CSL_ACCESS_TTL_S`) and
-rotating refresh tokens. A real service account with a long-lived token does **not** exist
-today; the README's "service account with the admin role" is aspirational. Until one does (request
-to Agent 08, see the T2.26 report), a poller has two options:
+The poller uses a **monitoring credential** (ADR-0016): an admin-issued bearer secret that is not a
+user, has no role and can read only `GET /v1/monitor/storage` and `GET /v1/monitor/telemetry`
+(aggregate counters, no personal data). Every other route and the realtime socket answer `403`.
+Format: `csl_mon_<32 hex>.<43 base64url>` (84 characters). The server stores only a hash.
 
-* a staff account whose refresh token is kept in the scheduler's secret store and exchanged for a
-  fresh access token before each poll (refresh tokens rotate: the poller must persist the new one,
-  so run a single poller), or
-* raise `CSL_ACCESS_TTL_S` for a dedicated deployment (not recommended).
+**Create** (admin, login under 10 minutes old, else `reauth_required`): in the admin UI, or
 
-Never commit tokens. Store `CSL_ADMIN_TOKEN` in the scheduler's secret store only
-(`fly secrets` on the poller machine, a GitHub Actions secret, a crontab-owner-only env file).
+```bash
+curl -sS -X POST "$CSL_API_URL/v1/admin/monitoring-credentials" \
+  -H @<(printf 'Authorization: Bearer %s' "$STAFF_ACCESS_TOKEN") \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"alerts poller (cron on ops-1)","expires_in_days":90}'
+```
+
+`expires_in_days` is 1 to 90 (default 90); `name` 1 to 64 characters. At most 5 credentials are
+active at once (a 6th is `409 conflict`), so one per poller is fine. The `token` in the `201` is
+shown **once**; put it straight into the scheduler's secret store as `CSL_MONITOR_TOKEN`. List:
+`GET /v1/admin/monitoring-credentials` (id, name, status, last use; never the token).
+
+**Store** it only in a secret store (`fly secrets set CSL_MONITOR_TOKEN=<token> --app csl-alerts`, a
+GitHub Actions secret, a mode 0600 env file outside the repo). Never in the repo, a chat, an
+`[env]` block or a command line. The script reads it from the environment and passes it to curl
+through a header on stdin; it never prints it. No refresh is needed and several pollers can run.
+
+**Rotate** at least every 90 days (the poller warns 14 days before expiry) and when an admin leaves:
+1. Create a new credential and store it as the new `CSL_MONITOR_TOKEN`.
+2. Verify one poll ends `OK:` (run the script by hand).
+3. Revoke the old one: `DELETE /v1/admin/monitoring-credentials/{id}` (immediate, idempotent, no
+   step-up). Overlap between the two is allowed.
+
+**Leak response**: (1) revoke at once (`DELETE`, no re-login needed); (2) create a replacement and
+store it; (3) review the audit trail for that credential id:
+
+```sql
+SELECT at, action, ip, details FROM audit_log
+WHERE target_type = 'monitoring_credential' AND target_id = '<credential id>'
+  AND action IN ('monitoring_credential.use', 'monitoring_credential.rejected')
+ORDER BY at DESC;
+```
+
+`monitoring_credential.use` is written on the first request of each UTC day (the `ip` column shows
+the source; an unknown address is the signal). `monitoring_credential.rejected` is written at most
+once per hour per credential, with `details.reason` of `bad_secret`, `revoked` or `expired`.
+`monitoring_credential.create` and `monitoring_credential.revoke` record who did it. The credential
+exposes only aggregate health counters, so a leak discloses those numbers and nothing else.
+
+**Secret scanning**: add the pattern `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}` to the repository and
+CI secret scanners (GitHub custom pattern, gitleaks rule, pre-commit hook).
 
 ## Examples (placeholders only)
 
@@ -58,15 +95,15 @@ Cron on any host, one poll per 5 minutes, mail or webhook on non-zero exit:
 
 ```
 export CSL_API_URL=https://api.example.invalid
-export CSL_ADMIN_TOKEN=<access token from the secret store>
+export CSL_MONITOR_TOKEN=<csl_mon_ credential from the secret store>
 export ALERT_WEBHOOK_URL=<team channel webhook>
 ```
 
 Fly.io: a separate tiny machine on the same org, scheduled, not the API machine (the poller must
-survive an API outage). The token is a secret set with `fly secrets set`, not an `[env]` value:
+survive an API outage). The credential is a secret set with `fly secrets set`, not an `[env]` value:
 
 ```bash
-fly secrets set CSL_ADMIN_TOKEN=<token> --app csl-alerts
+fly secrets set CSL_MONITOR_TOKEN=<token> --app csl-alerts
 fly machine run <image-with-curl-and-jq> --app csl-alerts --schedule hourly \
   --env CSL_API_URL=https://csl-api.fly.dev -- /poll-admin-alerts.sh
 ```
@@ -76,7 +113,8 @@ host or an external uptime/cron service calling the script. Combine with an exte
 on `/health/ready` (`infra/deploy/README.md`, first-deployment list), which covers the case where
 the poller itself cannot run.
 
-Exit codes of the script: 0 ok, 1 warn, 2 page, 3 could not poll (page).
+Exit codes of the script: 0 ok, 1 warn, 2 page, 3 could not poll (page); HTTP 401 and 403 are 2, 429 is 1.
+`poll-admin-alerts.sh --self-test` checks that mapping against a local fake API (needs python3).
 
 ## One-off: file audio check for clips verified before SEC-305 (F-67)
 
