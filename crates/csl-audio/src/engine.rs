@@ -20,7 +20,10 @@
 //! Voice and Microphone are mixed into the Mix track only when
 //! `AudioSettings::include_voice_in_mix` is set; otherwise they exist only in their own
 //! tracks. A voice/mic source that would end up in no track at all (`separate_tracks` off and
-//! not included in the mix) is not captured ([`enabled_source_roles`]).
+//! not included in the mix) is not captured ([`enabled_source_roles`]). Every encoded frame
+//! carries the [`SourceSet`] it may contain (SEC-201): the Mix track's frames name every source
+//! mixed into the blocks they can carry, so a clip says truthfully whether its Mix has voice
+//! even when "voice in the mix" was toggled live inside the replay window.
 
 use crate::aac::{
     AAC_FRAME_SAMPLES, AacEncoderFactory, AudioTrackConfig, EncodedAudioFrame, TrackEncoder,
@@ -28,6 +31,7 @@ use crate::aac::{
 use crate::error::{AudioError, Result};
 use crate::mixer::{GainRamp, LIMITER_THRESHOLD, Level, Limiter, MeterWindow};
 use crate::resampler::ResamplerQuality;
+use crate::sources::SourceSet;
 use crate::sync::{SourcePacket, SourceSync, SyncConfig};
 use crate::timeline::TimelineFifo;
 use csl_contracts::clip::AudioRole;
@@ -39,6 +43,21 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const BLOCK: usize = AAC_FRAME_SAMPLES;
+/// Blocks of mix-source history a Mix AU is stamped with (SEC-201). An AU emitted while
+/// encoding block `k` carries samples of blocks `k - delay - 1 ..= k` (encoder delay in AUs,
+/// plus one block of MDCT overlap); 8 covers an encoder delay of up to 6 AUs (MF AAC: 1,
+/// FDK/HE-AAC: ≤ 3). With a longer delay the Mix is stamped with every source mixed since
+/// start instead (fail closed, logged by [`EngineCore::new`]).
+const MIX_SOURCE_HISTORY_BLOCKS: u32 = 8;
+
+/// Union of the per-block source bytes in `history` (see `EngineCore::mix_history`).
+fn mix_history_sources(history: u64) -> SourceSet {
+    let mut bits = 0u8;
+    for i in 0..MIX_SOURCE_HISTORY_BLOCKS {
+        bits |= (history >> (8 * i)) as u8;
+    }
+    SourceSet::from_bits(bits)
+}
 /// Gain ramp length (20 ms at 48 kHz).
 const GAIN_RAMP_SECS: f64 = 0.020;
 const LIMITER_RELEASE_SECS: f32 = 0.100;
@@ -241,6 +260,13 @@ pub struct EngineCore {
     mix_level: Level,
     /// ADR-0013: whether Voice/Microphone are added to the Mix track.
     include_voice_in_mix: bool,
+    /// Sources mixed into each of the last [`MIX_SOURCE_HISTORY_BLOCKS`] blocks, one byte per
+    /// block (newest in the low byte): the Mix AUs are stamped with their union (SEC-201).
+    mix_history: u64,
+    /// Every source mixed since start; stamped instead of the history when the encoder's
+    /// delay is longer than the history (fail closed).
+    mix_ever: SourceSet,
+    mix_history_exact: bool,
     /// Metering windows since the last [`EngineCore::take_meters`]: index 0 = Mix, then one
     /// per source.
     meters: Vec<MeterWindow>,
@@ -307,6 +333,16 @@ impl EngineCore {
         }
         let deadline_frames = cfg.deadline_us * rate as i64 / 1_000_000;
         let meters = vec![MeterWindow::default(); 1 + sources.len()];
+        let mix_priming = tracks
+            .first()
+            .map_or(0, |t| t.encoder.info().priming_samples);
+        let mix_history_exact = mix_priming.div_ceil(BLOCK as u32) + 2 <= MIX_SOURCE_HISTORY_BLOCKS;
+        if !mix_history_exact {
+            tracing::warn!(
+                priming = mix_priming,
+                "AAC encoder delay exceeds the mix-source history: Mix frames are stamped with every source mixed since start"
+            );
+        }
         Ok(Self {
             cfg,
             epoch_us,
@@ -316,6 +352,9 @@ impl EngineCore {
             tracks,
             mix_level: Level::default(),
             include_voice_in_mix: settings.include_voice_in_mix,
+            mix_history: 0,
+            mix_ever: SourceSet::EMPTY,
+            mix_history_exact,
             meters,
             mix_limiter_min_gain: 1.0,
             blocks_emitted: 0,
@@ -415,6 +454,7 @@ impl EngineCore {
             .ok_or_else(|| AudioError::InvalidConfig("no mix track".into()))?;
         mix.buf.fill(0.0);
         let include_voice = self.include_voice_in_mix;
+        let mut mixed = SourceSet::EMPTY;
         for (i, s) in self.sources.iter_mut().enumerate() {
             let present = s.fifo.read(self.cursor, &mut self.scratch);
             // Underrun: the source is streaming but its data for this block has not arrived
@@ -431,6 +471,7 @@ impl EngineCore {
                 m.add(&s.level, self.scratch.len());
             }
             if role_in_mix(s.role, include_voice) {
+                mixed.insert(s.role);
                 for (m, v) in mix.buf.iter_mut().zip(&self.scratch) {
                     *m += v;
                 }
@@ -448,6 +489,15 @@ impl EngineCore {
             m.add(&self.mix_level, mix.buf.len());
         }
         self.mix_limiter_min_gain = self.mix_limiter_min_gain.min(mix.limiter.take_min_gain());
+        // An AU emitted now can carry samples of the last few blocks (encoder delay + MDCT
+        // overlap), so it is stamped with every source mixed into any of them.
+        self.mix_history = (self.mix_history << 8) | u64::from(mixed.bits());
+        self.mix_ever = self.mix_ever.union(mixed);
+        mix.encoder.set_sources(if self.mix_history_exact {
+            mix_history_sources(self.mix_history)
+        } else {
+            self.mix_ever
+        });
         mix.encoder.encode(&mix.buf, out)?;
         for t in rest {
             t.limiter.process(&mut t.buf);
@@ -1061,6 +1111,81 @@ mod tests {
         assert!((steady(&frames, AudioRole::Voice) - 0.2).abs() < 1e-3);
     }
 
+    /// Peak |sample| of one PCM-test AU.
+    fn au_peak(f: &EncodedAudioFrame) -> f32 {
+        PcmTestEncoder::decode(&f.data)
+            .into_iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    /// SEC-201: every Mix AU is stamped with the sources mixed into it, including across a
+    /// live "voice in the mix" toggle and the encoder delay; separate tracks carry their role.
+    #[test]
+    fn mix_frames_are_stamped_with_the_sources_mixed_into_them() {
+        let mut s = settings();
+        s.include_voice_in_mix = false;
+        let roles = enabled_source_roles(&s);
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        // 1024 samples of delay, like MF AAC: an AU carries the previous block's samples.
+        let factory = PcmTestEncoderFactory { priming: 1024 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let mut frames = run_dc(&mut core, &roles, 0, 100);
+        s.include_voice_in_mix = true;
+        core.set_volumes(&s);
+        frames.extend(run_dc(&mut core, &roles, 100, 200));
+        s.include_voice_in_mix = false;
+        core.set_volumes(&s);
+        frames.extend(run_dc(&mut core, &roles, 200, 300));
+        core.finish(3_000_000, &mut frames).unwrap();
+
+        for f in frames.iter().filter(|f| f.role != AudioRole::Mix) {
+            assert_eq!(f.sources, SourceSet::only(f.role), "{:?}", f.role);
+        }
+        let mix: Vec<&EncodedAudioFrame> =
+            frames.iter().filter(|f| f.role == AudioRole::Mix).collect();
+        let all = SourceSet::from_iter(AudioRole::SOURCES);
+        // Truthful: an AU whose samples carry voice/mic (game alone is 0.1) says so.
+        let mut with_voice = 0;
+        for (i, f) in mix.iter().enumerate() {
+            assert!(f.sources.contains(AudioRole::Game), "AU {i}");
+            if au_peak(f) > 0.15 {
+                with_voice += 1;
+                assert_eq!(
+                    f.sources, all,
+                    "AU {i} carries voice but is stamped {:?}",
+                    f.sources
+                );
+            }
+        }
+        assert!(with_voice > 30, "{with_voice} AUs with voice");
+        // Not sticky: game only before the opt-in and again soon after the opt-out.
+        let game = SourceSet::only(AudioRole::Game);
+        assert!(mix[..40].iter().all(|f| f.sources == game));
+        assert!(mix[mix.len() - 40..].iter().all(|f| f.sources == game));
+        let stamped = mix.iter().filter(|f| f.sources.contains_private()).count();
+        assert!(
+            stamped <= with_voice + 2 * MIX_SOURCE_HISTORY_BLOCKS as usize,
+            "{stamped} stamped vs {with_voice} carrying voice"
+        );
+
+        // An encoder delay longer than the history: fail closed (stamp everything ever mixed).
+        let mut s = settings();
+        s.include_voice_in_mix = true;
+        let cfg = CoreConfig::from_settings(&s).unwrap();
+        let factory = PcmTestEncoderFactory { priming: 10 * 1024 };
+        let mut core = EngineCore::new(cfg, &s, &roles, &factory, 0).unwrap();
+        let _ = run_dc(&mut core, &roles, 0, 20);
+        s.include_voice_in_mix = false;
+        core.set_volumes(&s);
+        let later = run_dc(&mut core, &roles, 20, 200);
+        assert!(
+            later
+                .iter()
+                .filter(|f| f.role == AudioRole::Mix)
+                .all(|f| f.sources == all)
+        );
+    }
+
     #[test]
     fn adr0013_track_layout_and_capture_set() {
         let mut s = settings();
@@ -1159,6 +1284,23 @@ mod tests {
         );
     }
 
+    /// Poll `cond` every few ms until it holds; panics with `what` after a generous deadline.
+    /// F-44: the threaded test waits for observable conditions instead of sleeping a fixed
+    /// time and counting frames, so CPU starvation only slows it down. The deadline only
+    /// bounds a genuine hang: the slowest of 30 runs on 4 cores with 4 busy-loop hogs, the
+    /// rest of the suite and other workspace builds running took 54 s.
+    fn wait_for<T>(what: &str, mut cond: impl FnMut() -> Option<T>) -> T {
+        const DEADLINE: Duration = Duration::from_secs(180);
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(v) = cond() {
+                return v;
+            }
+            assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn threaded_engine_runs_live_volume_and_stops() {
         let base = std::time::Instant::now();
@@ -1178,17 +1320,37 @@ mod tests {
                     }) as Box<dyn CaptureSource>
                 })
                 .collect();
-        let engine = AudioEngine::start_with(
+        let mut engine = AudioEngine::start_with(
             &s,
             sources,
             Box::new(PcmTestEncoderFactory { priming: 0 }),
-            EngineOptions::default(),
+            // Room for minutes of frames: a starved test thread must not cause drops.
+            EngineOptions {
+                frame_queue: 1 << 16,
+                ..EngineOptions::default()
+            },
             Arc::clone(&clock),
         )
         .unwrap();
         assert_eq!(engine.track_configs().len(), 4);
-        std::thread::sleep(Duration::from_millis(500));
-        let meters = engine.source_status();
+        // Own the receiver so the encoder flush at `stop` is received too.
+        let rx = engine.take_frames();
+        let mut frames: Vec<EncodedAudioFrame> = Vec::new();
+        let mix_peaks = |frames: &[EncodedAudioFrame]| -> Vec<f32> {
+            let mut mix: Vec<&EncodedAudioFrame> =
+                frames.iter().filter(|f| f.role == AudioRole::Mix).collect();
+            mix.sort_by_key(|f| f.pts_us);
+            mix.into_iter().map(au_peak).collect()
+        };
+
+        // 1. Meters: every source connected and at the tone's level (0.2 sine: peak −14 dBFS,
+        //    RMS −17 dBFS; the in-phase mix of three is louder). Windows that straddle the
+        //    start-up are skipped; the first steady window is checked in full.
+        let meters = wait_for("steady meters", || {
+            frames.extend(rx.try_iter());
+            let m = engine.source_status();
+            (m.len() == 4 && m.iter().all(|m| m.connected && m.level_db > -18.0)).then_some(m)
+        });
         let roles: Vec<AudioRole> = meters.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
@@ -1200,43 +1362,57 @@ mod tests {
             ]
         );
         for m in &meters {
-            assert!(m.connected, "{m:?}");
-            // 0.2 sine: peak −14 dBFS, RMS −17 dBFS (the mix of three in-phase tones is louder).
             assert!(m.peak_db > -15.0 && m.peak_db <= 0.0, "{m:?}");
-            assert!(m.level_db > -18.0 && m.level_db < m.peak_db, "{m:?}");
+            assert!(m.level_db < m.peak_db, "{m:?}");
             assert!(m.drift_ppm.abs() < 1_000.0, "{m:?}");
         }
+        // 2. Three in-phase 0.2 tones → ≈0.6 in the Mix.
+        wait_for("loud mix frames", || {
+            frames.extend(rx.try_iter());
+            (mix_peaks(&frames).iter().filter(|p| **p > 0.5).count() >= 10).then_some(())
+        });
+
+        // 3. Live volume change without restart: the Mix goes silent.
         let mut silenced = settings();
         silenced.game.volume = 0.0;
         silenced.voice.enabled = false;
         silenced.microphone.volume = 0.0;
         engine.set_volumes(&silenced).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let live = engine.stats();
+        wait_for("silent mix frames", || {
+            frames.extend(rx.try_iter());
+            let p = mix_peaks(&frames);
+            (p.len() >= 5 && p[p.len() - 5..].iter().all(|v| *v == 0.0)).then_some(())
+        });
+        let live = wait_for("all sources active with low latency", || {
+            frames.extend(rx.try_iter());
+            let st = engine.stats();
+            (st.sources.len() == 3
+                && st.sources.iter().all(|s| s.active && s.packets > 0)
+                && st.latency_us < 500_000)
+                .then_some(st)
+        });
         assert_eq!(live.sources.len(), 3);
-        assert!(
-            live.sources.iter().all(|s| s.active && s.packets > 0),
-            "{live:?}"
-        );
-        let mut frames: Vec<EncodedAudioFrame> = engine.frames().try_iter().collect();
+
+        // 4. Stop: the flush is delivered, nothing was dropped, the Mix is gap-free.
         let receiver_frames = engine.stop();
+        frames.extend(rx.try_iter());
         assert!(receiver_frames.frames_sent > 0, "{receiver_frames:?}");
         assert_eq!(receiver_frames.frames_dropped, 0);
         frames.sort_by_key(|f| f.pts_us);
         let mix: Vec<&EncodedAudioFrame> =
             frames.iter().filter(|f| f.role == AudioRole::Mix).collect();
-        assert!(mix.len() >= 20, "{} mix frames", mix.len());
         for w in mix.windows(2) {
             assert_eq!(w[0].pts_us + w[0].duration_us, w[1].pts_us);
         }
-        let peak = |fs: &[&EncodedAudioFrame]| {
-            fs.iter()
-                .flat_map(|f| PcmTestEncoder::decode(&f.data))
-                .fold(0.0f32, |m, v| m.max(v.abs()))
-        };
-        // Three in-phase 0.2 tones → ≈0.6 early; silence after the live volume change.
-        assert!(peak(&mix[5..10]) > 0.5, "{}", peak(&mix[5..10]));
-        assert_eq!(peak(&mix[mix.len() - 3..]), 0.0);
-        assert!(live.latency_us < 500_000, "latency {}", live.latency_us);
+        assert_eq!(au_peak(mix[mix.len() - 1]), 0.0);
+        // SEC-201: voice is mixed in (`include_voice_in_mix`), so every Mix AU says so.
+        let all = SourceSet::from_iter(AudioRole::SOURCES);
+        assert!(mix.iter().all(|f| f.sources == all));
+        assert!(
+            frames
+                .iter()
+                .filter(|f| f.role != AudioRole::Mix)
+                .all(|f| f.sources == SourceSet::only(f.role))
+        );
     }
 }

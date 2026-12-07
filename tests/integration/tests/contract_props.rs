@@ -314,15 +314,21 @@ fn audio_track() -> impl Strategy<Value = AudioTrackInfo> {
         any::<u32>(),
         any::<u16>(),
         any::<u32>(),
+        // Readers canonicalise `sources` (ordered, deduplicated), so generate canonical lists.
+        opt(proptest::sample::subsequence(
+            AudioRole::SOURCES.to_vec(),
+            0..=3,
+        )),
     )
         .prop_map(
-            |(index, role, codec, sample_rate, channels, bitrate_kbps)| AudioTrackInfo {
+            |(index, role, codec, sample_rate, channels, bitrate_kbps, sources)| AudioTrackInfo {
                 index,
                 role,
                 codec,
                 sample_rate,
                 channels,
                 bitrate_kbps,
+                sources,
             },
         )
 }

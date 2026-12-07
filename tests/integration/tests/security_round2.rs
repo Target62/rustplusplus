@@ -9,6 +9,9 @@
 //!   agent removes the `#[ignore]` together with the fix
 //!   (`cargo test -p csl-integration-tests --test security_round2 -- --ignored`).
 
+use csl_contracts::clip::{
+    AudioCodec, AudioRole, AudioTrackInfo, tracks_may_contain_private_audio,
+};
 use csl_contracts::ids::{ClipId, UserId};
 use csl_contracts::realtime::LiveTeam;
 use csl_contracts::settings::AppSettings;
@@ -159,11 +162,12 @@ fn sec2_ok_adr0012_alive_count_is_omitted_from_player_view() {
     assert!(json.get("alive").is_none(), "{json}");
 }
 
-/// SEC-011 (open; round 2 SEC-206): a clips folder on a UNC/device path makes the recorder write
-/// every clip to a remote host (NTLM authentication + clip exfiltration). The settings contract
-/// must refuse it; the desktop's own validator currently accepts `\\` explicitly.
+/// SEC-011 / SEC-206 (fixed in `AppSettings::validate` via `csl_contracts::paths`, T2.13b): a
+/// clips folder on a UNC/device path would make the recorder write every clip to a remote host
+/// (NTLM authentication + clip exfiltration). The settings contract refuses it; the recorder
+/// refuses such `SaveClip` targets on its own (csl-capture `engine::output`). The desktop's own
+/// validator (`settings_store.rs`) still needs the same rule (Agent 07, T2.13c).
 #[test]
-#[ignore = "SEC-206 (SEC-011): UNC/device clips folder accepted; fix in AppSettings::validate + desktop settings_store"]
 fn sec2_206_unc_or_device_clips_folder_is_rejected() {
     for dir in [
         r"\\attacker.example\share\clips",
@@ -179,4 +183,35 @@ fn sec2_206_unc_or_device_clips_folder_is_rejected() {
             "{dir:?} accepted as a clips folder"
         );
     }
+}
+
+/// SEC-201 (contract side, T2.13b): a clip's tracks say what the Mix carries. A Mix written by a
+/// recorder that predates `AudioTrackInfo.sources` must be treated as "may contain voice"
+/// (fail closed); a Mix with voice mixed in must be reported as private even when there is no
+/// separate Voice track (`separate_tracks=false`). The desktop upload gate (Agent 07) decides
+/// with `tracks_may_contain_private_audio`, not with the track roles alone.
+#[test]
+fn sec2_201_mix_with_voice_or_unknown_mix_counts_as_private() {
+    let track = |role, sources| AudioTrackInfo {
+        index: 0,
+        role,
+        codec: AudioCodec::Aac,
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate_kbps: 160,
+        sources,
+    };
+    let legacy: AudioTrackInfo = serde_json::from_str(
+        r#"{"index":0,"role":"mix","codec":"aac","sample_rate":48000,"channels":2,"bitrate_kbps":160}"#,
+    )
+    .unwrap();
+    assert!(tracks_may_contain_private_audio(&[legacy]));
+    let mix_with_voice = track(
+        AudioRole::Mix,
+        Some(vec![AudioRole::Game, AudioRole::Voice]),
+    );
+    assert!(tracks_may_contain_private_audio(&[mix_with_voice]));
+    let game_only = track(AudioRole::Mix, Some(vec![AudioRole::Game]));
+    let game = track(AudioRole::Game, Some(vec![AudioRole::Game]));
+    assert!(!tracks_may_contain_private_audio(&[game_only, game]));
 }

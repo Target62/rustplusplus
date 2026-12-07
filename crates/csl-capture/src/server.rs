@@ -13,7 +13,8 @@
 //!   event is sent and the session ends.
 //! * End of stream (supervisor gone) stops the pipeline; `Shutdown` stops it gracefully.
 
-use crate::engine::{MediaBackend, spawn_engine};
+use crate::engine::output::OutputPolicy;
+use crate::engine::{MediaBackend, spawn_engine_with};
 use crate::ipc::{FrameReader, IpcError, salvage_request_id, write_frame};
 use csl_contracts::recorder::{
     IPC_PROTOCOL_VERSION, RecorderCommand, RecorderError, RecorderErrorCode, RecorderEvent,
@@ -55,8 +56,19 @@ fn invalid(message: String) -> RecorderError {
     }
 }
 
-/// Serve the recorder protocol on `reader`/`writer` until shutdown or disconnect.
-pub fn serve<B, R, W>(backend: B, reader: R, mut writer: W) -> ServeEnd
+/// Serve the recorder protocol on `reader`/`writer` until shutdown or disconnect, with the
+/// default output policy (no clips root).
+pub fn serve<B, R, W>(backend: B, reader: R, writer: W) -> ServeEnd
+where
+    B: MediaBackend,
+    R: Read,
+    W: Write + Send + 'static,
+{
+    serve_with(backend, reader, writer, OutputPolicy::without_root())
+}
+
+/// [`serve`] with an explicit `SaveClip` output policy (`--clips-root`, SEC-206).
+pub fn serve_with<B, R, W>(backend: B, reader: R, mut writer: W, output: OutputPolicy) -> ServeEnd
 where
     B: MediaBackend,
     R: Read,
@@ -87,7 +99,7 @@ where
         Ok(t) => t,
         Err(e) => return ServeEnd::StartFailed(format!("writer thread: {e}")),
     };
-    let engine = match spawn_engine(backend, events_tx.clone()) {
+    let engine = match spawn_engine_with(backend, events_tx.clone(), output) {
         Ok(h) => h,
         Err(e) => {
             drop(events_tx);

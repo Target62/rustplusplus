@@ -720,6 +720,7 @@ impl MfEncoder {
             duration_us: dur_hns / 10,
             keyframe,
             data: Bytes::from(data),
+            sources: csl_audio::SourceSet::EMPTY,
         });
         Ok(true)
     }

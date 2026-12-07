@@ -291,6 +291,59 @@ fn closing_stdin_stops_the_recorder() {
     assert_eq!(classify_exit(r.wait_exit().code()), ExitKind::Clean);
 }
 
+/// SEC-206: `--clips-root` confines `SaveClip` over the real binary; a clips root that is
+/// itself unsafe is a usage error.
+#[test]
+fn clips_root_confines_save_clip() {
+    use csl_contracts::ids::ClipId;
+    use csl_contracts::recorder::SaveClipRequest;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("clips");
+    let root_arg = root.to_string_lossy().into_owned();
+    let mut r = Recorder::spawn_with(&["--clips-root", &root_arg]);
+    assert!(root.is_dir(), "the clips root is created");
+    let mut save = |id: u64, path: &std::path::Path| {
+        r.send(
+            id,
+            RecorderCommand::SaveClip {
+                request: SaveClipRequest {
+                    clip_id: ClipId::new(),
+                    start_us: 0,
+                    end_us: 1,
+                    output_path: path.to_string_lossy().into_owned(),
+                },
+            },
+        );
+        match r.next() {
+            RecorderEvent::Nack { request_id, error } if request_id == id => error.code,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(
+        save(1, &dir.path().join("outside.mp4")),
+        RecorderErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        save(2, &root.join("..").join("escape.mp4")),
+        RecorderErrorCode::InvalidRequest
+    );
+    // Inside the root the path passes; the request then fails because nothing is buffering.
+    assert_eq!(
+        save(3, &root.join("ok.mp4")),
+        RecorderErrorCode::NotBuffering
+    );
+    assert!(!dir.path().join("outside.mp4").exists());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_csl-recorder"))
+        .args(["--stdio", "--clips-root", "relative/clips"])
+        .env("CSL_CRASH_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert_eq!(classify_exit(out.status.code()), ExitKind::Usage);
+    assert!(out.stdout.is_empty());
+}
+
 #[test]
 fn bad_arguments_exit_with_usage_error() {
     let out = Command::new(env!("CARGO_BIN_EXE_csl-recorder"))

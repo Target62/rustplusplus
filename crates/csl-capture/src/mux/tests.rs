@@ -67,7 +67,8 @@ fn check_audio_stream(s: &Value, a: &AudioFixture, default: bool) {
     assert_eq!(jf(&s["sample_rate"]) as u32, a.config.sample_rate);
     assert_eq!(s["channels"].as_u64().unwrap() as u16, a.config.channels);
     let name = match a.config.role {
-        AudioRole::Mix => "Mix",
+        // Fixture Mix AUs are stamped as game-only (`testutil::fixture_sources`).
+        AudioRole::Mix => "Mix (Game)",
         AudioRole::Game => "Game",
         AudioRole::Voice => "Voice",
         AudioRole::Microphone => "Microphone",
@@ -405,7 +406,7 @@ fn remux_drops_voice_tracks_bit_exactly() {
         assert!(moov < mdat, "faststart");
         assert_eq!(bytes.windows(4).any(|w| w == b"co64"), force_co64);
         let p = ffprobe(&dst);
-        assert_eq!(handler_names(&p), ["Video", "Mix", "Game"]);
+        assert_eq!(handler_names(&p), ["Video", "Mix (Game)", "Game"]);
         let s = streams(&p);
         check_video_stream(&s[0], "h264", &v);
         check_audio_stream(&s[1], &a[0], true);
@@ -480,6 +481,7 @@ fn remux_rejects_invalid_input_without_leaving_files() {
             duration_us: 16_667,
             keyframe: i == 0,
             data: bytes::Bytes::from(vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 0x88, 1]),
+            sources: csl_audio::SourceSet::EMPTY,
         })
         .collect();
     let mut buf = Vec::new();
@@ -512,6 +514,184 @@ fn remux_rejects_invalid_input_without_leaving_files() {
     assert!(!part_path(&dst).exists());
 }
 
+/// A tiny clip without ffmpeg: 10 H.264 frames + one dummy-AAC track per `(role, sources)`.
+fn tiny_clip(path: &Path, tracks: &[(AudioRole, csl_audio::SourceSet)]) {
+    let sps = baseline_sps(4, 3);
+    let pps = vec![0x68, 0xce, 0x3c, 0x80];
+    let cfg = VideoCodecConfig::from_parameter_sets(VideoCodec::H264, vec![sps, pps]).unwrap();
+    let video: Vec<EncodedPacket> = (0..10i64)
+        .map(|i| EncodedPacket {
+            track: 0,
+            pts_us: i * 16_667,
+            dts_us: i * 16_667,
+            duration_us: 16_667,
+            keyframe: i == 0,
+            data: bytes::Bytes::from(vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 0x88, 1]),
+            sources: csl_audio::SourceSet::EMPTY,
+        })
+        .collect();
+    let configs: Vec<AudioTrackConfig> = tracks
+        .iter()
+        .map(|&(role, _)| AudioTrackConfig {
+            role,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            audio_specific_config: aac::aac_lc_asc(48_000, 2),
+            priming_samples: 1024,
+        })
+        .collect();
+    let packets: Vec<Vec<EncodedPacket>> = tracks
+        .iter()
+        .enumerate()
+        .map(|(t, &(_, sources))| {
+            (0..9i64)
+                .map(|k| EncodedPacket {
+                    track: t as u32 + 1,
+                    pts_us: k * 21_333 - 21_333,
+                    dts_us: k * 21_333 - 21_333,
+                    duration_us: 21_333,
+                    keyframe: true,
+                    data: bytes::Bytes::from(vec![0x21, 0x10, 0x04, k as u8]),
+                    sources,
+                })
+                .collect()
+        })
+        .collect();
+    let audio: Vec<MuxAudioTrack<'_>> = configs
+        .iter()
+        .zip(&packets)
+        .map(|(config, packets)| MuxAudioTrack { config, packets })
+        .collect();
+    let summary = write_mp4(
+        path,
+        MuxVideoTrack {
+            config: &cfg,
+            packets: &video,
+        },
+        &audio,
+        &MuxOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.audio_sources.len(), tracks.len());
+}
+
+/// Overwrite the first occurrence of `from` (a handler name) with `to` (same length; NUL
+/// padding ends the name early).
+fn patch_name(path: &Path, from: &str, to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = fs::read(path).unwrap();
+    let at = bytes
+        .windows(from.len())
+        .position(|w| w == from.as_bytes())
+        .unwrap();
+    bytes[at..at + to.len()].copy_from_slice(to);
+    fs::write(path, bytes).unwrap();
+}
+
+/// SEC-201 / SEC-212: the strip decides from the file and fails closed. A Mix with voice
+/// mixed in, a legacy `Mix` (content unknown) and an unidentified audio track are removed
+/// when private audio is dropped; only explicitly allowed unidentified tracks are kept.
+#[test]
+fn remux_fails_closed_on_voice_in_mix_legacy_and_unidentified_tracks() {
+    use csl_audio::SourceSet;
+    let dir = tempfile::tempdir().unwrap();
+    let game = SourceSet::only(AudioRole::Game);
+    let game_voice: SourceSet = [AudioRole::Game, AudioRole::Voice].into_iter().collect();
+    let private = [AudioRole::Voice, AudioRole::Microphone];
+
+    // Voice in the mix (`separate_tracks = false`: there is no Voice track at all).
+    let src = dir.path().join("voice-in-mix.mp4");
+    tiny_clip(&src, &[(AudioRole::Mix, game_voice)]);
+    let probed = probe_audio_tracks(&src).unwrap();
+    assert_eq!(probed.len(), 1);
+    assert_eq!(probed[0].handler_name, "Mix (Game + Voice)");
+    assert_eq!(probed[0].role, Some(AudioRole::Mix));
+    assert_eq!(
+        probed[0].sources.as_deref(),
+        Some(&[AudioRole::Game, AudioRole::Voice][..])
+    );
+    assert!(probed[0].may_contain_private_audio());
+    let out = dir.path().join("out.mp4");
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.dropped, [AudioRole::Mix]);
+    assert!(info.audio_tracks.is_empty() && info.audio_roles.is_empty());
+    assert!(probe_audio_tracks(&out).unwrap().is_empty(), "video only");
+
+    // Game-only Mix + separate tracks: only the private tracks go.
+    let src = dir.path().join("separate.mp4");
+    tiny_clip(
+        &src,
+        &[
+            (AudioRole::Mix, game),
+            (AudioRole::Game, game),
+            (AudioRole::Voice, SourceSet::only(AudioRole::Voice)),
+            (
+                AudioRole::Microphone,
+                SourceSet::only(AudioRole::Microphone),
+            ),
+        ],
+    );
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.audio_roles, [AudioRole::Mix, AudioRole::Game]);
+    assert_eq!(info.dropped, [AudioRole::Voice, AudioRole::Microphone]);
+    assert!(
+        info.audio_tracks
+            .iter()
+            .all(|t| !t.may_contain_private_audio())
+    );
+    let ids: Vec<u32> = info.audio_tracks.iter().map(|t| t.track_id).collect();
+    assert_eq!(ids, [2, 3], "track ids are kept");
+
+    // Legacy bare "Mix" (written before SEC-201): unknown content → removed.
+    let src = dir.path().join("legacy.mp4");
+    tiny_clip(&src, &[(AudioRole::Mix, game), (AudioRole::Game, game)]);
+    patch_name(&src, "Mix (Game)", b"Mix\0\0\0\0\0\0\0");
+    let probed = probe_audio_tracks(&src).unwrap();
+    assert_eq!(probed[0].role, Some(AudioRole::Mix));
+    assert_eq!(probed[0].sources, None);
+    assert!(probed[0].may_contain_private_audio());
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.dropped, [AudioRole::Mix]);
+    assert_eq!(info.audio_roles, [AudioRole::Game]);
+
+    // An unidentified audio track (any other handler name) is removed unless allowed.
+    let src = dir.path().join("unidentified.mp4");
+    tiny_clip(&src, &[(AudioRole::Mix, game), (AudioRole::Game, game)]);
+    patch_name(&src, "Mix (Game)", b"Commentary");
+    let probed = probe_audio_tracks(&src).unwrap();
+    assert_eq!(probed[0].role, None);
+    assert_eq!(probed[0].handler_name, "Commentary");
+    assert!(probed[0].may_contain_private_audio());
+    let info = remux_without_roles(&src, &out, &private).unwrap();
+    assert_eq!(info.dropped_unidentified, 1);
+    assert!(info.dropped.is_empty());
+    assert_eq!(info.audio_roles, [AudioRole::Game]);
+    let names: Vec<String> = probe_audio_tracks(&out)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.handler_name)
+        .collect();
+    assert_eq!(names, ["Game"]);
+    // Even with nothing to drop, an unidentified track is removed by default …
+    let info = remux_without_roles(&src, &out, &[]).unwrap();
+    assert_eq!(info.dropped_unidentified, 1);
+    // … and kept only when the caller explicitly allows it.
+    let info = remux_audio(
+        &src,
+        &out,
+        &RemuxOptions {
+            drop: &private,
+            keep_unidentified_audio: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(info.dropped_unidentified, 0);
+    assert_eq!(info.audio_tracks.len(), 2);
+    assert_eq!(info.audio_tracks[0].role, None);
+    assert_eq!(info.audio_roles, [AudioRole::Game]);
+}
+
 #[test]
 fn failure_leaves_no_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -529,6 +709,7 @@ fn failure_leaves_no_files() {
         duration_us: 1,
         keyframe: true,
         data: bytes::Bytes::from_static(b"not annex b"),
+        sources: csl_audio::SourceSet::EMPTY,
     }];
     let err = write_mp4(
         &out,
@@ -617,6 +798,7 @@ fn structure_without_ffmpeg() {
             duration_us: 16_667,
             keyframe: i == 0,
             data: bytes::Bytes::from(au),
+            sources: csl_audio::SourceSet::EMPTY,
         });
     }
     let mut out = Vec::new();
@@ -705,6 +887,7 @@ fn microbench() {
             duration_us: frame_us,
             keyframe: key,
             data: if key { key_au.clone() } else { p_au.clone() },
+            sources: csl_audio::SourceSet::EMPTY,
         });
         for (t, next) in next_audio.iter_mut().enumerate() {
             while BASE_US + *next * 21_333 <= pts {
@@ -715,6 +898,7 @@ fn microbench() {
                     duration_us: 21_333,
                     keyframe: true,
                     data: audio_au.clone(),
+                    sources: csl_audio::SourceSet::only(AudioRole::Game),
                 });
                 *next += 1;
             }

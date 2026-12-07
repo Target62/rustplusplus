@@ -72,3 +72,9 @@ Owner: Agent 12 (QA). Results are consolidated by the lead after independent ver
 ### 2026-12-07 — lead verification after T2.13a merge (+ CSL_REQUIRE_E2E fix)
 * fmt OK; clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace` (PG 16 + moto): **529 passed, 0 failed, 9 ignored** (e2e skipped cleanly without CSL_REQUIRE_E2E).
 * `tools/qa/e2e.sh --strict`: 1 passed (57.7 s), findings 0; ADR-0012a: staff 0 mid-round / 9 at round end; GDPR delete leaves 0 highlight rows.
+
+### 2026-12-07 — lead verification T2.12 (upload reasons, quarantine UX, drift guards)
+* `apps/admin`: typecheck/lint OK; vitest **197 passed** (incl. `fixturesSync.test.ts` drift guard vs golden fixtures); build + check-no-fixtures clean; a11y 0 violations.
+* `apps/desktop`: typecheck/lint OK; vitest **314 passed** (incl. `goldenContracts.node.test.ts`, 148 golden files vs contracts.ts); build + prod-bundle check clean; a11y no serious/critical.
+* `apps/desktop/src-tauri`: clippy clean; `cargo test` **53 + 2 passed**.
+* Contract drift guards: admin needs `pnpm fixtures:sync` whenever golden fixtures change; desktop must classify each new golden fixture.

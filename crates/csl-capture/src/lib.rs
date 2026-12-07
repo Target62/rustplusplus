@@ -21,9 +21,11 @@ pub mod buffer;
 pub mod clock;
 pub mod crash;
 pub mod engine;
+mod fsutil;
 pub mod ipc;
 pub mod mux;
 pub mod pacer;
+pub mod peer;
 pub mod server;
 #[cfg(any(test, feature = "dev-synthetic"))]
 pub mod synthetic;

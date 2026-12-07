@@ -6,7 +6,7 @@
 //! reported by `IAudioCaptureClient::GetBuffer`, to the engine thread.
 
 use super::devices::{Binding, NotifierRegistration, device_id, enumerator, resolve_endpoint};
-use super::process::{ProcessWatch, snapshot};
+use super::process::{TargetWatch, snapshot};
 use super::{ComGuard, MmcssGuard, OwnedHandle, win_err};
 use crate::clock::{hns_to_us, now_us};
 use crate::engine::{CaptureSource, SourceEvent};
@@ -265,7 +265,7 @@ fn open_stream(
             match open_process_loopback(pid) {
                 Ok(mut s) => {
                     s.description = format!("process loopback of {name} (pid {pid}, tree)");
-                    s.watch = Some((ProcessWatch::open(pid), names.clone()));
+                    s.watch = Some((TargetWatch { pid }, names.clone()));
                     Ok(s)
                 }
                 Err(e) if is_unsupported(&e) => {
@@ -304,7 +304,7 @@ struct OpenStream {
     positions: DevicePositionFilter,
     description: String,
     /// Process-loopback target to watch for exit / restart.
-    watch: Option<(ProcessWatch, Vec<String>)>,
+    watch: Option<(TargetWatch, Vec<String>)>,
 }
 
 impl OpenStream {
@@ -374,15 +374,15 @@ impl OpenStream {
     }
 
     /// Detect a process-loopback target that exited or was replaced by a new root process.
+    /// SEC-019: decided from a Toolhelp snapshot (every [`TARGET_CHECK_INTERVAL`]); no handle
+    /// to the target (game / voice app) is ever opened.
     fn check_target(&self) -> Option<RunEnd> {
         let (watch, names) = self.watch.as_ref()?;
-        if watch.has_exited() {
-            return Some(RunEnd::Reopen("target process exited"));
-        }
         let procs = snapshot().ok()?;
         match select_first_running(&procs, names) {
+            None => Some(RunEnd::Reopen("target process exited")),
             Some((_, pid)) if pid != watch.pid => Some(RunEnd::Reopen("target process changed")),
-            _ => None,
+            Some(_) => None,
         }
     }
 

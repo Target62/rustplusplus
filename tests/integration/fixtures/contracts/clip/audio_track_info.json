@@ -4,5 +4,8 @@
   "codec": "aac",
   "index": 1,
   "role": "microphone",
-  "sample_rate": 48000
+  "sample_rate": 48000,
+  "sources": [
+    "microphone"
+  ]
 }

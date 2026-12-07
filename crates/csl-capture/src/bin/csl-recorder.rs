@@ -3,6 +3,9 @@
 //! ```text
 //! csl-recorder --session <id>     serve on \\.\pipe\csl-capture-recorder-<id> (Windows)
 //! csl-recorder --stdio            serve on stdin/stdout (tests, debugging)
+//!   [--clips-root <dir>]      SaveClip may only write .mp4 files inside <dir> (SEC-206)
+//!   [--parent-pid <pid>]      the only process allowed to connect to the pipe (SEC-205;
+//!                             default: the process that started the recorder)
 //!   [--log-level error|warn|info|debug|trace]   (default: info, or $CSL_RECORDER_LOG)
 //! DEV ONLY (feature `dev-synthetic`):
 //!   --dev-synthetic-video <file.h264|.hevc> [--dev-synthetic-fps <n>] [--dev-synthetic-audio <file.aac>]
@@ -18,7 +21,8 @@
 //! Crash reports go to `%LOCALAPPDATA%\CSL Capture\crashes\` (override: `$CSL_CRASH_DIR`).
 
 use anyhow::{Context, Result, bail};
-use csl_capture::server::{ServeEnd, serve};
+use csl_capture::engine::output::OutputPolicy;
+use csl_capture::server::{ServeEnd, serve_with};
 use std::io::{Read, Write};
 use tracing::level_filters::LevelFilter;
 
@@ -26,6 +30,9 @@ use tracing::level_filters::LevelFilter;
 struct Args {
     session: Option<String>,
     stdio: bool,
+    clips_root: Option<String>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    parent_pid: Option<u32>,
     log_level: Option<String>,
     #[cfg_attr(not(feature = "dev-synthetic"), allow(dead_code))]
     synthetic: Option<SyntheticArgs>,
@@ -59,7 +66,8 @@ struct SyntheticArgs {
     audio: Option<String>,
 }
 
-const USAGE: &str = "usage: csl-recorder (--session <id> | --stdio) [--log-level <level>]";
+const USAGE: &str = "usage: csl-recorder (--session <id> | --stdio) [--clips-root <dir>] \
+                     [--parent-pid <pid>] [--log-level <level>]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut a = Args::default();
@@ -69,6 +77,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         match arg.as_str() {
             "--session" => a.session = Some(value("--session")?),
             "--stdio" => a.stdio = true,
+            "--clips-root" => a.clips_root = Some(value("--clips-root")?),
+            "--parent-pid" => {
+                let pid: u32 = value("--parent-pid")?.parse().context("--parent-pid")?;
+                if pid == 0 {
+                    bail!("--parent-pid must be a process id");
+                }
+                a.parent_pid = Some(pid);
+            }
             "--log-level" => a.log_level = Some(value("--log-level")?),
             "--dev-synthetic-video" => video = Some(value("--dev-synthetic-video")?),
             "--dev-synthetic-fps" => {
@@ -115,6 +131,7 @@ fn init_logging(level: Option<&str>) {
 
 fn run_with<R: Read, W: Write + Send + 'static>(
     args: &Args,
+    output: OutputPolicy,
     reader: R,
     writer: W,
 ) -> Result<ServeEnd> {
@@ -136,41 +153,58 @@ fn run_with<R: Read, W: Write + Send + 'static>(
             None => None,
         };
         tracing::warn!("DEV ONLY: serving a synthetic capture/encoder source");
-        return Ok(serve(SyntheticBackend::new(video, audio), reader, writer));
+        return Ok(serve_with(
+            SyntheticBackend::new(video, audio),
+            reader,
+            writer,
+            output,
+        ));
     }
     #[cfg(not(feature = "dev-synthetic"))]
     let _ = &args.synthetic;
 
     #[cfg(windows)]
     {
-        Ok(serve(csl_capture::win::WindowsBackend, reader, writer))
+        Ok(serve_with(
+            csl_capture::win::WindowsBackend,
+            reader,
+            writer,
+            output,
+        ))
     }
     #[cfg(not(windows))]
     {
         tracing::warn!("no capture backend on this platform; StartBuffer will fail");
-        Ok(serve(
+        Ok(serve_with(
             csl_capture::engine::UnsupportedBackend,
             reader,
             writer,
+            output,
         ))
     }
 }
 
-fn run(args: &Args) -> Result<ServeEnd> {
+fn run(args: &Args, output: OutputPolicy) -> Result<ServeEnd> {
     if args.stdio {
-        return run_with(args, std::io::stdin().lock(), std::io::stdout());
+        return run_with(args, output, std::io::stdin().lock(), std::io::stdout());
     }
     #[cfg(windows)]
     {
+        use csl_capture::win::pipe;
         let session = args.session.as_deref().unwrap_or_default();
-        let pipe = csl_capture::win::pipe::Pipe::listen(session).context("named pipe")?;
+        let supervisor = match args.parent_pid {
+            Some(pid) => pid,
+            None => pipe::parent_pid().context("parent process")?,
+        };
+        let pipe = pipe::Pipe::listen(session, supervisor).context("named pipe")?;
         let (r, w) = pipe.split().context("named pipe")?;
-        let end = run_with(args, r, w);
+        let end = run_with(args, output, r, w);
         drop(pipe);
         end
     }
     #[cfg(not(windows))]
     {
+        let _ = output;
         bail!("--session (named pipe) is only available on Windows; use --stdio")
     }
 }
@@ -223,11 +257,28 @@ fn main() -> std::process::ExitCode {
         crash_dir = %crash_dir.display(),
         "csl-recorder starting"
     );
+    // SEC-206: confine SaveClip to the clips folder the desktop app configured.
+    let output = match args.clips_root.as_deref() {
+        Some(root) => match OutputPolicy::with_clips_root(root) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(root, error = %e, "--clips-root refused");
+                eprintln!("--clips-root {root:?}: {e}");
+                return exit(exit_code::USAGE);
+            }
+        },
+        None => {
+            tracing::warn!(
+                "no --clips-root: SaveClip accepts any safe local .mp4 path (pass --clips-root)"
+            );
+            OutputPolicy::without_root()
+        }
+    };
     #[cfg(feature = "dev-synthetic")]
     if let Some(crash) = args.dev_crash {
         schedule_dev_crash(crash);
     }
-    match run(&args) {
+    match run(&args, output) {
         Ok(end) => {
             tracing::info!(?end, "csl-recorder exiting");
             match end {
@@ -271,5 +322,10 @@ mod tests {
         );
         assert!(p(&["--stdio", "--dev-crash", "boom"]).is_err());
         assert!(p(&["--stdio", "--dev-crash", "native:x"]).is_err());
+        let a = p(&["--session", "s", "--clips-root", "/c", "--parent-pid", "42"]);
+        assert!(a.is_ok_and(|a| a.clips_root.as_deref() == Some("/c") && a.parent_pid == Some(42)));
+        assert!(p(&["--stdio", "--clips-root"]).is_err());
+        assert!(p(&["--stdio", "--parent-pid", "0"]).is_err());
+        assert!(p(&["--stdio", "--parent-pid", "-1"]).is_err());
     }
 }

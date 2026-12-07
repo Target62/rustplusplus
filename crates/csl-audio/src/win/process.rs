@@ -1,13 +1,12 @@
-//! Process enumeration (Toolhelp32) and exit detection for process-loopback targets.
+//! Process enumeration (Toolhelp32) and exit detection for process-loopback targets, without
+//! opening any handle to them (SEC-019).
 
 use super::{OwnedHandle, win_err};
 use crate::error::Result;
 use crate::procs::ProcessEntry;
-use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 /// Snapshot of all running processes.
 pub fn snapshot() -> Result<Vec<ProcessEntry>> {
@@ -41,27 +40,13 @@ pub fn snapshot() -> Result<Vec<ProcessEntry>> {
     Ok(out)
 }
 
-/// A handle that can tell whether a process has exited.
-pub struct ProcessWatch {
+/// The process-loopback target being captured (SEC-019).
+///
+/// Deliberately **not** a process handle: the recorder never opens the game (an EAC-protected
+/// process) or the voice app. Exit and replacement are detected by comparing this PID with a
+/// fresh Toolhelp snapshot (`CreateToolhelp32Snapshot` needs no access to the target), and
+/// WASAPI process loopback itself is activated by PID through the audio service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetWatch {
     pub pid: u32,
-    handle: Option<OwnedHandle>,
-}
-
-impl ProcessWatch {
-    pub fn open(pid: u32) -> Self {
-        // SAFETY: requests only SYNCHRONIZE access; failure (e.g. protected process) is
-        // tolerated and simply disables exit detection.
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-            .ok()
-            .map(OwnedHandle);
-        Self { pid, handle }
-    }
-
-    pub fn has_exited(&self) -> bool {
-        match &self.handle {
-            // SAFETY: valid process handle with SYNCHRONIZE access; zero timeout poll.
-            Some(h) => (unsafe { WaitForSingleObject(h.0, 0) }) == WAIT_OBJECT_0,
-            None => false,
-        }
-    }
 }

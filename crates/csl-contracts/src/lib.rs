@@ -30,6 +30,7 @@ pub mod desktop;
 pub mod float;
 pub mod highlight;
 pub mod ids;
+pub mod paths;
 pub mod realtime;
 pub mod recorder;
 pub mod settings;

@@ -10,6 +10,14 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// Sources stamped on fixture AUs: a fixture Mix carries game audio only.
+pub fn fixture_sources(role: AudioRole) -> csl_audio::SourceSet {
+    match role {
+        AudioRole::Mix => csl_audio::SourceSet::only(AudioRole::Game),
+        r => csl_audio::SourceSet::only(r),
+    }
+}
+
 /// Whether `ffmpeg` and `ffprobe` (with libx264) can be run.
 pub fn ffmpeg_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -148,6 +156,7 @@ pub fn h264_fixture(
                 dts_us: frame_time(base_us, i as i64 - delay, fps),
                 duration_us: frame_time(base_us, d + 1, fps) - frame_time(base_us, d, fps),
                 data: Bytes::from(au),
+                sources: csl_audio::SourceSet::EMPTY,
             }
         })
         .collect();
@@ -201,6 +210,7 @@ pub fn hevc_fixture(
                 dts_us: frame_time(base_us, i, fps),
                 duration_us: frame_time(base_us, i + 1, fps) - frame_time(base_us, i, fps),
                 data: Bytes::from(au),
+                sources: csl_audio::SourceSet::EMPTY,
             }
         })
         .collect();
@@ -282,6 +292,7 @@ pub fn aac_fixture_from(
                 duration_us: t(i + 1) - t(i),
                 keyframe: true,
                 data: Bytes::copy_from_slice(f.payload),
+                sources: fixture_sources(role),
             }
         })
         .collect();

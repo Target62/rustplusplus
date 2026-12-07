@@ -1,18 +1,27 @@
 //! Named-pipe transport for the recorder protocol.
 //!
-//! The pipe `\\.\pipe\csl-capture-recorder-<session>` is created with a DACL granting
-//! access to the current user's SID only (`D:P(A;;GA;;;<SID>)`), rejects remote clients and
-//! allows exactly one instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`, so a squatter that created
-//! the name first makes startup fail instead of intercepting the session).
+//! The pipe `\\.\pipe\csl-capture-recorder-<session>` is created with a protected DACL
+//! granting only read/write to the current user's SID (`D:P(A;;GRGW;;;<SID>)`: no
+//! `WRITE_DAC`/`WRITE_OWNER`/`DELETE`, nothing for other users, SYSTEM or administrators),
+//! rejects remote clients and allows exactly one instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//! so a squatter that created the name first makes startup fail instead of intercepting the
+//! session).
+//!
+//! SEC-205: the DACL cannot tell the desktop app from any other process of the same user, so
+//! after each connect the client is identified (PID, session, creation time) and checked
+//! against the supervisor ([`crate::peer`]). A refused client is disconnected and the pipe
+//! listens again, at most [`MAX_REJECTED_CLIENTS`] times. The only process handle opened is
+//! `PROCESS_QUERY_LIMITED_INFORMATION` on that client, to read its creation time.
 //!
 //! The handle is opened for overlapped I/O: a pending read on the reader thread would
 //! otherwise serialise with writes from the event thread on the same synchronous handle.
 
+use crate::peer::{self, ExpectedPeer, MAX_REJECTED_CLIENTS, PeerFacts, PeerRejected};
 use std::io;
 use std::sync::Arc;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, LocalFree,
+    ERROR_PIPE_NOT_CONNECTED, FILETIME, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -26,10 +35,14 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeClientSessionId, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::core::{HRESULT, HSTRING, PWSTR};
 
 const PIPE_BUFFER: u32 = 64 * 1024;
@@ -115,9 +128,81 @@ pub fn current_user_sid() -> io::Result<String> {
     sid
 }
 
-/// SDDL granting GENERIC_ALL to `sid` only; protected so no ACEs are inherited.
+/// SDDL granting GENERIC_READ | GENERIC_WRITE (what a client opening the pipe for duplex I/O
+/// asks for) to `sid` only; protected so no ACEs are inherited. With one pipe instance the
+/// `FILE_CREATE_PIPE_INSTANCE` right inside GENERIC_WRITE grants nothing extra.
 pub fn pipe_sddl(sid: &str) -> String {
-    format!("D:P(A;;GA;;;{sid})")
+    format!("D:P(A;;GRGW;;;{sid})")
+}
+
+fn filetime_ticks(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+/// Creation time of `process` (FILETIME ticks).
+fn creation_time(process: HANDLE) -> io::Result<u64> {
+    let mut created = FILETIME::default();
+    let (mut exited, mut kernel, mut user) = (created, created, created);
+    // SAFETY: `process` is a valid handle with at least PROCESS_QUERY_LIMITED_INFORMATION;
+    // the four out-pointers are locals.
+    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(|e| last_error("GetProcessTimes", e))?;
+    Ok(filetime_ticks(created))
+}
+
+/// The PID of the process that started this one (Toolhelp snapshot, no handles), used as the
+/// expected pipe client when `--parent-pid` is not given.
+pub fn parent_pid() -> io::Result<u32> {
+    // SAFETY: no preconditions.
+    let me = unsafe { GetCurrentProcessId() };
+    csl_audio::win::process::snapshot()
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .into_iter()
+        .find(|p| p.pid == me)
+        .map(|p| p.parent_pid)
+        .filter(|&p| p != 0)
+        .ok_or_else(|| io::Error::other("own process missing from the process snapshot"))
+}
+
+/// What the recorder expects of its client: `supervisor_pid`, in this session, created no
+/// later than this process.
+fn expected_peer(pipe: HANDLE, supervisor_pid: u32) -> io::Result<ExpectedPeer> {
+    let mut session = 0u32;
+    // SAFETY: `pipe` is our server handle; `session` is a local out-parameter.
+    unsafe { GetNamedPipeServerSessionId(pipe, &mut session) }
+        .map_err(|e| last_error("GetNamedPipeServerSessionId", e))?;
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+    let created_not_after = creation_time(unsafe { GetCurrentProcess() })?;
+    Ok(ExpectedPeer {
+        pid: supervisor_pid,
+        session,
+        created_not_after,
+    })
+}
+
+/// Identify the connected client of `pipe`. Anything unreadable fails closed.
+fn peer_facts(pipe: HANDLE) -> Result<PeerFacts, PeerRejected> {
+    let unidentified =
+        |what: &str, e: windows::core::Error| PeerRejected::Unidentified(format!("{what}: {e}"));
+    let (mut pid, mut session) = (0u32, 0u32);
+    // SAFETY: `pipe` is a connected server handle; the out-parameters are locals.
+    unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }
+        .map_err(|e| unidentified("GetNamedPipeClientProcessId", e))?;
+    // SAFETY: as above.
+    unsafe { GetNamedPipeClientSessionId(pipe, &mut session) }
+        .map_err(|e| unidentified("GetNamedPipeClientSessionId", e))?;
+    // SAFETY: least-privileged query right on the client (the desktop app, never the game);
+    // the handle is owned and closed by OwnedHandle.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map(OwnedHandle)
+        .map_err(|e| unidentified("OpenProcess", e))?;
+    let created =
+        creation_time(process.0).map_err(|e| PeerRejected::Unidentified(e.to_string()))?;
+    Ok(PeerFacts {
+        pid,
+        session,
+        created,
+    })
 }
 
 /// A connected recorder pipe. Clone the halves with [`Pipe::split`].
@@ -126,8 +211,9 @@ pub struct Pipe {
 }
 
 impl Pipe {
-    /// Create the pipe and wait for the supervisor to connect.
-    pub fn listen(session: &str) -> io::Result<Self> {
+    /// Create the pipe and wait for the supervisor (`supervisor_pid`) to connect; other
+    /// clients are refused (SEC-205, see the module docs).
+    pub fn listen(session: &str, supervisor_pid: u32) -> io::Result<Self> {
         let name = pipe_name(session)?;
         let sddl = HSTRING::from(pipe_sddl(&current_user_sid()?));
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -166,26 +252,30 @@ impl Pipe {
             return Err(io::Error::last_os_error());
         }
         let handle = Arc::new(OwnedHandle(handle));
+        let expected = expected_peer(handle.0, supervisor_pid)?;
         let ev = Event::new()?;
-        let mut ov = OVERLAPPED {
-            hEvent: ev.0.0,
-            ..Default::default()
-        };
-        // SAFETY: `ov` and its event outlive the operation: on ERROR_IO_PENDING we block in
-        // GetOverlappedResult until it completes.
-        match unsafe { ConnectNamedPipe(handle.0, Some(&mut ov)) } {
-            Ok(()) => {}
-            Err(e) if is_win32(&e, ERROR_PIPE_CONNECTED) => {}
-            Err(e) if is_win32(&e, ERROR_IO_PENDING) => {
-                let mut n = 0u32;
-                // SAFETY: waits for the pending connect on the same OVERLAPPED.
-                unsafe { GetOverlappedResult(handle.0, &ov, &mut n, true) }
-                    .map_err(|e| last_error("ConnectNamedPipe", e))?;
+        let mut rejected = 0u32;
+        loop {
+            connect(handle.0, &ev)?;
+            match peer_facts(handle.0).and_then(|f| peer::verify(&f, &expected).map(|()| f)) {
+                Ok(f) => {
+                    tracing::info!(pipe = %name, client_pid = f.pid, "supervisor connected");
+                    return Ok(Self { handle });
+                }
+                Err(why) => {
+                    rejected += 1;
+                    tracing::warn!(pipe = %name, %why, rejected, "pipe client refused");
+                    // SAFETY: drops the refused client; the instance can then listen again.
+                    let _ = unsafe { DisconnectNamedPipe(handle.0) };
+                    if rejected >= MAX_REJECTED_CLIENTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("refused {rejected} pipe clients; last: {why}"),
+                        ));
+                    }
+                }
             }
-            Err(e) => return Err(last_error("ConnectNamedPipe", e)),
         }
-        tracing::info!(pipe = %name, "supervisor connected");
-        Ok(Self { handle })
     }
 
     pub fn split(&self) -> io::Result<(PipeReader, PipeWriter)> {
@@ -206,6 +296,27 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         // SAFETY: flushes the connection state; harmless if already disconnected.
         let _ = unsafe { DisconnectNamedPipe(self.handle.0) };
+    }
+}
+
+/// Wait for a client to connect to `pipe`.
+fn connect(pipe: HANDLE, ev: &Event) -> io::Result<()> {
+    let mut ov = OVERLAPPED {
+        hEvent: ev.0.0,
+        ..Default::default()
+    };
+    // SAFETY: `ov` and its event outlive the operation: on ERROR_IO_PENDING we block in
+    // GetOverlappedResult until it completes.
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => Ok(()),
+        Err(e) if is_win32(&e, ERROR_PIPE_CONNECTED) => Ok(()),
+        Err(e) if is_win32(&e, ERROR_IO_PENDING) => {
+            let mut n = 0u32;
+            // SAFETY: waits for the pending connect on the same OVERLAPPED.
+            unsafe { GetOverlappedResult(pipe, &ov, &mut n, true) }
+                .map_err(|e| last_error("ConnectNamedPipe", e))
+        }
+        Err(e) => Err(last_error("ConnectNamedPipe", e)),
     }
 }
 
@@ -313,6 +424,13 @@ mod tests {
         assert!(pipe_name("").is_err());
         assert!(pipe_name(r"..\evil").is_err());
         assert!(pipe_name(&"a".repeat(65)).is_err());
-        assert_eq!(pipe_sddl("S-1-5-21-1"), "D:P(A;;GA;;;S-1-5-21-1)");
+        assert_eq!(pipe_sddl("S-1-5-21-1"), "D:P(A;;GRGW;;;S-1-5-21-1)");
+        assert_eq!(
+            filetime_ticks(FILETIME {
+                dwLowDateTime: 2,
+                dwHighDateTime: 1
+            }),
+            (1 << 32) | 2
+        );
     }
 }

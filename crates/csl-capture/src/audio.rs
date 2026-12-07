@@ -77,6 +77,7 @@ impl AudioSink {
             duration_us: frame.duration_us,
             keyframe: true,
             data: Bytes::from(frame.data),
+            sources: frame.sources,
         };
         if let Err(e) = self.buffer.push(pkt) {
             let n = self.rejected.fetch_add(1, Ordering::Relaxed);

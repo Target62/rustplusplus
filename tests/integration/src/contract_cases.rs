@@ -150,6 +150,7 @@ pub fn sample_clip_metadata() -> ClipMetadata {
             encoder: Some("NVIDIA NVENC H.264 (Media Foundation)".into()),
         },
         audio_tracks: vec![
+            // SEC-201: the Mix carries voice ("voice in the mix" was on).
             AudioTrackInfo {
                 index: 0,
                 role: AudioRole::Mix,
@@ -157,6 +158,7 @@ pub fn sample_clip_metadata() -> ClipMetadata {
                 sample_rate: 48_000,
                 channels: 2,
                 bitrate_kbps: 160,
+                sources: Some(vec![AudioRole::Game, AudioRole::Voice]),
             },
             AudioTrackInfo {
                 index: 1,
@@ -165,7 +167,9 @@ pub fn sample_clip_metadata() -> ClipMetadata {
                 sample_rate: 48_000,
                 channels: 2,
                 bitrate_kbps: 160,
+                sources: Some(vec![AudioRole::Game]),
             },
+            // Written by an older recorder: no `sources` (unknown → fail closed).
             AudioTrackInfo {
                 index: 2,
                 role: AudioRole::Voice,
@@ -173,6 +177,7 @@ pub fn sample_clip_metadata() -> ClipMetadata {
                 sample_rate: 48_000,
                 channels: 1,
                 bitrate_kbps: 64,
+                sources: None,
             },
         ],
         size_bytes: 71_303_168,
@@ -311,6 +316,7 @@ fn sample_audio_track() -> AudioTrackInfo {
         sample_rate: 48_000,
         channels: 1,
         bitrate_kbps: 96,
+        sources: Some(vec![AudioRole::Microphone]),
     }
 }
 
@@ -969,6 +975,35 @@ pub fn all_cases() -> Vec<Case> {
     }
     c.push(case("clip/video_info", sample_video_info()));
     c.push(case("clip/audio_track_info", sample_audio_track()));
+    // SEC-201 / ADR-0013 amendment: what the Mix carries, and the legacy (unknown) form.
+    c.push(case(
+        "clip/audio_track_info_mix_with_voice",
+        AudioTrackInfo {
+            index: 0,
+            role: AudioRole::Mix,
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 160,
+            sources: Some(vec![
+                AudioRole::Game,
+                AudioRole::Voice,
+                AudioRole::Microphone,
+            ]),
+        },
+    ));
+    c.push(case(
+        "clip/audio_track_info_mix_legacy",
+        AudioTrackInfo {
+            index: 0,
+            role: AudioRole::Mix,
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 160,
+            sources: None,
+        },
+    ));
     c.push(case("clip/match_context", sample_match_context()));
     c.push(case(
         "clip/match_context_minimal",
