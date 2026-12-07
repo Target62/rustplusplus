@@ -1346,6 +1346,16 @@ payloads are unchanged.
      `54000` re-run. A flagged `hb` then never announces a fact that is not yet visible, and a
      rolled-back body leaves no flag.
 
+Lead decision on the T2.99 amendment (2026-12-07): accepted, all four points. (1) R97-03
+option (c): readiness also turns 503 after 15 s without listening, and the `Goodbye` goes out only
+after 15 s of 503 while the main pool answers. (2) The tightened condition 2 (a peer counts only if
+its `echo_at` is fresh and at least 10 s later than this instance's own): it makes "no instance
+ready" impossible, including today's transient, at the cost of a local fault reaching 503 within
+30 s instead of 15 s; that trade is right. (3) Task 21, the delivered-here set, is built (not the
+repeats). (4) The three R97-07 differences are accepted, and "exactly as today" means observable
+behaviour. Gates: R97-01 (with the R97-07 log fix) before the next `services/api` release; R97-02
+and R97-06 before phase 2 lifts the `serve` refusal; task 20 with phase 2; task 21 before phase 3.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
