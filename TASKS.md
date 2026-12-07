@@ -32,32 +32,32 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P3 Hardening (queued)
 - ✅ T3.1b Security audit round 2 (Agent 11) — 0C/0H/3M/9L/7I, docs/reviews/security-2026-12-round2.md; round-1: 20 fixed, 5 partial, 5 open
-- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ▶ T3.2 Benchmarks (Agent 10) · ▶ T3.3 Independent review (Agent 14)
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ▶ T3.2 Benchmarks (Agent 10) · ✅ T3.3 Independent review (Agent 14) — 0 Blocker/4 Major/25 Minor/7 Nit, conditional GO for single-instance pilot, docs/reviews/code-review-2026-12.md
 
 ## Follow-ups from P1 reports
-- ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
+- ✅ F-06a (done; confirmed by T3.3 review) Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
 - ☐ F-06b Re-verify R2 cost model against live Cloudflare pricing page; `terraform init/validate` with registry access (blocked in sandbox)
 - ⛔ F-06c Live R2 validation — needs Cloudflare account/bucket/token (human)
-- ☐ F-08a Wire `csl_storage::R2Store` into `services/api` `build_store` (removes dev-memory-store requirement) — T2.2
-- ☐ F-08b Swap backend batch validation for `csl_telemetry::ingest::verify_request` + Postgres `SeqGuard`; plug `csl-highlights` into `HighlightSink` — T2.2
+- ✅ F-08a (done; confirmed by T3.3 review) Wire `csl_storage::R2Store` into `services/api` `build_store` (removes dev-memory-store requirement) — T2.2
+- ✅ F-08b (done; confirmed by T3.3 review) Swap backend batch validation for `csl_telemetry::ingest::verify_request` + Postgres `SeqGuard`; plug `csl-highlights` into `HighlightSink` — T2.2
 - ☐ F-08c `DeviceTokenResponse::SlowDown` variant (T2.0); refresh-token reuse grace window; stale multipart reaper job; WS 401 vs 400 on missing upgrade
 - ☐ F-08d Horizontal scale: rate limiter + realtime hub are in-process (single instance) — Postgres LISTEN/NOTIFY or Redis fan-out before multi-instance deploy
 - ☐ F-08e Live Steam OpenID validation against steamcommunity.com (needs public callback URL)
-- ☐ F-03a Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
+- ✅ F-03a (done; confirmed by T3.3 review) Unify `windows` crate version across csl-audio (0.62) and csl-capture (T2.1)
 - ☐ F-03b Contracts (T2.0): `desktop::AudioDeviceInfo`; optional `RecorderStatus.audio` [{role, level_db, peak_db, drift_ppm}] for UI VU meters
 - ⛔ F-03c Hardware: verify MF AAC encoder delay (assumed 1024 samples; ≤21 ms offset if wrong) and 12-item WASAPI checklist in AGENT-03 report
 - ☐ F-03d Capture multiple voice apps (currently first running of `voice_process_names`)
 - ☐ F-02a Recorder: implement csl-audio → `AudioFeed` adapter; compensate AAC encoder priming via edit list (≈21 ms) — T2.1
 - ⛔ F-02b Hardware: 16-step Windows checklist in AGENT-02 report (NVIDIA/AMD/Intel); AV1 not yet supported
-- ☐ F-04a Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
+- ✅ F-04a (done; confirmed by T3.3 review) Raise default replay buffer to 150 s (highlight finalization latency up to ~107 s + network) — T2.0
 - ☐ F-04b Plugin: flush ≤ 5 s, seq monotonic; recalibrate scoring weights on real telemetry (needs live data)
-- ☐ F-13a Backend: serve `CSL_ADMIN_DIR` under `/admin`, `migrate` subcommand, wire R2Store (T2.2)
+- ✅ F-13a (done; confirmed by T3.3 review) Backend: serve `CSL_ADMIN_DIR` under `/admin`, `migrate` subcommand, wire R2Store (T2.2)
 - ☐ F-13b Apply docs/release/tauri-bundle-config.md to tauri.conf.json (externalBin csl-recorder, updater pubkey/endpoints, NSIS hooks) after T1.07 merge
 - ☐ F-13c Recorder: crash handler/minidumps, version resource; Windows tests skip without GPU/audio device
 - ⛔ F-13d Repo secrets (Tauri updater key, code signing) + hosting decision (recommended: Hetzner VM + compose) — human
 - ☐ F-07a Desktop integration (T2.1b/T2.3): recorder supervisor + IPC client, csl-localdb ClipRepository, csl-uploader, backend device auth + realtime WS + time sync, audio device/encoder lists; promote contracts_ext.rs types to csl-contracts
 - ☐ F-07b Verify thumbnails on WebView2 (asset protocol CORS) on Windows
-- ☐ F-09a Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
+- ✅ F-09a (done; confirmed by T3.3 review) Backend gaps for admin: GET /v1/admin/clips/{id}; created_from/created_to filters; thumbnail URL on AdminClipItem; collection remove/reorder/rename/delete; assigned_editor_name; serve /admin + CSP header with frame-ancestors 'none'
 - ✅ F-09b Unify design tokens/brand accent between apps/desktop (lime) and apps/admin (orange) — one CSL Capture brand
 - ✅ F-19 (T2.8 merged) Contracts: additive `map: Option<String>` on MatchStarted / MatchContext / LiveMatch so map art can be shown truthfully (Agent 01, ADR-0011 compatible)
 - ⛔ F-20 Brand assets: Diamond + Godly rank badge art (CSL)
@@ -87,7 +87,11 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-44 Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
 - ▶ T2.13a Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
 - ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
-- ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile+CI, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
+- ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile, review M-3 (round gate per match_id), m-16..m-18, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
+- ▶ R-M1 (in T2.13a) Upload create holds global lock + pooled conn across R2 call (Agent 08)
+- ☐ R-M2 CI: start S3 emulator before workspace tests, fail if S3/e2e suites skip; add e2e.sh job (F-33); desktop Windows-target check (m-14); cargo audit of desktop lock, blocking (SEC-203 CI part) (Agent 13)
+- ▶ R-M4 (in T2.12) Admin shows sha256_verification/quarantined_at; fixture drift check vs golden fixtures (Agent 09)
+- ☐ R-m Code-review minors m-1..m-25 / nits — triage after round-2 fixes (owners per review)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
