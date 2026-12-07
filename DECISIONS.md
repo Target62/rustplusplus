@@ -895,7 +895,7 @@ T2.49 desktop; they ship with `G = 0` and are required whatever happens to the w
 (`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
 re-verify them against the implementation.
 
-## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94; amended in T2.99 from the review T2.97) · 2026-12-07
+## ADR-0018 — Running more than one API instance (F-08d) · Accepted by the lead 2026-12-07 (amended in T2.69, T2.72 and T2.74 after Agent 11 reviews T2.68, T2.70 and T2.73; amended in T2.87 from the phase-0 implementation T2.86; amended in T2.96 from phase 1, T2.89 and T2.93, and the review T2.94; amended in T2.99 from the review T2.97; amended in T2.103 from the phase-2a implementation T2.100) · 2026-12-07
 
 Review status: T2.68 Agent 11: approve with RC-1..RC-6 — applied in T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74. T2.94 Agent 11 (implementation review of phases 0 and 1a): phase 0 accepted, 1a accepted with code fixes R94-01..R94-14; its ADR points are taken into the T2.96 amendment. T2.97 Agent 11 (implementation review of phase 1b and the R94 fixes): accepted with the blocker code fix R97-01; its ADR points R97-03..R97-07 are taken into the T2.99 amendment.
 
@@ -1356,6 +1356,242 @@ repeats). (4) The three R97-07 differences are accepted, and "exactly as today" 
 behaviour. Gates: R97-01 (with the R97-07 log fix) before the next `services/api` release; R97-02
 and R97-06 before phase 2 lifts the `serve` refusal; task 20 with phase 2; task 21 before phase 3.
 
+Amendment (2026-12-07, from T2.100; Agent 01, T2.103): the phase-2a implementation
+(`services/api/src/cluster/{leader,runtime}.rs`, `tests/adr0018_phase2a.rs`; Agent 08 report
+T2.100, "ADR ambiguities" 1–11) raised four points that need a ruling (items 1–4) and seven
+readings to record (items 5–11). Items 1 and 4 change `postgres`-mode behaviour, item 2
+simplifies the latch, and item 3 states the commit rules of the highlight transaction on the
+leader session. In-place edits are marked "(T2.103)". No public wire or contract change, the bus
+payloads are unchanged (an `hb` is an `hb` whichever connection sends it), and `single` mode is
+untouched: it has no listener, no leader session and no bus.
+
+*Rulings*
+
+1. **The pool `hb` is adopted.**
+   * *Problem.* The echo watchdog tests the listener only through a send awaiting its echo, and
+     only the leader session sends `hb`. While the leader session is down, nothing tests the
+     listener. A silent break of the route to the session endpoint takes both down: the leader
+     session notices within one interval plus the 3 s timeout (its lease statement fails), but
+     the listener never writes, and sqlx has no client-side keepalive, so it still reads as
+     listening. Then neither 1(a) (no successful send) nor 1(b) (listening) holds, and the
+     instance stays at 200 without a `Goodbye` for the whole outage. This is R97-03 with a
+     half-open listener instead of a closed one; the task 20 relay test is this case.
+   * *Rule.* While the leader session has been down for at least two `hb` intervals (10 s) and
+     the listener is listening, the instance sends its `hb` over the main pool instead, at most
+     once per interval. It has the same form (own `i`, the next `n` of the same counter, never
+     `c`), runs in a transaction of the RE-19 form (`synchronous_commit = off`,
+     `lock_timeout = '1s'`) on a pool connection, under the 3 s client timeout. Its send time is
+     the database time read on the pool just before it (it stands in for the lease statement).
+     It is registered before its `COMMIT` like any `hb`, and its echo is an echo: it resets the
+     1(a) clock and advances `echo_at`. A successful send starts the 1(a) clock, and no echo
+     within 10 s is a loss that drops the listener. A failed or timed-out pool `hb` removes its
+     registration and is nothing else: not a loss of the listener and not a readiness event (a
+     failing main pool is a database fault, which condition 2 and the outage rule handle).
+   * *Why the 10 s gate.* A normal leader-session reconnect (demotion, backoff from 1 s) ends
+     before it, so the pool `hb` runs only during a real leader-session outage and never doubles
+     the heartbeat.
+   * *Why never `c`.* The age in `c` is anchored on lease statements (task 19), which a down
+     leader session does not run. A flag raised meanwhile waits for the leader session, and
+     task 19's age covers that delay as it covers a paused sender. So the pool `hb` never clears
+     the RE-18 flag.
+   * *RE-14 still holds.* The heartbeat is on the leader session so that main-pool saturation
+     never looks like a listener loss. A saturated pool makes the pool `hb` time out, which is
+     not a loss, and a send that commits within 3 s still leaves 7 s of the 10 s echo window.
+   * *Cost.* Per instance, and only while its leader session has been down for 10 s and its
+     listener listens: one `SELECT clock_timestamp()` and one non-durable `NOTIFY` transaction
+     on a pool connection every 5 s, which the N listeners decode inline and drop. It replaces
+     the `hb` that the leader session does not send, so the budget's N/5 heartbeats per second
+     is unchanged; otherwise it costs nothing. **It never runs in `single` mode**, which has no
+     listener and no bus, and it never touches the leader session or the roles.
+   * *Timing.* When the leader session goes down with the listener (the silent route break),
+     condition 1(a) starts at the first pool `hb`: up to about 8 s to detect the leader
+     session's loss, the 10 s gate, and one watchdog period. Readiness then answers 503 about
+     35 s after the break, and the `Goodbye` goes out about 50 s after it, instead of the
+     30–45 s of T2.99 item 3 for a lost listener next to a working leader session. An endpoint
+     that closes or resets the connections still takes the faster 1(b) path.
+   * Built in T2.100 except the transaction form: the pool `hb` is still a default (durable)
+     transaction. Agent 08 moves it to the RE-19 form in phase 2b. Until then a WAL or standby
+     stall only times the send out, which is harmless. Fixed in Decision 2 (Heartbeat,
+     Readiness, Listener outage), the Performance budget and task 20.
+2. **The latch releases on the own echo, and the catch-up gate is dropped (confirmed).**
+   * Agent 08's reading is right. When the echo of an own `hb` arrives, the in-memory `echo_at`
+     becomes that send's database time, at most a few seconds old. No peer's stored `echo_at`
+     can be 10 s later than that until 10 s have passed, so condition 2 turns false at the next
+     evaluation and the latch releases; it never overrides condition 2 (R94-02). The gate "the
+     post-reconnect catch-up has finished" (R94-03; T2.96 item 11) could only matter while
+     condition 2 still held after an own echo, that is, more than 10 s after it with the own
+     echoes stopped again. Then either condition 1 holds again, and the 503 is right without
+     the latch, or it does not, and the instance should answer 200.
+   * *Rule.* After a 503 the instance returns to 200 when condition 2 is false, or when the echo
+     of an own `hb` (leader session or pool) has arrived since the 503 and condition 1 does not
+     hold. Catch-up is not a readiness input: it still runs after every reconnect and is never
+     gated, and a client routed to the instance meanwhile gets the gap's highlights from it, as
+     any reconnecting client does.
+   * What the latch still does: between a `LISTEN` that clears 1(b) and the first echo, the
+     instance stays at 503, so a listener that reconnects but does not deliver (R97-04) does
+     not flip readiness to 200.
+   * Agent 08 removes the catch-up term of the latch release in phase 2b. It changes behaviour
+     only in the case above, where 200 is right. The phase-1a half-open test's expectation
+     (200 after the first echo) is correct. Fixed in Decision 2 (Readiness) and tasks 6 and 20.
+3. **The fenced highlight transaction runs on the leader session, with the helper's rules.**
+   `BusTx` and `Bus::transact*` work on pool connections, so the leader-session loop runs the
+   highlight transaction itself, serialized with the lease statement, the `hb` and the election
+   (no `hb` is sent while a highlight transaction is open). The commit-helper policy of Decision
+   2 applies there as follows:
+   * *Form.* The lease check, then `BEGIN`, the fenced `INSERT … SELECT … WHERE <predicate> ON
+     CONFLICT (id) DO NOTHING`, `hl` only if it inserted a row, and `COMMIT`; the attempt runs
+     under the 3 s client timeout.
+   * *0 rows: replay or ownership loss.* An insert of 0 rows is either a replay (the id exists:
+     ids are deterministic and a restore re-detects) or a session that does not hold
+     `CSLLDENG`. The loop tells them apart with the ownership predicate on its own (`SELECT
+     <predicate>`) in the same transaction. Its answer equals the predicate's value at the
+     insert, because only the session itself can release a session lock
+     (`pg_advisory_unlock*` or its end), the loop runs neither in between, and a terminated
+     backend fails the query. True: a replay, so `COMMIT` without `hl`, keep the role. False:
+     an ownership loss, so demote and close, as for a 0-row snapshot or stats write. The second
+     query runs only on the rare 0-row path; `ON CONFLICT DO NOTHING` cannot tell the cases
+     apart by itself.
+   * *`54000` (RE-9, R94-12, R97-02).* The transaction is re-run once from `BEGIN` without `hl`
+     only when the `54000` came from the `COMMIT` of an attempt that sent `hl`. A failed
+     `COMMIT` ends the transaction (rolled back), so the session stays usable and the role is
+     kept. A `54000` from the insert is a row error (item 4). A failure of the re-run follows
+     item 4.
+   * *Flag after commit (R97-06).* The RE-18 flag is raised only after the re-run has
+     committed, and, for an encode error of `hl`, only after the attempt has committed.
+   * *Cancel safety (R97-01): required.* Whenever a transaction on the leader session may be
+     left open, the instance demotes and closes the session, and never reuses it. That covers
+     the client timeout during the attempt (or during the `ROLLBACK` of item 4); any error
+     other than the commit-time `54000` above and the row errors of item 4; a `COMMIT` whose
+     outcome is unknown (I/O error, timeout); and the loop's future being dropped (shutdown,
+     panic, supervision), where dropping the `PgConnection` closes it. A caller that stops
+     waiting (its reply channel dropped) does not cancel the transaction: the loop owns the
+     connection and finishes the attempt or closes the session.
+   * *An unknown outcome is safe.* If the `COMMIT` did commit, its `hl` went out with it. If
+     not, the next leader's restore re-detects the highlight with the same id and inserts it.
+     Either way the row exists once.
+   * As built in T2.100, with one code fix for phase 2b: today any `54000` of an attempt with
+     notifications on is re-run, also one from the insert or after a 0-row insert that sent no
+     `hl`. Tests (task 13): a client timeout injected inside the transaction leaves no backend
+     `idle in transaction` and the role moves; a 0-row replay keeps the role; a `54000`
+     raised by the insert is not re-run. Fixed in Decision 2 (helper bullets), Decision 4
+     (Fencing) and task 13.
+4. **"Any error demotes" is narrowed: a row error is skipped, not a demotion.**
+   * *Problem.* Strict demotion turns a deterministic error of one row into demote flapping.
+     The instance demotes and drops its engines without flushing. A leader, often the same
+     one, restores from the last snapshot, replays the telemetry, finalizes the same highlight
+     with the same id and fails again. Each cycle costs a restore, and meanwhile no server gets
+     highlights. Realistic causes: the owner's account was deleted between detection and insert
+     (`23503` on `user_id`), a value that `jsonb` or `text` rejects (`22P05`, `22021`), an index
+     row over the size limit (`54000`). Today's `single` mode logs such a failure and goes on
+     (`highlights::publish_all`), so demotion would be a regression.
+   * *What demotes* (demote first, then close the session): any error or client timeout of the
+     lease statement, `BEGIN`, `COMMIT` (except the commit-time `54000` of item 3), the
+     ownership query and `pg_notify`; a connection failure (I/O, TLS, protocol, SQLSTATE
+     classes 08 and 57, `57P01` included); the client timeout of any statement; an unknown
+     `COMMIT` outcome; an ownership loss (a 0-row fenced write whose predicate is false); and
+     any server error of a fenced write that is not a row error (classes 25, 40, 42, 53, 55,
+     58, XX and the rest). Those are faults of the session, the server or the build, not of one
+     row, and a new session or another instance is the right response.
+   * *Row errors.* A server error (an `ErrorResponse`) of the fenced write statement itself
+     (the highlight insert, a snapshot upsert, the stats upsert) with SQLSTATE class 22 (data
+     exception), 23 (integrity constraint violation) or 54 (program limit exceeded) is a row
+     error. The loop sends `ROLLBACK` if a transaction is open; if that fails or times out
+     (3 s), it demotes and closes. Otherwise it keeps the session and the role, and:
+     * highlight: the row is skipped (no `hl`). The loop logs `error` once with the highlight
+       id, the server id, the SQLSTATE and the constraint or column name (never the body, the
+       title or a user id), and counts it (`fenced_row_errors`, per instance). The caller gets
+       its own result, neither `Fenced` nor `Database`, and does not retry;
+     * snapshots: the batch is retried row by row once in the same flush, so one server's bad
+       snapshot does not stop the others. Rows that fail again are skipped, logged at most once
+       per server per 60 s, and counted;
+     * stats row: the write is skipped, logged and counted. The served stats then age, which
+       `engine_stats_age_s` shows (Decision 7).
+   * *How a poison row ends.* A skipped highlight is lost, as it is today in `single` mode; the
+     engine does not re-emit a finalized highlight within one tenure. After a failover the
+     restore may re-detect it (same id), and the new leader skips it again, once per tenure,
+     without flapping. A skipped snapshot row is retried every flush and succeeds once that
+     server's engine state no longer holds the bad value (the match ends or expires). Until
+     then a failover restores that server from its last good snapshot and a longer replay, and
+     loses nothing the replay covers. There is no quarantine table: a row that cannot be
+     inserted would often fail there in the same way (the same `jsonb` or `text` value), and
+     the log line carries the ids needed to investigate.
+   * *Backstop for an unexpected class.* An error outside classes 22, 23 and 54 that is
+     nevertheless tied to one row (an `XX000` on one value) would still flap. So each instance
+     remembers, in memory for 10 min and for at most 1,024 entries, the fenced writes whose
+     server error demoted it (not a connection failure, a timeout or an ownership loss), keyed
+     by the highlight id, or by the write kind and the SQLSTATE for snapshots and the stats
+     row. A second server error with the same key on that instance is a row error. The set
+     survives demotion (it is not engine state). Each instance therefore demotes at most once
+     per key, and the cluster at most N times.
+   * *Alerting.* `fenced_row_errors` that grows means a code or validation defect. The runbook
+     (Agent 13) matches the `error` line. No health field is added, so the `cluster` contract
+     of T2.101 stays as it is.
+   * Fixed in Decision 4 (Leader session, Fencing), the Failure modes and task 13.
+
+*Clarifications (5–11 record how phase 2a reads the text; 6 changes one constant)*
+
+5. **Squatter check: a 10 s grace and an immediate upsert (as built).** A role-lock holder whose
+   backend started less than 10 s ago (`pg_stat_activity.backend_start`, database clock) is not
+   reported: it may be a peer that has just won the lock and not yet written its new
+   `leader_pid`. To keep that window short, an instance upserts its `api_instances` row at once
+   when its leader session gets a new pid, not at the next 15 s upsert. A real squatter is
+   still reported at the first check after its backend is 10 s old. Fixed in Decision 4 (Lock
+   squatting) and task 12.
+6. **One meaning of "live": seen within 60 s.** T2.100 counts a row as live for the squatter
+   check when it was seen within 45 s (`instance_live`, three upserts). The T2.101 contract
+   (`live_instances`, leader present) and Decision 7's summed panics use 60 s. Two numbers
+   would let the health object report "engine leader present" for a holder that the elector
+   logs as a squatter, for rows last seen 45–60 s ago. **Ruling: a row is live when its
+   `last_seen_at` is within 60 s of the database clock** (four 15 s upserts, so three missed
+   upserts in a row are tolerated), everywhere in this ADR: the summed counters,
+   `live_instances`, leader present (RE-16), the configuration-mismatch check and the squatter
+   check. The longer window lets a stalled instance's row vouch for its leader pid 15 s longer,
+   and that pid holds a lock it took legitimately. Readiness condition 2 is a separate and
+   stricter test (`echo_at` less than 30 s old, plus the 10 s lead) and is unchanged. Agent 08
+   sets `instance_live` to 60 s in phase 2b. Fixed in Decision 4 (Lock squatting) and
+   Decision 7.
+7. **Condition 1(b)'s clock is eager.** It starts when the listener stops listening (the
+   `PgListener` is dropped after a loss, or at startup before the first `LISTEN`) and is
+   cleared when `LISTEN` is established; it does not wait for a failed reconnect. A half-open
+   listener counts as listening until the watchdog drops it. Until then condition 1(a) covers
+   it, through the leader-session `hb` or the pool `hb` (item 1).
+8. **Condition 2 is bounded by the 3 s client timeout.** Its main-pool query runs under
+   `op_timeout`, and a timeout counts as "cannot be evaluated", that is, false. So
+   `/health/ready` in `postgres` mode answers within about 3 s even when the database stalls.
+   The load balancer's health-check timeout must exceed that (Agent 13: at least 5 s, with the
+   interval of at most 10 s from T2.99 item 3).
+9. **TCP read-back with `SHOW`.** Phase 2a reads the four options back with `SHOW` on the
+   leader session and on the `single`-mode guard. That is the Decision 4 wording; the
+   `pg_settings` read of T2.96 item 12 is equivalent. The listener still cannot read back and
+   relies on the leader session's check.
+10. **Fencing uses the `pg_locks` predicate, not an epoch row.** Decision 4 let Agent 08 choose.
+    Phase 2a uses the in-statement ownership predicate for all three fenced writes: it needs no
+    table and no write at acquisition, and a session replaced behind the elector fails it
+    without extra state. The epoch-row alternative is withdrawn from the text, so reviewers
+    check one mechanism. Fixed in Decision 4 (Fencing).
+11. **The "no guard in `postgres` mode" test.** Until phase 2b lifts the `serve` refusal, the
+    R94-07 test calls `cluster::start_guard` (which returns `None` in `postgres` mode) and
+    counts backends in `pg_stat_activity`. Accepted for phase 2a. With phase 2b, the task 11
+    test goes through `serve`'s own start-up path (or the function it calls) in `postgres`
+    mode, so a later change to `serve` cannot reopen a guard unnoticed. The leader task's use
+    of `sqlx::query` per statement instead of `raw_sql` (a rustc `Send` limit) is code-level
+    and covered by T2.99 item 6.
+
+Lead decision on the T2.103 amendment (2026-12-07), taken together with Agent 11's phase-2a
+review (T2.102, docs/reviews/review-2026-12-07-adr0018-phase2a.md): accepted, all four rulings and
+the clarifications. (1) The pool `hb` is adopted (Agent 11 confirmed it is required); a `Goodbye`
+about 50 s after a silent break of the whole session route is the accepted bound, which settles
+R102-07; R102-04 (once per interval) is fixed in phase 2b. (2) The latch releases on the own echo.
+(3) The highlight transaction rules, including the commit-time-only `54000` re-run (R102-05's
+origin defect). (4) Narrowed demotion with row errors of classes 22, 23 and 54 from the fenced
+statement skipped and counted and the demote-once backstop; Agent 11 proposed 22/23 only, and 54
+is kept because an insert-raised `54000` must not be treated as a queue-full commit. (5) One 60 s
+"live" window. Before the role loops of phase 2b merge: R102-01 and R102-02 fixed with their demo
+tests un-ignored; R102-03 and R102-06 with them. Before the `serve` refusal is lifted: everything
+in review §6, including the end-to-end `serve` test in `postgres` mode and Agent 11's phase-2b
+review. R102-08: the TCP options move from the startup `options` parameter to `SET` statements
+after connect, so a session-mode pooler that rejects unknown startup parameters still works.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
@@ -1546,7 +1782,11 @@ Decision:
        transaction back. A `COMMIT` whose outcome is unknown (I/O error, cancellation) also
        closes the connection. This holds in `single` mode too (Constraints).
      * For the engine leader a `54000` on the highlight transaction is not a leader-session
-       error and does not demote.
+       error and does not demote. That transaction runs on the leader session, not through
+       `BusTx`, and the loop applies the same policy there: re-run without `hl` only on a
+       commit-time `54000` of an attempt that sent `hl`, the flag raised after the commit, and
+       the session closed (after demoting) whenever a transaction may be left open (Decision
+       4, Fencing; T2.103, amendment item 3).
      * The revoking instance still closes its own sockets directly. Other instances find the
        committed facts by catch-up: while the queue is full their `hb` sends fail too, and a
        failed `hb` send schedules catch-up ("Missed notifications" below). Revalidation remains
@@ -1585,6 +1825,14 @@ Decision:
        timeout, until the listener has run `LISTEN`; registrations made while the listener
        reconnects are cleared when `LISTEN` is re-established (R94-10) (T2.96, amendment
        item 6).
+     * **Pool `hb` while the leader session is down (T2.103, amendment item 1).** Once the
+       leader session has been down for two `hb` intervals (10 s) and the listener is
+       listening, the instance sends its `hb` (same form, never `c`) over the main pool
+       instead, at most once per interval, in a transaction of the RE-19 form under the 3 s
+       client timeout. Its send time is the database time read on the pool just before it.
+       Its echo is an echo, and a successful send with no echo within 10 s is a loss, so a
+       half-open listener is still detected. A failed or timed-out pool `hb` is not a loss of
+       the listener and not a readiness event. `postgres` mode only.
      * **`t_lost` is in database time (RE-14).** It is the database time of the send of the
        last `hb` whose echo arrived, or the database time at which the last completed catch-up
        started, whichever is later. Outbox `created_at` is the database clock too, so the
@@ -1680,8 +1928,10 @@ Decision:
      hold:
      1. (a) this instance's own `hb` send succeeded and no echo came within 15 s (the clock
         starts at the first successful send still awaiting its echo and is reset only by an
-        echo, also across listener reconnects), **or** (b) its listener has not been listening
-        for more than 15 s without interruption (R97-03; T2.99, amendment item 1); and
+        echo, also across listener reconnects; a send over the leader session or, while it is
+        down, a pool `hb`, T2.103), **or** (b) its listener has not been listening for more
+        than 15 s without interruption (R97-03; T2.99, amendment item 1; the clock starts when
+        the listener stops listening and is cleared by `LISTEN`, T2.103 item 7); and
      2. another live instance's `echo_at` is less than 30 s older than `clock_timestamp()`
         **and at least 10 s later than this instance's own `echo_at`** (its in-memory value;
         with no own echo yet, any fresh peer counts): its bus worked after ours stopped, so the
@@ -1696,14 +1946,20 @@ Decision:
      instance at the same time, the 10 s lead keeps all of them at 200 (T2.99). A failed `hb`
      send alone is never a readiness event, and a full queue or a flood leaves the listener
      listening, so condition 1(b) does not fire for them. A leader session that is down while
-     the listener listens satisfies neither 1(a) nor 1(b). If condition 2 cannot be evaluated
-     (the main pool fails), it counts as false. Hysteresis:
-     after a 503 the instance returns to 200 only when an echo has arrived again **and** the
-     post-reconnect catch-up has finished.
-     * The hysteresis never overrides condition 2: while latched, the instance re-evaluates it
-       and answers 200 as soon as condition 2 is false (R94-02; condition 2 as amended in
-       T2.99). "The post-reconnect catch-up has finished" means a run that started after the
-       latest listener reconnect completed, whatever losses are pending by then (R94-03).
+     the listener listens and echoes the pool `hb`s satisfies neither 1(a) nor 1(b); a
+     half-open listener next to a down leader session satisfies 1(a) through the pool `hb`
+     (T2.103, amendment item 1). If condition 2 cannot be evaluated (the main pool fails, or
+     its query exceeds the 3 s client timeout), it counts as false (T2.103 item 8).
+     Hysteresis (T2.103, amendment item 2): after a 503 the instance returns to 200 when
+     condition 2 is false, or when the echo of an own `hb` has arrived since the 503 and
+     condition 1 does not hold.
+     * The hysteresis never overrides condition 2 (R94-02; condition 2 as amended in T2.99).
+       With that condition 2 the own echo itself turns it false at the next evaluation (no
+       stored peer `echo_at` can be 10 s later than a send a few seconds old), so in effect the
+       latch releases on the first own echo. Its remaining job is to hold the 503 between a
+       `LISTEN` that clears 1(b) and that echo (R97-04). Catch-up is not a readiness input: the
+       earlier gate "the post-reconnect catch-up has finished" (R94-03) is dropped (T2.103);
+       catch-up still runs after every reconnect.
      * The 503 body is `{"code":"unavailable","message":"cluster bus unavailable"}` with
        `Retry-After: 5`, the shape of the database case (API.md).
      * The decision is made on each `/health/ready` request; the "cluster bus degraded" log
@@ -1727,8 +1983,11 @@ Decision:
      database answers; and closing every socket in a cluster-wide database outage would only
      cause a reconnect storm. The `Goodbye` goes out at least 30 s after the failure (15 s
      until condition 1 holds, then 15 s of 503), and up to about 45 s after it when condition 2
-     waits for the peer's next 15 s upsert (T2.99, replacing "30–31 s"); the instance keeps
-     serving and the hub is not marked closing (T2.96, amendment item 13).
+     waits for the peer's next 15 s upsert (T2.99, replacing "30–31 s"). When the leader
+     session is lost together with a half-open listener (a silent break of the route to the
+     session endpoint), detection waits for the pool `hb`, and the `Goodbye` goes out about
+     50 s after the break (T2.103, amendment item 1). The instance keeps serving and the hub
+     is not marked closing (T2.96, amendment item 13).
    * **Revocation bound.** After this design, `Goodbye{session_revoked}` reaches every instance
      within:
 
@@ -1786,11 +2045,12 @@ Decision:
    current_database())` (T2.87).
    * **Leader session.** Each instance holds one leader-session connection on the session URL:
      one dedicated `PgConnection`, never a pool connection, and never reconnected while it
-     holds a role. Any error or timeout on it demotes first (except a failed `hb` send and a
-     `54000` at the commit of a highlight transaction; Heartbeat below, Decision 2) and then
-     closes it; only then does the elector open a new session and compete again. Neither
-     exception covers a connection failure or a client-side timeout: those always demote and
-     close. The session sets `tcp_keepalives_idle = 10`, `tcp_keepalives_interval = 5`,
+     holds a role. Any error or timeout on it demotes first (except a failed `hb` send, a
+     `54000` at the commit of a highlight transaction, and a row error of a fenced write;
+     Heartbeat and Fencing below, Decision 2; T2.103, amendment item 4) and then closes it;
+     only then does the elector open a new session and compete again. No exception covers a
+     connection failure, a client-side timeout or an unknown `COMMIT` outcome: those always
+     demote and close. The session sets `tcp_keepalives_idle = 10`, `tcp_keepalives_interval = 5`,
      `tcp_keepalives_count = 3` and `tcp_user_timeout = 25000` (all user-settable), then reads
      them back with `SHOW` and logs `warn` if a value is 0 or differs (Unix sockets and some
      platforms ignore them).
@@ -1877,11 +2137,29 @@ Decision:
      A session that was terminated or replaced behind the elector (an accidental pool, a
      reconnect-on-error wrapper, a transaction pooler) turns the fenced write into a no-op
      instead of a silent split brain. A fenced snapshot or
-     stats write that affects 0 rows demotes the leader. A `54000` at the commit of a fenced
+     stats write that affects 0 rows demotes the leader. A highlight insert of 0 rows is a
+     replay when the ownership predicate, queried on its own in the same transaction, is true
+     (commit without `hl`, keep the role), and an ownership loss when it is false (demote and
+     close) (T2.103, amendment item 3). A `54000` at the commit of a fenced
      highlight transaction is not a fencing failure: the transaction is re-run without `hl`
-     (Decision 2) and the leader keeps its role. A fencing epoch row, incremented on
-     acquisition and compared by every fenced write, is an acceptable alternative (in the same
-     `INSERT … SELECT … WHERE` form); Agent 08 picks one and documents it in the module.
+     (Decision 2) and the leader keeps its role. The fence is the ownership predicate; the
+     epoch-row alternative of the earlier text is withdrawn, because phase 2a built the
+     predicate (T2.103 item 10).
+     * **Errors of a fenced write (T2.103, amendment item 4).** A server error of the fenced
+       statement itself with SQLSTATE class 22, 23 or 54 is a **row error**: `ROLLBACK` if a
+       transaction is open (demote and close if that fails), keep the session and the role,
+       skip the row (a highlight is lost, as in `single` mode today; a snapshot batch is
+       retried row by row once), log `error` with ids and SQLSTATE but no content, and count
+       it. Every other error, a timeout, an unknown `COMMIT` outcome and an ownership loss
+       demote and close. A server error that demoted the instance is remembered for 10 min
+       (highlight id, or write kind and SQLSTATE), and the same error again on that instance
+       is a row error, so a poison row cannot make leadership flap.
+     * **Cancel safety on the leader session (T2.103, amendment item 3).** Whenever a
+       transaction on the leader session may be left open (client timeout, an error other
+       than the commit-time `54000` and a row error whose `ROLLBACK` succeeded, an unknown
+       `COMMIT` outcome, the loop's future dropped), the instance demotes and the session is
+       closed, never reused. A caller that stops waiting does not cancel the transaction: the
+       loop owns the connection.
    * **Maintenance needs no fencing:** every job is safe to run twice at once (Decision 5);
      leadership there only avoids redundant work. Its risk is *no* leader, which Decision 5's
      liveness check covers.
@@ -1893,7 +2171,11 @@ Decision:
      `application_name`). The query filters `pg_locks.database` to the current database
      (T2.87), so a role lock held on another database of the same server (another deployment,
      a test database) is not reported. A `single` instance holding the roles (Decision 1) shows
-     up there too, which is correct.
+     up there too, which is correct. A row is live when its `last_seen_at` is within 60 s of
+     the database clock, as everywhere in this ADR. A holder whose backend started less than
+     10 s ago is not reported (a peer that has just won may not have written its pid yet), and
+     an instance upserts its row at once when its leader session gets a new pid (T2.103,
+     amendment items 5–6).
    * **Engine leader.** In `postgres` mode, ingest no longer calls `sink.process`
      (`telemetry.rs:198,203-219`): it persists, writes the outbox row and sends `in`, and the
      plugin's ack returns after that commit (it no longer waits for the engine; ingest never
@@ -2003,8 +2285,10 @@ Decision:
      bytea, key_check bytea)`, `UNLOGGED`: each instance upserts its row every 15 s (`echo_at`:
      Decision 2, Readiness; `maintenance_since`: Decision 5). In `postgres` mode
      `maintenance_job_panics` (admin and monitor storage views) is the sum over rows seen within
-     60 s, which for one instance equals today's value. In `single` mode it is the local counter
-     as today.
+     60 s, which for one instance equals today's value. In `single` mode it is the local
+     counter as today. "Live" means seen within 60 s on the database clock everywhere in this
+     ADR: the summed counters, the health fields, leader present and the squatter check
+     (T2.103, amendment item 6).
    * **Configuration fingerprint.** `config_fp` is SHA-256 over a canonical encoding of the
      security-relevant non-secret settings: proxy trust and header, refresh grace, token TTLs,
      revalidate interval, socket caps, retention, cluster mode. `key_check` is
@@ -2070,7 +2354,7 @@ Failure modes:
 
 | Failure | Effect | Handling |
 |---|---|---|
-| Listener connection lost, or half-open | Notifications during the gap are lost on that instance | Missing heartbeat echo or any `try_recv` error: reconnect and catch-up within about 15 s (2); readiness 503 15–30 s after detection, only while another instance's bus worked after this one's stopped (RE-10; T2.99), and `Goodbye{server_shutdown}` after 15 s of 503 (T2.99); revalidation (≤ 60 s) backstop. |
+| Listener connection lost, or half-open | Notifications during the gap are lost on that instance | Missing heartbeat echo or any `try_recv` error: reconnect and catch-up within about 15 s (2); readiness 503 15–30 s after detection, only while another instance's bus worked after this one's stopped (RE-10; T2.99), and `Goodbye{server_shutdown}` after 15 s of 503 (T2.99); while the leader session is down too, the pool `hb` detects a half-open listener (`Goodbye` about 50 s after a silent break; T2.103); revalidation (≤ 60 s) backstop. |
 | Session endpoint unreachable from one instance while its main URL works (T2.99, R97-03) | Its listener and leader session are down: no notification reaches it, and its `hb` sends fail | Catch-up polls every 5 s (2); readiness 503 once the listener has not listened for 15 s and another instance's bus worked after this one's stopped; `Goodbye{server_shutdown}` after 15 s of 503, so its clients reconnect to a ready instance (2; T2.99, amendment items 1–3). |
 | Listener task exits or panics | No delivery on that instance | Supervised restart with catch-up (2). |
 | A handler's database read or write fails | That message is not delivered on that instance | Counts as a loss: `t_lost` and catch-up, which retries when the database answers (2, RE-12). |
@@ -2083,6 +2367,7 @@ Failure modes:
 | Payload over 7,000 bytes | The encoder refuses | Revocations are chunked; ingest always uses the outbox; a test covers the largest cases. Never truncated. |
 | Engine leader crashes | No highlights until the takeover | Lock released on close or after about 25 s (direct connection); new leader restores (≤ 40 s target); late highlights may miss the replay buffer (as on a restart). |
 | Engine leader partitioned from PostgreSQL | It cannot write | Demotes within about 8 s (heartbeat, lease check); fenced writes write nothing; the server releases the lock after about 25 s (direct connection). |
+| A fenced write fails on one row (owner deleted meanwhile, a value `jsonb` rejects, an oversized index row) | That highlight, or that server's snapshot, is not written | Row error (SQLSTATE class 22, 23 or 54): rolled back, skipped, logged with ids and counted; the leader keeps its role, as `single` mode logs and goes on today. A server error that demoted once is a row error on its second occurrence, so leadership never flaps on a poison row (4; T2.103). |
 | Two leaders overlap (paused process, terminated backend) | The stale leader believes it leads | Its fenced writes, including inserts of new keys (`INSERT … SELECT … WHERE`, RE-11), write nothing and a 0-row write demotes it; the lease check demotes it before its next action; maintenance jobs are safe concurrently (4, 5). |
 | Leader session replaced behind the elector (pool, reconnect wrapper, transaction pooler) | Writes would run without the lock | The in-statement ownership predicate makes them no-ops (4). |
 | Session pooler or platform proxy in front of the leader session | Lock release after a vanished leader takes the proxy's timeout (hours by default) | Direct session endpoint documented per platform (Agent 13); leader-presence alert (5, 7). |
@@ -2174,7 +2459,8 @@ Security considerations:
 Performance budget (targets; Agent 10 measures them and records the method in BENCHMARKS.md
 before multi-instance is documented as supported; nothing here is a measured claim):
 * Notifications: at most 100/s sustained (expected peak: 16 servers × 1 batch/s plus a few
-  highlights/min, plus N/5 heartbeats/s); payloads typically under 200 bytes. Commits that
+  highlights/min, plus N/5 heartbeats/s; a pool `hb` replaces a leader-session `hb` that is
+  not sent, so it adds nothing, T2.103); payloads typically under 200 bytes. Commits that
   `NOTIFY` are serialized by PostgreSQL, so measure ingest throughput at 2× the expected peak.
   Disk: the notification queue can grow to 8 GB in `pg_notify/` while a session pins it
   (Failure modes); the database volume is sized for it or alerted on.
@@ -2331,14 +2617,15 @@ migration.
    a flagged `hb` is sent successfully, and catch-up on decoding `c`, own `hb` included
    (RE-18); loss on no echo within 10 s for a send that succeeded; `t_lost` and `echo_at` in
    database time; the task restarted with catch-up if it exits or panics; readiness 503 only
-   under conditions 1 and 2 of Decision 2, back to 200 only after an echo and the finished
-   post-reconnect catch-up. Tests: the flag stays set after a failed flagged send and after a
+   under conditions 1 and 2 of Decision 2, back to 200 when condition 2 is false or an own
+   echo has arrived and condition 1 no longer holds (T2.103: catch-up is not a readiness
+   input). Tests: the flag stays set after a failed flagged send and after a
    re-run that commits while a flagged send is in flight, and clears after a successful one;
    an instance whose own sends succeed runs catch-up on another instance's `hb` with `c`; a
    listener behind a TCP relay that stops forwarding is detected within 15 s and readiness
    turns 503 within 30 s while the other instance is healthy (condition 2 as amended, T2.99);
    with no healthy other instance it stays 200
-   and logs "cluster bus degraded"; readiness stays 503 until the catch-up has finished; an
+   and logs "cluster bus degraded"; readiness stays 503 until an own echo arrives (T2.103); an
    injected panic restarts the task and runs catch-up; a saturated main pool does not affect
    the echo.
 7. Catch-up (2): on the FIFO task, at most one run per 5 s; each loss captures `t_lost`,
@@ -2400,22 +2687,36 @@ migration.
     statement, and on a connection failure or the 3 s client timeout of the `hb` transaction;
     any SQL error of the `hb` transaction is only a failed send (RE-19); a lease check (< 8 s
     since the last lease heartbeat, monotonic clock) before every leader action; the `error`
-    log for a role lock held by a backend that is not a live instance's leader session. Tests:
-    with the heartbeat stalled for 9 s (injected clock), the next action demotes instead of
-    running; a foreign session holding `CSLLDMNT` is logged with its `usename`, and one holding
-    it on another database of the same server is not (T2.87); a `55P03` and a
-    `54000` in the `hb` transaction keep the roles and the session; `SHOW synchronous_commit`
-    inside the `hb` transaction reads `off`.
+    log for a role lock held by a backend that is not a live instance's leader session (live:
+    seen within 60 s; holders whose backend is younger than 10 s spared; the own row upserted
+    at once on a new leader pid; T2.103, amendment items 5–6); the pool `hb` while the leader
+    session is down (T2.103, amendment item 1). Tests: with the heartbeat stalled for 9 s
+    (injected clock), the next action demotes instead of running; a foreign session holding
+    `CSLLDMNT` is logged with its `usename`, and one holding it on another database of the
+    same server is not (T2.87); a `55P03` and a `54000` in the `hb` transaction keep the roles
+    and the session; `SHOW synchronous_commit` inside the `hb` transaction reads `off`.
 13. Fenced writes (4): the ownership predicate on snapshot upserts, the stats row and the
     highlight insert (`hl` only when a row was inserted), each written
     `INSERT … SELECT … WHERE <predicate> ON CONFLICT …` (batches over `unnest`), never with the
-    predicate only on `DO UPDATE … WHERE` (RE-11); the highlight transaction through the task 4
-    commit helper; a 0-row snapshot or stats write demotes. Tests: the same statement from a
+    predicate only on `DO UPDATE … WHERE` (RE-11); the highlight transaction on the leader
+    session with the task 4 helper's policy (re-run only on a commit-time `54000` of an
+    attempt that sent `hl`, flag after commit, session closed whenever a transaction may be
+    left open; a 0-row insert is a replay or an ownership loss by the predicate queried on its
+    own; T2.103, amendment item 3); a 0-row snapshot or stats write demotes; row errors (class
+    22, 23 or 54) are rolled back, skipped, logged and counted without demoting, a snapshot
+    batch is retried row by row, and a demoting server error seen again on the same key is a
+    row error (T2.103, amendment item 4). Tests: the same statement from a
     non-holder session writes 0 rows, for snapshots and for the stats row, both for an
     **existing key and for a new key** (the stats row before it first exists); after
     `pg_terminate_backend` of the leader session, the old leader's next fenced write writes
     nothing, before it demotes; with the test trigger the highlight row commits without `hl`
-    and the engine leader keeps its role.
+    and the engine leader keeps its role. From T2.103: a highlight whose `user_id` no longer
+    exists (`23503`) is skipped and counted, the role and the session are kept, and the next
+    highlight is inserted; a `54000` raised by the insert is not re-run; one bad snapshot row
+    does not stop the other servers' snapshots; the same injected `XX000` twice for one
+    highlight id demotes once, then skips; a client timeout injected inside the highlight
+    transaction demotes, leaves no backend `idle in transaction`, and the role moves; a 0-row
+    replay keeps the role.
 14. Engine leader (4): ingest stops calling `sink.process` in `postgres` mode; the leader feeds
     gap-free from the outbox per server (`watermark_S < id ≤ X`, in id order) with each event's
     stored `received_at` and its match id from `event_matches` (T2.96), restores on
@@ -2477,9 +2778,10 @@ migration.
     begins when condition 1 first holds and ends only when an own echo arrives. The "cluster
     bus degraded" log covers 1(b) too. Tests (windows scaled as in the phase-1 suites):
     * A's session URL through a relay that stops (listener and leader session down), its main
-      URL direct, B healthy: A answers 503 within the scaled 30 s, sends the `Goodbye` once,
-      only after at least 15 s (scaled) of 503, and after the relay resumes returns to 200
-      only after an echo and the finished catch-up;
+      URL direct, B healthy: the pool `hb` detects A's half-open listener, A answers 503 about
+      35 s (scaled) after the cut (T2.103, amendment item 1), sends the `Goodbye` once, only
+      after at least 15 s (scaled) of 503, and after the relay resumes returns to 200 at its
+      first own echo (T2.103, amendment item 2);
     * the same cut for every instance at once: every instance answers 200 at every poll for
       twice the outage delay, and none sends the `Goodbye`; the cuts staggered (A's earlier
       than B's by more than the lead): at least one instance answers 200 at every poll;
@@ -2588,8 +2890,8 @@ Tests:
     * with every listener blocked (the relay stops for all), readiness stays 200 on both and no
       `Goodbye{server_shutdown}` is sent;
     * with only B blocked, B turns 503 within 30 s and its sockets get
-      `Goodbye{server_shutdown}` once, after at least 15 s of 503; B returns to 200 only after
-      its catch-up has finished (T2.99);
+      `Goodbye{server_shutdown}` once, after at least 15 s of 503; B returns to 200 at its
+      first own echo after the block ends (T2.99; T2.103);
     * with only B's session endpoint cut (listener and leader session down, main URL working),
       the same as for B blocked (R97-03; T2.99);
     * with the session endpoint cut for both, readiness stays 200 on both at every poll and no

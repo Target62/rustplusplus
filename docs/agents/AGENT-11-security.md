@@ -1104,3 +1104,71 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Agent 08 fixes R97-01 and R97-02. I re-check them together with the start of phase 2.
 2. Phase-2 review: §12 items 3, 5, 8 (demotion, `hl` producer), 10, task 19 (item 15 of the
    T2.96 amendment), R94-07, and the SECURITY.md revocation bound.
+
+## 2026-12-07 — T2.102 ADR-0018 phase 2a implementation review (T2.100)
+
+### Tasks completed
+* Reviewed phase 2a against the code at `ea32a40` (diff `035ddbe..ea32a40`), not against the
+  report: `cluster/leader.rs`; in `cluster/runtime.rs` the leader task, election, lease
+  heartbeat and check, demotion, the executor of the fenced writes (snapshots, stats, the
+  highlight transaction), the squatter and `CSLSINGL` checks, `pool_hb`, readiness (task 20,
+  tightened condition 2) and the outage `Goodbye`; `cluster.rs` (`start_guard`, the guard's TCP
+  options and `SHOW` read-back); `main.rs`; `tests/adr0018_phase2a.rs` and the adapted
+  phase-0/1a/1b/t294/t297 tests.
+* Report: `docs/reviews/review-2026-12-07-adr0018-phase2a.md`: findings R102-01..R102-11,
+  positions on Agent 08's eleven ambiguities, status of R94/R97, split-brain, cancel-safety,
+  "no instance ready" and flapping analysis, and the list for lifting the `serve` refusal.
+* Verdict: phase 2a accepted with fixes. Fencing is correct (no two engine writers possible);
+  the highlight transaction is cancel-safe. Majors R102-01 (a dying leader task never demotes;
+  after a restart it never competes) and R102-02 (fenced writes starve the lease heartbeat)
+  must be fixed before phase 2b's role loops merge. Phase 2b may proceed.
+
+### Files created/modified
+* Created: `docs/reviews/review-2026-12-07-adr0018-phase2a.md`.
+* Created: `services/api/tests/adr0018_review_t2102.rs` with six `#[ignore]`d demonstrations
+  `r102_01`..`r102_06`, each failing at its requirement assertion against `ea32a40`.
+* Modified: this file. No production code was changed.
+
+### Tests performed
+* `cargo test -p csl-api --test adr0018_phase2a`, 5 runs: `ok. 23 passed; 0 failed` each.
+* `cargo test -p csl-api --test adr0018_phase1a`, 3 runs: `ok. 29 passed; 0 failed` each.
+* `cargo test -p csl-api --test adr0018_phase1b`, 3 runs: `ok. 23 passed; 0 failed` each.
+* `cargo test -p csl-api --test adr0018_review_t2102 -- --ignored`, 3 runs: `FAILED. 0 passed;
+  6 failed` each (expected: the demonstrations).
+* Revert checks (local only, restored with `git checkout`): condition 2 without the lead makes
+  both "every instance cut" tests fail; `pool_hb` disabled makes both task-20 half-open tests
+  fail. Both are guarded.
+* Full `CSL_REQUIRE_S3=1 cargo test -p csl-api` (PG 16, own moto on port 5297): every suite
+  `ok`, summed 391 passed, 0 failed, 7 ignored (6 of them the new R102 demonstrations).
+* `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`:
+  clean.
+  The Windows check and pnpm were not run: no desktop, admin or Windows-crate code changed.
+
+### Outstanding issues
+* R102-01, R102-02 (major); R102-03, R102-05 (ADR ruling), R102-06, R102-07 (ADR timing),
+  R102-08 (minor); R102-04, R102-09..R102-11 (nits).
+* Still open: R94-08 (with new abort-path state, R102-01), R94-11/R97-05 (task 21), R94-13
+  (optional). R94-07, R97-03 and R97-04 are closed.
+* SECURITY.md "Revoked sessions" row: still deferred, `serve` still refuses `postgres`; I carry
+  it to the phase-2b review together with task 19.
+
+### Dependencies on other agents
+* **Agent 08:** fix R102-01 (demote on task start/end, drop guard, a leader panic hook and
+  test) and R102-02 (tick before ops in the biased select) before 2b's engine and maintenance
+  loops merge; R102-03, R102-06 (lease statement proves pid and held roles), R102-07, R102-08
+  before phase 3; nits optional; un-ignore each demonstration with its fix.
+* **Agent 01:** rule on ambiguities 1–4 (my positions: §3 of the review): adopt `pool_hb` in the
+  ADR; reword the hysteresis sentence (catch-up gate moot); accept the leader-connection
+  highlight transaction; narrow "any error demotes" to exclude class 22/23 errors of the
+  highlight insert after a successful `ROLLBACK`. Also R102-07's timing text if the code is not
+  changed.
+* **Agent 13:** platforms whose default database URL is PgBouncer (R102-08); `health_uri`
+  `/health/ready` for N > 1 (still pending).
+* **Agent 10:** measure the 40 s failover on a real network cut (netns/iptables) before phase 3;
+  a user-space relay cannot exercise the server-side keepalive release.
+* **Lead:** gate phase 2b's merge on R102-01/02; gate lifting the `serve` refusal on review §6.
+
+### Recommended next steps
+1. Agent 08 fixes R102-01 and R102-02 at the start of phase 2b.
+2. Agent 01 rules on ambiguities 1–4.
+3. Phase-2b review: tasks 14–16, 19, 21, review §6, and the SECURITY.md revocation row.

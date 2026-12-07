@@ -1419,3 +1419,112 @@ review-status line now name T2.97/T2.99.
 ### Recommended next steps
 1. Agent 08 adds the two `cluster: None` lines, or merges this with the phase-2b PR.
 2. Agent 01 updates ARCHITECTURE.md §8 and API.md's F-08d notes when phase 2 lands.
+## 2026-12-07 — T2.103: ADR-0018 amended with the phase-2a findings (T2.100)
+
+### Tasks completed
+Added the "Amendment (2026-12-07, from T2.100; Agent 01, T2.103)" section after the lead
+decision on T2.99: rulings 1–4 and clarifications 5–11 on Agent 08's T2.100 "ADR ambiguities".
+In-place fixes are marked "(T2.103)". The header names T2.103.
+* **1. Pool `hb`: adopted.** Without it a silent break of the session route leaves a
+  half-open listener that reads as listening while the leader session is down, so neither
+  1(a) nor 1(b) holds and the instance stays at 200 with no `Goodbye` (R97-03 in its
+  half-open form; the task 20 relay test). Rules:
+  * sent over the main pool only after the leader session has been down for 10 s, at most
+    once per 5 s;
+  * same `hb` form, never `c`, so it never clears the RE-18 flag (task 19's age covers the
+    delay);
+  * RE-19 transaction form;
+  * echo and missing echo as for any `hb`; a failed send is not a loss.
+  * Cost: it replaces the `hb` that is not sent, so N/5 per second stays the budget. Never
+    in `single` mode.
+  * Timing for the silent break: 503 at about 35 s, `Goodbye` at about 50 s.
+  * Code delta: move the pool `hb` to the RE-19 transaction form.
+* **2. Latch: confirmed.** With the T2.99 condition 2, the own echo makes condition 2 false at
+  the next evaluation, so the latch releases on the own echo. The catch-up gate (R94-03) is
+  dropped; catch-up is not a readiness input. The latch still holds 503 between a `LISTEN`
+  and the first echo (R97-04). Code delta: remove the `caught_up` term.
+* **3. Highlight transaction on the leader session.** The loop keeps the helper's policy:
+  * re-run only on a commit-time `54000` of an attempt that sent `hl`;
+  * the flag raised after the commit;
+  * cancel safety required: demote and close whenever a transaction may be left open (client
+    timeout, unexpected error, unknown `COMMIT` outcome, the loop's future dropped); a
+    caller that stops waiting does not cancel the transaction;
+  * a 0-row insert is a replay (predicate true: commit, keep the role) or an ownership loss
+    (false: demote). The separate predicate query is exact, because only the session can
+    release its own lock.
+  * Code delta: today any `54000` of the attempt is re-run, including one from the insert.
+* **4. Narrowed demotion.** Errors of class 22, 23 or 54 from the fenced statement itself are
+  row errors:
+  * the transaction is rolled back, the row skipped, logged with ids and SQLSTATE only, and
+    counted (`fenced_row_errors`); the role is kept;
+  * a snapshot batch is retried row by row;
+  * everything else demotes and closes.
+  * Flapping backstop: a server error that demoted once is a row error the second time on
+    that instance (10 min, ≤ 1,024 keys), so the cluster demotes at most N times per poison
+    key.
+  * A poison highlight is lost, as `single` mode does today (`publish_all` logs and goes on).
+    A poison snapshot row is retried every flush until the engine state no longer holds the
+    bad value. No quarantine table.
+* **5–11.**
+  * Squatter grace 10 s and the immediate upsert on a new pid: accepted.
+  * "Live" is **60 s everywhere**, reconciled with T2.101; `instance_live` goes from 45 s to
+    60 s, because two numbers could show "leader present" for a holder logged as a squatter.
+  * The eager 1(b) clock: recorded.
+  * Condition 2 bounded by the 3 s timeout: the LB health-check timeout must be at least 5 s.
+  * `SHOW` read-back: accepted.
+  * The `pg_locks` predicate is the fence; the epoch-row alternative is withdrawn.
+  * The no-guard test goes through `serve`'s start-up path once phase 2b lifts the refusal.
+  * The `sqlx::query` vs `raw_sql` point is one line.
+* In-place updates:
+  * Decision 2: Heartbeat, Readiness (1(a), 1(b), hysteresis, the condition-2 timeout),
+    Listener outage timing, the helper bullet.
+  * Decision 4: Leader session exceptions, Fencing (0-row, errors, cancel safety, epoch
+    withdrawn), Lock squatting.
+  * Decision 7: the definition of live.
+  * Failure modes: the listener row and a new poison-row row.
+  * Performance budget.
+  * Tasks: 6, 12, 13 (new tests), 20, and Agent 12's test 12.
+
+### Files modified
+* `DECISIONS.md` (ADR-0018 only) and this report. No code, no `csl-contracts`, no API.md (the
+  `/health/ready` row stays correct), no shared tracking files.
+
+### Tests
+* `cargo fmt --all --check`: clean (FMT_OK). This is a docs-only change, so clippy, the
+  tests, the Windows check and pnpm are unaffected and were not run.
+* Added prose lines in DECISIONS.md are ≤ 100 columns (checked with a script over the diff).
+  Table rows and the heading line are excepted.
+
+### Outstanding issues
+* T2.101 (the `cluster` contract, Decision 7 note) is on its own branch and not merged here.
+  This amendment's "live = 60 s" agrees with it, and the in-place Decision 7 edit touches only
+  the first bullet, so the merge should not conflict.
+* Agent 11's phase-2a review ran in parallel and was not visible to me. If it rules
+  differently on items 1–4, the lead decides.
+
+### Dependencies on other agents
+* **Agent 08 (phase 2b):**
+  * pool `hb` in the RE-19 transaction form;
+  * drop the latch's catch-up term;
+  * highlight re-run only on a commit-time `54000` after an `hl` was sent;
+  * row-error handling, `fenced_row_errors`, the per-row snapshot retry and the 10 min
+    demotion-key backstop;
+  * `instance_live` = 60 s;
+  * the task 13 tests listed in the ADR, and the `serve`-path no-guard test.
+* **Agent 11:** check items 1–4 in the phase-2 review, especially the row-error class list and
+  the backstop.
+* **Agent 12:** test 12 now expects 200 at the first own echo, not after the catch-up.
+* **Agent 13:** the `/health/ready` check timeout is at least 5 s (≤ 10 s interval from
+  T2.99), and the runbook matches the `fenced_row_errors` `error` line.
+
+### Decisions needed from the lead
+1. Adopt the pool `hb`, including the slower `Goodbye` (about 50 s) for a silent break of the
+   whole session route.
+2. Drop the latch's catch-up gate: release on the own echo.
+3. Narrow "any error demotes" to the row-error classes 22, 23 and 54, with skip-and-count and
+   the demote-once backstop, instead of strict demotion.
+4. One "live" window of 60 s, which changes T2.100's 45 s.
+
+### Recommended next steps
+1. Agent 08: the phase-2b deltas above, together with tasks 14–16, 19 and 21.
+2. Lead: merge T2.101 and this amendment together, so Decision 7 reads consistently.
