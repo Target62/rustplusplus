@@ -192,8 +192,29 @@ export async function captureFrame(src: string, atSeconds: number | null): Promi
   }
 }
 
-async function toBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+/** F-47 / SEC-209: the backend refuses posters below this size. */
+export const MIN_THUMBNAIL_BYTES = 128;
+
+const JFIF_ID = [0x4a, 0x46, 0x49, 0x46, 0x00]; // "JFIF\0"
+const EXIF_ID = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
+
+const startsWith = (b: Uint8Array, at: number, id: number[]): boolean =>
+  id.every((v, i) => b[at + i] === v);
+
+/**
+ * A poster the backend will accept: `128 B..=MAX_THUMBNAIL_BYTES`, a JPEG SOI followed by a JFIF
+ * (APP0) or Exif (APP1) header. The core checks the same thing (`check_thumbnail`); checking here
+ * avoids a pointless IPC round trip with half a megabyte of base64.
+ */
+export function isUploadablePoster(bytes: Uint8Array): boolean {
+  if (bytes.length < MIN_THUMBNAIL_BYTES || bytes.length > MAX_THUMBNAIL_BYTES) return false;
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return false;
+  if (bytes[3] === 0xe0) return startsWith(bytes, 6, JFIF_ID);
+  if (bytes[3] === 0xe1) return startsWith(bytes, 6, EXIF_ID);
+  return false;
+}
+
+function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -204,7 +225,9 @@ async function toBase64(blob: Blob): Promise<string> {
 /** Hand the poster to the core for the cloud upload (best effort; it validates the JPEG). */
 async function sendPoster(clip: ClipMetadata, poster: Blob): Promise<void> {
   try {
-    await api.setClipThumbnail({ id: clip.id, jpeg_base64: await toBase64(poster) });
+    const bytes = new Uint8Array(await poster.arrayBuffer());
+    if (!isUploadablePoster(bytes)) return;
+    await api.setClipThumbnail({ id: clip.id, jpeg_base64: toBase64(bytes) });
   } catch {
     // Not fatal: the clip uploads without a poster and the library thumbnail still works.
   }

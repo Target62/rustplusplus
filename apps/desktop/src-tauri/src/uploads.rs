@@ -426,21 +426,38 @@ fn permanent_failure(reason: &str) -> CommandError {
     )
 }
 
-/// Is this a JPEG we are willing to upload?
+/// F-47 / SEC-209: the backend refuses thumbnails below this size (`ThumbnailUploadRequest`
+/// docs in csl-contracts; `MIN_THUMBNAIL_BYTES` in services/api), so the app refuses them first.
+pub const MIN_THUMBNAIL_BYTES: usize = 128;
+
+/// Is this a JPEG we are willing to upload? `128 B..=MAX_THUMBNAIL_BYTES`, and a JPEG SOI
+/// followed directly by a JFIF (`APP0`) or Exif (`APP1`) header, as the backend checks.
 pub fn check_thumbnail(bytes: &[u8]) -> Result<(), CommandError> {
-    if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES {
+    if bytes.len() < MIN_THUMBNAIL_BYTES || bytes.len() > MAX_THUMBNAIL_BYTES {
         return Err(CommandError::invalid(
             "jpeg_base64",
             format!(
-                "Thumbnails must be between 1 byte and {} KiB.",
+                "Thumbnails must be between {MIN_THUMBNAIL_BYTES} bytes and {} KiB.",
                 MAX_THUMBNAIL_BYTES / 1024
             ),
         ));
     }
-    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Err(CommandError::invalid("jpeg_base64", "Not a JPEG image."));
+    if !has_jpeg_header(bytes) {
+        return Err(CommandError::invalid(
+            "jpeg_base64",
+            "Not a JPEG image with a JFIF or Exif header.",
+        ));
     }
     Ok(())
+}
+
+/// `FF D8` (SOI), then `FF E0 <len> "JFIF\0"` or `FF E1 <len> "Exif\0\0"`.
+fn has_jpeg_header(b: &[u8]) -> bool {
+    match b {
+        [0xFF, 0xD8, 0xFF, 0xE0, _, _, rest @ ..] => rest.starts_with(b"JFIF\0"),
+        [0xFF, 0xD8, 0xFF, 0xE1, _, _, rest @ ..] => rest.starts_with(b"Exif\0\0"),
+        _ => false,
+    }
 }
 
 pub struct UploadDeps {
@@ -1300,13 +1317,27 @@ mod tests {
         assert!(!other.retryable);
     }
 
+    fn jpeg(header: &[u8], len: usize) -> Vec<u8> {
+        let mut v = header.to_vec();
+        v.resize(len, 0);
+        v
+    }
+
     #[test]
     fn thumbnails_must_be_small_jpegs() {
-        assert!(check_thumbnail(&[0xFF, 0xD8, 0xFF, 0xE0]).is_ok());
-        assert!(check_thumbnail(b"\x89PNG").is_err());
+        const JFIF: &[u8] = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00";
+        const EXIF: &[u8] = b"\xFF\xD8\xFF\xE1\x00\x10Exif\x00\x00";
+        assert!(check_thumbnail(&jpeg(JFIF, MIN_THUMBNAIL_BYTES)).is_ok());
+        assert!(check_thumbnail(&jpeg(EXIF, 4096)).is_ok());
+        assert!(check_thumbnail(&jpeg(JFIF, MAX_THUMBNAIL_BYTES)).is_ok());
+        // F-47: too small for the backend, even with a valid header.
+        assert!(check_thumbnail(&jpeg(JFIF, MIN_THUMBNAIL_BYTES - 1)).is_err());
+        assert!(check_thumbnail(&[0xFF, 0xD8, 0xFF, 0xE0]).is_err());
         assert!(check_thumbnail(&[]).is_err());
-        let mut big = vec![0u8; MAX_THUMBNAIL_BYTES + 1];
-        big[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
-        assert!(check_thumbnail(&big).is_err());
+        // A bare SOI, another APPn segment or another format.
+        assert!(check_thumbnail(&jpeg(b"\xFF\xD8\xFF\xDB", 1024)).is_err());
+        assert!(check_thumbnail(&jpeg(b"\xFF\xD8\xFF\xE0\x00\x10JFXX\x00", 1024)).is_err());
+        assert!(check_thumbnail(&jpeg(b"\x89PNG\r\n\x1a\n", 1024)).is_err());
+        assert!(check_thumbnail(&jpeg(JFIF, MAX_THUMBNAIL_BYTES + 1)).is_err());
     }
 }
