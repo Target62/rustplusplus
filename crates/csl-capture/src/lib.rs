@@ -8,6 +8,7 @@
 //! * [`mux`] — pure-Rust MP4 muxer (H.264/HEVC + up to four AAC tracks, faststart).
 //! * [`pacer`] — constant-frame-rate pacing of irregular capture timestamps.
 //! * [`ipc`] — length-prefixed JSON framing of the recorder protocol.
+//! * [`latency`] — rolling, allocation-free encode-latency histogram (P-H4).
 //! * [`engine`] — the recorder state machine, generic over capture/encoder/audio backends.
 //! * [`audio`] — consumer side of the audio interface shared with `csl-audio`.
 //! * [`server`] — the recorder protocol server used by the `csl-recorder` binary.
@@ -23,6 +24,7 @@ pub mod crash;
 pub mod engine;
 mod fsutil;
 pub mod ipc;
+pub mod latency;
 pub mod mux;
 pub mod pacer;
 pub mod peer;

@@ -818,3 +818,204 @@ Scope: Agent 02, also owning `crates/csl-audio` for this task (as in T2.13b). Th
 1. Agent 07 applies items 1–4 (compile fix, toggle, warning, mirrors); 5–6 are follow-ups. With this change the recorder side of SEC-301 is closed: by default, voice can no longer reach the Game or Mix tracks unlabelled.
 2. Run checklist steps 33–35 on Windows hardware before the pilot.
 3. A Windows CI job (`cargo test -p csl-capture -p csl-audio --features csl-capture/dev-synthetic`) would exercise the capture-thread route reporting on a real host. Without real activation failures it would still not reach the classifier, so steps 33–35 remain necessary.
+
+## 2026-12-07 — T2.36 SEC-305 shared handler names; P-H4 encode-latency histogram
+
+Base `cfccdec` (lead T2.32 integration). Owned path only: `crates/csl-capture` (plus the
+`Cargo.lock` entry for one new dev-dependency).
+
+### Tasks completed
+1. **Shared handler-name vocabulary (SEC-305).** `mux/handler.rs` no longer has its own naming
+   logic. `label`, `list`, the old writer body, the old parser body and the local
+   `GAME_SYSTEM_LOOPBACK` constant are deleted.
+   * `audio_handler_name(role, SourceSet)` copies the set's roles into a 3-entry stack array
+     and calls `csl_contracts::audio_names::audio_track_handler_name`.
+   * `parse_audio_handler_name` maps `audio_names::parse_audio_handler_name` back to
+     `(AudioRole, Option<SourceSet>)`.
+   * The muxer's call site (`mux/mod.rs`, once per track when the `moov` box is written) and
+     `remux.rs` are unchanged.
+   * New test `written_names_are_pinned_byte_for_byte` pins all 32 role × source-set names
+     byte for byte in a table inside the capture crate. It also checks:
+     - every name parses back to the role and the full set it carries;
+     - `classify_audio_handler_name` agrees with `SourceSet::contains_private`;
+     - the distinct written names are exactly `audio_handler_vocabulary()`;
+     - the SEC-301 alias equals `GAME_SYSTEM_LOOPBACK_HANDLER_NAME`.
+
+     A change on the contracts side that would alter files on disk now fails a csl-capture
+     test. The existing round-trip and rejection test passes unchanged, apart from a
+     `label()` lookup that is now inlined.
+2. **P-H4 `RecorderStatus.encode_latency_histogram`.** The new module `csl_capture::latency`
+   provides `LatencyWindow`.
+   * **Buckets:** 464 log-linear buckets. Values 0–15 µs each get their own bucket; above that
+     there are 16 sub-buckets per power of two, up to 2^32.
+     - A reported percentile is the nearest-rank bucket's upper bound, clamped to the exact
+       max.
+     - It is never below the true value, and at most 1/16 (or 1 µs) above it.
+     - Values above `u32::MAX` saturate.
+   * **Window:** a ring of 11 one-second slots, each tagged with its capture-clock second. A
+     snapshot at `now` merges the slots tagged `[now_s − 10, now_s (+1 slack)]`, which gives
+     a 10–11 s window as the contract allows.
+     - Reading never resets the window.
+     - `start_buffer` calls `reset()` before it spawns the capture thread, so every run
+       starts empty.
+     - After `StopBuffer`, the last run's samples remain until they age out, following the
+       contract's "frames encoded in the window" wording.
+   * **Hot path:** `record(us, now_us)` is called from `LiveStats::record_latency`, at the same
+     point and with the same sample as the EWMA `encode_latency_us`, which is unchanged.
+     - Each call computes a bucket index with `leading_zeros`, compares one slot tag, and
+       does load+store pairs on a few atomics: max first, then count with Release.
+     - There is no lock, no RMW (single writer: the capture thread) and no allocation.
+     - Once per second the writer clears the slot it moves into. This is a seqlock write:
+       invalidate tag → fence → clear → publish tag.
+   * **Reader:** `status()` calls `snapshot(clock::now_us())`.
+     - Each slot is read seqlock-style: tag, counts and max, fence, then the tag again.
+     - A slot that rotates during the read is skipped. It is the oldest slot, which is
+       leaving the window anyway.
+     - The reader loads max after the counts, so p99 ≤ max always holds, and
+       `is_consistent()` is guaranteed.
+     - The reader uses only the stack (about 5.5 KB). `LatencyWindow` is about 20 KB, held
+       inside the engine's single `Arc<LiveStats>`.
+   * **Tests** (`latency::tests`, 8 plus 1 ignored timing test):
+     - bucket coverage of the full u32 range, contiguous with width ≤ lower/16;
+     - percentiles within the 1/16 bound on uniform, long-tail, constant, tiny, single-sample,
+       saturating and pseudo-random distributions;
+     - exact sub-16 values and exact max;
+     - saturation;
+     - empty window → `None`, and `reset` → `None`;
+     - expiry at 10.x s and 11 s, and reads do not reset;
+     - slot reuse over 30 s and after a long gap;
+     - a racing writer and reader (rotations every ms) always give consistent summaries.
+
+     Engine e2e (`end_to_end_buffer_and_save`) checks:
+     - the histogram is `Some` while buffering, consistent, and holds 100–825 samples for the
+       ~3 s run;
+     - the EWMA is ≤ max;
+     - two reads after stop return the same count;
+     - a new `StartBuffer` restarts the window.
+   * **Allocation proof:** `crates/csl-capture/tests/latency_no_alloc.rs` is its own test
+     binary with `harness = false`, so no harness threads allocate during the measurement.
+     - It uses the `stats_alloc` counting global allocator. This is a new **dev-dependency**:
+       MIT licence, no transitive deps, and it keeps `unsafe` out of the crate.
+     - It runs 14 400 records over 60 slot rotations, with values including 0 and saturation,
+       then a snapshot and a reset.
+     - Result: 0 allocations and 0 reallocations.
+     - Mutation check: a temporary `vec![1u8; 10]` inside the measured region made the test
+       fail with `allocations: 1`. It was then removed.
+
+### Measurement (for Agent 10 / BENCHMARKS.md, which I did not edit)
+Method:
+`cargo test -q -p csl-capture --release --lib latency::tests::record_cost -- --ignored --nocapture`
+* 50 M `LatencyWindow::record` calls with capture-clock spacing of 1/240 s. This includes the
+  once-per-second slot clear at the real 240 fps ratio.
+* 1 000 `snapshot` calls on a full 11-slot window.
+* Linux dev container, Intel Xeon @ 2.30 GHz (4 vCPU), release profile (thin LTO, 1 CGU).
+* Three runs.
+
+Suggested BENCHMARKS line:
+
+> P-H4 encode-latency histogram cost: `LatencyWindow::record` **4.6–4.9 ns/sample** (3 runs: 4.86, 4.59, 4.61), 0 allocations (`tests/latency_no_alloc.rs`); `snapshot` (status read) **1.8–1.9 µs**. Method: `cargo test -p csl-capture --release --lib latency::tests::record_cost -- --ignored --nocapture`, Xeon 2.3 GHz container. Below 0.0003 % of a 16.7 ms frame budget at 60 fps.
+
+### Files
+* New: `crates/csl-capture/src/latency.rs`, `crates/csl-capture/tests/latency_no_alloc.rs`.
+* Modified: `crates/csl-capture/src/mux/handler.rs`, `crates/csl-capture/src/lib.rs`,
+  `crates/csl-capture/src/engine/{mod.rs,capture.rs,tests.rs}`,
+  `crates/csl-capture/Cargo.toml` (dev-dependency `stats_alloc = "0.1.10"` and the
+  `[[test]] latency_no_alloc` target with `harness = false`), and `Cargo.lock` (the
+  `stats_alloc` entry only).
+
+### Commits
+| Commit | Summary |
+|---|---|
+| f1887ec | capture: write audio handler names via csl_contracts::audio_names (SEC-305) |
+| fec5e63 | capture: lock-free rolling encode-latency histogram (P-H4) |
+| e7f0e62 | capture: report encode_latency_histogram in RecorderStatus (P-H4) |
+
+### Tests
+```
+cargo fmt --all --check                                   -> exit 0
+cargo clippy --workspace --all-targets -- -D warnings     -> exit 0 (Finished)
+CSL_DATABASE_URL=postgres://postgres:postgres@localhost:5432/csl_test \
+  cargo test --workspace --no-fail-fast                   -> 61 binaries: 672 passed, 1 failed, 12 ignored
+  csl-capture lib:        test result: ok. 74 passed; 0 failed; 2 ignored
+  latency_no_alloc:       latency_no_alloc: ok (...; 0 allocations in 14 400 records + snapshot + reset)
+  recorder_stdio:         test result: ok. 5 passed; 0 failed
+  csl-contracts lib:      test result: ok. 46 passed; 0 failed
+  security_round3:        test result: FAILED. 15 passed; 1 failed   <- stale source pin, see below
+cargo test -p csl-capture --features dev-synthetic        -> exit 0
+  lib: 74 passed, 2 ignored; csl-recorder bin: 1 passed; recorder_stdio: 6 passed; latency_no_alloc: ok
+cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio   -> Finished
+cargo clippy --target x86_64-pc-windows-msvc -p csl-capture --all-targets -- -D warnings -> Finished
+```
+I did not run the TS apps: no TS changed, and `apps/` is not mine.
+
+### Outstanding issues
+* **`tests/integration/tests/security_round3.rs`,
+  `sec3_301_game_system_loopback_track_parses_as_game_and_voice_and_is_private`, fails.** It
+  source-pins the exact lines this task was asked to delete from `mux/handler.rs`: the local
+  `GAME_SYSTEM_LOOPBACK` const, the writer's `else if role == AudioRole::Game && set ==
+  SYSTEM_LOOPBACK_SOURCES` branch and the parser's `GAME_SYSTEM_LOOPBACK => ...` arm. The
+  behaviour it protects is unchanged and is now pinned in two places: csl-capture's
+  32-name table and the contract's own tests. The file is outside my path, so the fix is
+  requested below. A temporary local overlay to run it was not permitted, so I have not run
+  the replacement end to end. I did check its three needles against the new `handler.rs`
+  with the test's own whitespace-squash rule, and all three match.
+* The histogram still holds the last run's samples for about 10 s after `StopBuffer`. This is
+  the contract's literal window semantics. If the desktop prefers `None` when not
+  buffering, that is a one-line change in `status()`.
+
+### Dependencies on other agents
+**Agent 11 / Agent 12 (`tests/integration/tests/security_round3.rs`, needed for green
+`cargo test --workspace`).** In `sec3_301_...`, replace the three `assert_has(handler, ...)`
+calls with:
+```rust
+    // Since T2.36 the muxer delegates to the shared vocabulary in csl-contracts.
+    assert_has(
+        handler,
+        "audio_names::audio_track_handler_name(role, &buf[..n])",
+        "writer: shared contract vocabulary",
+    );
+    assert_has(
+        handler,
+        "audio_names::parse_audio_handler_name(name) \
+         .map(|n| (n.role, n.sources.map(SourceSet::from_iter)))",
+        "parser: shared contract vocabulary",
+    );
+    assert_has(
+        handler,
+        r#"(Game, 0b010, "Game (system loopback)"),"#,
+        "writer pin: a Game track carrying voice is `Game (system loopback)`",
+    );
+    {
+        use csl_contracts::audio_names::{
+            GAME_SYSTEM_LOOPBACK_HANDLER_NAME, audio_track_handler_name, parse_audio_handler_name,
+        };
+        assert_eq!(GAME_SYSTEM_LOOPBACK_HANDLER_NAME, "Game (system loopback)");
+        assert_eq!(
+            audio_track_handler_name(AudioRole::Game, &[AudioRole::Game, AudioRole::Voice]),
+            GAME_SYSTEM_LOOPBACK_HANDLER_NAME
+        );
+        let p = parse_audio_handler_name(GAME_SYSTEM_LOOPBACK_HANDLER_NAME).unwrap();
+        assert_eq!(p.role, AudioRole::Game);
+        assert_eq!(p.sources, Some(vec![AudioRole::Game, AudioRole::Voice]));
+        assert!(p.may_contain_private_audio());
+    }
+```
+
+**Agent 10 (tools/perf, BENCHMARKS.md).**
+* Add the measurement line above.
+* `RecorderStatus.encode_latency_histogram` is now live, so H4 can report p50/p95/p99/max from
+  one status read taken after ≥ 10 s of buffering. No per-frame sampling is needed.
+* Treat `None` or `!is_consistent()` as unavailable.
+
+**Agent 07 (desktop).** The field is populated from this build onward. The TS mirror is
+already listed in the Agent 01 T2.32 report.
+
+**Agent 08 (services/api).** Nothing new from me. The recorder now uses the same vocabulary
+module the T2.32 report asks the server to switch to.
+
+### Recommended next steps
+1. Apply the `security_round3.rs` pin update above, then re-run `cargo test --workspace`.
+2. Agent 10: wire H4 p95/p99 into `tools/perf` and record a Windows hardware run, with real
+   MF/NVENC latencies, in BENCHMARKS.md.
+3. Optionally, the Windows hardware checklist could add a step: after 30 s of buffering,
+   `GetStatus` shows `encode_latency_histogram.samples` ≈ fps × 10–11 and p99 ≤ max.

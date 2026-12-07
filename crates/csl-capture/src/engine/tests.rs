@@ -232,6 +232,17 @@ fn end_to_end_buffer_and_save() {
     assert!(status.buffered_bytes > 0);
     assert_eq!((status.capture_width, status.capture_height), (320, 240));
     assert!(status.encoder.as_deref().unwrap().contains("Synthetic"));
+    // P-H4: every encoded frame of the ~3 s run is in the 10 s window.
+    let h = status
+        .encode_latency_histogram
+        .expect("latency histogram while buffering");
+    assert!(h.is_consistent(), "{h:?}");
+    assert!((100..=11 * 75).contains(&h.samples), "{h:?}");
+    // The smoothed mean lies within the window's range.
+    assert!(
+        status.encode_latency_us <= u64::from(h.max_us),
+        "{status:?}"
+    );
 
     let RecorderEvent::Clock {
         capture_us: now, ..
@@ -365,6 +376,21 @@ fn end_to_end_buffer_and_save() {
         &dir.path().join("after_stop.mp4"),
     );
     assert!(matches!(ev, RecorderEvent::ClipSaved { .. }), "{ev:?}");
+
+    // 5. P-H4: reading status does not reset the window; a new buffering run starts it empty.
+    let samples = |c: &mut Client| match c.request(RecorderCommand::GetStatus) {
+        RecorderEvent::Status { status, .. } => status.encode_latency_histogram.map(|h| h.samples),
+        other => panic!("status: {other:?}"),
+    };
+    let before = samples(&mut c).expect("window still holds the stopped run");
+    assert_eq!(samples(&mut c), Some(before));
+    assert!(matches!(
+        c.request(RecorderCommand::StartBuffer),
+        RecorderEvent::Ack { .. }
+    ));
+    c.wait_state(RecorderState::Buffering);
+    let after = samples(&mut c).unwrap_or(0);
+    assert!(after < before, "window restarted: {after} < {before}");
     c.shutdown();
 }
 
