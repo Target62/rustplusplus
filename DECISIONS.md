@@ -201,6 +201,8 @@ CSL**. The apps may therefore present themselves as an official CSL partner prod
 CSL artwork supplied by the league. Separation from Medal is unchanged. Features are still only
 described as they actually work: no claim of League Highlights/XP integration until such an
 integration exists, and no CSL API is assumed until CSL provides its documentation.
+Amendment 2 (owner, 2026-12-07): "Official CSL partner" also appears in the installer and the
+Windows Apps & features entry (publisher/description metadata).
 
 ## ADR-0012a — Staff live view follows the player view (SEC-202) · Accepted (lead, interim) · 2026-12-07
 Context: security round 2 (SEC-202) found editor/admin sockets not on the match roster still get

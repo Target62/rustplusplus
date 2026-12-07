@@ -124,5 +124,6 @@ Settings, errors, privacy and anti-cheat text stay plain and precise.
 claim that CSL Capture feeds League Highlights, the Clipper badge or XP.
 
 **Partner status.** CSL Capture is a CSL partner product (owner, 2026-12-06). Approved descriptor
-for the apps: "Official CSL partner" (About screen, login screen footer, installer). Use CSL's
+for the apps: "Official CSL partner" (About screen, login screen footer, first-run footer, installer
+pages and the Windows "Apps & features" entry — owner confirmed 2026-12-07). Use CSL's
 exact preferred wording if the league supplies one.
