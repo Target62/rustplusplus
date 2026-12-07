@@ -104,12 +104,12 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ F-52 Windows hardware checklist items 27–31: pipe peer check, local-drive/junction checks, `.part` rename (T2.13b, type-checked only) (Agents 02/12, needs hardware)
 - ✅ (T2.20) F-59 Desktop: wire csl-uploader `UrlPolicy::for_api` + `CSL_UPLOAD_HOSTS`, call `auth_restored()` after sign-in, show `limit_bytes`/`tier`/`next_retry_at` in UploadDetail; revoke the old session server-side on re-login (Agent 07)
 - ✅ (T2.21; admin display of `expired_matches`/`state` → F-62) F-60 Backend: `EngineSink::restore` → `HighlightEngine::restore_with_config` (drop JSON patch); expose `expired_matches`/`state_counts()` in telemetry stats; switch services/api store.rs to csl-storage `streaming_sha256`/`ranged_get`, drop its LazyLock clients (Agent 08)
-- ☐ F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
+- ▶ (docs T2.26: docs/release/installer-open-inputs.md; human inputs open) F-61 Release: set `CSL_UPLOAD_HOSTS` if R2 uses a custom domain; legal entity name for installer copyright (currently "CSL Capture") — human input (Agent 13)
 - ☐ F-54 m-9 refresh-token grace window — needs ADR (hashed tokens; reuse detection) (Agents 08/07)
 - ✅ (T2.16 helpers; store.rs switch → F-60) F-55 Agent 06: move streaming SHA-256/range GET from services/api store.rs into csl-storage; uploader `ApiReason` delegates to contracts enum keeping `Other(String)`; one in-memory store
 - ☐ F-56 Agent 05: csl-telemetry (and tests/integration, tools/perf) → reqwest 0.13
 - ✅ (T2.19 + lead) F-57 Agent 09: admin UI for `GET /v1/admin/stats/telemetry` and `sha256_pending`/`sha256_oldest_pending_at`
-- ▶ (backend ✅ T2.17, thresholds in services/api/README.md; alert wiring → Agent 13) F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
+- ✅ (backend T2.17; runbook docs/release/ops-alerting.md + infra/deploy/poll-admin-alerts.sh T2.26; credential → F-64) F-58 Ops: alert on `sha256_oldest_pending_at` age and `ignored_stale` growth; export `maintenance::job_panics()` (Agents 08/13)
 - ✅ (T2.17: stored in JSONB; `AdminClipItem.contains_private_audio` flag, server does not reject) F-53 Backend: store `AudioTrackInfo.sources` (SEC-201) with clip metadata (Agent 08)
 - ✅ (T2.18: post-match snapshot 63.9 KB→3 KB per server; reproduced byte-exact by Agent 10 in T2.22) P-H5 Highlights: prune ended-match state (Agent 04)
 - ☐ P-H6 Replay-cap sizing guidance for 1440p144 / 4K60 in UI (Agents 07/02)
@@ -137,7 +137,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ Security round 2: apps/desktop + apps/admin (now merged)
 - ☐ F-09d Admin: refetch expired thumbnail URLs; decode PATCH collection response; hover preview placement on last row
 - ✅ T2.22 BENCHMARKS.md: record H1/H2/H5/H8 and independently re-measure H1/H5 (Agent 10)
-- ▶ (recorder/contracts ✅ T2.23 + lead integration 868c4f4; desktop toggle+warning ▶ T2.24; Windows hardware run pending) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
+- ✅ (T2.23 recorder/contracts, T2.24 desktop toggle+warning+gate tests; Windows hardware run pending) SEC-301 Game-audio system-loopback fallback captures Discord, labelled Game-only — classify errors, opt-in fallback (default off), stamp {game, voice}, status field; desktop UI after (Agents 02/03, then 07) — **release blocker before pilot**
 - ✅ (T2.20, desktop-side owner record; uploader owner field optional) SEC-302 Upload queue not bound to account (survives sign-out/deletion) (Agent 07; uploader owner field optional, Agent 06) — before first public build
 - ✅ (T2.20) SEC-303 Turning off voice uploads does not affect already-queued items (Agent 07) — before first public build
 - ▶ (✅ SEC-304 desktop, SEC-306, SEC-309, SEC-312, SEC-313; open SEC-305, 307, 308, 310, R2 wildcard host list) SEC-304..313 Info items — rest triaged per round-3 table (SEC-305 server-side sniff, SEC-306 admin badge for non-Mix sources, SEC-307 stats signal, SEC-308 post-shutdown socket, SEC-309 activation timeout lifetime, SEC-310 dest symlink, SEC-311 keep written partner confirmation)
@@ -146,4 +146,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
 - ✅ (T2.25; SEC-306 badge rule lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
 - ☐ SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
-- ☐ R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
+- ✅ (T2.26: docs/release/dev-loopback.md, CI check-release-features.sh + assert-release-guard.sh) R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)
+- ☐ F-63 SEC-304 residual: drop the `*.r2.cloudflarestorage.com` wildcard when `CSL_UPLOAD_HOSTS` is set at build time (desktop url_policy + csl-uploader) (Agents 07/06)
+- ☐ F-64 Read-only admin monitoring credential (access tokens are 15 min; no service account) — needs design/ADR; fix services/api/README.md wording, point it at docs/release/ops-alerting.md (Agent 08)
+- ☐ (human) Set repository variable `CSL_UPLOAD_HOSTS` before the first release
