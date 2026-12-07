@@ -48,6 +48,7 @@
     "encoder": "NVIDIA NVENC H.264 (Media Foundation)",
     "fps_actual": 143.8000030517578,
     "frames_dropped": 2,
+    "game_audio_mode": "process_loopback",
     "state": "buffering",
     "target_process": "RustClient.exe"
   },

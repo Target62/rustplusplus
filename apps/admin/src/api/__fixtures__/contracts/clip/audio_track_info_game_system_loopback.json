@@ -1,0 +1,12 @@
+{
+  "bitrate_kbps": 160,
+  "channels": 2,
+  "codec": "aac",
+  "index": 1,
+  "role": "game",
+  "sample_rate": 48000,
+  "sources": [
+    "game",
+    "voice"
+  ]
+}

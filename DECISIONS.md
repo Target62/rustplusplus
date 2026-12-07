@@ -204,6 +204,16 @@ consumer fails closed.
 * Uploader: with "upload voice tracks" off, an upload is allowed only if no kept track may
   contain private audio (checked on the remuxed file, not on stored metadata).
 
+Amendment 2 (lead, SEC-301/SEC-313, 2026-12-07): the Game-audio **system-loopback fallback is
+opt-in** (`AudioSettings.allow_system_loopback_fallback`, `#[serde(default)]` = false). When on,
+Game frames captured from the whole output device are stamped `{Game, Voice}` (track name
+`Game (system loopback)`, read back as `[game, voice]`), so the SEC-201 upload gate strips them
+unless voice uploads are allowed. Only genuine "not supported" errors trigger it; other
+activation errors are transient. `RecorderStatus.game_audio_mode` (`process_loopback`,
+`system_loopback`, `unavailable`, `#[serde(other)] unknown`) lets the desktop warn while it is
+active. SEC-313: Voice and Microphone tracks are private whatever their `sources` say. All
+additive under ADR-0011.
+
 ## ADR-0014 — Verified highlights are server-authored · Accepted · 2026-12-06
 Context: SEC-002 — clients could cite real events while supplying forged kinds/score.
 Decision: highlights are created and stored only by the backend highlight engine. A clip

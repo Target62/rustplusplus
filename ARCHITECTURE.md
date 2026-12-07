@@ -101,8 +101,13 @@ on Linux CI; Windows-only parts are `#[cfg(windows)]` and type-checked with
 
 * Game and Discord: WASAPI **process loopback** (`ActivateAudioInterfaceAsync` with
   `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, include target process tree), Windows 10
-  2004+ (build 19041). Fallback: system loopback of the default render endpoint into the Game
-  track (documented limitation: Discord then mixes in).
+  2004+ (build 19041). Fallback (opt-in, `audio.allow_system_loopback_fallback`, default off;
+  SEC-301, ADR-0013 amendment 2): system loopback of the default render endpoint into the Game
+  track. That captures every app's sound (Discord included), so its frames are labelled
+  `[game, voice]` (track name `Game (system loopback)`) and are stripped from uploads like voice.
+  With the fallback off, Game records nothing on unsupported systems. Only `E_NOTIMPL`,
+  `REGDB_E_CLASSNOTREG` and the build check count as unsupported; other activation errors are
+  retried with back-off. `RecorderStatus.game_audio_mode` reports the active mode.
 * Microphone: WASAPI shared-mode capture of the selected endpoint.
 * All sources timestamped against QPC (`IAudioCaptureClient::GetBuffer` QPC position),
   resampled to 48 kHz float stereo; drift corrected by an adaptive resampler that steers the

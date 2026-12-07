@@ -175,7 +175,15 @@ export interface RecorderStatus {
   target_process: string | null;
   /** Empty when audio is off or not reported. */
   audio: AudioSourceStatus[];
+  /**
+   * SEC-301: how the Game source is captured. `system_loopback` means the Game track may carry
+   * every app's sound (voice chat included). Null when no Game source runs or the recorder is
+   * older; `unknown` is a mode from a newer recorder.
+   */
+  game_audio_mode?: GameAudioMode | null;
 }
+
+export type GameAudioMode = 'process_loopback' | 'system_loopback' | 'unavailable' | 'unknown';
 
 // ---------------------------------------------------------------- realtime
 
@@ -388,6 +396,11 @@ export interface AudioSettings {
   include_voice_in_mix: boolean;
   sample_rate: number;
   bitrate_kbps: number;
+  /**
+   * SEC-301 (opt-in, default false): when per-process game capture is unsupported, capture the
+   * whole output device instead. Such audio is labelled as possibly containing voice.
+   */
+  allow_system_loopback_fallback: boolean;
 }
 
 export interface ReplaySettings {

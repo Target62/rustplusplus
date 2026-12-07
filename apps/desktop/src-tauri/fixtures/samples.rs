@@ -23,7 +23,7 @@ use csl_contracts::desktop::{
 use csl_contracts::highlight::{Highlight, HighlightKind, HighlightSource, TimeWindow};
 use csl_contracts::ids::{ClipId, EventId, HighlightId, MatchId, SteamId, TournamentId, UserId};
 use csl_contracts::realtime::{LiveMatch, LiveTeam};
-use csl_contracts::recorder::{AudioSourceStatus, RecorderState, RecorderStatus};
+use csl_contracts::recorder::{AudioSourceStatus, GameAudioMode, RecorderState, RecorderStatus};
 use csl_contracts::settings::AppSettings;
 use csl_contracts::telemetry::{Region, TeamFormat};
 use serde_json::{Value, to_value};
@@ -538,6 +538,7 @@ pub fn status_live() -> AppStatus {
             encode_latency_us: 1_850,
             target_process: Some("RustClient.exe".into()),
             audio: meters(),
+            game_audio_mode: Some(GameAudioMode::ProcessLoopback),
         },
         recorder_connected: true,
         signed_in: true,

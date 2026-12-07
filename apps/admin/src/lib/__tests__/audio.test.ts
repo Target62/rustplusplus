@@ -32,3 +32,17 @@ describe('describeSources', () => {
     expect(describeSources({ sources: null })).toBeNull();
   });
 });
+
+describe('mayContainVoice: SEC-301/306/313', () => {
+  it('flags a game track recorded from the whole PC', () => {
+    expect(mayContainVoice({ role: 'game', sources: ['game', 'voice'] })).toBe(true);
+  });
+  it('keeps voice and microphone private whatever sources say', () => {
+    expect(mayContainVoice({ role: 'voice', sources: ['game'] })).toBe(true);
+    expect(mayContainVoice({ role: 'microphone', sources: [] })).toBe(true);
+  });
+  it('does not flag a plain game track', () => {
+    expect(mayContainVoice({ role: 'game', sources: ['game'] })).toBe(false);
+    expect(mayContainVoice({ role: 'game' })).toBe(false);
+  });
+});

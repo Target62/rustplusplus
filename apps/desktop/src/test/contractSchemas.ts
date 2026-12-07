@@ -185,6 +185,9 @@ export const appStatus = obj({
     audio: arr(
       obj({ role: audioRole, level_db: num, peak_db: num, drift_ppm: num, connected: bool }),
     ),
+    game_audio_mode: opt(
+      nullable(lit('process_loopback', 'system_loopback', 'unavailable', 'unknown')),
+    ),
   }),
   recorder_connected: bool,
   signed_in: bool,
@@ -227,6 +230,7 @@ export const audioSettingsS = obj({
   include_voice_in_mix: bool,
   sample_rate: int,
   bitrate_kbps: int,
+  allow_system_loopback_fallback: bool,
 });
 export const replaySettingsS = obj({ enabled: bool, buffer_seconds: int, max_memory_mb: int });
 export const clipSettingsS = obj({
