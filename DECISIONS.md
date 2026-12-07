@@ -1780,6 +1780,14 @@ one statement per ingest batch (item 7) and no observable change.
       decides. Adding the release check to the CLAUDE.md verification list is also the lead's.
     * Fixed in T2.96 item 14 (in place).
 
+Lead decision on the T2.110 amendment (2026-12-07): accepted. R105-07: the text follows the code
+(the lease check guards every fenced write and every maintenance job start; no per-batch check in
+the engine loop). R105-08: the one-line fix (bump `demote_tx` before `demote_all`) is required
+before phase 3. R105-09: accepted without a fix. R105-10: the uncounted leaderless gap (about
+45 s of a server's ingest per failover) is accepted without a phase-3 task. R105-02: `CSLSRV` stays
+in both modes; Agent 10 measures its ingest cost. R94-13: `cfg(debug_assertions)` plus the CI
+release gate stays; a dedicated test-hook feature remains optional.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
