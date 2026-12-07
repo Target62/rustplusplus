@@ -4,7 +4,9 @@
 //!   and on the API origin (the backend builds it from its public base URL). An `http` API
 //!   base only exists in debug builds (`lib.rs::api_base_url`), and then the link may be `http`
 //!   on that same origin.
-//! * Presigned storage URLs (thumbnail `PUT`) receive data: `https` only, no user info, and a
+//! * Presigned storage URLs receive data: thumbnail `PUT`s ([`check_upload_url`]) and multipart
+//!   part `PUT`s (checked inside `csl-uploader`). Both use one rule set, `csl-uploader`'s
+//!   [`csl_uploader::UrlPolicy`] built by [`storage_policy`]: `https` only, no user info, and a
 //!   host from the allow-list (SEC-304(b)):
 //!   * with the build-time `CSL_UPLOAD_HOSTS` set (comma-separated; `.example.com` allows
 //!     sub-domains; docs/release/upload-hosts.md): the API host and exactly those hosts, e.g.
@@ -12,19 +14,11 @@
 //!   * without it (beta builds only): the API host and Cloudflare R2's S3 endpoint of **any**
 //!     account (`*.r2.cloudflarestorage.com`, the backend default). A release build logs a
 //!     warning at start-up ([`log_upload_hosts`]).
-//!
-//!   A debug build pointed at an `http` loopback API may also use `http` loopback storage
-//!   (local backend and tests).
-//! * Presigned multipart part URLs (clip uploads) are checked inside `csl-uploader` against
-//!   [`uploader_policy`], built from the same `CSL_UPLOAD_HOSTS` (whether it drops the R2
-//!   wildcard for a non-empty list is decided in `csl_uploader::UrlPolicy::for_api`). There,
-//!   `http` loopback storage needs the dev-only `dev-loopback` cargo feature, which a release
-//!   build refuses to compile.
+//! * `http` loopback storage (a local backend): a debug build pointed at an `http` loopback API
+//!   may send thumbnails there; part uploads additionally need the dev-only `dev-loopback` cargo
+//!   feature ([`uploader_policy`]), which a release build refuses to compile.
 
 use reqwest::Url;
-
-/// Default R2 S3 endpoint suffix (`services/api` config: `https://<account_id>.r2.cloudflarestorage.com`).
-const R2_SUFFIX: &str = ".r2.cloudflarestorage.com";
 
 fn parse(url: &str) -> Result<Url, String> {
     let u = Url::parse(url).map_err(|_| "not a valid URL".to_owned())?;
@@ -73,53 +67,40 @@ const UPLOAD_HOSTS: &str = match option_env!("CSL_UPLOAD_HOSTS") {
     None => "",
 };
 
-/// The entries of a `CSL_UPLOAD_HOSTS` value, lower-cased. Blank entries, and a bare `.` (which
-/// would allow every host name ending in a dot), are dropped.
-fn upload_hosts(list: &str) -> impl Iterator<Item = String> + '_ {
-    list.split(',')
-        .map(|h| h.trim().to_ascii_lowercase())
+/// The entries of a `CSL_UPLOAD_HOSTS` value. Blank entries, and a bare `.` (which would allow
+/// every host name ending in a dot, and would still count as "a list"), are dropped.
+fn upload_hosts(list: &str) -> Vec<String> {
+    csl_uploader::parse_host_list(list)
+        .into_iter()
         .filter(|h| !h.trim_start_matches('.').is_empty())
+        .collect()
 }
 
-/// SEC-304(b): is the storage host pinned to an explicit list (`CSL_UPLOAD_HOSTS` set)?
-fn hosts_pinned(list: &str) -> bool {
-    upload_hosts(list).next().is_some()
-}
-
-/// Host allow-list for presigned storage URLs, given the `CSL_UPLOAD_HOSTS` value `list`.
-fn host_allowed(host: &str, api_host: Option<&str>, list: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    if api_host.is_some_and(|a| a.eq_ignore_ascii_case(&host)) {
-        return true;
-    }
-    if !hosts_pinned(list) {
-        // Beta builds without a list: the R2 endpoint of any Cloudflare account (warned about
-        // at start-up of a release build, `log_upload_hosts`).
-        return host.ends_with(R2_SUFFIX) && host.len() > R2_SUFFIX.len();
-    }
-    // A list is compiled in: exactly its hosts; the R2 wildcard is gone.
-    upload_hosts(list).any(|entry| match entry.strip_prefix('.') {
-        Some(suffix) => host.ends_with(&format!(".{suffix}")),
-        None => host == entry,
-    })
+/// SEC-211 / SEC-304(b): the one host rule set for presigned storage URLs, for the
+/// `CSL_UPLOAD_HOSTS` value `list`. A non-empty list means the API host plus exactly those
+/// hosts; an empty one keeps the `*.r2.cloudflarestorage.com` default
+/// (`UrlPolicy::uses_r2_wildcard`).
+fn storage_policy(api_base: &str, list: &str) -> csl_uploader::UrlPolicy {
+    csl_uploader::UrlPolicy::for_api(api_base, upload_hosts(list))
 }
 
 /// SEC-304(b): the start-up warning of a build whose storage hosts are not pinned (`None`: no
 /// warning). Debug builds stay quiet; they normally talk to a local backend.
-fn unpinned_warning(list: &str, release: bool) -> Option<&'static str> {
-    (release && !hosts_pinned(list)).then_some(
+fn unpinned_warning(policy: &csl_uploader::UrlPolicy, release: bool) -> Option<&'static str> {
+    (release && policy.uses_r2_wildcard()).then_some(
         "CSL_UPLOAD_HOSTS was empty at build time: uploads may go to the R2 endpoint of any \
          Cloudflare account (*.r2.cloudflarestorage.com). Set it for release builds \
          (docs/release/upload-hosts.md).",
     )
 }
 
-/// At start-up: log which storage hosts uploads may go to; a release build without
-/// `CSL_UPLOAD_HOSTS` warns (SEC-304(b)).
-pub fn log_upload_hosts() {
-    match unpinned_warning(UPLOAD_HOSTS, !cfg!(debug_assertions)) {
+/// At start-up (an API is configured): log which storage hosts uploads may go to. A release
+/// build whose [`uploader_policy`] still uses the R2 wildcard warns (SEC-304(b)).
+pub fn log_upload_hosts(api_base: &str) {
+    let policy = uploader_policy(api_base);
+    match unpinned_warning(&policy, !cfg!(debug_assertions)) {
         Some(warning) => tracing::warn!("{warning}"),
-        None if hosts_pinned(UPLOAD_HOSTS) => {
+        None if !policy.uses_r2_wildcard() => {
             tracing::info!(
                 hosts = UPLOAD_HOSTS,
                 "uploads limited to the API host and these hosts"
@@ -129,7 +110,7 @@ pub fn log_upload_hosts() {
     }
 }
 
-/// A presigned storage URL the app may send data to.
+/// A presigned storage URL the app may send data to (thumbnail `PUT`).
 pub fn check_upload_url(api_base: &str, url: &str) -> Result<Url, String> {
     check_upload_url_with(api_base, url, UPLOAD_HOSTS)
 }
@@ -138,21 +119,18 @@ pub fn check_upload_url(api_base: &str, url: &str) -> Result<Url, String> {
 fn check_upload_url_with(api_base: &str, url: &str, list: &str) -> Result<Url, String> {
     let base = parse(api_base)?;
     let u = parse(url)?;
-    let dev_loopback =
-        u.scheme() == "http" && base.scheme() == "http" && is_loopback(&base) && is_loopback(&u);
-    if u.scheme() != "https" && !dev_loopback {
-        return Err("storage URL is not https".into());
+    // Debug builds against a local backend (`CSL_API_URL`): http loopback storage.
+    if u.scheme() == "http" && base.scheme() == "http" && is_loopback(&base) && is_loopback(&u) {
+        return Ok(u);
     }
-    if !dev_loopback && !host_allowed(u.host_str().unwrap_or_default(), base.host_str(), list) {
-        return Err("storage URL host is not allowed".into());
-    }
+    storage_policy(api_base, list)
+        .check(url)
+        .map_err(|e| e.to_string())?;
     Ok(u)
 }
 
 /// SEC-211: the policy `csl-uploader` checks every presigned part URL against before it sends
-/// a byte. Built from the same inputs as [`check_upload_url`]: `https`, no user info, the API
-/// host and `CSL_UPLOAD_HOSTS` (SEC-304(b): with a list, `csl_uploader::UrlPolicy::for_api`
-/// is to drop the `*.r2.cloudflarestorage.com` wildcard as this module does).
+/// a byte: [`storage_policy`], the same rule set as [`check_upload_url`].
 ///
 /// `http` loopback storage (a local backend) is accepted only with the dev-only `dev-loopback`
 /// feature, which cannot be built in release mode (guard in `lib.rs`), and only while the API
@@ -163,7 +141,7 @@ pub fn uploader_policy(api_base: &str) -> csl_uploader::UrlPolicy {
 
 /// [`uploader_policy`] for the `CSL_UPLOAD_HOSTS` value `list`.
 fn uploader_policy_with(api_base: &str, list: &str) -> csl_uploader::UrlPolicy {
-    let policy = csl_uploader::UrlPolicy::for_api(api_base, csl_uploader::parse_host_list(list));
+    let policy = storage_policy(api_base, list);
     #[cfg(feature = "dev-loopback")]
     if parse(api_base).is_ok_and(|b| b.scheme() == "http" && is_loopback(&b)) {
         return policy.allow_loopback_http();
@@ -270,7 +248,7 @@ mod tests {
     #[test]
     fn sec_304_listed_hosts_replace_the_r2_wildcard() {
         let ours = "acc123.r2.cloudflarestorage.com, .media.csl.example";
-        assert!(hosts_pinned(ours));
+        assert!(!storage_policy(API, ours).uses_r2_wildcard());
         for ok in [
             "https://acc123.r2.cloudflarestorage.com/csl-clips/t/x.jpg?X-Amz-Signature=1",
             "https://ACC123.r2.cloudflarestorage.com/x",
@@ -294,11 +272,14 @@ mod tests {
         }
         // A list of blanks or a bare `.` pins nothing (and allows nothing extra).
         for empty in ["", " , ", ".", " . ,"] {
-            assert!(!hosts_pinned(empty), "{empty:?}");
+            assert!(storage_policy(API, empty).uses_r2_wildcard(), "{empty:?}");
             assert!(check_upload_url_with(API, "https://evil.example./x", empty).is_err());
         }
         // A release build with a list does not warn.
-        assert_eq!(unpinned_warning(ours, true), None);
+        assert_eq!(
+            unpinned_warning(&uploader_policy_with(API, ours), true),
+            None
+        );
     }
 
     /// SEC-304(b): without `CSL_UPLOAD_HOSTS`, today's allow-list stays (API host and any
@@ -320,11 +301,13 @@ mod tests {
             ] {
                 assert!(check_upload_url_with(API, bad, list).is_err(), "{bad}");
             }
-            let warning = unpinned_warning(list, true).expect("release builds warn");
+            let policy = uploader_policy_with(API, list);
+            assert!(policy.uses_r2_wildcard());
+            let warning = unpinned_warning(&policy, true).expect("release builds warn");
             assert!(warning.contains("CSL_UPLOAD_HOSTS"), "{warning}");
             assert!(warning.contains("any"), "{warning}");
             assert_eq!(
-                unpinned_warning(list, false),
+                unpinned_warning(&policy, false),
                 None,
                 "debug builds stay quiet"
             );
@@ -335,11 +318,9 @@ mod tests {
         }
     }
 
-    /// SEC-304(b): the part-URL policy is built from the same list as the thumbnail check.
-    /// Needs Agent 06's `UrlPolicy::for_api` change (a non-empty list drops the R2 wildcard);
-    /// until it lands, csl-uploader still accepts any R2 account for parts.
+    /// SEC-304(b): the part-URL policy follows the same list as the thumbnail check, so another
+    /// account's R2 endpoint is refused for parts too.
     #[test]
-    #[ignore = "needs csl-uploader UrlPolicy::for_api to drop the R2 wildcard for a list (Agent 06)"]
     fn sec_304_uploader_policy_with_a_list_matches_the_thumbnail_check() {
         let ours = "acc123.r2.cloudflarestorage.com, .media.csl.example";
         let policy = uploader_policy_with(API, ours);
@@ -350,6 +331,7 @@ mod tests {
             "https://attacker.r2.cloudflarestorage.com/x",
             "https://media.csl.example.evil.example/x",
             "https://evil.example/x",
+            "https://evil.example./x",
         ] {
             assert_eq!(
                 policy.check(url).is_ok(),
@@ -357,6 +339,14 @@ mod tests {
                 "{url}"
             );
         }
+        assert!(!policy.uses_r2_wildcard());
+        assert!(
+            policy
+                .check("https://attacker.r2.cloudflarestorage.com/x")
+                .is_err()
+        );
+        // A bare `.` is dropped before csl-uploader sees it: still the (warned-about) default.
+        assert!(uploader_policy_with(API, ".").uses_r2_wildcard());
     }
 
     /// Default and release builds: no http storage, whatever the API base is.

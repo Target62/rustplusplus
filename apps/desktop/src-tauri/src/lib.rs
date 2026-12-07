@@ -177,7 +177,9 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("no API endpoint configured (CSL_API_BASE_URL); cloud features disabled");
     }
     // SEC-304(b): which storage hosts uploads may go to (warns when not pinned in a release).
-    url_policy::log_upload_hosts();
+    if let Some(api) = &api {
+        url_policy::log_upload_hosts(&api.base_url);
+    }
     let core = tauri::async_runtime::block_on(Core::start(CoreConfig {
         paths,
         sink: Arc::new(TauriSink {

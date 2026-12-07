@@ -381,7 +381,9 @@ fn load_blocking(db: &LocalDb, gate: Option<&LoadGate>) -> Result<Vec<UploadItem
             registered: meta.registered,
             session,
             completed_parts,
-            owner: None,
+            // The uploader's copy of the SEC-302 owner (for `auth_restored_for`); the desktop
+            // record stays the authority.
+            owner: read_local(db, id).owner,
         });
     }
     if let Err(e) = sweep_orphan_records(db) {
@@ -690,7 +692,7 @@ pub struct UploadDeps {
 /// * Once `GET /v1/me` names the account ([`UploadService::account_confirmed`]), only its own
 ///   held uploads are resumed (re-prepared when their staging copy is gone or voice consent was
 ///   withdrawn), the other accounts' stay paused and show "another account", and only then is
-///   `Uploader::auth_restored()` called.
+///   `Uploader::auth_restored_for(account)` called.
 /// * At start-up, persisted uploads of anyone but the stored session's confirmed account are
 ///   loaded paused ([`LocalDbStateStore::with_gate`]).
 pub struct UploadService {
@@ -1003,7 +1005,9 @@ impl UploadService {
         }
         let newly = self.set_confirmed(Some(generation)) != Some(generation);
         if newly {
-            let requeued = u.auth_restored().await;
+            // Defence in depth: the uploader also filters by owner (items of an older build
+            // without one stay failed until the player confirms and retries them).
+            let requeued = u.auth_restored_for(Some(&account)).await;
             if requeued > 0 {
                 tracing::info!(requeued, "uploads re-queued after sign-in");
             }
@@ -1291,13 +1295,13 @@ impl UploadService {
         self.set_local(
             id,
             &UploadLocal {
-                owner: Some(account),
+                owner: Some(account.clone()),
                 held: false,
                 voice_opt_in: voice_ok,
             },
         );
         uploader
-            .enqueue(prepared)
+            .enqueue_for(prepared, Some(account))
             .await
             .map_err(|e| CommandError::internal(format!("Could not queue the upload: {e}")))?;
         self.refresh_counts();
@@ -2916,6 +2920,8 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].clip.id, queued.clip.id);
+        // The uploader gets the owner too (`auth_restored_for`).
+        assert_eq!(loaded[0].owner.as_deref(), Some("user-a"));
         assert_eq!(
             read_local(&db, queued.clip.id).owner.as_deref(),
             Some("user-a")
