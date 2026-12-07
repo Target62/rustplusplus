@@ -68,6 +68,15 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 tempfile = "3"
+# Test-only counting global allocator (P-H4: `tests/latency_no_alloc.rs` proves the per-frame
+# latency path never allocates). MIT, no dependencies; keeps `unsafe` out of this crate.
+stats_alloc = "0.1.10"
+
+# Own binary with a plain `main`: the counting allocator is process-global, so no test-harness
+# threads may allocate while it measures.
+[[test]]
+name = "latency_no_alloc"
+harness = false
 
 [lints]
 workspace = true
