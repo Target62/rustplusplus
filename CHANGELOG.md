@@ -29,6 +29,11 @@ hardware (see PROGRESS.md).
   PATCH response is validated; hover preview flips above near the viewport bottom.
 - Admin: cross-tab refresh coordination (Web Locks + BroadcastChannel), "Labels unreadable" and
   "Undeclared voice" queue chips.
+- API: ADR-0018 phase 0. `CSL_CLUSTER_MODE` (`single`, the default and only supported mode;
+  `postgres` refuses to start until phases 1-2) and `CSL_DATABASE_SESSION_URL`; a guard session
+  holds an advisory lock so a second `single` instance on the same database logs an error; new
+  tables `realtime_outbox`, `api_instances`, `engine_stats_snapshots`, `maintenance_runs`
+  (unused in `single` mode, expand-only migration). One extra database connection per instance.
 
 ### Changed
 - One handler-name vocabulary (`csl_contracts::audio_names`) shared by the recorder and backend.
