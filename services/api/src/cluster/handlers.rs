@@ -91,6 +91,9 @@ pub struct StateHandlers {
     state: AppState,
     /// Outbox ids already fanned out here, kept for the outbox lifetime (Decision 2).
     processed: Mutex<HashMap<i64, Instant>>,
+    /// The catch-up window margin in microseconds ([`CATCH_UP_MARGIN_US`] unless a test scales
+    /// it down).
+    margin_us: i64,
 }
 
 impl StateHandlers {
@@ -98,7 +101,16 @@ impl StateHandlers {
         Self {
             state,
             processed: Mutex::new(HashMap::new()),
+            margin_us: CATCH_UP_MARGIN_US,
         }
+    }
+
+    /// Use another catch-up window margin (tests scale the 60 s down; production keeps the
+    /// ADR's value).
+    #[must_use]
+    pub fn with_catch_up_margin(mut self, margin: Duration) -> Self {
+        self.margin_us = i64::try_from(margin.as_micros()).unwrap_or(CATCH_UP_MARGIN_US);
+        self
     }
 
     fn has_sockets(&self) -> bool {
@@ -322,7 +334,7 @@ impl Handlers for StateHandlers {
         }
         // Select only the ids of the window, drop the processed ones, load only the new rows.
         let ids: Vec<i64> = sqlx::query_scalar(OUTBOX_WINDOW_SQL)
-            .bind(window_start_us - CATCH_UP_MARGIN_US)
+            .bind(window_start_us - self.margin_us)
             .fetch_all(&self.state.db)
             .await?;
         for id in ids {
@@ -348,7 +360,8 @@ impl Handlers for StateHandlers {
         if users.is_empty() {
             return Ok(());
         }
-        let bound = (window_start_us / 1000 - 60_000).max(now_ms() - HIGHLIGHT_HORIZON_MS);
+        let bound =
+            ((window_start_us - self.margin_us) / 1000).max(now_ms() - HIGHLIGHT_HORIZON_MS);
         let rows = sqlx::query(HIGHLIGHT_WINDOW_SQL)
             .bind(bound)
             .bind(&users)
