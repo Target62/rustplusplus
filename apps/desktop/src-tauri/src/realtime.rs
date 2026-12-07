@@ -28,6 +28,10 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A connection that lasted this long resets the backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// F-47: the upgrade was rate limited (`429`) without a usable `Retry-After`.
+const RATE_LIMIT_DEFAULT: Duration = Duration::from_secs(30);
+/// A `Retry-After` longer than this is clamped (a bad header must not park the client for days).
+const RATE_LIMIT_MAX: Duration = Duration::from_secs(300);
 
 /// The account session as the realtime client needs it ([`Auth`] in the app, a fake in tests).
 #[async_trait]
@@ -85,6 +89,36 @@ fn backoff(attempt: u32) -> Duration {
     exp.mul_f64(0.5 + 0.5 * fastrand::f64())
 }
 
+/// `Retry-After` as delta-seconds (the form the API sends). An HTTP-date or garbage falls back
+/// to [`RATE_LIMIT_DEFAULT`]; the result is clamped to `1 s ..= RATE_LIMIT_MAX`.
+fn retry_after(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(RATE_LIMIT_DEFAULT)
+        .clamp(Duration::from_secs(1), RATE_LIMIT_MAX)
+}
+
+/// Why the WebSocket upgrade failed.
+#[derive(Debug)]
+enum ConnectError {
+    /// The server answered the upgrade with an HTTP status instead of `101`.
+    Status {
+        code: u16,
+        retry_after: Option<String>,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { code, .. } => write!(f, "upgrade refused with HTTP {code}"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RealtimeHandle {
     time: Arc<Mutex<TimeSync>>,
@@ -126,6 +160,8 @@ enum End {
     Shutdown,
     /// Reconnect after a backoff.
     Retry(String),
+    /// F-47: the upgrade got `429`; wait at least this long (and at least the normal backoff).
+    RateLimited(Duration),
     /// Reconnect right away (fresh token).
     Immediate,
     /// Wait until signed in again.
@@ -178,6 +214,15 @@ impl Client {
                     tracing::info!(%why, delay_ms = d.as_millis() as u64, "realtime reconnecting");
                     d
                 }
+                End::RateLimited(after) => {
+                    let d = backoff(attempt).max(after);
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        delay_ms = d.as_millis() as u64,
+                        "realtime rate limited; backing off"
+                    );
+                    d
+                }
                 End::Incompatible(server) => {
                     tracing::error!(
                         server,
@@ -195,19 +240,31 @@ impl Client {
         }
     }
 
-    async fn connect(&self, token: &str) -> Result<Ws, String> {
+    async fn connect(&self, token: &str) -> Result<Ws, ConnectError> {
         let mut req = self
             .url
             .as_str()
             .into_client_request()
-            .map_err(|e| e.to_string())?;
-        let protocols = HeaderValue::from_str(&format!("csl.v1, bearer.{token}"))
-            .map_err(|_| "access token is not a valid header value".to_owned())?;
+            .map_err(|e| ConnectError::Other(e.to_string()))?;
+        let protocols =
+            HeaderValue::from_str(&format!("csl.v1, bearer.{token}")).map_err(|_| {
+                ConnectError::Other("access token is not a valid header value".to_owned())
+            })?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", protocols);
         match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
-            Err(_) => Err("connect timed out".into()),
-            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(ConnectError::Other("connect timed out".into())),
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                Err(ConnectError::Status {
+                    code: resp.status().as_u16(),
+                    retry_after: resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                })
+            }
+            Ok(Err(e)) => Err(ConnectError::Other(e.to_string())),
             Ok(Ok((ws, _))) => Ok(ws),
         }
     }
@@ -224,12 +281,15 @@ impl Client {
         };
         let mut ws = match self.connect(&token).await {
             Ok(ws) => ws,
-            Err(e) => {
-                if e.contains("401") {
-                    self.session.invalidate().await;
-                }
-                return End::Retry(e);
+            Err(ConnectError::Status { code: 401, .. }) => {
+                self.session.invalidate().await;
+                return End::Retry("upgrade refused with HTTP 401".into());
             }
+            Err(ConnectError::Status {
+                code: 429,
+                retry_after: after,
+            }) => return End::RateLimited(retry_after(after.as_deref())),
+            Err(e) => return End::Retry(e.to_string()),
         };
 
         // Hello first.
@@ -318,9 +378,16 @@ impl Client {
                                     self.handler.session_revoked();
                                     End::SignedOut
                                 }
+                                // T2.15: sent with close 1008 when the access token expires.
+                                // Refresh and reconnect at once, no backoff.
                                 GoodbyeReason::TokenExpired => {
                                     self.session.invalidate().await;
                                     End::Immediate
+                                }
+                                // T2.15: close 1001 on redeploy. The normal backoff (jittered)
+                                // spreads the reconnects of every client.
+                                GoodbyeReason::ServerShutdown => {
+                                    End::Retry("server shutting down".into())
                                 }
                                 other => End::Retry(format!("goodbye: {other:?}")),
                             };
@@ -385,6 +452,19 @@ mod tests {
             let d = backoff(a);
             assert!(d <= BACKOFF_MAX && d >= BACKOFF_BASE / 2, "{a}: {d:?}");
         }
+    }
+
+    #[test]
+    fn retry_after_is_parsed_and_clamped() {
+        assert_eq!(retry_after(Some("30")), Duration::from_secs(30));
+        assert_eq!(retry_after(Some(" 7 ")), Duration::from_secs(7));
+        assert_eq!(retry_after(Some("0")), Duration::from_secs(1));
+        assert_eq!(retry_after(Some("86400")), RATE_LIMIT_MAX);
+        assert_eq!(
+            retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            RATE_LIMIT_DEFAULT
+        );
+        assert_eq!(retry_after(None), RATE_LIMIT_DEFAULT);
     }
 
     struct FakeSession {
@@ -586,5 +666,107 @@ mod tests {
         let _ = session.signed_in.send(true);
         wait_for(|| server.connections.load(Ordering::SeqCst) == 3).await;
         rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn upgrade_429_waits_for_retry_after() {
+        let hits = Arc::new(AtomicU32::new(0));
+        let h = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/realtime",
+            get(move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "2")],
+                        "slow down",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tx, _) = watch::channel(true);
+        let session = Arc::new(FakeSession {
+            signed_in: tx,
+            invalidated: AtomicU32::new(0),
+        });
+        let rt = spawn(
+            realtime_url(&format!("http://{addr}")),
+            Arc::clone(&session) as Arc<dyn SessionSource>,
+            Arc::new(Handler::default()) as Arc<dyn RealtimeHandler>,
+        );
+        wait_for(|| hits.load(Ordering::SeqCst) == 1).await;
+        // The first backoff alone would be 0.5-1 s; Retry-After: 2 holds the client off longer.
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        wait_for(|| hits.load(Ordering::SeqCst) == 2).await;
+        // A 429 is not an auth failure: the token is kept.
+        assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_goodbye_reconnects_with_backoff() {
+        let times: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+        let t = Arc::clone(&times);
+        let app = axum::Router::new().route(
+            "/v1/realtime",
+            get(move |ws: WebSocketUpgrade| {
+                let t = Arc::clone(&t);
+                async move {
+                    ws.protocols(["csl.v1"])
+                        .on_upgrade(move |mut socket| async move {
+                            t.lock().unwrap().push(tokio::time::Instant::now());
+                            let send = |m: &ServerMessage| {
+                                AxMsg::Text(serde_json::to_string(m).unwrap().into())
+                            };
+                            let _ = socket
+                                .send(send(&ServerMessage::Hello {
+                                    protocol: csl_contracts::PROTOCOL_VERSION,
+                                    server_time_ms: now_ms(),
+                                }))
+                                .await;
+                            let _ = socket
+                                .send(send(&ServerMessage::Goodbye {
+                                    reason: GoodbyeReason::ServerShutdown,
+                                }))
+                                .await;
+                            let _ = socket
+                                .send(AxMsg::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1001,
+                                    reason: "server shutdown".into(),
+                                })))
+                                .await;
+                        })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tx, _) = watch::channel(true);
+        let session = Arc::new(FakeSession {
+            signed_in: tx,
+            invalidated: AtomicU32::new(0),
+        });
+        let rt = spawn(
+            realtime_url(&format!("http://{addr}")),
+            Arc::clone(&session) as Arc<dyn SessionSource>,
+            Arc::new(Handler::default()) as Arc<dyn RealtimeHandler>,
+        );
+        wait_for(|| times.lock().unwrap().len() >= 2).await;
+        rt.shutdown();
+        let times = times.lock().unwrap().clone();
+        // First backoff: 0.5-1 s (jittered), unlike the immediate reconnect of token_expired.
+        let gap = times[1] - times[0];
+        assert!(gap >= Duration::from_millis(450), "{gap:?}");
+        // The token stays valid: a shutdown is not an auth problem.
+        assert_eq!(session.invalidated.load(Ordering::SeqCst), 0);
     }
 }

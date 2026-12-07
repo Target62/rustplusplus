@@ -57,7 +57,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["$VIDEO/CSL Capture/**"],
+          "allow": [],
           "requireLiteralLeadingDot": false
         }
       }
@@ -67,8 +67,10 @@
     "active": true,
     "targets": ["nsis"],
     "category": "Video",
-    "shortDescription": "Replay buffer and auto-clipping for CSL tournament players",
-    "copyright": "CSL Capture",
+    "publisher": "CSL Capture (Official CSL partner)",
+    "shortDescription": "Official CSL partner: replay buffer and auto-clipping for CSL tournament players",
+    "longDescription": "Official CSL partner. CSL Capture keeps a replay buffer while you play in CSL tournaments, saves your highlights as clips and lets you upload them for CSL staff review. CSL Capture is not affiliated with or endorsed by Facepunch Studios or Easy Anti-Cheat.",
+    "copyright": "Copyright (c) 2026 CSL Capture. Official CSL partner.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

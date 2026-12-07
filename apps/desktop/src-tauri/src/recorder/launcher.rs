@@ -9,6 +9,9 @@
 //! * Transport: Windows uses the named pipe `\\.\pipe\csl-capture-recorder-<session>` (recorder
 //!   `--session <id>`, ACL limited to the current user by the recorder); other platforms (dev
 //!   and CI only) use the recorder's `--stdio` mode.
+//! * SEC-205: `--parent-pid <our pid>` (the recorder only accepts this process as its pipe
+//!   client), a CSPRNG session id, and on Windows the pipe server PID must be the child's.
+//! * SEC-206: `--clips-root <clips folder>`; the core restarts the recorder when it changes.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -40,6 +43,9 @@ pub enum LaunchError {
 #[async_trait::async_trait]
 pub trait Launcher: Send + Sync + 'static {
     async fn launch(&self) -> Result<RecorderProcess, LaunchError>;
+    /// SEC-206: the clips folder the next launch confines `SaveClip` to (`--clips-root`).
+    /// Takes effect at the next launch; the core restarts the recorder after a change.
+    fn set_clips_root(&self, _root: PathBuf) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +71,14 @@ impl Transport {
 }
 
 /// Spawns the real `csl-recorder` executable.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ProcessLauncher {
     pub exe: PathBuf,
     pub extra_args: Vec<String>,
     pub transport: Transport,
     pub log_level: Option<String>,
+    /// `--clips-root` of the next launch (SEC-206).
+    pub clips_root: std::sync::Mutex<Option<PathBuf>>,
 }
 
 const EXE_NAME: &str = if cfg!(windows) {
@@ -124,6 +132,7 @@ impl ProcessLauncher {
             extra_args,
             transport: Transport::platform_default(),
             log_level: None,
+            clips_root: std::sync::Mutex::new(None),
         })
     }
 }
@@ -134,15 +143,35 @@ pub fn is_usable_binary(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-fn session_id() -> String {
+/// 32 characters ([a-z0-9], about 165 bits) from the OS CSPRNG (SEC-205: the pipe name must not be predictable, so another
+/// local account cannot create it first).
+fn session_id() -> Result<String, LaunchError> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    (0..20)
-        .map(|_| ALPHABET[fastrand::usize(..ALPHABET.len())] as char)
-        .collect()
+    // 252 = 7 * 36: bytes at or above it are skipped so every character is equally likely.
+    const LIMIT: u8 = 252;
+    const LEN: usize = 32;
+    let mut out = String::with_capacity(LEN);
+    while out.len() < LEN {
+        let mut buf = [0u8; 32];
+        getrandom::fill(&mut buf).map_err(|e| {
+            LaunchError::Failed(format!("no OS randomness for the session id: {e}"))
+        })?;
+        out.extend(
+            buf.iter()
+                .filter(|b| **b < LIMIT)
+                .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+                .take(LEN - out.len()),
+        );
+    }
+    Ok(out)
 }
 
 #[async_trait::async_trait]
 impl Launcher for ProcessLauncher {
+    fn set_clips_root(&self, root: PathBuf) {
+        *self.clips_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(root);
+    }
+
     async fn launch(&self) -> Result<RecorderProcess, LaunchError> {
         if !is_usable_binary(&self.exe) {
             return Err(LaunchError::Missing(format!(
@@ -151,7 +180,7 @@ impl Launcher for ProcessLauncher {
             )));
         }
         let mut cmd = Command::new(&self.exe);
-        let session = session_id();
+        let session = session_id()?;
         match self.transport {
             Transport::Stdio => {
                 cmd.arg("--stdio")
@@ -165,6 +194,17 @@ impl Launcher for ProcessLauncher {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null());
             }
+        }
+        // SEC-205: only this process may connect to the recorder's pipe.
+        cmd.arg("--parent-pid").arg(std::process::id().to_string());
+        // SEC-206: SaveClip may only write inside the clips folder.
+        let root = self
+            .clips_root
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(root) = root {
+            cmd.arg("--clips-root").arg(root);
         }
         if let Some(level) = &self.log_level {
             cmd.arg("--log-level").arg(level);
@@ -230,7 +270,19 @@ async fn connect_pipe(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match ClientOptions::new().open(&name) {
-            Ok(c) => return Ok(c),
+            Ok(c) => {
+                // SEC-205: the pipe must be served by the recorder we started, not by a
+                // process that created the name first.
+                let server = pipe_peer::server_pid(&c);
+                let spawned = child.id();
+                if server.is_none() || server != spawned {
+                    return Err(LaunchError::Failed(format!(
+                        "the recorder pipe is served by process {server:?}, not by the \
+                         recorder ({spawned:?})"
+                    )));
+                }
+                return Ok(c);
+            }
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -260,6 +312,28 @@ async fn connect_pipe(
     }
 }
 
+/// Windows FFI: who serves a named pipe (SEC-205).
+#[cfg(windows)]
+mod pipe_peer {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_process_id: *mut u32) -> i32;
+    }
+
+    /// Process id of the server end of the client pipe `pipe`, if Windows reports one.
+    pub fn server_pid(pipe: &impl AsRawHandle) -> Option<u32> {
+        let mut pid: u32 = 0;
+        // SAFETY: `pipe` owns an open named-pipe client handle for the whole call (borrowed, not
+        // closed), and `pid` is a valid, writable `u32` on our stack. The function only reads
+        // the handle and writes the id.
+        let ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) };
+        (ok != 0).then_some(pid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,10 +351,13 @@ mod tests {
 
     #[test]
     fn session_ids_match_the_recorder_rules() {
-        let s = session_id();
-        assert_eq!(s.len(), 20);
-        assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert_ne!(s, session_id());
+        let s = session_id().unwrap();
+        assert_eq!(s.len(), 32);
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        );
+        assert_ne!(s, session_id().unwrap());
     }
 
     #[tokio::test]
@@ -290,6 +367,7 @@ mod tests {
             extra_args: vec![],
             transport: Transport::Stdio,
             log_level: None,
+            clips_root: std::sync::Mutex::new(None),
         };
         assert!(matches!(l.launch().await, Err(LaunchError::Missing(_))));
     }

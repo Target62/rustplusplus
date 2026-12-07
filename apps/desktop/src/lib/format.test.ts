@@ -9,9 +9,31 @@ import {
   formatKbps,
   formatRelative,
   kindLabel,
+  mixVoiceNote,
   scoreTier,
   splitEncoder,
 } from './format';
+import type { AudioTrackInfo } from './contracts';
+
+describe('mixVoiceNote (SEC-201)', () => {
+  const t = (role: AudioTrackInfo['role'], sources?: AudioTrackInfo['sources']) => ({
+    index: 0,
+    role,
+    codec: 'aac' as const,
+    sample_rate: 48_000,
+    channels: 2,
+    bitrate_kbps: 160,
+    ...(sources ? { sources } : {}),
+  });
+  it('flags voice in the mix and mixes of unknown content only', () => {
+    expect(mixVoiceNote(t('mix', ['game']))).toBeNull();
+    expect(mixVoiceNote(t('mix', ['game', 'voice']))).toBe('Voice is in the game-audio mix');
+    expect(mixVoiceNote(t('mix', ['microphone']))).toBe('Voice is in the game-audio mix');
+    expect(mixVoiceNote(t('mix'))).toBe('Unknown mix content (older clip)');
+    expect(mixVoiceNote(t('voice', ['voice']))).toBeNull();
+    expect(mixVoiceNote(t('game'))).toBeNull();
+  });
+});
 
 describe('formatting', () => {
   it('durations and clocks', () => {

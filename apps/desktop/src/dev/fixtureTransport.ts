@@ -136,6 +136,8 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
     scenario === 'empty' ? [] : rebaseClips(fixture<ClipList>(clipListJson).items, now);
   const me: Me = fixture(meJson);
   const deviceAuth = params.get('device_auth') ?? 'approve';
+  // `?delete_reauth=1`: the first `delete_account` answers `reauth_required` (SEC-204).
+  let deleteNeedsReauth = params.get('delete_reauth') === '1';
   const details = new Map<string, UploadDetail>(
     fixture<UploadDetail[]>(uploadDetailsJson)
       .filter((d) => clips.some((c) => c.id === d.clip_id))
@@ -382,6 +384,10 @@ export function createFixtureTransport(params: URLSearchParams): FixtureTranspor
     },
     delete_account: () => {
       if (!status.signed_in) fail('not_signed_in', 'Sign in to delete your account.');
+      if (deleteNeedsReauth) {
+        deleteNeedsReauth = false;
+        fail('reauth_required', 'For your security, log in with Steam again to confirm it is you.');
+      }
       setStatus({ signed_in: false, realtime_connected: false, live_match: null });
       return null;
     },

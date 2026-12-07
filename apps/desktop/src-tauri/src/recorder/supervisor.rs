@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -106,6 +106,7 @@ pub struct RecorderHandle {
     health: Arc<Mutex<RecorderHealth>>,
     shutdown: watch::Sender<bool>,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    restart: Arc<Notify>,
 }
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -184,6 +185,13 @@ impl RecorderHandle {
         }
     }
 
+    /// Stop the recorder gracefully and launch it again at once (no backoff, not counted as a
+    /// crash), e.g. after the clips folder changed (SEC-206: `--clips-root` is a launch
+    /// argument). Also retries a recorder that could not be started.
+    pub fn restart(&self) {
+        self.restart.notify_one();
+    }
+
     /// Ask the recorder to exit (`Shutdown`, then kill after a grace period) and stop
     /// supervising. Idempotent.
     pub async fn shutdown(&self) {
@@ -202,6 +210,8 @@ impl RecorderHandle {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionEnd {
     Shutdown,
+    /// [`RecorderHandle::restart`]: launch again at once.
+    Restart,
     /// Unexpected exit/disconnect: restart with backoff.
     Crashed(String),
     /// Version skew or missing binary: restarting the same binary cannot help.
@@ -222,6 +232,7 @@ pub fn spawn(
         health: Arc::new(Mutex::new(RecorderHealth::default())),
         shutdown,
         task: Arc::new(Mutex::new(None)),
+        restart: Arc::new(Notify::new()),
     };
     let sup = Supervisor {
         launcher,
@@ -284,6 +295,11 @@ impl Supervisor {
             };
             self.set_connected(false);
             match end {
+                SessionEnd::Restart => {
+                    tracing::info!("restarting the recorder");
+                    attempt = 0;
+                    self.set_health(|h| h.pid = None, false);
+                }
                 SessionEnd::Shutdown => {
                     self.set_health(
                         |h| {
@@ -304,7 +320,8 @@ impl Supervisor {
                         },
                         true,
                     );
-                    // Stay alive so calls get `NotConnected` until the app quits.
+                    // Stay alive so calls get `NotConnected` until the app quits or a restart
+                    // is asked for (e.g. a usable clips folder was chosen).
                     loop {
                         tokio::select! {
                             call = rx.recv() => match call {
@@ -312,8 +329,10 @@ impl Supervisor {
                                 None => return,
                             },
                             _ = wait_true(&mut shutdown) => return,
+                            _ = self.handle.restart.notified() => break,
                         }
                     }
+                    attempt = 0;
                 }
                 SessionEnd::Crashed(msg) => {
                     if started.elapsed() >= self.backoff.stable_after {
@@ -337,6 +356,7 @@ impl Supervisor {
                     loop {
                         tokio::select! {
                             _ = &mut sleep => break,
+                            _ = self.handle.restart.notified() => break,
                             _ = wait_true(&mut shutdown) => {
                                 self.set_health(|h| {
                                     h.state = RecorderProcessState::Stopped;
@@ -374,7 +394,18 @@ impl Supervisor {
             Ok(Ok(None)) => return exit_reason(child, "recorder exited before Hello").await,
             Ok(Ok(Some(ev))) => ev,
         };
-        match check_hello(&first) {
+        let hello = check_hello(&first);
+        // SEC-205: `Hello.pid` is self-reported; it must be the process we started.
+        if let (Ok((_, pid)), Some(spawned)) = (&hello, child.as_ref().and_then(|c| c.id()))
+            && *pid != spawned
+        {
+            return kill(
+                child,
+                format!("recorder Hello names process {pid} but {spawned} was started"),
+            )
+            .await;
+        }
+        match hello {
             Ok((build, pid)) => {
                 tracing::info!(build, pid, "recorder connected");
                 let build = build.to_owned();
@@ -487,6 +518,10 @@ impl Supervisor {
                 _ = wait_true(shutdown) => {
                     graceful_exit(&mut writer, &mut child, self.next_id.fetch_add(1, Ordering::Relaxed)).await;
                     break SessionEnd::Shutdown;
+                }
+                _ = self.handle.restart.notified() => {
+                    graceful_exit(&mut writer, &mut child, self.next_id.fetch_add(1, Ordering::Relaxed)).await;
+                    break SessionEnd::Restart;
                 }
             }
         };
@@ -836,6 +871,24 @@ mod tests {
         h.shutdown().await;
     }
 
+    /// SEC-206: a clips-folder change relaunches the recorder at once, without counting a crash.
+    #[tokio::test]
+    async fn restart_relaunches_without_counting_a_crash() {
+        let obs = Arc::new(Obs::default());
+        let launcher = Arc::new(FakeLauncher {
+            protocol: IPC_PROTOCOL_VERSION,
+            launches: AtomicU64::new(0),
+            crash_after: None,
+        });
+        let h = spawn(launcher.clone(), obs.clone(), fast());
+        until(|| h.is_connected()).await;
+        h.restart();
+        until(|| launcher.launches.load(Ordering::SeqCst) >= 2 && h.is_connected()).await;
+        assert_eq!(h.health().crash_count, 0);
+        assert_eq!(h.health().pid, Some(101));
+        h.shutdown().await;
+    }
+
     #[tokio::test]
     async fn protocol_mismatch_is_fatal_and_not_retried() {
         let obs = Arc::new(Obs::default());
@@ -850,6 +903,9 @@ mod tests {
         assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
         assert!(h.health().last_error.unwrap().contains("IPC protocol"));
         assert!(!h.is_connected());
+        // An explicit restart (e.g. a new clips folder) tries once more.
+        h.restart();
+        until(|| launcher.launches.load(Ordering::SeqCst) == 2).await;
         h.shutdown().await;
     }
 }

@@ -784,3 +784,321 @@ New Rust tests:
    fixture transport's `emit`.
 3. When a new golden fixture lands, classify it in `goldenContracts.node.test.ts` (mirror it, or
    list why the desktop does not need it).
+
+## 2026-12-07 — T2.13c: desktop round-2 security fixes, T2.13b follow-ups, installer partner line, F-47, P-H8
+
+Branch `worktree-agent-a65d362ed6028b1fd`. Nothing is pushed.
+
+Merges:
+- 8a81b62: merged 2874aad (T2.13b) as the first coordinator message asked.
+- a5be7ca: merged c4ed175 as the coordinator's update asked. c4ed175 contains 2874aad, so the
+  earlier merge only adds history. On conflict I kept the lead's TS mirror from c9d418b
+  (`sources?: AudioRole[] | null`) and re-added only `'reauth_required'` (SEC-204).
+- 8b81f70: merged the lead head d427dda (T2.15 backend) before the final verification. No
+  conflicts.
+
+Commits (desktop):
+
+| Commit | Summary |
+|---|---|
+| 9d07053 | lock update for SEC-203 (rusqlite 0.43, time 0.3.55, plist 1.10 / quick-xml 0.42) |
+| b5033cc | round gate keyed by match_id (M-3) |
+| 82b1f2d | ClipSaved untrusted, recorder identity checks (SEC-205), uuid moved to dev-deps (m-17) |
+| 9209237 | SEC-201 upload gate decides from the file and fails closed |
+| 5c750fc | `--parent-pid` / `--clips-root`, restart on folder change, unsafe clips folders refused (SEC-205, SEC-206) |
+| 9e7a9e2 | asset scope follows the clips folder and shrinks when it changes (SEC-210) |
+| 30deab9 | deletion copy, re-login on `reauth_required`, shared Steam sign-in (SEC-204, SEC-207) |
+| 333f031 | realtime 429 back-off with Retry-After; thumbnails the backend would discard are refused (F-47) |
+| 76e2dc1 | server-supplied sign-in and storage URLs are checked; thumbnail PUT follows no redirects (SEC-211) |
+| d6314b7 | HTTP/WebSocket/TLS logs clamped to info whatever `CSL_LOG` says (SEC-214) |
+| 2a74054 | brand-art copy refuses symlinked, escaping or non-WebP files (SEC-215) |
+| 72e0b72 | "Official CSL partner" in the installer pages and the bundle metadata |
+| 589d74a | no endless animations on resting screens (P-H8) |
+| bc36cf6 | `server_shutdown` goodbye handled explicitly, with a backoff test (T2.15 extra) |
+
+### Tasks completed
+
+1. **SEC-203 (desktop lock).** I updated the lock only; no manifest ranges changed for this.
+   - `cargo audit` reports 0 vulnerabilities.
+   - `cargo deny … --config .github/deny-desktop.toml check advisories licenses bans sources`
+     passes.
+   - 4 unmaintained warnings remain, all transitive, with no maintained release to move to:
+
+     | Crate | Advisory | Comes from |
+     |---|---|---|
+     | chrono | RUSTSEC-2026-0543 | serde_with; in the lock only: `cargo tree --target all -i chrono` prints nothing, so it is not in the build |
+     | zbus_names | RUSTSEC-2026-0371 | the Linux zbus stack |
+     | zvariant | RUSTSEC-2026-0370 | the Linux zbus stack |
+     | zvariant_derive | RUSTSEC-2026-0372 | the Linux zbus stack |
+
+     The zbus crates are not in the Windows build.
+2. **M-3: round gate keyed by match_id** (`src-tauri/src/round_gate.rs`, `core.rs`).
+   - A missed `MatchEnded` no longer opens the next match early.
+   - A `RoundEnded` or `MatchEnded` from another match is ignored.
+   - `match_over` forgets the match.
+   - Tests: `missed_match_ended_does_not_open_the_next_match`,
+     `round_ended_of_another_match_is_ignored`, `match_over_forgets_the_match`,
+     `m3_round_gate_is_keyed_by_match_id`.
+3. **SEC-205: recorder output and identity are untrusted.**
+   - `ClipSaved` is accepted only for a pending clip id, and only for exactly the requested file:
+     a regular `.mp4` (not a symlink) whose canonical path is inside the canonical clips folder
+     (`core.rs::verify_saved_path`). A rejected path shows a "Clip not added" notice. The library
+     stores the path the app requested, never the reported one.
+   - `delete_clip(delete_file)` refuses files outside the current or default clips folder.
+   - Identity checks: `Hello.pid` must equal the spawned child's pid. On Windows, the pipe
+     server's pid (`GetNamedPipeServerProcessId`, `launcher.rs::pipe_peer`, with a SAFETY comment)
+     must match too.
+   - The session id now comes from the OS CSPRNG (`getrandom`): 32 characters, rejection
+     sampling.
+   - The recorder gets `--parent-pid <own pid>` and `--clips-root <folder>`.
+   - A changed clips folder restarts the recorder (`RecorderHandle::restart`): a graceful exit,
+     not counted as a crash and without backoff. A restart request is also honoured during a
+     backoff wait and after a fatal start.
+4. **SEC-206: clips-folder validation** (`settings_store.rs::clips_dir_problem`).
+   - Uses `csl_contracts::paths::check_local_dir`, which refuses UNC, device, relative and `..`
+     paths.
+   - Also refuses a whole drive and the profile folder itself.
+   - On Windows, `csl_capture::win::fs::is_local_drive` requires a fixed local drive.
+   - The TS mirror is `settingsValidation.ts::clipsDirProblem`.
+   - Tests: `sec_206_clips_folder_must_be_a_local_folder`, plus the integration test
+     `security_round2::sec2_206` (green).
+5. **SEC-207 / F-47.**
+   - **Delete dialog wording.** It now names what is removed: the account, uploaded clips,
+     highlights, and your name as editor on clips you reviewed. A "Kept after deletion" note says
+     match telemetry is kept for up to 90 days and rosters and results are kept.
+   - **SEC-204 (`reauth_required`).**
+     - A 403 `reauth_required` maps to the new `ErrorCode::ReauthRequired` (Rust, TS and fixtures).
+     - The dialog then offers "Log in again", which runs the device flow (the shared
+       `useSteamSignIn` hook, also used by Tournament).
+     - When the login completes, the deletion is retried, but only if `get_me` returns the same
+       SteamID. Otherwise it shows "Nothing was deleted".
+   - **WebSocket upgrade 429** (`realtime.rs`).
+     - `connect` now returns a typed `ConnectError::Status { code, retry_after }`.
+     - A 429 waits `max(backoff, Retry-After)`. Retry-After is read as delta-seconds and clamped
+       to 1 s..300 s. An HTTP-date or a bad value means 30 s.
+     - A 429 does not invalidate the token; only a 401 does (exact status, no more substring
+       match).
+   - **Thumbnails** (`uploads.rs::check_thumbnail`, `thumbnails.ts::isUploadablePoster`).
+     - Accepted only at 128 B..512 KiB, starting with SOI plus a JFIF APP0 or Exif APP1 header,
+       matching what the backend checks.
+     - The UI checks before the IPC call; the core checks again.
+6. **SEC-210.**
+   - The static `assetProtocol` scope is now empty.
+   - At startup and on every change, the current clips folder is allowed and the previous one is
+     forbidden. Forbid wins in Tauri, and an allow entry cannot be removed.
+   - Going back to a folder used earlier in the same run shows the notice "Restart to play clips
+     here".
+7. **SEC-211** (`src-tauri/src/url_policy.rs`).
+   - **`verification_url`** is opened only if it is https and on the API origin (scheme, host and
+     port). A debug build with an http API base may use http on that same origin.
+   - **Thumbnail PUT** URLs must be https with no userinfo, on an allowed host:
+     - the API host;
+     - `*.r2.cloudflarestorage.com` (the backend's default R2 endpoint);
+     - the hosts in the build-time `CSL_UPLOAD_HOSTS` (comma-separated; `.example.com` allows
+       sub-domains), for a custom `CSL_R2_ENDPOINT`.
+   - The PUT uses a separate client with `redirect::Policy::none()`.
+   - In debug builds, an http loopback API may use http loopback storage (local backend and
+     tests).
+   - Tests: `sec_211_verification_url_must_be_https_on_the_api_origin`,
+     `sec_211_storage_urls_are_https_on_allowed_hosts`,
+     `sec_211_thumbnail_put_does_not_follow_redirects`.
+8. **SEC-212 (desktop side).** `prepare_for_upload` now decides from the file, not from the
+   library metadata (`probe_audio_tracks`, `moov` only).
+   - Unidentified tracks and a Mix with unknown sources count as "may carry voice", so they are
+     stripped.
+   - After the remux, if a kept track may still carry voice, the upload is refused.
+9. **SEC-214** (`logging.rs`). A second global filter (`Targets`) caps these targets at `info`,
+   whatever `CSL_LOG` says: hyper, hyper_util, h2, reqwest, tungstenite, tokio_tungstenite,
+   rustls. This keeps the `bearer.` token in `Sec-WebSocket-Protocol` out of support logs. Test:
+   `sec_214_third_party_stacks_never_log_below_info`.
+10. **SEC-215** (`vite.config.ts::readBrandArt`). A brand-art source must be a regular file (lstat,
+    no symlink) whose realpath is inside `assets/brand/csl`. It must be ≤ 400 KB and start with
+    `RIFF…WEBP`. The checked bytes are the bytes written, so there is no check-then-copy gap.
+    Tests in `brandAssets.node.test.ts` cover symlinks, an escaping directory link, a fake WebP,
+    a missing file and an oversized file.
+11. **m-16, m-17, m-18.**
+    - **m-16** was already handled in T2.12, and I verified it: `ClipQuarantined` →
+      `uploads.on_quarantined` marks the clip failed (not retryable), shows a notice and sends an
+      upload detail; test `quarantined_clip_fails_for_good_and_the_player_is_told` in `core.rs`.
+      - Retry stays off on purpose: the server will refuse the same bytes again.
+      - The review's "offer a re-upload" is therefore not done; it is listed under outstanding
+        issues.
+    - **m-17**: `uuid` moved to dev-dependencies.
+    - **m-18** is the same issue as SEC-201 and is fixed by it.
+12. **SEC-201 desktop upload gate** (`uploads.rs::prepare_for_upload`, `media.rs`).
+    - If "Upload voice tracks" is on, the original file is uploaded.
+    - If the file carries no voice, the original is uploaded, with the track metadata rebuilt from
+      the probe.
+    - Otherwise the voice tracks are removed with `remux_without_roles`, and the metadata is
+      rebuilt from `RemuxInfo.audio_tracks`.
+    - The upload is refused (`ValidationFailed`, clear message) in two cases:
+      - a kept track may still carry voice;
+      - no audio would be left. The message is the "unknown mix" text if any `sources` is `None`.
+    - The original file is never uploaded as the fallback.
+    - `private_tracks` uses `tracks_may_contain_private_audio`.
+    - UI changes:
+      - The clip viewer marks "Voice is in the game-audio mix" or "Unknown mix content (older
+        clip)".
+      - The Settings copy explains that voice in the mix affects uploads.
+    - Test: `sec_201_voice_in_the_mix_is_never_uploaded_without_opt_in`.
+13. **Installer "Official CSL partner"** (ADR-0015 amendment 2).
+    - `tauri.conf.json` bundle metadata:
+
+      | Field | Value |
+      |---|---|
+      | `publisher` | "CSL Capture (Official CSL partner)" (shown in Apps & features; also the `Software\<publisher>` registry key Tauri's NSIS uses) |
+      | `shortDescription` | "Official CSL partner: replay buffer and auto-clipping for CSL tournament players" |
+      | `longDescription` | starts with "Official CSL partner." and ends with "not affiliated with or endorsed by Facepunch Studios or Easy Anti-Cheat" |
+      | `copyright` | "Copyright (c) 2026 CSL Capture. Official CSL partner." Tauri's template uses it as `BrandingText`, so the line appears at the bottom of every installer page, and as `LegalCopyright`. |
+
+    - `windows/installer-hooks.nsh` sets the welcome text (`MUI_WELCOMEPAGE_TEXT`) and the finish
+      text (`NSIS_HOOK_PREFINISHPAGE` → `MUI_FINISHPAGE_TEXT`). Both carry the partner line and
+      the non-affiliation line.
+    - I checked Tauri's current `installer.nsi` template: the hooks file is included before the
+      MUI page macros, and it does not define those texts itself.
+    - The product name stays "CSL Capture".
+    - Test: `installerBranding.node.test.ts`. It checks the product name, the partner line in all
+      four fields and in both pages, and that any Facepunch/EAC mention is a non-affiliation
+      statement.
+    - `check-updater-config.sh` still passes.
+14. **P-H8: home-screen animations.**
+    - The REC/LIVE pulse (`.status-dot--pulse::after`) plays 3 times (about 4.8 s) when the dot
+      appears, then rests on a static `box-shadow` halo.
+    - An uploading clip shows a static `CloudUpload` icon; its percentage and bar show the
+      progress. The `.spin` rule was removed.
+    - Short-wait loops (busy button spinner, hotkey capture prompt) are unchanged.
+    - DESIGN.md (motion section) is updated.
+15. **T2.15 extra (coordinator).**
+    - `Goodbye{token_expired}`: already handled. The client invalidates the access token and
+      reconnects after 200 ms with the backoff reset (existing test
+      `connects_syncs_time_and_handles_goodbyes`).
+    - `Goodbye{server_shutdown}`: now an explicit arm that reconnects with the normal jittered
+      backoff without touching the token. New test
+      `server_shutdown_goodbye_reconnects_with_backoff` (close 1001, reconnect gap ≥ 0.45 s,
+      no invalidation).
+
+### P-H8 measurements (before/after)
+
+Method:
+- `NODE_PATH=/opt/node-tools/node_modules nice -n -5 node tools/perf/ui_bench.mjs idle 4 20`.
+- Headless Chromium with software GL on the shared 4-vCPU Linux container; this is not WebView2.
+- Vite dev server in fixture mode, 1440×900, dark.
+- 4 reps × 20 s per condition, interleaved.
+- CPU is % of one core, summed over all browser processes.
+- Load average: 2.64 before, 1.09 after.
+
+| Route / condition | Before (p50, infinite anims) | After (p50, infinite anims) |
+|---|---|---|
+| home, animations running | **15.7 %** (min 15.4, max 16.5), 3 | **0.5 %** (min 0.5, max 0.9), 0 |
+| home, `data-motion=paused` | 0.0 % | 0.0 % |
+| home, reduced motion | 0.0 % | 0.0 % |
+| tournament-live, running | **3.6 %** (min 3.4, max 4.5), 1 | **0.4 %** (min 0.3, max 0.4), 0 |
+| tournament-live, paused / reduced | 0.1 % / 0.0 % | 0.0 % / 0.1 % |
+
+The 3 home animations were the title-bar REC pulse, the hero status pulse and the uploading
+spinner. On tournament-live it was the REC pulse. The lead should copy these rows into
+BENCHMARKS.md (H8). WebView2 confirmation is still part of F-36.
+
+### Files created / modified (apps/desktop only)
+
+- Rust (`src-tauri/src/`):
+  - modified: `round_gate.rs`, `core.rs`, `recorder/launcher.rs`, `recorder/supervisor.rs`,
+    `media.rs`, `uploads.rs`, `settings_store.rs`, `lib.rs`, `auth.rs`, `contracts_ext.rs`,
+    `realtime.rs`, `logging.rs`
+  - new: `url_policy.rs`
+- Crate config and data (`src-tauri/`):
+  - `Cargo.toml` (getrandom; uuid moved to dev-dependencies), `Cargo.lock`
+  - `tauri.conf.json`, `windows/installer-hooks.nsh`
+  - `fixtures/samples.rs`
+- Frontend (`src/`):
+  - modified: `lib/contracts.ts`, `test/contractSchemas.ts`, `lib/format.ts` (+ test),
+    `lib/thumbnails.ts`, `lib/settingsValidation.ts` (+ test), `lib/__fixtures__/*.json`
+    (regenerated), `lib/contracts.test.ts`, `lib/goldenContracts.node.test.ts`,
+    `screens/ClipViewer.tsx`, `screens/Settings.tsx` (+ test), `screens/Tournament.tsx`,
+    `dev/fixtureTransport.ts`, `components/clipBits.tsx`, `components/brand/brandAssets.node.test.ts`,
+    `styles/components.css`, `styles/screens.css`
+  - new: `components/SteamSignIn.tsx`, `lib/thumbnails.test.ts`,
+    `components/brand/installerBranding.node.test.ts`
+- Also in `apps/desktop`: `vite.config.ts`, `DESIGN.md`
+
+### Tests performed (final run after merging d427dda)
+
+```
+pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build && pnpm a11y
+  tsc -b --noEmit: ok; eslint --max-warnings 0 + prettier --check: ok
+  Test Files  19 passed (19)    Tests  339 passed (339)
+  vite build ok; OK: no dev fixture data in the production bundle.
+  a11y: 10 pages, OK: no serious or critical axe violations.
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo audit   (apps/desktop/src-tauri)
+  test result: ok. 70 passed; 0 failed   (lib)
+  test result: ok. 2 passed; 0 failed    (fixtures)
+  cargo audit: 0 vulnerabilities; warning: 4 allowed warnings found (unmaintained: chrono, zbus_names, zvariant, zvariant_derive)
+cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config .github/deny-desktop.toml check advisories licenses bans sources
+  advisories ok, bans ok, licenses ok, sources ok   (exit 0; duplicate/wildcard warnings only)
+bash .github/scripts/check-updater-config.sh
+  updater config OK (plugin not linked: inert; endpoints https)
+cargo test -p csl-integration-tests --test security_round2
+  test result: ok. 8 passed; 0 failed
+```
+
+Not run here:
+- `cargo check --target x86_64-pc-windows-msvc` of the desktop crate fails locally because
+  aws-lc-sys needs the MSVC toolchain, so the new Windows FFI was not compiled here:
+  - `launcher.rs::pipe_peer`, which calls `GetNamedPipeServerProcessId`;
+  - the `is_local_drive` call in `settings_store.rs`.
+
+  I reviewed both by hand. The CI `rust-windows` job covers them.
+- The NSIS pages were not built: there is no Windows or NSIS toolchain here.
+
+Cleanup: `node_modules`, `dist`, `src-tauri/target`, the empty `src-tauri/binaries/` placeholder
+(git-ignored) and the generated `public/brand/` were deleted.
+
+### Outstanding issues
+
+1. **Windows-only checks still to run on hardware:**
+   - the pipe-server pid check and the `--parent-pid` exit;
+   - the `is_local_drive` refusal of network and removable drives;
+   - the NSIS welcome and finish texts, the branding line, and the Publisher shown in Apps &
+     features (a pre-release install under the old publisher key `Software\csl\…` may need a
+     manual uninstall);
+   - the P-H8 idle numbers on WebView2 (F-36).
+2. **SEC-210 limit:** going back to a clips folder used earlier in the same run needs an app
+   restart before its clips play (the notice says so). This is a Tauri scope limitation.
+3. **Re-login session:** after the SEC-204 re-login, the old refresh-token family is replaced
+   locally but not revoked on the server. It expires on its own.
+4. **SEC-211 allow-list:** a release that uses a custom `CSL_R2_ENDPOINT` must also set the
+   build-time `CSL_UPLOAD_HOSTS`. Without it, thumbnail uploads fail closed (logged as a
+   warning). Multipart part URLs are checked in `csl-uploader` (Agent 06), not here.
+5. **m-16 re-upload:** a quarantined clip still cannot be re-uploaded from the UI, on purpose
+   (the same bytes would be refused again). If product wants a "re-upload anyway" action, it
+   needs a backend rule for re-registering a quarantined clip.
+6. **Unmaintained transitive crates** remain (see item 1), with no fixed release.
+
+### Dependencies on other agents
+
+- **Agent 09 (admin):** the admin TS mirror of `reauth_required` and of `sources` is theirs. SEC-215
+  for `apps/admin/vite.config.ts` should reuse `readBrandArt` / `isWebp` from the desktop config,
+  or a copy of them.
+- **Agent 06 (uploader):** SEC-017/SEC-211 for multipart part URLs in `csl-uploader` (https
+  only, host allow-list, no redirects). The desktop allow-list rule is in `url_policy.rs` if a
+  shared version is wanted.
+- **Agent 08 (backend):**
+  - Store and return the optional `AudioTrackInfo.sources` with clip metadata, so staff tools
+    can see whether a Mix carried voice.
+  - Optionally list the allowed presign hosts in `/v1/health` or a config endpoint, which would
+    replace the build-time `CSL_UPLOAD_HOSTS`.
+- **Agent 13 (DevOps/CI):**
+  - Set `CSL_UPLOAD_HOSTS` in the release build if R2 uses a custom domain.
+  - Keep the desktop `cargo deny` step on `.github/deny-desktop.toml`.
+- **Lead:**
+  - Copy the P-H8 before/after rows into BENCHMARKS.md.
+  - Note in TASKS.md that T2.15's `token_expired` / `server_shutdown` goodbyes are handled on the
+    desktop.
+
+### Recommended next steps
+
+1. Run the Windows checks from outstanding issue 1 on a test PC. Run the F-36 WebView2 idle
+   procedure and record it in BENCHMARKS.md.
+2. Once CSL confirms the R2 custom domain, set `CSL_UPLOAD_HOSTS` in the release workflow.
+3. Revoke the previous refresh family after a re-login, for example with a
+   `POST /v1/auth/logout` of the old token before storing the new pair.

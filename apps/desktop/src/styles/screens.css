@@ -824,6 +824,13 @@
   font-weight: 600;
 }
 
+/* SEC-201: voice (or unknown content) in the game-audio mix. */
+.tracks__note {
+  grid-column: 2 / -1;
+  font-size: var(--fs-xs);
+  color: var(--warn-text);
+}
+
 .tracks .subtle {
   font-size: var(--fs-xs);
   text-align: right;

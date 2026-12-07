@@ -1,5 +1,5 @@
-import { copyFileSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import type { Plugin } from 'vite';
@@ -18,6 +18,10 @@ const here = dirname(fileURLToPath(import.meta.url));
  * Map art is shown only when a match's `map` (F-19) names a map we have art for; the UI never
  * guesses one. Each file must stay <= 400 KB (brand brief §8); a missing or oversized file fails
  * the build.
+ *
+ * SEC-215: a source must be a regular file (not a symlink), resolve inside assets/brand/csl and
+ * start with the RIFF....WEBP magic; otherwise the build fails. The checked bytes are the bytes
+ * written, so nothing can change between the check and the copy.
  */
 export const BRAND_ASSETS: Record<string, string> = {
   'league-background.webp': 'backgrounds/league-background.webp',
@@ -36,27 +40,55 @@ export const BRAND_ASSETS: Record<string, string> = {
   'ranks/rank-demonic.webp': 'ranks/128/rank-demonic.webp',
 };
 export const MAX_ART_BYTES = 400 * 1024;
+export const BRAND_SOURCE_DIR = join(here, '..', '..', 'assets', 'brand', 'csl');
+
+/** `RIFF <size> WEBP`. */
+export function isWebp(bytes: Uint8Array): boolean {
+  const ascii = (at: number, text: string) =>
+    Array.from({ length: text.length }, (_, i) => bytes[at + i]).every(
+      (b, i) => b === text.charCodeAt(i),
+    );
+  return bytes.length >= 12 && ascii(0, 'RIFF') && ascii(8, 'WEBP');
+}
+
+/** Read one brand source after the SEC-215 checks; throws with a build-friendly message. */
+export function readBrandArt(from: string, srcDir = BRAND_SOURCE_DIR): Buffer {
+  const file = join(srcDir, from);
+  let link;
+  try {
+    link = lstatSync(file);
+  } catch {
+    throw new Error(`CSL brand art missing: assets/brand/csl/${from}`);
+  }
+  if (link.isSymbolicLink() || !link.isFile()) {
+    throw new Error(`${from}: brand art must be a regular file, not a symlink`);
+  }
+  // A symlinked parent directory would still lead outside the art folder.
+  const root = realpathSync(srcDir);
+  if (!realpathSync(file).startsWith(root + sep)) {
+    throw new Error(`${from}: brand art must stay inside assets/brand/csl`);
+  }
+  if (link.size > MAX_ART_BYTES) {
+    throw new Error(`${from} is ${link.size} bytes; brand art must be <= ${MAX_ART_BYTES}`);
+  }
+  const bytes = readFileSync(file);
+  if (bytes.length > MAX_ART_BYTES) {
+    throw new Error(`${from} is ${bytes.length} bytes; brand art must be <= ${MAX_ART_BYTES}`);
+  }
+  if (!isWebp(bytes)) throw new Error(`${from}: not a WebP image`);
+  return bytes;
+}
 
 function cslBrandAssets(): Plugin {
-  const src = join(here, '..', '..', 'assets', 'brand', 'csl');
   const out = join(here, 'public', 'brand');
   return {
     name: 'csl-brand-assets',
     buildStart() {
       if (process.env.VITEST) return; // unit tests never load images
       for (const [name, from] of Object.entries(BRAND_ASSETS)) {
-        const file = join(src, from);
-        let size: number;
-        try {
-          size = statSync(file).size;
-        } catch {
-          throw new Error(`CSL brand art missing: assets/brand/csl/${from}`);
-        }
-        if (size > MAX_ART_BYTES) {
-          throw new Error(`${from} is ${size} bytes; brand art must be <= ${MAX_ART_BYTES}`);
-        }
+        const bytes = readBrandArt(from);
         mkdirSync(dirname(join(out, name)), { recursive: true });
-        copyFileSync(file, join(out, name));
+        writeFileSync(join(out, name), bytes);
       }
     },
   };

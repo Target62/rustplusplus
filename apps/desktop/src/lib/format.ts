@@ -1,4 +1,5 @@
 import type {
+  AudioTrackInfo,
   ClipMetadata,
   HighlightKind,
   Region,
@@ -221,4 +222,17 @@ export function splitEncoder(label: string): { name: string; vendor: string | nu
   const bare = label.replace(/\s*\(.*\)$/, '').trim();
   const vendor = ENCODER_VENDORS.find((v) => bare.startsWith(`${v} `)) ?? null;
   return { name: vendor ? bare.slice(vendor.length + 1) : bare, vendor };
+}
+
+/**
+ * SEC-201: what a Mix track may carry. `null` for separate tracks and a game-only mix.
+ * A Mix without `sources` comes from an older recorder and may contain voice.
+ */
+export function mixVoiceNote(t: AudioTrackInfo): string | null {
+  if (t.role !== 'mix') return null;
+  if (t.sources === undefined || t.sources === null) return 'Unknown mix content (older clip)';
+  if (t.sources.includes('voice') || t.sources.includes('microphone')) {
+    return 'Voice is in the game-audio mix';
+  }
+  return null;
 }

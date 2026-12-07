@@ -23,6 +23,7 @@ mod timesync;
 mod token_store;
 mod tray;
 mod uploads;
+mod url_policy;
 mod util;
 
 use crate::contracts_ext::{AuthEvent, FeedItem, RecorderHealth, UploadDetail, events};
@@ -202,12 +203,31 @@ pub(crate) fn apply_settings_side_effects(
     next: &AppSettings,
 ) {
     let core = app.state::<Arc<Core>>();
-    // Video playback via the asset protocol is limited to the clips folder.
+    // Video playback via the asset protocol is limited to the current clips folder (SEC-210):
+    // the static scope is empty, the folder is allowed here, and a folder that is no longer
+    // the clips folder is forbidden again (Tauri scopes cannot remove an allow entry; forbid
+    // wins over allow).
     let clips_dir = core.paths.clips_dir(next);
-    if previous.is_none_or(|p| p.clips.output_dir != next.clips.output_dir)
-        && let Err(e) = app.asset_protocol_scope().allow_directory(&clips_dir, true)
-    {
-        tracing::warn!(error = %e, dir = %clips_dir.display(), "asset scope update failed");
+    let old_dir = previous.map(|p| core.paths.clips_dir(p));
+    if old_dir.as_ref() != Some(&clips_dir) {
+        let scope = app.asset_protocol_scope();
+        if let Some(old) = &old_dir
+            && let Err(e) = scope.forbid_directory(old, true)
+        {
+            tracing::warn!(error = %e, dir = %old.display(), "asset scope forbid failed");
+        }
+        if scope.is_forbidden(clips_dir.join("clip.mp4")) {
+            // A folder used earlier in this run (or inside one): forbidden until restart.
+            notify(
+                app,
+                NoticeLevel::Info,
+                "Restart to play clips here",
+                "CSL Capture saves new clips in this folder now. To play them in the app, \
+                 restart CSL Capture.",
+            );
+        } else if let Err(e) = scope.allow_directory(&clips_dir, true) {
+            tracing::warn!(error = %e, dir = %clips_dir.display(), "asset scope update failed");
+        }
     }
     if previous.is_none_or(|p| p.hotkeys != next.hotkeys) {
         hotkeys::register(app, &next.hotkeys);

@@ -4,6 +4,7 @@ import {
   CloudUpload,
   Download,
   FolderOpen,
+  LogIn,
   Info,
   Keyboard,
   MonitorPlay,
@@ -14,10 +15,11 @@ import {
   UserRound,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Crown } from '../components/brand/Crown';
 import { PARTNER_DESCRIPTOR } from '../components/brand/partner';
 import { Dialog } from '../components/Dialog';
+import { useSteamSignIn } from '../components/SteamSignIn';
 import { Wordmark } from '../components/Logo';
 import { HotkeyInput } from '../components/HotkeyInput';
 import { PLAYER_SHORTCUTS } from '../components/VideoPlayer';
@@ -737,7 +739,7 @@ function AudioSection({ s, patch, errors }: { s: AppSettings; patch: Patch; erro
         </Row>
         <Row
           label="Voice in the mix"
-          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms."
+          description="Also mix voice chat and microphone into track 1. Off: track 1 is game audio only, so a shared clip never contains your comms. On: while “Upload voice tracks” is off, clips whose only audio is that mix are not uploaded."
         >
           {({ id }) => (
             <Toggle
@@ -1129,7 +1131,7 @@ function UploadsSection({
       </Row>
       <Row
         label="Upload voice tracks"
-        description="Off: voice chat and microphone tracks are removed from the copy that is uploaded; your local clip keeps them. On: anyone who can watch the clip online can hear your comms."
+        description="Off: voice chat and microphone are removed from the copy that is uploaded, including a game-audio mix that contains them; a clip whose only audio has voice in it is not uploaded. Your local clip keeps everything. On: anyone who can watch the clip online can hear your comms."
       >
         {({ id }) => (
           <Toggle
@@ -1271,22 +1273,61 @@ function AccountDataRows() {
     }
   };
 
+  // SEC-204: deletion needs a recent login. On `reauth_required` the dialog asks for a fresh
+  // Steam login and retries the deletion once that login completes.
+  const [needsReauth, setNeedsReauth] = useState(false);
   const deleteAccount = async () => {
     setDeleting(true);
     try {
       await api.deleteAccount();
       setConfirmDelete(false);
+      setNeedsReauth(false);
       await refreshMe();
       pushToast({
         level: 'success',
         title: 'Account deleted',
-        body: 'Your cloud account and uploaded clips were deleted. Local clips are untouched.',
+        body: 'Your cloud account, uploaded clips and highlights were deleted. Local clips are untouched.',
       });
     } catch (err) {
-      toastError('Could not delete the account', err);
+      if (isCommandError(err, 'reauth_required')) setNeedsReauth(true);
+      else toastError('Could not delete the account', err);
     } finally {
       setDeleting(false);
     }
+  };
+  // The SteamID whose deletion waits for the re-login started from the delete dialog.
+  const retryFor = useRef<string | null>(null);
+  const reauth = useSteamSignIn(() => {
+    const expected = retryFor.current;
+    if (expected === null) return;
+    retryFor.current = null;
+    setNeedsReauth(false);
+    void (async () => {
+      // Only delete the account the user confirmed, never one they switched to while
+      // logging in again.
+      const now = await api.getMe().catch(() => null);
+      if (now?.steam_id !== expected) {
+        pushToast({
+          level: 'warning',
+          title: 'Nothing was deleted',
+          body: 'You logged in with a different Steam account. Open Delete account again to delete this one.',
+        });
+        return;
+      }
+      setConfirmDelete(true);
+      await deleteAccount();
+    })();
+  });
+  const signInAgain = () => {
+    // One dialog at a time: the login dialog replaces the confirmation until it completes.
+    retryFor.current = meStore.get().me?.steam_id ?? null;
+    setConfirmDelete(false);
+    void reauth.start();
+  };
+  const closeDelete = () => {
+    retryFor.current = null;
+    setConfirmDelete(false);
+    setNeedsReauth(false);
   };
 
   return (
@@ -1303,7 +1344,7 @@ function AccountDataRows() {
       </Row>
       <Row
         label="Delete account"
-        description="Permanently delete your cloud account and uploaded clips. Clips on this PC are kept."
+        description="Permanently delete your cloud account, uploaded clips and highlights. Clips on this PC are kept."
       >
         {() => (
           <Button variant="danger" icon={Trash2} onClick={() => setConfirmDelete(true)}>
@@ -1315,19 +1356,45 @@ function AccountDataRows() {
         open={confirmDelete}
         tone="danger"
         title="Delete your CSL Capture account?"
-        description="This permanently deletes your cloud account, uploaded clips and highlights. It cannot be undone. Clips saved on this PC are not deleted."
-        onClose={() => setConfirmDelete(false)}
+        description={
+          needsReauth
+            ? 'For your security, log in with Steam again to confirm it is you. Your account is deleted as soon as the login completes.'
+            : 'This permanently deletes your cloud account, your uploaded clips, your highlights and your name as editor on clips you reviewed. It cannot be undone. Clips saved on this PC are not deleted.'
+        }
+        onClose={closeDelete}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setConfirmDelete(false)}>
+            <Button variant="ghost" onClick={closeDelete}>
               Cancel
             </Button>
-            <Button variant="danger" icon={Trash2} busy={deleting} onClick={deleteAccount}>
-              Delete account
-            </Button>
+            {needsReauth ? (
+              <Button variant="danger" icon={LogIn} busy={reauth.busy} onClick={signInAgain}>
+                Log in again
+              </Button>
+            ) : (
+              <Button variant="danger" icon={Trash2} busy={deleting} onClick={deleteAccount}>
+                Delete account
+              </Button>
+            )}
           </>
         }
-      />
+      >
+        {!needsReauth && (
+          <div className="inline-note">
+            <Info size={16} aria-hidden />
+            <div>
+              <p className="inline-note__title">Kept after deletion</p>
+              <ul className="inline-note__list">
+                <li>
+                  Match telemetry from CSL tournament servers (kills, rounds) for up to 90 days.
+                </li>
+                <li>Match rosters and results, which are part of the tournament record.</li>
+              </ul>
+            </div>
+          </div>
+        )}
+      </Dialog>
+      {reauth.dialog}
     </>
   );
 }

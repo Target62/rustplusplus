@@ -3,6 +3,19 @@
 ; (HKLM needs admin). See docs/release/crash-reporting.md.
 ; Untested on Windows: verify `$MultiUser.InstallMode` against the generated installer.nsi of
 ; the Tauri version in use.
+;
+; Partner line (ADR-0015 amendment 2, brand brief section 9): "Official CSL partner" on the
+; installer pages. Tauri's installer.nsi includes this file before its MUI page macros, so the
+; welcome-page define below applies to MUI_PAGE_WELCOME. The finish page is customised through
+; NSIS_HOOK_PREFINISHPAGE (ignored by Tauri versions without that hook). Every page also shows
+; `bundle.copyright` from tauri.conf.json as the branding text at the bottom.
+; Never imply Facepunch Studios or Easy Anti-Cheat endorsement.
+
+!define MUI_WELCOMEPAGE_TEXT "Setup will install CSL Capture, an official CSL partner app. It keeps a replay buffer while you play in CSL tournaments and saves your highlights as clips.$\r$\n$\r$\nCSL Capture is not affiliated with or endorsed by Facepunch Studios or Easy Anti-Cheat.$\r$\n$\r$\n$_CLICK"
+
+!macro NSIS_HOOK_PREFINISHPAGE
+  !define MUI_FINISHPAGE_TEXT "CSL Capture has been installed on your computer.$\r$\n$\r$\nOfficial CSL partner.$\r$\n$\r$\nClick Finish to close Setup."
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"

@@ -109,8 +109,23 @@ function isExeName(name: string): boolean {
   return t.length > 4 && t.toLowerCase().endsWith('.exe') && !/[/\\:]/.test(t);
 }
 
-function isAbsolutePath(p: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('/');
+/**
+ * SEC-206 / SEC-210, mirror of `settings_store::clips_dir_problem` (the core re-checks, and
+ * also refuses the profile folder itself and network drives): a full local path `X:\…`
+ * (dev hosts: `/…`), no UNC/device paths, no `..`, not a whole drive.
+ */
+export function clipsDirProblem(p: string): string | null {
+  if (/^[\\/]{2}/.test(p) || p.startsWith('\\??\\')) {
+    return 'The clips folder must be on a local drive (network and device paths are not allowed).';
+  }
+  const drive = /^[A-Za-z]:[\\/]/.test(p);
+  if (!drive && !p.startsWith('/')) {
+    return 'The clips folder must be a full path starting with a drive letter.';
+  }
+  const parts = (drive ? p.slice(3) : p).split(/[\\/]/).filter((x) => x !== '');
+  if (parts.includes('..')) return "The clips folder must not contain '..'.";
+  if (parts.length === 0) return 'Choose a folder, not a whole drive.';
+  return null;
 }
 
 export function validateSettings(s: AppSettings): FieldErrors {
@@ -183,8 +198,11 @@ export function validateSettings(s: AppSettings): FieldErrors {
     e['clips.manual_clip_seconds'] = 'Cannot be longer than the replay buffer.';
   }
   if (s.clips.output_dir !== null) {
-    if (s.clips.output_dir.trim() === '' || !isAbsolutePath(s.clips.output_dir)) {
+    const problem = s.clips.output_dir.trim() === '' ? null : clipsDirProblem(s.clips.output_dir);
+    if (s.clips.output_dir.trim() === '') {
       e['clips.output_dir'] = 'Choose an absolute folder path.';
+    } else if (problem !== null) {
+      e['clips.output_dir'] = problem;
     }
   }
 

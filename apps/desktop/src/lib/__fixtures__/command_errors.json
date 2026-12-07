@@ -16,6 +16,10 @@
     "message": "NotSignedIn"
   },
   {
+    "code": "reauth_required",
+    "message": "ReauthRequired"
+  },
+  {
     "code": "not_found",
     "message": "NotFound"
   },

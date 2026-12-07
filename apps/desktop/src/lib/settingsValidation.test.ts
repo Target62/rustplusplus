@@ -68,9 +68,26 @@ describe('validateSettings (mirrors settings_store::validate in Rust)', () => {
     s.clips.output_dir = 'clips';
     const e = validateSettings(s);
     expect(e['video.capture_target.exe_name']).toMatch(/RustClient\.exe/);
-    expect(e['clips.output_dir']).toBe('Choose an absolute folder path.');
+    expect(e['clips.output_dir']).toMatch(/full path starting with a drive letter/);
     s.clips.output_dir = 'D:\\Clips';
     expect(validateSettings(s)['clips.output_dir']).toBeUndefined();
+  });
+
+  it.each([
+    '\\\\nas\\share\\clips',
+    '//nas/share',
+    '\\\\?\\C:\\clips',
+    '\\\\.\\PhysicalDrive0',
+    '\\??\\C:\\clips',
+    'C:clips',
+    '\\clips',
+    'C:\\clips\\..\\Windows',
+    'C:\\',
+    '/',
+  ])('refuses the clips folder %s (SEC-206)', (dir) => {
+    const s = base();
+    s.clips.output_dir = dir;
+    expect(validateSettings(s)['clips.output_dir']).toBeDefined();
   });
 });
 

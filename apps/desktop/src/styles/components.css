@@ -225,10 +225,6 @@
   opacity: 0.8;
 }
 
-.spin {
-  animation: spin 1.1s linear infinite;
-}
-
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -734,9 +730,13 @@
 }
 
 /* Live pulse: a compositor-only ring (transform + opacity), so it never repaints the page.
+   P-H8: it plays three times when the dot appears (recording starts, or the screen is opened),
+   then rests on a static halo. An endless pulse kept the compositor producing frames for as long
+   as the window was open (~15 % of a core on the home screen in software-GL Chromium).
    Paused while the window is hidden or minimised (base.css) and off for reduced motion. */
 .status-dot--pulse {
   position: relative;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 28%, transparent);
 }
 
 .status-dot--pulse::after {
@@ -745,7 +745,8 @@
   inset: 0;
   border-radius: 50%;
   background: var(--live);
-  animation: live-pulse 1.6s var(--ease-in-out) infinite;
+  opacity: 0;
+  animation: live-pulse 1.6s var(--ease-in-out) 3;
 }
 
 @keyframes live-pulse {
@@ -947,6 +948,11 @@
 .inline-note__title {
   font-weight: 650;
   color: var(--text-1);
+}
+
+.inline-note__list {
+  margin: var(--s-1) 0 0;
+  padding-left: 1.1em;
 }
 
 .path {

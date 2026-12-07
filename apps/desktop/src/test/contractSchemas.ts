@@ -335,6 +335,7 @@ export const commandErrorS = obj({
     'recorder_error',
     'not_integrated',
     'not_signed_in',
+    'reauth_required',
     'not_found',
     'validation_failed',
     'network',
