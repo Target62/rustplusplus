@@ -1726,3 +1726,44 @@ Aligned with the T2.96 amendment (items 5-8, 11). `single` mode untouched, `serv
 
 ### Outstanding / dependencies / next
 No cross-agent request. Tasks 20/21 (phase 2/3) not touched.
+
+## 2026-12-07 - T2.100 (ADR-0018 phase 2a: leader session, election, lease, fencing, task 20)
+
+### Done (task -> code -> tests)
+* **Task 11 (leader, election)** -> `services/api/src/cluster/leader.rs` (new: `Role`, `Roles`, `LeaderError`, `try_lock`, fenced statements) and `cluster/runtime.rs` (`leader_task` / `leader_session` / `leader_tick`: dedicated `PgConnection`, never reconnected while leading, `pg_try_advisory_lock` per role, never retried on a session, `leader_closed` = `pg_advisory_unlock_all` then close, `demote_all` demotes first then closes) -> `tests/adr0018_phase2a.rs`: two electors, kill of the leader session (within 40 s), unlock_all / graceful handover, TCP mismatch warn.
+* **Task 12 (lease, squatter)** -> 5 s / 3 s `hb`, lease check `< lease_max_age` (8 s, monotonic) before every leader action (`check_lease`), squatter query joined to `pg_stat_activity` and `api_instances`, filtered to the current database (T2.87) -> tests: stalled lease demotes, squatter logged (other DB not), 55P03 / 54000 in `hb` keep roles, `hb` client timeout demotes and reconnects.
+* **Task 13 (fenced writes)** -> `fenced_snapshots`, `fenced_stats`, `fenced_highlight` (`INSERT ... SELECT ... WHERE <pg_locks pid = pg_backend_pid() ownership predicate> ON CONFLICT`); a 0-row snapshot/stats write demotes; a `54000` at the highlight commit re-runs without `hl`, raises RE-18 and keeps the role -> tests: non-holder writes 0 rows (new and existing key), terminated session writes nothing, lost lock gives `Fenced` + demote, highlight once and 54000 re-run, leader writes.
+* **R94-07** -> `cluster::start_guard` returns `Some` only in `single` mode; in `postgres` mode no guard and the CSLSINGL check runs read-only on the leader session every 60 s (`single_instance_live`). Budget pool + 2 -> tests: no-guard / connection budget, two postgres instances never log the CSLSINGL error, single guard holds the roles.
+* **Task 20 (T2.99)** -> `ready_at` / `outage_tick_at` rewritten: condition 1(a) own send ok and no echo in window, 1(b) listener down > `listener_down_window` (15 s); condition 2 = `condition2()` (peer `echo_at` fresh AND >= `peer_echo_lead` (10 s) later than the own in-memory echo, bound parameter); outage begins when condition 1 first holds and ends only on an own echo; `Goodbye` once per outage after `goodbye_after_unready` (15 s) of 503 at every poll while the main pool answers -> tests in phase2a (endpoint cut, half-open listener with leader session down, cut for all / staggered, reconnect without an echo, only leader session down, hanging session with healthy listener, `condition2` over generated sets) and the adapted phase1a/1b/t294/t297.
+* **T2.87 item 7** -> `leader::TCP_OPTIONS` (four keepalive / user_timeout settings) set on the `single` guard and the leader session, read back with `SHOW`, mismatch warns (`tcp_warnings`).
+* **Race fix**: `unechoed_since` is set after a successful send only if the registration is still pending (the echo can beat the post-COMMIT code).
+* **Config**: `outage_after` replaced by `goodbye_after_unready`; new `peer_echo_lead`, `listener_down_window`, `lease_max_age`, `single_check_interval`, `squatter_interval`, `squatter_grace`, `instance_live`, plus debug-only `leader_after_connect_sql` / `GuardConfig::after_connect_sql`.
+
+### Phase 2b plug points
+`ClusterStatus::subscribe_roles()` / `holds()`, `check_lease(role)`, `fenced_snapshots`, `fenced_stats`, `fenced_highlight`, `HighlightRow::from_highlight`, `Role::key` (CSLLDENG / CSLLDMNT). `Roles` already carries engine and maintenance; nothing acquires work for them yet. `api_instances.roles` / `maintenance_since` are not written (2b).
+
+### ADR ambiguities (safe reading taken; for Agent 01)
+1. Detecting a half-open listener while the leader session is down needs an `hb` over the main pool (`pool_hb`); the task-20 relay test requires it.
+2. With the tightened condition 2 the latch's catch-up gate is moot: the latch releases when the own echo returns (condition 2 turns false); the latch never overrides condition 2 (phase1a half-open test now expects 200 after the first echo).
+3. The highlight transaction cannot use `BusTx` (pool connection); its policy is re-implemented on the leader connection inside the session loop; a 0-row insert is told apart by a second ownership query.
+4. Strict "any error demotes" also covers data errors of the highlight insert: a poison row could cause demote flapping. Suggest narrowing to connection/lock-loss errors.
+5. Squatter check uses a grace period (`squatter_grace` 10 s) and an immediate instance-row upsert on a new leader pid (`instance_wake`) to avoid false positives; `instance_live` 45 s.
+6. Condition 1(b) clock is eager (set when the listener stops, cleared on LISTEN).
+7. `peer_healthy` is bounded by `op_timeout`.
+8. TCP read-back uses `SHOW` on the guard and the leader session.
+9. Fencing choice: pg_locks predicate rather than an epoch row.
+10. `serve` still refuses postgres mode, so "no guard" is tested through `start_guard` plus `pg_stat_activity`.
+11. sqlx note: `raw_sql(..).execute(&mut *conn)` in the spawned leader task trips rustc "Executor not general enough"; `sqlx::query` is used.
+
+### Test notes
+* Each test uses a fresh database (advisory locks are per DB), a pausable TCP relay for half-open cases, and debug-only hooks (`test_advance_clock`, `test_drop_echoes`, `test_leader_sql`, after_connect SQL); no wall-clock sleeps across the 15 s windows.
+* Fixed a flake in phase1a (`the_hb_is_its_own_non_durable_transaction...`: pool-hb probe fired at startup; now requires the leader to be down >= 2 x hb_interval) and a timing bug in phase1b (`the_outage_task_sends_the_goodbye_by_itself`: `t` taken after the cut).
+
+### Results
+* fmt ok; `cargo clippy --workspace --all-targets -- -D warnings` ok.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5231 cargo test -p csl-api` (own moto): every suite ok, 0 failed (82 unit; phase0 11; phase1a 29; phase1b 23; phase2a 23; t294 5; t297 4; t298 3).
+* Loops: `adr0018_phase2a` x5: 23 passed each; `adr0018_phase1b` x3: 23 passed each; `adr0018_phase1a` x3: 29 passed each.
+* `CSL_QA_E2E_DB=csl_qa_t2100 CSL_QA_E2E_PORT=18800 tools/qa/e2e.sh --strict`: "findings reproduced: 0", exit 0.
+
+### Outstanding / dependencies / next
+Not done (out of scope): tasks 14, 15, 16, 19, 21; the `serve` postgres refusal remains. No cross-agent change requests beyond the ADR points above (Agent 01 to rule on 1-4). Agent 13: Caddy `health_uri` must be `/health/ready` for N > 1. Next: phase 2b (engine and maintenance roles on top of the plug points).
