@@ -143,6 +143,7 @@ impl MemStore {
         &self,
         key: &str,
         max_bytes: u64,
+        on_chunk: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<Option<csl_api::store::ObjectDigest>, StorageError> {
         assert!(
             !self.panic_hash.load(Ordering::Relaxed),
@@ -163,13 +164,25 @@ impl MemStore {
                 g.digests.get(key).copied(),
             )
         };
+        let limit = size.min(max_bytes.saturating_add(1));
+        // SEC-305: the tap sees the same bytes as the hash (recorded head, then zeros), but
+        // never the sentinel byte past `max_bytes`, like `streaming_sha256_with`.
+        let tap = limit.min(max_bytes);
+        let n = usize::try_from(tap).unwrap_or(usize::MAX).min(head.len());
+        on_chunk(&head[..n]);
+        let zeros = [0u8; 64 * 1024];
+        let mut left = tap - u64::try_from(n).unwrap_or(0);
+        while left > 0 {
+            let k = usize::try_from(left.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            on_chunk(&zeros[..k]);
+            left -= k as u64;
+        }
         if let Some(sha256) = forced {
             return Ok(Some(csl_api::store::ObjectDigest {
                 sha256,
                 bytes: size,
             }));
         }
-        let limit = size.min(max_bytes.saturating_add(1));
         Ok(Some(synthetic_digest(&head, limit)))
     }
 
@@ -423,10 +436,11 @@ csl_api::impl_dyn_store!(MemStore, {
     > {
         Box::pin(std::future::ready(Ok(self.read_head(key, len))))
     }
-    fn hash_object<'a>(
+    fn hash_object_with<'a>(
         &'a self,
         key: &'a str,
         max_bytes: u64,
+        on_chunk: &'a mut (dyn FnMut(&[u8]) + Send),
     ) -> csl_api::__private::futures_util::future::BoxFuture<
         'a,
         csl_api::store::StoreResult<Option<csl_api::store::ObjectDigest>>,
@@ -434,7 +448,7 @@ csl_api::impl_dyn_store!(MemStore, {
         Box::pin(async move {
             // Yield once so concurrent verifications interleave like real I/O.
             tokio::task::yield_now().await;
-            self.digest_of(key, max_bytes)
+            self.digest_of(key, max_bytes, on_chunk)
         })
     }
 });
