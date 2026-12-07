@@ -393,6 +393,19 @@ export function buildTelemetryStats(w: FixtureWorld): TelemetryEngineStats {
       pending: sum('pending'),
     },
     servers,
+    expired_matches: 2,
+    state: {
+      servers: servers.length,
+      matches: 5,
+      ended_matches: 2,
+      scrims: 1,
+      players: 84,
+      pending: sum('pending'),
+      buffered: 31,
+      dedupe_ids: 1_240,
+      bound_match_ids: 5,
+      floors: servers.length,
+    },
   };
 }
 

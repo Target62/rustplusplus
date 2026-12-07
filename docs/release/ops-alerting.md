@@ -13,7 +13,7 @@ Every 1 to 5 minutes, with an admin bearer token:
 |---|---|---|
 | `GET /v1/admin/storage` | `sha256_oldest_pending_at`, `sha256_pending` | oldest clip still waiting for server-side SHA-256 verification, and how many are waiting |
 | `GET /v1/admin/storage` | `maintenance_job_panics` | panics of background maintenance jobs since process start (resets on restart) |
-| `GET /v1/admin/stats/telemetry` | `totals.ignored_stale`, `totals.ignored_clock`, `totals.received` (and per `servers[]`) | telemetry events dropped as too old or with a wrong clock, versus accepted |
+| `GET /v1/admin/stats/telemetry` | `totals.ignored_stale`, `totals.ignored_clock`, `totals.received` (and per `servers[]`) | telemetry events dropped as too old or with a wrong clock, versus accepted. Served 60–75 s delayed (SEC-307, ADR-0012a addendum); empty right after an API restart |
 
 Counters are per process (F-08d). With several API instances poll each instance, or sum; treat a
 decrease as a restart, not a recovery. Run exactly one machine today (`fly.toml.example`).

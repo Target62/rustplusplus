@@ -92,6 +92,10 @@ pub async fn ws_handler(
              bearer.<token>`",
         ));
     }
+    // SEC-308: once shutdown has begun, a new socket would only hold up the graceful drain.
+    if state.hub.is_closing() {
+        return Err(ApiErr::unavailable("server is shutting down", 5));
+    }
     let bucket = ip_bucket(&ip);
     // SEC-021: counted before the token lookup, so unauthenticated floods are limited too.
     state.limit(Limit::WsUpgradeIp, &bucket)?;

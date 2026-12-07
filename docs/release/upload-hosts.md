@@ -43,11 +43,12 @@ build would reject every upload. Example value (placeholder):
 
 The default `*.r2.cloudflarestorage.com` wildcard accepts the bucket host of **any** Cloudflare
 account, so a malicious API response (or a compromised API) could steer an upload to an
-attacker-owned R2 account. Setting an explicit bucket host narrows the app to ours. Note that the
-wildcard stays in the allow-list regardless of `CSL_UPLOAD_HOSTS` (the variable adds hosts, it
-does not replace the defaults), so the explicit entry reduces drift but does not remove the
-residual until the app drops the wildcard when an explicit list is compiled in. That is a change
-in `url_policy.rs` / `csl-uploader` (Agents 07/06); see the report of T2.26.
+attacker-owned R2 account. Setting an explicit bucket host narrows the app to ours.
+Since T2.29, a non-empty list **replaces** the wildcard in `csl-uploader`
+(`UrlPolicy::for_api`: API host + listed hosts only; `uses_r2_wildcard()` reports the default).
+The desktop's own thumbnail policy (`apps/desktop/src-tauri/src/url_policy.rs`) follows the same
+rule from T2.28. With the variable empty, the wildcard default still applies, so set it for
+every release.
 
 Release checklist item: confirm the variable is set and matches the production
 `CSL_R2_ENDPOINT` host (`release-checklist.md`, section 0).

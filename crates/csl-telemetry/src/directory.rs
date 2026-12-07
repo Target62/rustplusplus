@@ -959,19 +959,22 @@ mod tests {
 
     #[test]
     fn cache_expires_and_is_bounded() {
+        // Wide margins between the TTLs: under a loaded CI host a nominal 8 ms sleep has been
+        // seen to overshoot a 20 ms positive TTL. The positive TTL is 1.5 s so a scheduling
+        // delay of over a second is needed to flake.
         let c: TtlCache<u32, u32> =
-            TtlCache::new(Duration::from_millis(20), Duration::from_millis(5), 2);
+            TtlCache::new(Duration::from_millis(1_500), Duration::from_millis(30), 2);
         c.put(1, Some(10));
         c.put(2, None);
         assert_eq!(c.get(&1), Some(Some(10)));
         assert_eq!(c.get(&2), Some(None));
-        std::thread::sleep(Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(60));
         assert_eq!(c.get(&2), None); // negative ttl shorter
         assert_eq!(c.get(&1), Some(Some(10)));
         c.put(3, Some(30));
         c.put(4, Some(40)); // over capacity: purge/clear
         assert!(c.map.lock().unwrap().len() <= 2);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(1_600));
         assert_eq!(c.get(&4), None);
     }
 

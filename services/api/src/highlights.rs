@@ -96,7 +96,13 @@ pub struct EngineSink {
     db: PgPool,
     cfg: EngineConfig,
     engines: Mutex<HashMap<ServerId, Slot>>,
+    /// SEC-307: delayed view served by [`HighlightSink::stats`].
+    stats_delay: std::time::Duration,
+    stats_ring: Mutex<std::collections::VecDeque<(std::time::Instant, TelemetryEngineStats)>>,
 }
+
+/// SEC-307: the admin telemetry endpoint serves counters at least this old (ADR-0012/0012a).
+pub const DEFAULT_STATS_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Replay this much telemetry before a snapshot's `taken_at`: a batch is persisted (and gets its
 /// `received_at`) slightly before it reaches the engine, so a snapshot can be newer than events
@@ -155,6 +161,101 @@ impl EngineSink {
             db,
             cfg,
             engines: Mutex::new(HashMap::new()),
+            stats_delay: DEFAULT_STATS_DELAY,
+            stats_ring: Mutex::new(std::collections::VecDeque::new()),
+        })
+    }
+
+    /// Override the SEC-307 stats delay (`Duration::ZERO` serves live counters: tests only).
+    #[must_use]
+    pub fn with_stats_delay(mut self, delay: std::time::Duration) -> Self {
+        self.stats_delay = delay;
+        self
+    }
+
+    /// Delayed counters (SEC-307). Every call records a live snapshot (at most one per
+    /// `delay / 4`) and returns the newest snapshot that is at least `delay` old, so a caller
+    /// never sees data younger than `delay`, however rarely it polls. Before any snapshot is
+    /// old enough, the result is empty (zero totals, no servers).
+    fn delayed_stats(&self) -> Option<TelemetryEngineStats> {
+        let live = self.live_stats()?;
+        if self.stats_delay.is_zero() {
+            return Some(live);
+        }
+        let now = std::time::Instant::now();
+        let mut ring = self.stats_ring.lock().unwrap_or_else(|p| p.into_inner());
+        let due = ring
+            .back()
+            .is_none_or(|(t, _)| now.duration_since(*t) >= self.stats_delay / 4);
+        let max_event_age_ms = live.max_event_age_ms;
+        if due {
+            ring.push_back((now, live));
+        }
+        // Keep the newest old-enough snapshot and everything younger; drop the older ones.
+        let old_enough = |t: &std::time::Instant| now.duration_since(*t) >= self.stats_delay;
+        let newest_old = ring.iter().rposition(|(t, _)| old_enough(t));
+        match newest_old {
+            Some(i) => {
+                ring.drain(..i);
+                ring.front().map(|(_, s)| s.clone())
+            }
+            None => Some(TelemetryEngineStats {
+                max_event_age_ms,
+                totals: HighlightEngineCounters::default(),
+                servers: Vec::new(),
+                expired_matches: Some(0),
+                state: Some(EngineStateSummary::default()),
+            }),
+        }
+    }
+
+    /// Live per-server counters. Not served to admins (SEC-307); tests and diagnostics only.
+    pub fn live_stats(&self) -> Option<TelemetryEngineStats> {
+        let g = self.lock();
+        let mut servers: Vec<ServerEngineCounters> = g
+            .iter()
+            .map(|(id, s)| ServerEngineCounters {
+                server_id: *id,
+                counters: counters(s.engine.stats(), s.engine.pending_count()),
+            })
+            .collect();
+        let mut expired_matches = 0u64;
+        let mut state = EngineStateSummary::default();
+        for s in g.values() {
+            expired_matches += s.engine.stats().expired_matches;
+            let c = s.engine.state_counts();
+            let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+            state.servers += n(c.servers);
+            state.matches += n(c.matches);
+            state.ended_matches += n(c.ended_matches);
+            state.scrims += n(c.scrims);
+            state.players += n(c.players);
+            state.pending += n(c.pending);
+            state.buffered += n(c.buffered);
+            state.dedupe_ids += n(c.dedupe_ids);
+            state.bound_match_ids += n(c.bound_match_ids);
+            state.floors += n(c.floors);
+        }
+        drop(g);
+        servers.sort_by_key(|s| s.server_id);
+        let mut totals = HighlightEngineCounters::default();
+        for s in &servers {
+            let c = &s.counters;
+            totals.received += c.received;
+            totals.accepted += c.accepted;
+            totals.ignored_clock += c.ignored_clock;
+            totals.ignored_stale += c.ignored_stale;
+            totals.ignored_late += c.ignored_late;
+            totals.ignored_duplicate += c.ignored_duplicate;
+            totals.ignored_outside_match += c.ignored_outside_match;
+            totals.pending += c.pending;
+        }
+        Some(TelemetryEngineStats {
+            max_event_age_ms: self.cfg.ingest.max_event_age_ms,
+            totals,
+            servers,
+            expired_matches: Some(expired_matches),
+            state: Some(state),
         })
     }
 
@@ -312,52 +413,7 @@ impl HighlightSink for EngineSink {
     }
 
     fn stats(&self) -> Option<TelemetryEngineStats> {
-        let g = self.lock();
-        let mut servers: Vec<ServerEngineCounters> = g
-            .iter()
-            .map(|(id, s)| ServerEngineCounters {
-                server_id: *id,
-                counters: counters(s.engine.stats(), s.engine.pending_count()),
-            })
-            .collect();
-        let mut expired_matches = 0u64;
-        let mut state = EngineStateSummary::default();
-        for s in g.values() {
-            expired_matches += s.engine.stats().expired_matches;
-            let c = s.engine.state_counts();
-            let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
-            state.servers += n(c.servers);
-            state.matches += n(c.matches);
-            state.ended_matches += n(c.ended_matches);
-            state.scrims += n(c.scrims);
-            state.players += n(c.players);
-            state.pending += n(c.pending);
-            state.buffered += n(c.buffered);
-            state.dedupe_ids += n(c.dedupe_ids);
-            state.bound_match_ids += n(c.bound_match_ids);
-            state.floors += n(c.floors);
-        }
-        drop(g);
-        servers.sort_by_key(|s| s.server_id);
-        let mut totals = HighlightEngineCounters::default();
-        for s in &servers {
-            let c = &s.counters;
-            totals.received += c.received;
-            totals.accepted += c.accepted;
-            totals.ignored_clock += c.ignored_clock;
-            totals.ignored_stale += c.ignored_stale;
-            totals.ignored_late += c.ignored_late;
-            totals.ignored_duplicate += c.ignored_duplicate;
-            totals.ignored_outside_match += c.ignored_outside_match;
-            totals.pending += c.pending;
-        }
-        Some(TelemetryEngineStats {
-            max_event_age_ms: self.cfg.ingest.max_event_age_ms,
-            totals,
-            servers,
-            expired_matches: Some(expired_matches),
-            state: Some(state),
-        })
+        self.delayed_stats()
     }
 
     async fn tick(&self, now_ms: i64) -> Vec<(ServerId, Highlight)> {

@@ -249,6 +249,18 @@ async fn auth_requeue_does_not_loop() {
 }
 
 #[tokio::test]
+async fn auth_restored_for_requeues_only_the_signed_in_owner() {
+    let (mut r, token) = auth_run().await;
+    let _ = failed(&mut r).await;
+    // The item was queued without an owner: an owner filter holds it back.
+    token.0.store(true, Ordering::SeqCst);
+    assert_eq!(r.up.auth_restored_for(Some("user-b")).await, 0);
+    assert_eq!(r.up.auth_restored().await, 1);
+    wait_completed(&mut r.rx, r.id).await;
+    r.up.shutdown().await;
+}
+
+#[tokio::test]
 async fn non_auth_failures_are_not_requeued_by_auth_restored() {
     let mut r = run(fast_config(), |env| {
         env.fake
