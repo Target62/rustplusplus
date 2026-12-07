@@ -3,9 +3,9 @@ import {
   Check,
   Cloud,
   CloudOff,
+  CloudUpload,
   Hand,
   Hourglass,
-  Loader,
   Pause,
   ShieldAlert,
 } from 'lucide-react';
@@ -73,7 +73,8 @@ export function UploadIndicator({
       case 'uploaded':
         return <Check size={13} aria-hidden />;
       case 'uploading':
-        return <Loader size={13} aria-hidden className="spin" />;
+        // P-H8: static icon; the percentage and progress bar show the activity.
+        return <CloudUpload size={13} aria-hidden />;
       case 'queued':
         return <Cloud size={13} aria-hidden />;
       case 'paused':

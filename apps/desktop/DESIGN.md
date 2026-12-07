@@ -123,6 +123,10 @@ Type scale (px): 11 / 12 / 13 / 14 / 16 / 20 / 26 / 34 / 48 (`--fs-2xs` … `--f
 Motion only ever confirms state, never decorates: the REC / LIVE dot pulses, toasts slide in, the
 buffer meter fills. Brand art and the ember glow are static.
 
+- **No endless loops on resting screens (P-H8).** The REC / LIVE pulse plays three times when the
+  dot appears (recording starts, or the screen opens) and then rests on a static halo. An uploading
+  clip shows a static cloud icon plus its percentage and bar, not a spinner. Infinite animations are
+  kept for short waits only (button busy spinner, hotkey capture prompt).
 - `prefers-reduced-motion: reduce` collapses every duration to 0 and stops the pulse.
 - **Hidden means still.** `src/lib/motion.ts` sets `<html data-motion="paused">` while the document
   is hidden or the native window is hidden to the tray or minimised (watched through Tauri window
