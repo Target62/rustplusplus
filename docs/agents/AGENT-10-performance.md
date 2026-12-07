@@ -118,3 +118,91 @@ Base `bd37e77`. Commits: `56bbbad` (harness compile fix), `6dbf8ce` (BENCHMARKS.
 1. Re-run `api_load --scenario telemetry` and `--scenario queue` on a quiet host, at least 3 runs, with `auto_explain` on for queue, to replace the noisy H1 and H2 numbers.
 2. Re-run `ui_bench.mjs idle` independently to confirm H8 in the proxy.
 3. Make `cpusplit.sh` take the postgres backend PIDs of one database only (`pg_stat_activity` by `datname`).
+
+## 2026-12-07 - T2.71 P-RERUN: H1/H2/H8 re-measured 3x, per-database cpusplit, queue plans
+
+Base `4a03b7a`. Commits: `3e7c771` (cpusplit.sh), `cdc90d5` (seed state + re-run scripts), `c41acaa` (results + BENCHMARKS.md), plus this report. Nothing pushed.
+
+### Tasks completed
+* **`tools/perf/cpusplit.sh`** now accounts only the benchmark database (`CPUSPLIT_DB`):
+  * It polls `/proc` every 0.2 s and attributes postgres processes by process title: client backends, autovacuum workers, and parallel workers of those backends.
+  * The old host-wide figure is still printed, for reference.
+  * It refuses to guess between several `csl-api` processes.
+  * `--self-check`: (1) the title-derived pids equal `pg_stat_activity`'s pids for the database; (2) per pid, a CPU burn in the database is counted and a concurrent burn in `postgres` is not. Result: PASS, also with a third busy backend in the same database.
+* **H1 and H2 re-run 3 times on a quiet host, plus one more cycle to check the committed scripts. H8 re-run 3 times.** Each API cycle was independent: fresh DB, fresh release csl-api, 100k-clip seed, telemetry `--n 200`, then the queue scenario.
+  * Each cycle started at a 1-min loadavg of 0.96-0.97. Telemetry started at 0.89-0.90.
+  * Queue plans were captured with auto_explain (analyze, buffers) through csl-api's own prepared statements.
+* **Found and removed two harness artifacts.** `api_load seed` now ends with `VACUUM ANALYZE`.
+  * Missing `users` statistics made the player-name filter p50 ~16-17 ms until autoanalyze ran.
+  * A GIN fast-update pending list after the bulk insert (183-226 pages) made no-match trigram filters cost 2.1-4.1 ms in-DB instead of 0.16-0.28 ms. This was reproduced twice with `gin_pending.sh`.
+* **BENCHMARKS.md**: new T2.71 section with method, per-run numbers, medians, spreads, load averages, plans and verdicts. Pointers were added in the T2.22 section. Agent 07's T2.67 requests were applied:
+  * The H6 proposal reads "done (T2.67) / verify on Windows open".
+  * The "Not measured" list gains real CQP-20 bitrate per profile (1080p60, 1440p144, 4K60) and recorder RSS against `replay.max_memory_mb` on Windows.
+  * The lead's H6 status row was checked against AGENT-07 T2.67. It reads correctly.
+
+### Results (medians of 3 runs, range in brackets; full tables in BENCHMARKS.md)
+* **H1 events/s.** The improvement reproduces, and so do Agent 08's absolute "after" figures: every median is inside their A/B range.
+  * 1×1×500: **8648** (8598-9032)
+  * 4×4×500: **15248** (15158-15767)
+  * 16×16×500: **17385** (16465-17965)
+  * 16×16×100: **14228** (12506-16622)
+  * Over all 9 runs (including the superseded sets), one unexplained outlier run gave 9565 / 13726 / 6970 on the last three rows.
+  * CPU per event: csl-api 29-30 us, the database's PG backends 101-107 us. The T2.22 "≤ ~90 us upper bound" did not hold.
+* **H2 p50 at 1 / 8 in flight.** Agent 08's "Fixed" reproduces.
+  * Tournament no-match: **1.5 / 3.0 ms** (1.4-1.8 / 2.6-3.2)
+  * Team no-match: **1.6 / 3.3 ms** (1.4-1.6 / 3.2-3.6)
+  * Tournament match: 5.0 / 11.2 ms
+  * Team match: 5.3 / 12.8 ms
+  * Player match: 3.5 / 8.6 ms
+  * Newest: 2.3 / 5.6 ms
+  * Plans:
+    * The no-match filters use Bitmap Index Scans on the trigram indexes (0.03-0.07 ms in-DB, 18-21 buffers).
+    * Matching terms walk `clips_queue_created_idx` with a filter (2.4-5.0 ms).
+    * All plans are custom; no `clips` seq scan.
+* **H8 % of one core, headless Chromium.** Agent 07's fix reproduces in the proxy.
+  * Home with animations running: **0.8 %** (0.7-1.0); before the fix it was 15-16 %.
+  * Tournament-live: **0.6 %** (0.5-0.7).
+  * 0 infinite animations in every sample.
+  * These are 0.2-0.3 percentage points above Agent 07's after-figures.
+  * WebView2 remains unconfirmed (F-36).
+* **Host.** 4 vCPU Xeon @ 2.30 GHz (earlier runs reported @ 2.10 GHz). Load during the runs was the benchmark's own, up to 2.9. `ps` showed no other busy process, and other PostgreSQL activity was 0.21-0.25 s per run. The host was quiet by these measures.
+
+### Files created / modified
+* Modified: `tools/perf/cpusplit.sh`, `tools/perf/src/bin/api_load.rs`, `tools/perf/README.md`, `BENCHMARKS.md`, this report.
+* Created: `tools/perf/scripts/{api_cycle.sh, queue_explain.sh, gin_pending.sh, ui_idle_runs.sh, summarize_runs.py, queue_plans.py}` and `tools/perf/results/2026-12-07-t271/`. The raw run outputs, plans, gin experiment and H8 outputs are there; superseded runs are under `superseded/`. No tokens or secrets are in them (checked with grep).
+* No product code changed.
+
+### Tests performed and results
+```
+cargo fmt --all --check                                         -> exit 0
+(cd tools/perf && cargo fmt --check)                            -> exit 0
+(cd tools/perf && cargo clippy --all-targets -- -D warnings)    -> Finished, 0 warnings
+shellcheck tools/perf/cpusplit.sh tools/perf/scripts/*.sh       -> clean
+python3 -m py_compile tools/perf/scripts/*.py                   -> ok
+cpusplit.sh --self-check                                        -> self-check: PASS (twice, incl. extra busy backend)
+api_cycle.sh 4 / queue_explain.sh 4 / gin_pending.sh            -> ran end to end (committed versions)
+```
+Workspace clippy/test and the app commands were not run: no product crate or app changed, and `tools/perf` is not a workspace member.
+
+Cleanup:
+* The databases `csl_perf_a10_t271`, `csl_perf_a10_t271_gin` and `csl_perf_a10_t271_sc` were dropped.
+* The auto_explain settings were reset (they were per-database and dropped with it).
+* No csl-api process is left.
+* moto was not needed; port 5121 was untouched.
+* `pnpm install` in apps/desktop only populated `node_modules`.
+
+### Outstanding issues
+* The cause of set B run 1's telemetry outlier (4×4 p95 1181 ms against ~240 ms) is not identified. Every cycle hits a WAL-triggered checkpoint during telemetry, because max_wal_size is the 1 GB default.
+* H8 absolute values are slightly higher than Agent 07's (0.8 against 0.5 %, and 0.6 against 0.4 %). This was not investigated.
+* DB CPU per queue request (~1.7-1.9 ms) is well above the in-DB execution time of the indexed plans (0.5-5 ms per execution, most under 1 ms). Planning cost or the auth query are candidates. Not investigated.
+* P-WIN: still no FPS, GPU or encoder number.
+
+### Dependencies on other agents
+* **Lead:** close P-RERUN (T2.71) and mark P-H2 as re-measured. AGENTS.md still lists my path as `tools/bench`; the harness, scripts and results are in `tools/perf`.
+* **Agent 08 (optional, low priority):** the trigram GIN indexes use fast update, so after bursts of inserts a no-match search reads the pending list (≤ 4 MB) until autovacuum flushes it. Measured: +~2-4 ms in-DB at ~190-230 pending pages. Options are `fastupdate = off` on the two partial indexes (insert cost moves to each insert) or leaving it as is. Not a hotspot.
+* **Agent 02 / human with Windows hardware:** measure CQP-20 bitrate per profile and recorder RSS against the cap (the new "Not measured" items). These would replace `CQP_BITS_PER_PIXEL`. `docs/perf/windows-benchmark-plan.md` does not list them yet; I can add them if asked.
+
+### Recommended next steps
+1. Add the two Windows items to the Windows benchmark plan, and run it (P-WIN).
+2. Optionally use a dedicated PostgreSQL cluster for benchmarks (own port, tuned `max_wal_size`), to take the WAL checkpoint out of the telemetry window and isolate from other agents' databases entirely.
+3. Investigate per-request DB CPU of the admin queue (`pg_stat_statements`: planning vs execution).
