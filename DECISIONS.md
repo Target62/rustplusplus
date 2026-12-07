@@ -57,6 +57,10 @@ available. Consequences: live R2 validation is an explicit pending milestone.
 ## ADR-0010 — Auth via Steam OpenID 2.0 + device flow · Accepted · 2026-12-06
 Decision: Steam OpenID (no Steam Web API key needed for identity; optional key for profile
 names/avatars), desktop device-code pairing, opaque tokens hashed (SHA-256) at rest.
+Amended by ADR-0017 (accepted 2026-12-07, not yet implemented): when the refresh retry window is
+on (`CSL_REFRESH_GRACE_S` > 0, default 0), the successor pair of an armed rotation is
+HMAC-derived under an ephemeral in-memory key instead of drawn at random. Tokens stay opaque,
+unpredictable and hashed at rest; initial (device-flow) pairs stay random.
 
 ## ADR-0011 — Contracts hardening v2 (wire rules, replay semantics, validation) · Accepted · 2026-12-06
 Context: QA review C-1..C-18 (AGENT-12), AGENT-06/08 contract requests, F-03b/F-04a/F-06a and
@@ -481,12 +485,14 @@ counters, delayed engine counters and the credential's own expiry, nothing else.
   `audit_log` actions `monitoring_credential.use` and `.rejected` for unknown IPs.
 * Add a secret-scanning custom pattern: `csl_mon_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}`.
 
-## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted in principle; implementation gated on an Agent 11 review of the derived-token design (lead, 2026-12-07) · 2026-12-07
+## ADR-0017 — Refresh rotation keeps reuse detection and gains an idempotent retry window (F-54, m-9) · Accepted (amended after Agent 11 review T2.45; lead approved for implementation 2026-12-07) · 2026-12-07
 
-Lead note: the derived refresh tokens amend ADR-0010 and add a server key. Before Agent 08 implements
-this, Agent 11 reviews the derivation, key handling and rotation, the six window conditions and the
-accepted same-network residual. If that review rejects the design, the "supersede" alternative applies.
-Context (code at `280d7da`):
+Lead note: the derived refresh tokens amend ADR-0010. Agent 11 reviewed the first version
+(`docs/reviews/adr-0017-design-review-2026-12-07.md`, findings D17-01..D17-11) and approved it with
+required changes RC-1..RC-10. The lead accepted all ten on 2026-12-07; this text includes them.
+The derivation key is ephemeral and held in process memory only (RC-1). "Supersede" stays
+documented below as the rejected alternative.
+Context (code at `280d7da`; Agent 11 reviewed at `371f22d`):
 * **Current behaviour.** `auth::rotate_refresh` locks the presented token's row
   (`FOR UPDATE OF t`). An unused token is marked used and a new random pair is issued. A token
   that was **already used** revokes its whole family (`revoked_reason = 'refresh_reuse'`),
@@ -495,9 +501,10 @@ Context (code at `280d7da`):
   without revocation. Rotation with reuse detection is the OAuth 2.0 Security BCP (RFC 9700)
   pattern and stays.
 * **m-9, lost response.** If the response to a successful rotation is lost (Wi-Fi blip, proxy
-  reset, client timeout), the client never learns the successor, and its only possible retry
-  (the old token) revokes the family. The user is signed out and their sockets close. The
-  desktop's HTTP client allows 60 s per request (`auth.rs`), so even a quick retry arrives late.
+  reset, client timeout, or the server's 30 s `TimeoutLayer` answering **408** after the rotation
+  committed), the client never learns the successor, and its only possible retry (the old token)
+  revokes the family. The user is signed out and their sockets close. The desktop's HTTP client
+  allows 60 s per request (`auth.rs`), so even a quick retry arrives late.
 * **Concurrency.** The desktop core already single-flights refreshes in-process (`auth.rs`, one
   async lock). The tray is in the same process and the recorder holds no token, so desktop plus
   tray is **not** a concurrent-refresh case. The admin SPA single-flights per tab, but a
@@ -506,72 +513,182 @@ Context (code at `280d7da`):
 
 Decision:
 1. **Keep** single-use refresh tokens, reuse detection and family revocation.
-2. **Add an idempotent retry window.** A presented refresh token that is already used is answered
-   with **the very same `TokenPair` its first use produced** (same access token, same refresh
-   token, same `access_expires_at`) instead of revoking, when **all** of these hold:
-   * **(a)** at most G seconds have passed since its use: `CSL_REFRESH_GRACE_S`, default **60**,
-     `0` disables (today's behaviour), at most 120, and it must be below `CSL_ACCESS_TTL_S`;
-   * **(b)** its successor refresh token is still unused;
-   * **(c)** the client IP bucket (IPv4 /32, IPv6 /64, `ratelimit::ip_bucket`; never `unknown`)
-     equals that of the first use;
-   * **(d)** the family is neither revoked nor expired, and the token itself has not expired.
-     Otherwise the answer is 401 *without* revocation, as today;
+2. **Add an idempotent retry window.** A presented refresh token `R0` that is already used is
+   answered with **the very same `TokenPair` its first use produced** (same access token `A1`,
+   same refresh token `R1`, same `access_expires_at`) instead of revoking, when **all** of these
+   hold:
+   * **(a)** at most G seconds have passed since its use (`CSL_REFRESH_GRACE_S`, see 5);
+   * **(b)** its successor `R1` is still unused (read under a lock, see 6);
+   * **(c)** the client IP bucket (IPv4 /32, IPv6 /64, `ratelimit::ip_bucket`) equals that of the
+     first use. The window is **armed** (nonce, key epoch and IP MAC stored) only when the
+     resolved client IP parses, is global unicast and is not inside `CSL_TRUSTED_PROXIES`. That
+     excludes `unknown`, loopback, private, link-local, CGNAT `100.64.0.0/10`, ULA `fc00::/7`,
+     documentation and unspecified addresses. `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP=1` lifts the
+     address-class rule for tests and LAN deployments only (default off, a `warn!` at startup
+     when set). A rotation that is not armed stores no nonce, and a replay of it is reuse
+     (reason `not_armed`);
+   * **(d)** the family is neither revoked nor expired, and the token itself has not expired,
+     read **after** the row lock (see 6). Otherwise the answer is 401 *without* revocation, as
+     today;
    * **(e)** the pair can be re-derived and checks out (see 3);
    * **(f)** the window was **not** used on the previous rotation of this family: the token's
-     predecessor has no `replayed_at`. The first replay of a token sets its `replayed_at`.
+     predecessor has no `replayed_at`. The first replay of a token sets its `replayed_at`;
+   * **(g)** the access token `A1` of that pair has never been used to authenticate a request
+     (`access_tokens.first_used_at IS NULL`; the realtime upgrade counts as a use). In a genuine
+     lost response nobody holds `A1`; in every theft case the first holder normally uses it
+     within milliseconds.
 
    If (d) holds but any other condition fails, it is **reuse** and the family is revoked as
    today. Replays inside the window insert no rows, extend no lifetime and leave
-   `last_refreshed_at` unchanged. Because the answer is identical, the number of replays is not
-   security-relevant (no cap beyond `AuthIp`).
-3. **Same pair without storing it (hashed tokens only, ADR-0010).** Successor tokens are
-   **derived**, not drawn.
-   * **Key.** `K_r = HMAC-SHA256(CSL_SECRET_KEY, "csl/refresh-successor/v1")`.
-   * **Derivation.** On each rotation of token `R0`, draw a 32-byte nonce `N` (OsRng) and
-     compute `R1 = b64url(HMAC-SHA256(K_r, "refresh" ‖ N ‖ R0))` and
-     `A1 = b64url(HMAC-SHA256(K_r, "access" ‖ N ‖ R0))`. Both have the same 43-character format
-     as today. Only `SHA-256(R1)` and `SHA-256(A1)` are stored, as now.
-   * **Stored on `R0`'s row:** `N`, the successor's row id and
-     `used_ip_mac = HMAC-SHA256(K_r, "ip" ‖ bucket)`, so no raw IP is stored.
-   * **Replay check.** A replay recomputes `A1`/`R1` from the presented `R0` and `N`. It requires
-     `SHA-256(R1)` to equal the successor row's hash and `SHA-256(A1)` to be a live access
-     token, and returns the stored `access_expires_at`.
-   * **Fail closed.** A changed `CSL_SECRET_KEY`, an erased nonce or any mismatch means reuse.
-   * **Erasure.** Maintenance `prune` sets `N` and `used_ip_mac` to `NULL` once a token has been
-     used for longer than G. After that, nothing (not even the database and the key together)
-     can turn an old `R0` into its successor.
-   * **Initial pairs** (device flow) stay plain random.
-4. **Decision table** for a presented refresh token:
+   `last_refreshed_at` and the 12 h idle limit unchanged (the staff clamp still runs and only
+   shortens). Because the answer is identical, the number of replays is not security-relevant
+   (no cap beyond `AuthIp`).
+3. **Same pair without storing it (hashed tokens only, ADR-0010).** Successor tokens of an
+   armed rotation are **derived**, not drawn.
+   * **Key (RC-1).** `K_e`: a 32-byte key drawn from OsRng and held in process memory only,
+     never persisted, logged, exported or derived from configuration (`CSL_SECRET_KEY` is **not**
+     involved). The ring holds the current and the previous key and is rotated every P = G
+     seconds, so each key lives at most 2G, which covers any use plus G. A key is used for
+     derivation only while current, and is zeroized when dropped. Rotation runs on a timer or
+     lazily on access; a lazy rotation that finds two or more periods elapsed drops both keys.
+     Each key has an **epoch id**: a random non-negative 63-bit value drawn with it (not a
+     counter, so a restart or another instance never reuses one).
+   * **Derivation input (RC-7).** On each armed rotation of `R0`, draw a 32-byte nonce `N`
+     (OsRng) and compute, with `label` one byte (`0x01` access, `0x02` refresh) and `epoch_be64`
+     the key's epoch id as 8 big-endian bytes:
+
+     `T(label) = HMAC-SHA256(K_e, "csl/refresh-successor/v2" ‖ 0x00 ‖ label ‖ epoch_be64 ‖ N ‖ R0)`
+
+     `A1 = b64url(T(0x01))`, `R1 = b64url(T(0x02))`. Both have the same 43-character format as
+     today. `R0` must be exactly 43 base64url bytes; otherwise the rotation is not armed and its
+     successor is random. Only `SHA-256(R1)` and `SHA-256(A1)` are stored, as now.
+   * **Stored on `R0`'s row:** `successor_id` (always), and for an armed rotation
+     `successor_nonce = N`, `successor_key_epoch` and
+     `used_ip_mac = HMAC-SHA256(K_e, "csl/refresh-ip/v2" ‖ 0x00 ‖ bucket)`, all three or none,
+     plus `successor_armed = true`. No raw IP is stored, and the MAC is unlinkable once the key
+     is dropped.
+   * **Replay check.** A replay looks up the epoch in the ring, recomputes `A1`/`R1` from the
+     presented `R0` and `N`, and requires `SHA-256(R1)` to equal the successor row's hash and
+     `SHA-256(A1)` to be an unexpired access token of a live family. Hashes are compared with
+     `subtle::ConstantTimeEq`. It returns the stored `access_expires_at`.
+   * **Fail closed.** An epoch whose key is no longer held (restart, deploy, another instance)
+     is reuse with reason `key_unavailable`. An erased nonce or any mismatch is reuse too.
+   * **Erasure (RC-4).** `successor_nonce`, `successor_key_epoch` and `used_ip_mac` are set to
+     `NULL` synchronously: on the predecessor in the transaction that rotates `R1`, and on every
+     token of a family in `revoke_family`, `revoke_user_families` and the reuse branch.
+     Maintenance `prune` stays as the backstop for rows those writes skip (see 6). Independently
+     of erasure, once the epoch key is dropped (≤ 2G) nothing (not the database, its backups,
+     WAL or replicas, nor `CSL_SECRET_KEY`) can turn an old `R0` into its successor.
+   * **Initial pairs** (device flow) and unarmed rotations stay plain random.
+4. **Decision table** for a presented refresh token. Rows are evaluated in order; for a used
+   token the first failing condition names the `reason`:
 
    | Token state | Result |
    |---|---|
    | not found | 401, no revocation |
-   | family revoked or expired, or token expired | 401, no revocation |
-   | unused | rotate (derived successor, store `N`, IP MAC and successor id) |
-   | used, (a)–(c), (e) and (f) hold | 200, same pair; set `replayed_at` once; audit `auth.refresh_grace` |
+   | family revoked or expired, or token expired (fresh read, (d)) | 401, no revocation |
+   | unused | rotate; if armed: derived successor, store nonce, epoch, IP MAC and successor id |
+   | used, and (a), (b), (c), (e), (f) and (g) hold | 200, same pair; set `replayed_at` once; audit `auth.refresh_grace` on that first replay only |
    | used, anything else | revoke family, 401; audit `auth.refresh_reuse` with `reason` |
 
-   The `reason` is one of `outside_window`, `successor_used`, `ip_mismatch`, `no_nonce`,
-   `derivation_mismatch` or `consecutive_replay`.
+   Reasons, in evaluation order:
+
+   | Order | Reason | Failing check |
+   |---|---|---|
+   | 1 | `outside_window` | (a) |
+   | 2 | `successor_used` | (b) |
+   | 3 | `not_armed` | the rotation stored no nonce (G = 0, an unvouched address, a non-43-byte `R0`) |
+   | 4 | `no_nonce` | armed, but the nonce was erased (should not occur inside the window; a non-zero counter is worth a look) |
+   | 5 | `key_unavailable` | the epoch's key is not in this process's ring (checked before (c), whose MAC needs the key) |
+   | 6 | `ip_mismatch` | (c) |
+   | 7 | `consecutive_replay` | (f) |
+   | 8 | `derivation_mismatch` | (e) |
+   | 9 | `access_used` | (g) |
+5. **Configuration and rollout gate (RC-9).** `CSL_REFRESH_GRACE_S` is `0` (disabled, today's
+   behaviour) or `30..=120` (at least the clients' 30 s retry budget), and below
+   `CSL_ACCESS_TTL_S`; anything else is a startup error. **The default is `0`.** The window is
+   meaningful only when client-IP resolution is right, so an operator turns it on (recommended
+   60) only after the runbook check for that deployment has passed (Agent 13 checklist below).
+6. **Transaction and lock order (RC-5).** All refresh paths take locks in one order: refresh
+   token rows in chain order (predecessor before successor), then the `token_families` row. No
+   transaction waits for a predecessor's lock while it holds a successor's lock or the family
+   row:
+   * `rotate_refresh` locks `R0` `FOR UPDATE OF t`. If `R0` is used and has a successor, it
+     locks the successor row `FOR SHARE` next, **before** touching the family row.
+   * It then reads the family again (`clamp_staff_family` also returns `revoked_at`). The
+     re-check behind `FOR UPDATE OF t` in READ COMMITTED returns the new version of `t` but the
+     snapshot version of the joined family row, so the join's `revoked_at` can be stale
+     (D17-04, reproduced by Agent 11).
+   * The `A1` lookup joins `token_families` with `revoked_at IS NULL AND expires_at > now` and
+     requires `expires_at > now` on the access token. It takes no lock: a first use of `A1`
+     committed in the same milliseconds is the accepted race (Threats).
+   * Erasures that would lock against this order (the predecessor's columns when rotating `R1`;
+     the family's tokens in `revoke_family`, `revoke_user_families` and the reuse branch)
+     select their rows `FOR UPDATE SKIP LOCKED`. A row held by a concurrent refresh is skipped;
+     that refresh then fails (b) or (d), its row is erased by a later revocation or `prune`,
+     and its epoch key is gone after 2G in any case.
+   * Outcome: a rotation of `R1` concurrent with a replay of `R0` ends with either a replay
+     before the rotation, or `successor_used`. It never returns a pair whose `R1` is already
+     used.
+7. **Audit, counters and headers (RC-6).**
+   * `auth.refresh_grace` is written **once per token**, when `replayed_at` is set, with
+     `{seconds_since_use}` and the IP in the audit row's IP column (as for
+     `auth.refresh_reuse`). Later replays of the same token are counted, not audited, so
+     `AuthIp`-bounded floods stay out of the audit log.
+   * `auth.refresh_reuse` carries `{reason}` from the table in 4.
+   * In-process counters (like `job_panics`): rotations (armed, and unarmed by cause: grace off,
+     address not vouched, token format), replays, invalid, and reuse per reason. They are logged
+     at `info` every maintenance tick. Read them as: `ip_mismatch` ≈ 0 together with many
+     replays suggests misresolved IPs; `key_unavailable` spikes after deploys. Exposing them in
+     admin stats or the ADR-0016 monitor view (aggregate, allow-listed) is a follow-up.
+   * Responses of `POST /v1/auth/refresh` (200 and 401) carry `Cache-Control: no-store`
+     (RFC 6749 §5.1). This is a present-day fix, see below.
+   * Logs and audit rows never contain tokens, nonces, MACs, epoch keys, epoch ids or hashes.
 
 Threats:
 * **Stolen token replayed from another network inside the window:** (c) fails, so the family is
   revoked (as today).
-* **Stolen token replayed from the same IP bucket inside the window, after the user rotated it:**
-  the attacker receives the user's *same* pair rather than a new branch. This is the accepted
-  residual. It needs theft of a token that is at most 60 s old, the same /32 or /64, and that
-  timing. Detection is deferred, not lost. Both holders now share one access expiry, so they
-  refresh `R1` at about the same time. Whoever comes second is refused by (f), even inside the
-  window, and the family is revoked. That happens at the next rotation, within one access
-  lifetime (≤ 15 min). Today the family would be revoked at once.
-* **Attacker uses a stolen token first, user replays within G from the same bucket:** the user
-  shares the attacker's pair, and detection is deferred as above. From another bucket the family
-  is revoked at once, as today.
-* **Database read plus `CSL_SECRET_KEY` plus a used token:** this can derive the successor only
-  while `N` exists, at most G plus the prune interval (≤ about 11 min with defaults). Holding
-  both secrets is already a full compromise (game-server secrets). A database read alone is
-  useless: `N` without `K_r` and `R0` reveals nothing.
-* **Flooding:** replays are answered from existing rows and stay under `AuthIp`.
+* **Misconfigured proxy (D17-02):** without correct trust settings every request resolves to
+  the proxy's address. A private proxy address is not vouched, so the window is not armed and
+  a replay is reuse (`not_armed`), as today. The remaining gap is legacy `CSL_TRUST_PROXY=1`
+  behind an extra public CDN hop: every client then resolves to the CDN egress, and (c) holds
+  for everyone. This is why the default is `G = 0` and the runbook gate (5) exists.
+* **Same-bucket thief replays after the user rotated and used `A1`:** (g) fails, so the family
+  is revoked at once (`access_used`), as today.
+* **Thief uses a stolen unused token first, user replays within G from the same bucket:** the
+  thief has used `A1`, so (g) fails and the family is revoked at once, as today. The user never
+  joins the thief's pair.
+* **Accepted residual (for SECURITY.md).** A thief shares the user's pair only with all of:
+  a refresh token presented within G of its first use; the same IPv4 address or IPv6 /64 as the
+  first caller; and an `A1` not yet used by anyone (in practice a lost response, or a race of a
+  few milliseconds between the response and its first use). The thief then shares at most one
+  access lifetime (≤ 15 min). If either holder refreshes, the second refresh is refused by (f)
+  and the family is revoked. If the thief only uses `A1` and never refreshes, no reuse is
+  detected (exposure ≤ one access lifetime), but the replay leaves an `auth.refresh_grace`
+  audit row. Today the family would be revoked at once.
+* **Shared addresses (RC-8, D17-08):** (c) does not distinguish users behind one IPv4 address
+  (CGNAT, mobile carriers, campus or corporate NAT, VPN exits, Tor) or one /64 (some public
+  Wi-Fi and hosting networks). The residual above applies to them. A dual-stack (Happy
+  Eyeballs) or roaming retry changes the bucket, fails (c) and revokes, as today. Buckets are
+  not widened (/24, /48), because that widens the residual for every user; the counters in 7
+  measure the effect.
+* **Database (including backups, WAL and replicas) plus `CSL_SECRET_KEY` plus any token, used
+  or not (D17-01):** nothing. The derivation key never leaves process memory and is gone after
+  at most 2G, so no successor can be derived offline and a family's chain cannot be followed.
+  A database read alone is useless as before.
+* **Process memory read:** yields the current and previous `K_e`. It also yields every token in
+  flight and `CSL_SECRET_KEY`, so it is already a full compromise; the window adds nothing.
+* **Multi-instance deployments (RC-8):** the key ring is per process. A retry that reaches
+  another instance, or straddles a restart or deploy, is treated as reuse (`key_unavailable`),
+  which is today's behaviour. The deployment is single-instance by design (F-08d). A
+  multi-instance deployment gets the window only with sticky routing or a shared key ring, and
+  that decision belongs to F-08d.
+* **Stale duplicate after use (cost of (g)):** if a client's abandoned first attempt is processed
+  by the server *after* its retry succeeded and `A1` was used (a request stalled 10–30 s inside
+  the server), the late attempt fails (g) and revokes the family, which is today's behaviour.
+  The client rules (short timeouts, single flight) keep this rare.
+* **Flooding:** replays are answered from existing rows, audited once per token and stay under
+  `AuthIp`.
 
 Alternatives:
 * **No window, client-only fixes:** rejected as the sole fix. A lost response cannot be repaired
@@ -580,76 +697,161 @@ Alternatives:
 * **Accept the previous token and mint a new sibling pair** (the "reuse interval" or "grace
   period" of hosted identity providers): rejected. It forks the family, and a thief replaying
   inside the window gets an independent long-lived branch that reuse detection never links back.
-* **Mint a new pair and invalidate the first successor ("supersede"):** no key and no fork, but
-  not idempotent. Two near-simultaneous callers get different pairs, and the loser's next
-  refresh revokes the family, so duplicated tabs still break, and every replay writes rows. This
-  is the fallback if the lead rejects derived tokens.
+* **Mint a new pair and invalidate the first successor ("supersede"):** rejected; it stays the
+  documented fallback. It needs no key material, no instance affinity and no amendment of
+  ADR-0010's random tokens. It is not idempotent: if a client's abandoned attempt is processed
+  after its retry (client timeouts, the 30 s `TimeoutLayer`, connection resets: the m-9
+  scenario itself), the later processing invalidates the pair the client kept and signs it out.
+  It also needs a "superseded" state that later counts as reuse, and it writes rows on every
+  replay. If the in-memory key ring is ever withdrawn, supersede applies with (g), the armed-
+  address rule of (c), the lock order of 6, the audit and counters of 7 and the gate of 5
+  unchanged, and "a superseded `R1` presented later is reuse (reason `superseded`)".
+* **Derive from the persistent `CSL_SECRET_KEY`** (the first version of this ADR): rejected
+  after review (D17-01). With that key, the database history (WAL, PITR, replicas, dumps keep
+  the nonces after `prune`) and any one token of a family, an attacker could follow the chain
+  offline and use every new access token without presenting a refresh token.
 * **Keep the successor encrypted for G seconds:** rejected. Database plus key alone would recover
   live tokens, which contradicts hashed-at-rest.
 
-Consequences: no wire change: same endpoint, request, response and 401 cases (with `G = 0` the
-behaviour is exactly today's). ADR-0010 is amended: rotated tokens are HMAC-derived but still
-opaque, unpredictable and hashed at rest. There is one migration, one config variable and a new
-branch in `rotate_refresh`. SECURITY.md (Agent 11) records the residual above.
+Consequences: no wire change: same endpoint, request, response and 401 cases (with `G = 0`, the
+default, the behaviour is exactly today's). ADR-0010 is amended: rotated tokens of an armed
+rotation are HMAC-derived under an ephemeral in-memory key, but still opaque, unpredictable and
+hashed at rest. A replay that straddles a restart, or reaches another instance, is treated as
+reuse (today's behaviour); a multi-instance deployment needs sticky routing or a shared key ring
+(F-08d). There is one migration, two config variables, a new branch in `rotate_refresh` and one
+conditional write per access token in `authenticate_token`. `CSL_SECRET_KEY` hygiene (HKDF
+subkeys, key versioning, D17-10) is a separate follow-up, as is proof of possession for refresh
+(DPoP-style, CNG/TPM key on the desktop), which needs its own ADR. SECURITY.md (Agent 11)
+records the residual above.
+
+**Present-day fixes that do not depend on the window** (being fixed now: T2.48 backend,
+T2.49 desktop; they ship with `G = 0` and are required whatever happens to the window):
+* **D17-04 (i), backend (T2.48):** in `rotate_refresh`, re-read the family after the row lock
+  (`clamp_staff_family` returns `revoked_at`) and decide (d) on that value, not on the joined
+  row of the locking `SELECT`, which can be the stale snapshot version.
+* **D17-11, backend (T2.48):** token responses carry `Cache-Control: no-store`
+  (`POST /v1/auth/refresh` 200 and 401, and `POST /v1/auth/device/token`).
+* **D17-09, desktop (T2.49):** `set_tokens` must not keep the old refresh token when the
+  credential store fails. Adopt the received pair in memory, log, and retry the store at the next
+  refresh. Never go back to the old token while a newer pair is held.
 
 **Implementation checklist, Agent 08:**
 1. Migration `…_adr0017_refresh_retry_window.sql`:
    ```sql
    ALTER TABLE refresh_tokens
-       ADD COLUMN successor_id    uuid  REFERENCES refresh_tokens (id) ON DELETE SET NULL,
-       ADD COLUMN successor_nonce bytea CHECK (successor_nonce IS NULL OR octet_length(successor_nonce) = 32),
-       ADD COLUMN used_ip_mac     bytea CHECK (used_ip_mac IS NULL OR octet_length(used_ip_mac) = 32),
-       ADD COLUMN replayed_at     bigint;
+       ADD COLUMN successor_id        uuid    REFERENCES refresh_tokens (id) ON DELETE SET NULL,
+       ADD COLUMN successor_armed     boolean NOT NULL DEFAULT false,
+       ADD COLUMN successor_nonce     bytea   CHECK (successor_nonce IS NULL OR octet_length(successor_nonce) = 32),
+       ADD COLUMN successor_key_epoch bigint  CHECK (successor_key_epoch IS NULL OR successor_key_epoch >= 0),
+       ADD COLUMN used_ip_mac         bytea   CHECK (used_ip_mac IS NULL OR octet_length(used_ip_mac) = 32),
+       ADD COLUMN replayed_at         bigint,
+       ADD CONSTRAINT refresh_tokens_window_all_or_none CHECK (
+           (successor_nonce IS NULL AND successor_key_epoch IS NULL AND used_ip_mac IS NULL)
+        OR (successor_nonce IS NOT NULL AND successor_key_epoch IS NOT NULL AND used_ip_mac IS NOT NULL
+            AND successor_armed));
    CREATE INDEX refresh_tokens_successor_idx ON refresh_tokens (successor_id);
    CREATE INDEX refresh_tokens_nonce_idx ON refresh_tokens (used_at) WHERE successor_nonce IS NOT NULL;
+   ALTER TABLE access_tokens ADD COLUMN first_used_at bigint;
    ```
-2. `crypto.rs` gains `refresh_successor_key`, `derive_successor(k, nonce, prev) -> (access,
-   refresh)` and `ip_mac(k, bucket)`. `issue_tokens` (random, device flow) is split from
-   `issue_successor_tokens`.
+2. `crypto.rs` gains an `EpochKeyRing { current, previous }` on `AppState` (keys zeroized on
+   drop, `Debug` redacted, rotated by a timer or lazily on access as in 3),
+   `derive_successor(key, epoch, nonce, prev) -> (access, refresh)` with the RC-7 encoding, and
+   `ip_mac(key, bucket)`. `issue_tokens` (random: device flow, unarmed rotations) is split from
+   `issue_successor_tokens`. A `vouched_ip(ip, proxies, allow_local) -> bool` helper implements
+   the arming rule of (c).
 3. `rotate_refresh(state, token, client_ip)`:
-   * Keep `FOR UPDATE OF t`. Read the successor row without a lock (a concurrent rotation of
-     `R1` only defers detection, see Threats).
+   * Follow the lock order and fresh family read of Decision 6.
    * Add `RefreshOutcome::Replayed { pair, user_id, family_id }` and follow the decision table
-     in that order.
-   * With G = 0, or an `unknown` IP, store no nonce or MAC.
-4. Audit `auth.refresh_grace` with `{seconds_since_use}`, and `auth.refresh_reuse` with
-   `{reason}`. Never put tokens, nonces, hashes or MACs in audit rows or logs.
-5. Config `CSL_REFRESH_GRACE_S`: default 60, at most 120; a startup error if it is at least
-   `CSL_ACCESS_TTL_S`.
-6. `prune`: `UPDATE refresh_tokens SET successor_nonce = NULL, used_ip_mac = NULL WHERE
-   successor_nonce IS NOT NULL AND used_at < now - G`.
-7. API.md and README notes: request them from Agent 01.
-8. Tests that must exist:
-   * **Lost response:** a replay within G from the same IP gets 200, a byte-identical body,
-     no revocation and no `Goodbye`. `A1` works and `R1` rotates normally afterwards.
-   * **Concurrency:** two concurrent refreshes with one token both get 200 with identical pairs.
-   * Revoke with `outside_window` (G = 1 s), `successor_used` (`R0`→`R1`→`R2`, then `R0`),
-     `ip_mismatch`, `no_nonce` (after prune), `derivation_mismatch` (key changed between
-     rotation and replay) and `consecutive_replay` (replay `R0`, rotate `R1`, then replay `R1`
-     inside its window). Each revokes the family, closes its sockets and writes a reuse audit
-     row with that reason.
-   * A replay into a revoked family gets 401 and does not revive it.
-   * G = 0 reproduces today's `refresh_rotates_and_detects_reuse`.
+     and reason order of Decision 4.
+   * Arm only when G > 0, the address is vouched and `R0` is 43 base64url bytes; otherwise store
+     no nonce, epoch or MAC and leave `successor_armed` false.
+   * In the transaction that rotates `R1`, erase `successor_nonce`, `successor_key_epoch` and
+     `used_ip_mac` on its predecessor (`WHERE successor_id = R1.id`, `SKIP LOCKED`). Do the same
+     for every token of the family in `revoke_family`, `revoke_user_families` and the reuse
+     branch.
+   * `authenticate_token` selects `first_used_at`; when it is NULL it runs
+     `UPDATE access_tokens SET first_used_at = $now WHERE token_hash = $1 AND first_used_at IS NULL`
+     (one write per access token; the realtime upgrade goes through the same path).
+4. Audit and counters as in Decision 7: `auth.refresh_grace` once per token with
+   `{seconds_since_use}`; `auth.refresh_reuse` with `{reason}`; counters logged every
+   maintenance tick. Never put tokens, nonces, hashes, MACs, keys or epoch ids in audit rows or
+   logs.
+5. Config: `CSL_REFRESH_GRACE_S` default 0, else 30..=120 and below `CSL_ACCESS_TTL_S`
+   (startup error otherwise). `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` default false, `warn!` when
+   set. Document both in `.env.example` comments with the runbook gate.
+6. `prune` (backstop): `UPDATE refresh_tokens SET successor_nonce = NULL,
+   successor_key_epoch = NULL, used_ip_mac = NULL WHERE successor_nonce IS NOT NULL AND
+   used_at < now - G`.
+7. `Cache-Control: no-store` on token responses (present-day fix, T2.48).
+8. API.md and README notes: request them from Agent 01.
+9. Tests that must exist:
+   * **Lost response:** a replay within G from the same vouched IP (or with
+     `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP` in tests) gets 200, a byte-identical body, no revocation
+     and no `Goodbye`. `A1` works and `R1` rotates normally afterwards.
+   * **Concurrency:** two concurrent refreshes with one token, before any use of `A1`, both get
+     200 with identical pairs.
+   * **Race:** a rotation of `R1` concurrent with a replay of `R0` ends with either a replay
+     before the rotation, or `successor_used`; never a pair whose `R1` is already used. No
+     deadlock (run both orders repeatedly).
+   * Revoke with each reason: `outside_window` (G = 30, clock advanced), `successor_used`
+     (`R0`→`R1`→`R2`, then `R0`), `not_armed` (first use from 10.0.0.5 without the override),
+     `no_nonce` (nonce erased by hand inside the window), `key_unavailable` (clear the ring
+     between rotation and replay), `ip_mismatch`, `consecutive_replay` (replay `R0`, rotate
+     `R1`, then replay `R1` inside its window), `derivation_mismatch` (corrupt
+     `successor_nonce`) and `access_used` (one `GET /v1/me` with `A1`, then replay `R0`). Each
+     revokes the family, closes its sockets and writes a reuse audit row with that reason.
+   * A replay into a revoked family gets 401 and does not revive it (including a revocation
+     committed while the replay waited on the row lock).
+   * Erasure: after rotating `R1`, and after a revocation, the nonce, epoch and MAC columns are
+     NULL. `auth.refresh_grace` is written once for repeated replays of one token.
+   * G = 0 (the default) reproduces today's `refresh_rotates_and_detects_reuse`.
+   * Config: 1..=29, 121 and a value ≥ `CSL_ACCESS_TTL_S` are startup errors.
    * Lifetimes, `last_refreshed_at` and the staff clamp are unchanged by a replay.
-   * Derivation unit tests: deterministic, `refresh` and `access` differ, the nonce and `R0`
-     each change the output, the output is 43-character base64url.
-   * No audit row or captured log line contains a token, nonce or MAC.
+   * Derivation unit tests: deterministic; access and refresh labels differ; the epoch, the
+     nonce and `R0` each change the output; the output is 43-character base64url; a non-43-byte
+     `R0` is not armed; a dropped key cannot be looked up.
+   * Refresh responses (200 and 401) carry `Cache-Control: no-store`.
+   * No audit row or captured log line contains a token, nonce, MAC, key or hash.
 
 **Agent 07 (desktop), required with or without the window:**
 * Keep the single flight and persist-before-use (`set_tokens` stores the refresh token before the
   pair is used). Pin both with tests.
 * Give `POST /v1/auth/refresh` its own timeout: connect 5 s, total 10 s, not the 60 s default.
-* On a transport error, timeout, 5xx or 429, retry with the **same** refresh token at most twice
-  (after about 1 s and 4 s). Stop 30 s after the first send (`REFRESH_RETRY_BUDGET`, below G).
-  After that keep the token and show "offline", not "signed out".
+* On a transport error, timeout, **408**, 5xx or 429, retry with the **same** refresh token at
+  most twice (after about 1 s and 4 s). Stop 30 s after the first send (`REFRESH_RETRY_BUDGET`,
+  at most the smallest allowed G). After that keep the token and show "offline", not
+  "signed out".
 * 401 means signed out (as today) and is never retried.
 * If storing a received pair fails, keep using it in memory, log, and retry the store at the next
-  refresh. Never go back to the old token while a newer pair is held.
-* Test: a mock API that rotates but drops the first response. The retry must get the same pair
-  and the session must survive.
+  refresh. Never go back to the old token while a newer pair is held (present-day fix D17-09,
+  T2.49).
+* Test: a mock API that rotates but drops the first response (and one that answers 408 after
+  rotating). The retry must get the same pair and the session must survive.
 
 **Agent 09 (admin):**
-* The same retry budget (`AbortController`, 10 s per attempt, 30 s total) and 401 handling.
-* Recommended: share a rotated pair with tabs that hold the same refresh token over a
-  `BroadcastChannel`. The window covers a duplicated tab only once, because of rule (f), so
-  without this a duplicated tab signs both tabs out at the second rotation (about 15 min).
+* The same retry budget (`AbortController`, 10 s per attempt, 30 s total), the same retry set
+  including **408**, and 401 handling.
+* Duplicated tabs: because of (g), the window does **not** cover a duplicated tab whose sibling
+  has already used `A1` (the normal case), so only cross-tab coordination fixes it. Recommended:
+  * Single-flight refreshes across tabs with Web Locks (`navigator.locks.request`), lock name
+    = hex `SHA-256` of the current refresh token.
+  * Share the rotated pair over a `BroadcastChannel` as `{ for: SHA-256(old refresh token),
+    pair }`. Only a tab whose current refresh token hashes to `for` adopts it, so a tab signed
+    in as another admin never does. Never send the old token itself.
+  * A tab that acquires the lock and finds its token already superseded by a broadcast pair
+    uses that pair instead of refreshing.
+  * Without this, a duplicated tab behaves as today (the second refresh signs both out).
+
+**Agent 13 (deploy runbook, RC-9):**
+* State that the window is meaningful only when client-IP resolution is right. Under Caddy or
+  Fly, legacy `CSL_TRUST_PROXY=1` is correct. With Cloudflare or any extra edge, set
+  `CSL_TRUSTED_PROXIES` to the edge ranges plus `CSL_CLIENT_IP_HEADER`, and lock the origin to
+  the edge.
+* Gate: verify once per deployment that an audit row shows the operator's real public IP before
+  setting `CSL_REFRESH_GRACE_S` (recommended 60) in production. Until verified, ship with
+  `CSL_REFRESH_GRACE_S=0`. Re-verify after any change of proxy or edge.
+* Deploys and restarts drop the key ring: expect a short `key_unavailable` blip in the counters.
+
+**Agent 11:** update the SECURITY.md rows (status "planned") to the residual and threats above
+(`access_used`, `not_armed`, `key_unavailable`, the misconfigured-proxy gap and the gate), and
+re-verify them against the implementation.

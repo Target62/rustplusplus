@@ -518,3 +518,100 @@ export interface MonitoringStorageHealth {
 2. Agent 08: ADR-0016 phase 1, so ops can use `curl` to replace the weekly staff re-login.
    Then ADR-0017 together with Agent 07's client retry rules.
 3. Agent 09: the credentials page. Agent 13: the runbook switch.
+
+## 2026-12-07 — T2.47 ADR-0017 amendment after the Agent 11 design review (RC-1..RC-10)
+
+### Tasks completed
+* Amended ADR-0017 in place with all required changes of
+  `docs/reviews/adr-0017-design-review-2026-12-07.md`, per the binding lead decision
+  (RC-1 accepted, RC-2..RC-10 accepted, "supersede" kept as the documented rejected alternative).
+  Status line: "Accepted (amended after Agent 11 review T2.45; lead approved for implementation
+  2026-12-07)".
+  * RC-1: `K_e` is a random in-memory key ring (current + previous, rotated every G, each key
+    ≤ 2G, zeroized, never persisted or derived from `CSL_SECRET_KEY`); epoch id stored on the
+    row; `key_unavailable` on restart or another instance. The `CSL_SECRET_KEY` derivation is
+    now listed as a rejected alternative (D17-01).
+  * RC-2: condition (g) (`access_tokens.first_used_at IS NULL`), reason `access_used`.
+  * RC-3: window armed only on a global-unicast, non-proxy address; reason `not_armed`;
+    `CSL_REFRESH_GRACE_ALLOW_LOCAL_IP`.
+  * RC-4: synchronous erasure on rotate of the successor and on every revocation path; `prune`
+    as backstop; the "≤ about 11 min" claim removed.
+  * RC-5: new Decision 6 with the lock order and the fresh family read.
+  * RC-6: audit once per token, counters, `no-store`.
+  * RC-7: `"csl/refresh-successor/v2" ‖ 0x00 ‖ label ‖ epoch_be64 ‖ N ‖ R0`, one-byte labels,
+    43-byte `R0`, constant-time compare.
+  * RC-8: shared-address and multi-instance threat text; D17-01/D17-03 threat corrections.
+  * RC-9: `CSL_REFRESH_GRACE_S` 0 or 30..=120 and below the access TTL, **default 0**, runbook
+    gate.
+  * RC-10: 408 in the desktop and admin retry sets; admin cross-tab Web Locks + `BroadcastChannel`
+    keyed by SHA-256 of the old refresh token, never carrying it.
+  * Checklists for Agents 08, 07, 09, 13 and a note for Agent 11 rewritten; a separate list of
+    present-day fixes independent of the window (D17-04 (i), D17-11 → T2.48; D17-09 → T2.49).
+* API.md: refresh row rewritten (default off, arming, (g), restart behaviour, 408 retry,
+  `no-store` being added in T2.48); device-token row notes `no-store` (T2.48).
+* DECISIONS.md ADR-0010: "Amended by ADR-0017" cross-reference note. ARCHITECTURE.md: the planned
+  ADR-0017 bullet updated to the ephemeral key ring and the default-off gate.
+* No contract change: `csl-contracts` untouched, no wire change (ADR-0003).
+
+### Design details I had to add beyond the review text (please confirm, lead / Agent 11)
+1. **`successor_armed boolean NOT NULL DEFAULT false`** column. Without it the server cannot
+   tell `not_armed` (never armed) from `no_nonce` (armed, nonce erased), because both leave the
+   three columns NULL. The all-or-none CHECK also requires `successor_armed` when the columns
+   are set.
+2. **Epoch id is a random 63-bit value**, not a counter: a counter restarting at 0 after a
+   restart (or on a second instance) would match a stored epoch and give `derivation_mismatch`
+   instead of `key_unavailable`.
+3. **Reason evaluation order** (a), (b), not_armed, no_nonce, key_unavailable, (c), (f), (e), (g):
+   `key_unavailable` must precede `ip_mismatch` because the IP MAC is keyed by `K_e`.
+4. **Lock order made deadlock-free.** As literally written in RC-4/RC-5, two cycles exist:
+   (i) a replay holding `R0` then the family row (from `clamp_staff_family`'s UPDATE) and waiting
+   for `R1 FOR SHARE`, against a rotation of `R1` holding `R1` and waiting for the family row;
+   (ii) erasure of the predecessor or of all family tokens, which locks against chain order.
+   The ADR now says: lock the successor `FOR SHARE` *before* the family row, and every erasure
+   selects its rows `FOR UPDATE SKIP LOCKED` (skipped rows fall to a later revocation, `prune`
+   and the 2G key expiry). A test runs both orders repeatedly.
+5. **Cost of (g), documented as a threat row:** a stale duplicate processed by the server after
+   the client's retry succeeded and `A1` was used (a request stalled 10–30 s inside the server)
+   now revokes, which is today's behaviour. Rare with the client rules, but it is a narrowing of
+   the idempotency the first version had.
+6. **Admin duplicated tabs:** with (g) the window practically never covers a duplicated tab
+   (the sibling uses `A1` at once), so Web Locks + `BroadcastChannel` are the only fix. Kept as
+   "recommended" per RC-10's wording; the lead may want to make it a task.
+7. IP MAC input `"csl/refresh-ip/v2" ‖ 0x00 ‖ bucket` (domain-separated from the token labels).
+
+### Commits
+* `ddeb7d0` docs: amend ADR-0017 with Agent 11 review changes RC-1..RC-10 (T2.47)
+* (this report) docs: T2.47 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0010 note, ADR-0017 rewritten in place), `API.md` (auth rows),
+  `ARCHITECTURE.md` (planned ADR-0017 bullet), `docs/agents/AGENT-01-architecture.md`.
+
+### Tests
+* `cargo fmt --all --check`: clean (no output). Docs-only change otherwise; no code touched.
+
+### Outstanding issues
+* The six-item "design details" list above needs confirmation; Agent 11 may want to re-read
+  Decision 6 (lock order) before Agent 08 starts.
+* API.md marks `no-store` on `POST /v1/auth/device/token` as "being added, T2.48": the lead's
+  D17-11 item says "token responses"; if T2.48 covers only `/v1/auth/refresh`, tell me and I
+  will narrow the device-token row.
+
+### Dependencies on other agents
+* **Agent 08:** T2.48 present-day fixes (fresh family read after the row lock; `no-store` on
+  refresh 200/401 and device-token responses). The window itself per the ADR-0017 checklist,
+  with `CSL_REFRESH_GRACE_S` defaulting to 0.
+* **Agent 07:** T2.49 `set_tokens` fix (adopt the new pair in memory on store failure); the
+  refresh timeout/retry rules including 408.
+* **Agent 09:** retry set including 408; cross-tab Web Locks + `BroadcastChannel` keyed by
+  SHA-256 of the old refresh token.
+* **Agent 13:** runbook section and gate (verify the real client IP in an audit row per
+  deployment before setting `CSL_REFRESH_GRACE_S`; ship 0 until then); `.env.example` comments.
+* **Agent 11:** update the SECURITY.md ADR-0017 rows to the amended residual and threats.
+* **Lead:** TASKS/PROGRESS/CHANGELOG entries for T2.47; confirm the design details above.
+
+### Recommended next steps
+1. Lead merges this; Agent 08 lands T2.48 and Agent 07 T2.49 now (independent of the window).
+2. Agent 11 skims Decision 6 and the reason order; then Agent 08 implements the window behind
+   `CSL_REFRESH_GRACE_S=0`, together with Agent 07/09 client rules.
+3. Agent 13 writes the runbook gate before any deployment turns G on.
