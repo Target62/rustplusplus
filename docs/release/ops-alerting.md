@@ -158,6 +158,16 @@ are described in `infra/deploy/README.md`, section "Refresh retry window (ADR-00
 sustained `access_used`, `successor_used` or `derivation_mismatch` reuse; a rise in `ip_mismatch`
 means turn the window off.
 
+## Cluster guard (ADR-0018 phase 0)
+
+Each API instance keeps a dedicated session connection that holds advisory locks. Log-based
+alerts, matched on the literal text (logs come from `services/api/src/cluster.rs`):
+
+| Log (level) | Meaning | Action |
+|---|---|---|
+| `another csl-api instance in single mode uses this database; realtime, rate limits and highlights are wrong; see ADR-0018` (error, repeated every 60 s while it lasts) | Two single-mode API instances share one database. Realtime fan-out, rate limits and highlight engines are split between them. **Page.** | Stop the extra instance (old container, overlapping deploy, stray dev instance). Do not "fix" it with `CSL_CLUSTER_MODE=postgres`: that mode refuses to start until ADR-0018 phases 1-2 ship. The error stops within a minute of the second instance going away. |
+| `cluster guard connection failed; serving is unaffected, retrying` (warn) | The guard connection dropped or timed out and is retrying with backoff. Informational: serving is unaffected. | None unless it persists for hours (check `CSL_DATABASE_SESSION_URL` is a direct or session-mode connection and `max_connections` leaves room, README "Connection sizing"). |
+
 ## Out of scope
 
 No Prometheus, Grafana or alert manager. If one is introduced later, the same fields should be
