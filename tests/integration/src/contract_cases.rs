@@ -287,6 +287,18 @@ pub fn sample_recorder_status() -> RecorderStatus {
             },
         ],
         game_audio_mode: Some(GameAudioMode::ProcessLoopback),
+        encode_latency_histogram: None,
+    }
+}
+
+/// P-H4 (T2.32): a plausible encode latency distribution (1440p240 on AMF).
+pub fn sample_latency_histogram() -> LatencyHistogram {
+    LatencyHistogram {
+        p50_us: 2_100,
+        p95_us: 3_800,
+        p99_us: 5_200,
+        max_us: 9_750,
+        samples: 2_398,
     }
 }
 
@@ -835,6 +847,18 @@ pub fn all_cases() -> Vec<Case> {
             ..sample_recorder_status()
         },
     ));
+    // P-H4 (T2.32): per-frame encode latency percentiles over the rolling window.
+    c.push(case(
+        "recorder/latency_histogram",
+        sample_latency_histogram(),
+    ));
+    c.push(case(
+        "recorder/status_encode_latency_histogram",
+        RecorderStatus {
+            encode_latency_histogram: Some(sample_latency_histogram()),
+            ..sample_recorder_status()
+        },
+    ));
     c.push(case(
         "recorder/audio_source_status",
         sample_recorder_status().audio.remove(0),
@@ -1163,6 +1187,7 @@ pub fn all_cases() -> Vec<Case> {
             sha256_verification: Sha256Verification::Verified,
             quarantined_at: None,
             contains_private_audio: false,
+            file_audio_check: None,
         },
     ));
     let mut quarantined = uploaded;
@@ -1183,8 +1208,66 @@ pub fn all_cases() -> Vec<Case> {
             sha256_verification: Sha256Verification::Mismatch,
             quarantined_at: Some(T0 + 600_000),
             contains_private_audio: false,
+            file_audio_check: None,
         },
     ));
+    // SEC-305 (T2.32): the server's own file check (staff-only). Declared game-only, but the
+    // file's Mix carries voice: found, understated, effective flag private.
+    let mut understated = meta.clone();
+    understated.local_path = None;
+    understated.upload = UploadStatus::Uploaded {
+        uploaded_at: T0 + 120_000,
+    };
+    let understated_check =
+        FileAudioCheck::from_audio_track_names(false, ["Mix (Game + Voice)", "Game"]);
+    c.push(case(
+        "api/admin_clip_item_file_audio_understated",
+        AdminClipItem {
+            clip: understated,
+            owner_steam_id: STEAM_A,
+            owner_display_name: "Alpha_Ace".into(),
+            verified: true,
+            review_status: ReviewStatus::Pending,
+            review_note: None,
+            assigned_editor: None,
+            tournament_name: Some("CSL Winter Cup".into()),
+            thumbnail_url: None,
+            assigned_editor_name: None,
+            sha256_verification: Sha256Verification::Verified,
+            quarantined_at: None,
+            contains_private_audio: FileAudioCheck::effective_contains_private_audio(
+                false,
+                Some(&understated_check),
+            ),
+            file_audio_check: Some(understated_check.clone()),
+        },
+    ));
+    c.push(case(
+        "api/file_audio_check_checked_understated",
+        understated_check,
+    ));
+    c.push(case(
+        "api/file_audio_check_checked_clean",
+        FileAudioCheck::from_audio_track_names(false, ["Mix (Game)", "Game"]),
+    ));
+    c.push(case(
+        "api/file_audio_check_checked_unrecognised",
+        FileAudioCheck::from_audio_track_names(true, ["SoundHandler"]),
+    ));
+    c.push(case(
+        "api/file_audio_check_beyond_scan_limit",
+        FileAudioCheck::unreadable(FileAudioCheckOutcome::BeyondScanLimit),
+    ));
+    for (n, v) in [
+        ("checked", FileAudioCheckOutcome::Checked),
+        ("beyond_scan_limit", FileAudioCheckOutcome::BeyondScanLimit),
+        ("no_moov", FileAudioCheckOutcome::NoMoov),
+        ("truncated", FileAudioCheckOutcome::Truncated),
+        ("malformed", FileAudioCheckOutcome::Malformed),
+        ("unknown", FileAudioCheckOutcome::Unknown),
+    ] {
+        c.push(case(&format!("api/file_audio_check_outcome_{n}"), v));
+    }
     for (n, v) in [
         ("pending", Sha256Verification::Pending),
         ("verified", Sha256Verification::Verified),
