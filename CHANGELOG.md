@@ -43,6 +43,11 @@ hardware (see PROGRESS.md).
 - API: ADR-0018 phase 1b, inactive in `single` mode: revocations, quarantine notices and
   ingest announcements cross instances through the bus (outbox with `event_matches`); a listener
   outage of 30 s with a healthy peer ends live sessions once so clients reconnect elsewhere.
+- API: ADR-0018 phase 2. `CSL_CLUSTER_MODE=postgres` now starts: leader election over a
+  dedicated session with lease checks and fenced writes; the highlight engine and maintenance jobs
+  run on the leader only; `GET /v1/admin/storage` and `/v1/monitor/storage` carry an optional
+  `cluster` object in that mode (absent in `single` mode). Running more than one instance is not
+  supported yet: the deploy files keep exactly one machine until phase 3.
 - Desktop: the voice apps setting explains that up to 4 apps are recorded and a game launcher
   never is. Recorder: the "audio feed stopped" log line carries wake-ups/s, emission lateness,
   limiter counts and voice input counts.
