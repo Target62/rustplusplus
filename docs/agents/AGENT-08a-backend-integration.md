@@ -1886,3 +1886,25 @@ Commits `api: fix R105-0x ...` (one per item).
 
 ### Recommended next steps
 Phase 3 review items R105-07..09; decide R94-13.
+
+## 2026-12-07 - T2.109 (deterministic log assertion, fenced row-error test)
+
+Cause: `a_class_23_error_of_the_highlight_insert_is_skipped_logged_and_counted` captured logs with a
+thread-default subscriber (`set_default`). With parallel tests in the binary, per-callsite interest
+caching (computed against whichever dispatchers exist at first registration) can leave the callsite
+disabled for a later thread-default subscriber, so the line was occasionally missing.
+
+Fix (`services/api/tests/adr0018_phase2b_fenced.rs`): added `global_logs()`, a process-wide capture
+(global default subscriber installed once via `OnceLock`), so the callsite is always enabled. The test
+selects its line by `"highlight insert rejected"` plus its unique row id (the buffer is shared with
+parallel tests), still asserts server id and `23503` on that line, and the no-title / no-owner-id
+check still runs over the whole captured text. The counter and role assertions are unchanged.
+
+Other ADR-0018 files (`phase0`, `phase1a`, `phase2a`, `phase2b`, and the two other tests in the
+fenced file) use the same `set_default` pattern. They were not changed: they contain absence
+assertions and a buffer `clear()` that a shared global buffer would make cross-test dependent, and
+none has flaked. Recommended if one does: same `global_logs()` approach keyed on a unique field.
+
+Verification: fmt and clippy (workspace, all targets, -D warnings) clean; `--test
+adr0018_phase2b_fenced` 10/10 runs ok (8 passed each); full-run results below.
+Full `CSL_REQUIRE_S3=1 cargo test -p csl-api` x2 (own moto): 444 passed, 0 failed, 40 binaries, both runs.

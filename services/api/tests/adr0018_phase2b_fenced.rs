@@ -159,6 +159,26 @@ fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
     (buf, guard)
 }
 
+/// One process-wide capture (global default subscriber, installed once). A thread-default
+/// subscriber races callsite-interest caching with parallel tests, so a line can go missing;
+/// a global one never does. Parallel tests share it, so assert on lines keyed on a unique id.
+fn global_logs() -> LogBuf {
+    static BUF: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf = LogBuf::default();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        )
+        .expect("no other global subscriber in this test binary");
+        buf
+    })
+    .clone()
+}
+
 /// A test-only trigger that makes a write fail with `code` when `cond` holds on `NEW`.
 async fn poison(db: &PgPool, table: &str, cond: &str, code: &str) {
     let f = format!("poison_{table}_{}", code.to_lowercase());
@@ -195,7 +215,7 @@ async fn idle_in_transaction(db: &PgPool) -> i64 {
 #[tokio::test]
 async fn a_class_23_error_of_the_highlight_insert_is_skipped_logged_and_counted() {
     let app = pg_app().await;
-    let (logs, _g) = capture_logs();
+    let logs = global_logs();
     let a = Node::plain(&app.state, fast(&app)).await;
     holds_both(&a.status).await;
     let s = a.status.clone();
@@ -210,12 +230,13 @@ async fn a_class_23_error_of_the_highlight_insert_is_skipped_logged_and_counted(
     );
     assert!(s.holds(Role::Engine) && s.holds(Role::Maintenance));
     assert_eq!(idle_in_transaction(&app.db).await, 0, "rolled back");
+    // The buffer is shared with parallel tests: pick this test's line by its unique row id.
     let text = logs.text();
     let line = text
         .lines()
-        .find(|l| l.contains("highlight insert rejected"))
-        .expect("one error line");
-    assert!(line.contains(&id.to_string()) && line.contains(&server.to_string()));
+        .find(|l| l.contains("highlight insert rejected") && l.contains(&id.to_string()))
+        .unwrap_or_else(|| panic!("one error line for {id}; log:\n{text}"));
+    assert!(line.contains(&server.to_string()));
     assert!(line.contains("23503"));
     assert!(
         !text.contains(TITLE) && !text.contains(&owner.to_string()),
