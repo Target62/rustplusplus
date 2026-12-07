@@ -12,7 +12,7 @@
 use crate::auth::{Auth, http_client};
 use crate::contracts_ext::{
     AudioDeviceInfo, AuthEvent, ClipThumbnail, CommandError, EncoderInfo, ErrorCode, ExportResult,
-    FeedItem, FirstRunState, RecorderHealth, RecorderProcessState, UpdateClipRequest,
+    FeedItem, FirstRunState, RecorderHealth, RecorderProcessState, UpdateClipRequest, UploadDetail,
 };
 use crate::hub::{StatusHub, UiSink, idle_recorder_status, notice};
 use crate::library::{Library, PendingClip, SavedFile, clip_from_saved};
@@ -717,6 +717,10 @@ impl Core {
         self.uploads.pause(id).await
     }
 
+    pub fn upload_details(&self) -> Vec<UploadDetail> {
+        self.uploads.details()
+    }
+
     // ------------------------------------------------------------------ account
 
     pub async fn sign_in(&self) -> CmdResult<DeviceAuthStart> {
@@ -992,8 +996,23 @@ impl RealtimeHandler for Core {
             }
             // ADR-0012: kill-feed events are not shown to players.
             ServerMessage::FeedEvent { .. } => {}
+            ServerMessage::ClipQuarantined { clip_id, reason } => {
+                self.uploads.on_quarantined(clip_id, &reason);
+            }
             _ => {}
         }
+    }
+
+    /// F-31: logout elsewhere, refresh-token reuse, a role change or account deletion ends this
+    /// session at once. The account is already signed out (status `signed_in: false` follows);
+    /// say why, once.
+    fn session_revoked(&self) {
+        self.sink.notice(&notice(
+            NoticeLevel::Warning,
+            "Logged out",
+            "CSL Capture cloud ended this session (you logged out elsewhere or your account \
+             changed). Your clips stay on this PC. Login with Steam to continue.",
+        ));
     }
 }
 
@@ -1416,6 +1435,86 @@ mod tests {
         assert!(!core.first_run().privacy_acknowledged);
         core.complete_first_run().unwrap();
         assert!(core.first_run().privacy_acknowledged);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quarantined_clip_fails_for_good_and_the_player_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, sink) = core_without_recorder(dir.path()).await;
+        let mut clip = crate::library::tests::clip("Team wipe at outpost", 1);
+        clip.upload = csl_contracts::clip::UploadStatus::Uploaded { uploaded_at: 5 };
+        core.library.upsert(&clip).unwrap();
+        sink.take();
+
+        let (out, _rx) = mpsc::unbounded_channel();
+        core.message(
+            ServerMessage::ClipQuarantined {
+                clip_id: clip.id,
+                reason: "sha256_mismatch".into(),
+            },
+            &out,
+        );
+        let stored = core.library.require(clip.id).unwrap();
+        assert!(
+            matches!(
+                &stored.upload,
+                csl_contracts::clip::UploadStatus::Failed { error, retryable: false }
+                    if error.ends_with("(reason: quarantined)")
+            ),
+            "{:?}",
+            stored.upload
+        );
+        let evs = sink.take();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::ClipUpdated(c) if c.id == clip.id))
+        );
+        assert!(
+            evs.iter().any(|e| matches!(e, Ev::Detail(d)
+            if d.clip_id == clip.id && d.reason.as_deref() == Some("quarantined") && !d.retryable))
+        );
+        assert!(evs.iter().any(|e| matches!(e, Ev::Notice(n)
+            if n.title == "Upload rejected" && n.body.contains("Team wipe at outpost"))));
+        assert_eq!(
+            core.upload_details()
+                .iter()
+                .filter(|d| d.clip_id == clip.id)
+                .count(),
+            1
+        );
+
+        // No retry, manual or automatic: the reason is stored with the clip (survives restarts).
+        let err = core.upload_clip(clip.id).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("will not be uploaded again"),
+            "{err:?}"
+        );
+
+        // A clip this PC does not know (e.g. linked to another upload) is ignored.
+        core.message(
+            ServerMessage::ClipQuarantined {
+                clip_id: ClipId::new(),
+                reason: "sha256_mismatch".into(),
+            },
+            &out,
+        );
+        assert!(sink.take().is_empty());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revoked_session_is_explained_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, sink) = core_without_recorder(dir.path()).await;
+        sink.take();
+        RealtimeHandler::session_revoked(core.as_ref());
+        let evs = sink.take();
+        assert!(
+            matches!(&evs[..], [Ev::Notice(n)] if n.title == "Logged out" && n.body.contains("Login with Steam")),
+            "{evs:?}"
+        );
         core.shutdown().await;
     }
 }

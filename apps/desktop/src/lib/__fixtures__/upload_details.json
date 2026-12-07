@@ -1,0 +1,18 @@
+[
+  {
+    "clip_id": "0193a5f0-0000-7005-8000-000000000003",
+    "http_status": null,
+    "reason": null,
+    "retry_after_at": null,
+    "retryable": false,
+    "waiting_for_capacity": true
+  },
+  {
+    "clip_id": "0193a5f0-0000-7005-8000-00000000000c",
+    "http_status": null,
+    "reason": "quarantined",
+    "retry_after_at": null,
+    "retryable": false,
+    "waiting_for_capacity": false
+  }
+]

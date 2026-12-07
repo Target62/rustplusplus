@@ -10,7 +10,7 @@
 use csl_capture_desktop_lib::contracts_ext::{
     AppInfo, AudioDeviceInfo, AudioDeviceKind, AuthEvent, CommandError, EncoderInfo, EncoderVendor,
     ErrorCode, ExportResult, FeedItem, FieldError, FirstRunState, RecorderHealth,
-    RecorderProcessState,
+    RecorderProcessState, UploadDetail,
 };
 use csl_contracts::api::{CslAccountLink, DeviceAuthStart, Me, Role};
 use csl_contracts::clip::{
@@ -28,6 +28,10 @@ use csl_contracts::settings::AppSettings;
 use csl_contracts::telemetry::{Region, TeamFormat};
 use serde_json::{Value, to_value};
 use uuid::Uuid;
+
+/// What the core stores for a quarantined clip (`uploads::quarantine_error("sha256_mismatch")`).
+const QUARANTINED_ERROR: &str =
+    "clip quarantined by CSL Capture cloud: sha256_mismatch (reason: quarantined)";
 
 /// 2026-12-06T18:40:00Z
 const NOW_MS: i64 = 1_796_582_400_000;
@@ -335,7 +339,11 @@ fn specs() -> Vec<Spec> {
             kinds: vec![K::LongShot { distance_m: 168.0 }],
             score: Some(44.0),
             ctx: Some(b(4)),
-            upload: UploadStatus::NotUploaded,
+            // F-41: the server's sha256 check failed after the upload (`clip_quarantined`).
+            upload: UploadStatus::Failed {
+                error: QUARANTINED_ERROR.into(),
+                retryable: false,
+            },
             favorite: false,
             tags: &[],
             fps: 120.0,
@@ -646,6 +654,21 @@ pub fn all() -> Vec<(&'static str, Value)> {
                 })
                 .collect::<Vec<_>>(),
             )),
+        ),
+        (
+            "upload_details",
+            to(to_value(vec![
+                // Queued, but the server is at upload capacity (F-35): a wait, not a failure.
+                UploadDetail {
+                    waiting_for_capacity: true,
+                    ..UploadDetail::idle(clips[2].id)
+                },
+                // Quarantined after upload (F-41).
+                UploadDetail {
+                    reason: Some("quarantined".into()),
+                    ..UploadDetail::idle(clips[11].id)
+                },
+            ])),
         ),
         ("highlight", to(to_value(first.highlight.clone()))),
         ("live_match", to(to_value(live_match()))),

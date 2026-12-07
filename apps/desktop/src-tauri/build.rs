@@ -29,6 +29,7 @@ const COMMANDS: &[&str] = &[
     "upload_clip",
     "cancel_upload",
     "pause_upload",
+    "get_upload_details",
     "sign_in",
     "sign_out",
     "get_me",

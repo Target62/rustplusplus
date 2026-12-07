@@ -30,6 +30,7 @@
     "allow-upload-clip",
     "allow-cancel-upload",
     "allow-pause-upload",
+    "allow-get-upload-details",
     "allow-sign-in",
     "allow-sign-out",
     "allow-get-me",

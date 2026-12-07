@@ -60,6 +60,7 @@ fn fixtures_round_trip_through_rust_types() {
             "command_errors" => round_trip::<Vec<CommandError>>(&value),
             "feed_items" => round_trip::<Vec<FeedItem>>(&value),
             "app_info" => round_trip::<AppInfo>(&value),
+            "upload_details" => round_trip::<Vec<UploadDetail>>(&value),
             _ => {}
         }
     }
@@ -67,7 +68,7 @@ fn fixtures_round_trip_through_rust_types() {
 
 use csl_capture_desktop_lib::contracts_ext::{
     AppInfo, AudioDeviceInfo, AuthEvent, CommandError, EncoderInfo, ExportResult, FeedItem,
-    FirstRunState, RecorderHealth,
+    FirstRunState, RecorderHealth, UploadDetail,
 };
 
 fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(value: &serde_json::Value) {
