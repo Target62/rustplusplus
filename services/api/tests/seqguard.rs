@@ -106,3 +106,59 @@ async fn concurrent_batches_record_each_seq_exactly_once() {
     }
     assert_eq!(total, 40, "every seq is fresh for exactly one racer");
 }
+
+/// T2.15 (m-1): the batched guard gives, seq for seq, what the in-memory guard gives when fed
+/// the same seqs one by one (random batch sizes, in-batch repeats, too-old and far-ahead seqs).
+#[tokio::test]
+async fn batched_guard_matches_the_in_memory_guard() {
+    let app = TestApp::spawn().await;
+    let mem = InMemorySeqGuard::new();
+    let (a, b) = (ServerId::new(), ServerId::new());
+    let mut rng = Lcg(7);
+    let mut high = [1_000u64, 5_000];
+    for step in 0..300 {
+        let which = (rng.next() % 2) as usize;
+        let server = [a, b][which];
+        let len = 1 + (rng.next() % 40) as usize;
+        let mut seqs = Vec::with_capacity(len);
+        for _ in 0..len {
+            let seq = match rng.next() % 12 {
+                0 => {
+                    high[which] += rng.next() % 3_000;
+                    high[which]
+                }
+                1 => high[which].saturating_sub(WINDOW + rng.next() % 50),
+                2 if !seqs.is_empty() => seqs[(rng.next() as usize) % seqs.len()],
+                3 => {
+                    high[which] += 1;
+                    high[which]
+                }
+                _ => high[which].saturating_sub(rng.next() % (WINDOW + 20)),
+            }
+            .max(1);
+            seqs.push(seq);
+        }
+        // The ingest path sorts by seq; exercise both sorted and arbitrary order.
+        if step % 2 == 0 {
+            seqs.sort_unstable();
+        }
+        let expected: Vec<_> = seqs
+            .iter()
+            .map(|s| mem.check_and_record(server, *s))
+            .collect();
+        let mut tx = app.db.begin().await.unwrap();
+        let got = csl_api::seqguard::check_and_record_batch(&mut tx, server, 1, &seqs)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(got, expected, "step {step}: server {which} seqs {seqs:?}");
+    }
+    // An empty batch touches nothing.
+    let mut conn = app.db.acquire().await.unwrap();
+    assert!(
+        csl_api::seqguard::check_and_record_batch(&mut conn, ServerId::new(), 1, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

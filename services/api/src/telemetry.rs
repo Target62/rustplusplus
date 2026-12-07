@@ -27,7 +27,7 @@ use csl_telemetry::batch::BatchLimits;
 use csl_telemetry::ingest::{Headers, IngestError, verify_request_with};
 use csl_telemetry::replay::{SeqGuardError, SeqOutcome};
 use sqlx::{Postgres, Row, Transaction};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 /// What a persisted batch changed; drives realtime publication.
@@ -46,13 +46,6 @@ pub struct IngestOutcome {
     pub ended: Vec<(Uuid, Option<String>)>,
     /// Backend match id per accepted event (parallel to `accepted`).
     pub event_matches: Vec<Option<Uuid>>,
-}
-
-fn tag(kind: &TelemetryEventKind) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|v| v.get("type").and_then(|t| t.as_str().map(str::to_owned)))
-        .unwrap_or_else(|| "unknown".into())
 }
 
 fn involved(kind: &TelemetryEventKind) -> Vec<i64> {
@@ -225,6 +218,15 @@ async fn run_highlights(state: &AppState, server_id: ServerId, outcome: &IngestO
 }
 
 /// Persist a validated batch in one transaction.
+///
+/// T2.15 (review m-1 / perf H1): set-based. Per batch, independent of its size: the seq guard
+/// ([`crate::seqguard::check_and_record_batch`]: state-row lock, one mark update, one `unnest`
+/// insert into the seen set), one lookup of the batch's existing matches, one `unnest` insert of
+/// all fresh events (`ON CONFLICT DO NOTHING RETURNING seq` tells which were new), then the
+/// state changes in `seq` order. Kill/revive `alive` flips are coalesced into one `unnest`
+/// update per run of such events (flushed before any other state change, so ordering against
+/// round starts and roster changes is preserved). Only match/round boundary events still cost
+/// their own statements. Outcomes are identical to the former per-event loop.
 pub async fn persist_batch(
     state: &AppState,
     server_id: Uuid,
@@ -233,82 +235,242 @@ pub async fn persist_batch(
 ) -> Result<IngestOutcome, sqlx::Error> {
     let mut events: Vec<&TelemetryEvent> = batch.events.iter().collect();
     events.sort_by_key(|e| e.seq);
-    let mut tx = state.db.begin().await?;
     let mut out = IngestOutcome::default();
     let received = now_ms();
 
-    for ev in events {
-        if !ev.kind.is_known() {
-            out.ignored += 1;
-            continue;
-        }
-        match crate::seqguard::check_and_record(&mut tx, ServerId(server_id), epoch, ev.seq).await {
-            Ok(SeqOutcome::Fresh) => {}
-            Ok(SeqOutcome::Duplicate) => {
-                out.duplicates += 1;
-                continue;
-            }
-            // Older than the replay window: cannot be told apart from a replay -> not stored.
-            Err(SeqGuardError::TooOld { .. }) => {
+    // Unknown kinds (newer plugin) are not stored and do not touch the replay guard (C-4).
+    let known: Vec<&TelemetryEvent> = events
+        .into_iter()
+        .filter(|ev| {
+            let k = ev.kind.is_known();
+            if !k {
                 out.ignored += 1;
-                continue;
             }
+            k
+        })
+        .collect();
+    if known.is_empty() {
+        return Ok(out);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let seqs: Vec<u64> = known.iter().map(|e| e.seq).collect();
+    let outcomes =
+        crate::seqguard::check_and_record_batch(&mut tx, ServerId(server_id), epoch, &seqs)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    let mut fresh: Vec<&TelemetryEvent> = Vec::with_capacity(known.len());
+    for (ev, outcome) in known.into_iter().zip(outcomes) {
+        match outcome {
+            Ok(SeqOutcome::Fresh) => fresh.push(ev),
+            Ok(SeqOutcome::Duplicate) => out.duplicates += 1,
+            // Older than the replay window: cannot be told apart from a replay -> not stored.
+            Err(SeqGuardError::TooOld { .. }) => out.ignored += 1,
             Err(SeqGuardError::Storage(e)) => return Err(sqlx::Error::Protocol(e)),
         }
-        let mut match_id: Option<Uuid> = None;
-        if let Some(key) = &ev.match_key {
-            match_id = match out.match_ids.get(key) {
-                Some(id) => Some(*id),
-                None => {
-                    let found: Option<Uuid> = sqlx::query_scalar(
-                        "SELECT id FROM matches WHERE server_id = $1 AND match_key = $2",
-                    )
-                    .bind(server_id)
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    found.or_else(|| {
-                        matches!(ev.kind, TelemetryEventKind::MatchStarted { .. })
-                            .then(Uuid::now_v7)
-                    })
-                }
-            };
-        }
-        let seq = i64::try_from(ev.seq).unwrap_or(i64::MAX);
-        let inserted = sqlx::query(
-            "INSERT INTO telemetry_events (server_id, secret_epoch, seq, event_id, occurred_at,
-                received_at, match_id, match_key, round, kind, involved, payload)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-             ON CONFLICT DO NOTHING",
+    }
+    if fresh.is_empty() {
+        tx.commit().await?;
+        return Ok(out);
+    }
+
+    // Matches of this batch that already exist (one query instead of one per event).
+    let keys: Vec<String> = fresh
+        .iter()
+        .filter_map(|e| e.match_key.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let existing: HashMap<String, Uuid> = if keys.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, (String, Uuid)>(
+            "SELECT match_key, id FROM matches WHERE server_id = $1 AND match_key = ANY($2)",
         )
         .bind(server_id)
-        .bind(epoch)
-        .bind(seq)
-        .bind(ev.event_id.0)
-        .bind(ev.occurred_at)
-        .bind(received)
-        .bind(match_id)
-        .bind(&ev.match_key)
-        .bind(ev.round.and_then(|r| i32::try_from(r).ok()))
-        .bind(tag(&ev.kind))
-        .bind(involved(&ev.kind))
-        .bind(serde_json::to_value(ev).unwrap_or_default())
-        .execute(&mut *tx)
+        .bind(&keys)
+        .fetch_all(&mut *tx)
         .await?
-        .rows_affected();
-        if inserted == 0 {
+        .into_iter()
+        .collect()
+    };
+
+    // One bulk insert. Rows are written with the match id known so far (existing matches);
+    // events of a match created by this batch get theirs in the fix-up below.
+    let n = fresh.len();
+    let (mut b_seq, mut b_event, mut b_occ, mut b_match) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    let (mut b_key, mut b_round, mut b_kind, mut b_inv, mut b_payload) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for ev in &fresh {
+        let payload = serde_json::to_value(ev).unwrap_or_default();
+        b_kind.push(
+            payload
+                .get("kind")
+                .and_then(|k| k.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("unknown")
+                .to_owned(),
+        );
+        b_payload.push(payload.to_string());
+        b_seq.push(i64::try_from(ev.seq).unwrap_or(i64::MAX));
+        b_event.push(ev.event_id.0);
+        b_occ.push(ev.occurred_at);
+        b_match.push(ev.match_key.as_ref().and_then(|k| existing.get(k).copied()));
+        b_key.push(ev.match_key.clone());
+        b_round.push(ev.round.and_then(|r| i32::try_from(r).ok()));
+        b_inv.push(pg_bigint_array(&involved(&ev.kind)));
+    }
+    let inserted: HashSet<i64> = sqlx::query_scalar(
+        "INSERT INTO telemetry_events (server_id, secret_epoch, seq, event_id, occurred_at,
+            received_at, match_id, match_key, round, kind, involved, payload)
+         SELECT $1, $2, u.seq, u.event_id, u.occurred_at, $3, u.match_id, u.match_key, u.round,
+                u.kind, u.involved::bigint[], u.payload::jsonb
+         FROM unnest($4::bigint[], $5::uuid[], $6::bigint[], $7::uuid[], $8::text[], $9::int[],
+                     $10::text[], $11::text[], $12::text[])
+              AS u(seq, event_id, occurred_at, match_id, match_key, round, kind, involved, payload)
+         ON CONFLICT DO NOTHING
+         RETURNING seq",
+    )
+    .bind(server_id)
+    .bind(epoch)
+    .bind(received)
+    .bind(&b_seq)
+    .bind(&b_event)
+    .bind(&b_occ)
+    .bind(&b_match)
+    .bind(&b_key)
+    .bind(&b_round)
+    .bind(&b_kind)
+    .bind(&b_inv)
+    .bind(&b_payload)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut alive = AliveUpdates::default();
+    let mut fixups: (Vec<i64>, Vec<Uuid>) = (Vec::new(), Vec::new());
+    for (i, ev) in fresh.into_iter().enumerate() {
+        if !inserted.contains(&b_seq[i]) {
+            // Same event id already stored under another seq (a plugin resend).
             out.duplicates += 1;
             continue;
         }
-        let resolved = apply_state(&mut tx, server_id, ev, match_id, &mut out).await?;
+        let match_id: Option<Uuid> = ev.match_key.as_ref().and_then(|key| {
+            out.match_ids
+                .get(key)
+                .or_else(|| existing.get(key))
+                .copied()
+                .or_else(|| {
+                    matches!(ev.kind, TelemetryEventKind::MatchStarted { .. }).then(Uuid::now_v7)
+                })
+        });
+        if let (Some(id), None) = (match_id, b_match[i]) {
+            fixups.0.push(b_seq[i]);
+            fixups.1.push(id);
+        }
+        let resolved = match &ev.kind {
+            TelemetryEventKind::PlayerKilled { victim, .. } => {
+                if let Some(id) = match_id {
+                    alive.set(id, victim.0, false);
+                    out.touched.insert(id);
+                }
+                match_id
+            }
+            TelemetryEventKind::PlayerRevived { player, .. } => {
+                if let Some(id) = match_id {
+                    alive.set(id, player.0, true);
+                    out.touched.insert(id);
+                }
+                match_id
+            }
+            _ => {
+                alive.flush(&mut tx).await?;
+                apply_state(&mut tx, server_id, ev, match_id, &mut out).await?
+            }
+        };
         if let (Some(key), Some(id)) = (&ev.match_key, resolved) {
             out.match_ids.insert(key.clone(), id);
         }
         out.event_matches.push(resolved);
         out.accepted.push(ev.clone());
     }
+    alive.flush(&mut tx).await?;
+    if !fixups.0.is_empty() {
+        sqlx::query(
+            "UPDATE telemetry_events t SET match_id = u.match_id
+             FROM unnest($3::bigint[], $4::uuid[]) AS u(seq, match_id)
+             WHERE t.server_id = $1 AND t.secret_epoch = $2 AND t.seq = u.seq",
+        )
+        .bind(server_id)
+        .bind(epoch)
+        .bind(&fixups.0)
+        .bind(&fixups.1)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(out)
+}
+
+/// Postgres array literal of SteamID64s (`{1,2}`), cast to `bigint[]` in SQL. `unnest` cannot
+/// take a ragged 2-D array, so each row's array travels as text.
+fn pg_bigint_array(ids: &[i64]) -> String {
+    let inner: Vec<String> = ids.iter().map(i64::to_string).collect();
+    format!("{{{}}}", inner.join(","))
+}
+
+/// Pending `match_players.alive` changes of a run of kill/revive events; the last change of a
+/// player wins, exactly as if applied one by one.
+#[derive(Default)]
+struct AliveUpdates {
+    index: HashMap<(Uuid, i64), usize>,
+    matches: Vec<Uuid>,
+    players: Vec<i64>,
+    alive: Vec<bool>,
+}
+
+impl AliveUpdates {
+    fn set(&mut self, match_id: Uuid, steam: u64, alive: bool) {
+        let steam = i64::try_from(steam).unwrap_or(0);
+        match self.index.get(&(match_id, steam)) {
+            Some(&i) => self.alive[i] = alive,
+            None => {
+                self.index.insert((match_id, steam), self.alive.len());
+                self.matches.push(match_id);
+                self.players.push(steam);
+                self.alive.push(alive);
+            }
+        }
+    }
+
+    async fn flush(&mut self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        if self.alive.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE match_players m SET alive = u.alive
+             FROM unnest($1::uuid[], $2::bigint[], $3::bool[]) AS u(match_id, steam_id, alive)
+             WHERE m.match_id = u.match_id AND m.steam_id = u.steam_id",
+        )
+        .bind(&self.matches)
+        .bind(&self.players)
+        .bind(&self.alive)
+        .execute(&mut **tx)
+        .await?;
+        *self = Self::default();
+        Ok(())
+    }
 }
 
 async fn apply_state(
@@ -470,30 +632,6 @@ async fn apply_state(
                 out.touched.insert(id);
             }
         }
-        K::PlayerKilled { victim, .. } => {
-            if let Some(id) = match_id {
-                sqlx::query(
-                    "UPDATE match_players SET alive = false WHERE match_id = $1 AND steam_id = $2",
-                )
-                .bind(id)
-                .bind(i64::try_from(victim.0).unwrap_or(0))
-                .execute(&mut **tx)
-                .await?;
-                out.touched.insert(id);
-            }
-        }
-        K::PlayerRevived { player, .. } => {
-            if let Some(id) = match_id {
-                sqlx::query(
-                    "UPDATE match_players SET alive = true WHERE match_id = $1 AND steam_id = $2",
-                )
-                .bind(id)
-                .bind(i64::try_from(player.0).unwrap_or(0))
-                .execute(&mut **tx)
-                .await?;
-                out.touched.insert(id);
-            }
-        }
         K::TeamEliminated { team_key } => {
             if let Some(id) = match_id {
                 sqlx::query("UPDATE match_teams SET eliminated = true WHERE match_id = $1 AND team_key = $2")
@@ -504,8 +642,11 @@ async fn apply_state(
                 out.touched.insert(id);
             }
         }
-        // `Unknown` never reaches here (filtered in `persist_batch`).
-        K::PlayerDowned { .. }
+        // `Unknown` never reaches here (filtered in `persist_batch`); kills and revives are
+        // coalesced there (`AliveUpdates`).
+        K::PlayerKilled { .. }
+        | K::PlayerRevived { .. }
+        | K::PlayerDowned { .. }
         | K::PlayerConnected { .. }
         | K::PlayerDisconnected { .. }
         | K::Unknown => {}

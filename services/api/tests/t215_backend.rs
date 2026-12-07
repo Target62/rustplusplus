@@ -404,3 +404,101 @@ async fn admin_queue_never_lists_a_quarantined_clip() {
     let ids: Vec<_> = page.items.iter().map(|i| i.clip.id).collect();
     assert_eq!(ids, vec![a.id]);
 }
+
+// ------------------------------------------------------------------ m-1
+
+/// m-1 / H1: the set-based persist keeps the per-event semantics: an event before its match's
+/// start stays without match id, events after a start in the same batch get the new match,
+/// a kill/revive run applies the last change per player, a round start in between resets
+/// everyone, and an event id re-sent under a new seq counts as a duplicate.
+#[tokio::test]
+async fn set_based_persist_keeps_per_event_semantics() {
+    use csl_contracts::ids::SteamId;
+    use csl_contracts::telemetry::TelemetryEventKind as K;
+    const P3: u64 = 76561198000000003;
+    const P4: u64 = 76561198000000004;
+    let app = TestApp::spawn().await;
+    let admin = app.login_as(ADMIN, &[Role::Admin]).await;
+    let (sid, secret) = app.register_server(&admin, "s1").await;
+    let in_round = |mut e: TelemetryEvent| {
+        e.round = Some(1);
+        e
+    };
+    let revive = |seq, who: u64| {
+        in_round(ev(
+            seq,
+            Some("m"),
+            K::PlayerRevived {
+                player: SteamId(who),
+                reviver: None,
+            },
+        ))
+    };
+    let early = kill(1, Some("m"), P1, P3); // before the match exists
+    let events = vec![
+        early.clone(),
+        match_started(2, "m", &[("a", "A", &[P1, P2]), ("b", "B", &[P3, P4])]),
+        in_round(ev(3, Some("m"), K::RoundStarted { round: 1 })),
+        in_round(kill(4, Some("m"), P1, P3)),
+        revive(5, P3),
+        in_round(kill(6, Some("m"), P1, P4)),
+        in_round(kill(7, Some("m"), P3, P1)),
+        in_round(kill(8, Some("m"), P2, P3)),
+        revive(9, P3),
+    ];
+    let r = app.send_batch(sid, &secret, &batch(sid, events)).await;
+    assert_eq!(r.status(), 200);
+    let ack: csl_contracts::api::TelemetryAck = r.json().await.unwrap();
+    assert_eq!((ack.accepted, ack.duplicates, ack.ignored), (9, 0, 0));
+
+    let mid: uuid::Uuid = sqlx::query_scalar("SELECT id FROM matches WHERE match_key = 'm'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let rows: Vec<(i64, Option<uuid::Uuid>, String, Vec<i64>)> =
+        sqlx::query_as("SELECT seq, match_id, kind, involved FROM telemetry_events ORDER BY seq")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0].1, None, "an event before the start has no match");
+    assert!(rows[1..].iter().all(|r| r.1 == Some(mid)), "{rows:?}");
+    assert_eq!(rows[1].2, "match_started");
+    assert_eq!(rows[3].2, "player_killed");
+    assert_eq!(rows[3].3, vec![P1 as i64, P3 as i64]);
+    let alive = |steam: u64| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT alive FROM match_players WHERE match_id = $1 AND steam_id = $2",
+            )
+            .bind(mid)
+            .bind(steam as i64)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(alive(P2).await);
+    assert!(alive(P3).await, "killed twice, revived last");
+    assert!(!alive(P4).await);
+    assert!(!alive(P1).await);
+
+    // Same event id under a new seq: duplicate. A new round resets alive before the next kill.
+    let mut resend = early.clone();
+    resend.seq = 10;
+    let events = vec![
+        resend,
+        in_round(ev(11, Some("m"), K::RoundStarted { round: 2 })),
+        in_round(kill(12, Some("m"), P3, P2)),
+    ];
+    let ack: csl_contracts::api::TelemetryAck = app
+        .send_batch(sid, &secret, &batch(sid, events))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!((ack.accepted, ack.duplicates), (2, 1));
+    assert!(alive(P1).await && alive(P3).await && alive(P4).await);
+    assert!(!alive(P2).await);
+}
