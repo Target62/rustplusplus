@@ -123,7 +123,7 @@ pub struct Core {
     recorder: OnceLock<RecorderHandle>,
     recorder_unavailable: Option<String>,
     realtime: OnceLock<RealtimeHandle>,
-    pending: Mutex<HashMap<ClipId, PendingClip>>,
+    pending: Mutex<HashMap<ClipId, Requested>>,
     gate: Mutex<RoundGate>,
     /// Highlight clips saved while their round is live: not listed until released.
     hidden: Mutex<HashSet<ClipId>>,
@@ -131,6 +131,60 @@ pub struct Core {
     me: Mutex<Option<Me>>,
     live: Mutex<Option<LiveMatch>>,
     match_updates: AtomicU64,
+}
+
+/// A `SaveClip` this desktop sent and is still waiting for. SEC-205: a `ClipSaved` is accepted
+/// only for one of these, and only for the exact file that was requested.
+#[derive(Debug, Clone)]
+struct Requested {
+    clip: PendingClip,
+    /// The file the recorder was asked to write.
+    output: PathBuf,
+    /// The clips folder in force when the clip was requested.
+    clips_dir: PathBuf,
+}
+
+fn has_mp4_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
+/// SEC-205: the path in a recorder `ClipSaved` is untrusted (the pipe peer is not
+/// authenticated end to end yet). Accept it only when it is a regular `.mp4` file (not a
+/// symlink) whose canonical path is inside the canonical clips folder and is the file that was
+/// requested.
+pub fn verify_saved_path(reported: &str, requested: &Path, clips_dir: &Path) -> Result<(), String> {
+    let reported = Path::new(reported);
+    if !has_mp4_extension(reported) {
+        return Err("not an .mp4 file".into());
+    }
+    let meta = std::fs::symlink_metadata(reported).map_err(|e| format!("not readable: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    let canon = std::fs::canonicalize(reported).map_err(|e| format!("not resolvable: {e}"))?;
+    let dir = std::fs::canonicalize(clips_dir)
+        .map_err(|e| format!("clips folder not resolvable: {e}"))?;
+    if canon.parent() != Some(dir.as_path()) {
+        return Err("outside the clips folder".into());
+    }
+    let wanted = std::fs::canonicalize(requested)
+        .map_err(|e| format!("requested file not resolvable: {e}"))?;
+    if canon != wanted {
+        return Err("not the requested file".into());
+    }
+    Ok(())
+}
+
+/// Whether `path` resolves to a file directly or indirectly inside one of `dirs`.
+fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    dirs.iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .any(|d| canon.starts_with(&d) && canon != d)
 }
 
 fn map_call(e: CallError) -> CommandError {
@@ -185,11 +239,7 @@ pub fn delete_clip_file(path: &Path) -> CmdResult<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(CommandError::io("Could not inspect the clip file", &e)),
     };
-    let is_mp4 = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-    if !meta.file_type().is_file() || !is_mp4 {
+    if !meta.file_type().is_file() || !has_mp4_extension(path) {
         return Err(CommandError::new(
             ErrorCode::ValidationFailed,
             "Refusing to delete something that is not a clip file.",
@@ -510,7 +560,20 @@ impl Core {
         let clip = self.library.require(id)?;
         self.uploads.forget(id).await;
         if delete_file && let Some(p) = &clip.local_path {
-            delete_clip_file(Path::new(p))?;
+            let path = Path::new(p);
+            // SEC-205: only files inside the clips folder (current or default) are deleted.
+            let dirs = [
+                self.paths.clips_dir(&self.settings.get()),
+                self.paths.default_clips_dir.clone(),
+            ];
+            if path.exists() && !inside_any(path, &dirs) {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationFailed,
+                    "This file is outside your clips folder, so CSL Capture will not delete it. \
+                     Remove the clip from the library only, or delete the file yourself.",
+                ));
+            }
+            delete_clip_file(path)?;
         }
         self.library.remove(id)?;
         Ok(())
@@ -564,7 +627,14 @@ impl Core {
                 "The clip time range is empty.",
             ));
         }
-        lock(&self.pending).insert(id, pending);
+        lock(&self.pending).insert(
+            id,
+            Requested {
+                clip: pending,
+                output,
+                clips_dir: dir,
+            },
+        );
         match rec.command(RecorderCommand::SaveClip { request }).await {
             Ok(()) => Ok(id),
             Err(e) => {
@@ -839,17 +909,35 @@ impl RecorderObserver for Core {
     }
 
     fn clip_saved(&self, ev: ClipSavedEvent) {
-        let pending = lock(&self.pending).remove(&ev.clip_id);
+        // SEC-205: only clips this desktop asked for, at exactly the requested path.
+        let Some(req) = lock(&self.pending).remove(&ev.clip_id) else {
+            tracing::warn!(clip_id = %ev.clip_id, "ClipSaved for a clip that was not requested; ignored");
+            return;
+        };
+        if let Err(why) = verify_saved_path(&ev.path, &req.output, &req.clips_dir) {
+            tracing::warn!(clip_id = %ev.clip_id, why, "ClipSaved path rejected");
+            let n = Deferred::Notice(notice(
+                NoticeLevel::Warning,
+                "Clip not added",
+                "The recorder reported a file that is not the clip CSL Capture asked for, so \
+                 it was not added to your library.",
+            ));
+            match req.clip.highlight.as_ref() {
+                Some(h) if h.source != HighlightSource::Manual => self.offer(n),
+                _ => self.deliver(n),
+            }
+            return;
+        }
         let clip = clip_from_saved(
             SavedFile {
                 clip_id: ev.clip_id,
-                path: ev.path,
+                path: req.output.display().to_string(),
                 duration_ms: ev.duration_ms,
                 size_bytes: ev.size_bytes,
                 video: ev.video,
                 audio_tracks: ev.audio_tracks,
             },
-            pending,
+            Some(req.clip),
             now_ms(),
         );
         if let Err(e) = self.library.upsert(&clip) {
@@ -884,7 +972,7 @@ impl RecorderObserver for Core {
             "Clip not saved",
             error.message,
         ));
-        match pending.and_then(|p| p.highlight) {
+        match pending.and_then(|p| p.clip.highlight) {
             Some(h) if h.source != HighlightSource::Manual => self.offer(n),
             _ => self.deliver(n),
         }
@@ -962,18 +1050,23 @@ impl RealtimeHandler for Core {
                     t.alive = None;
                 }
                 self.match_updates.fetch_add(1, Ordering::SeqCst);
-                let released = lock(&self.gate).match_update(live.round);
+                let released = lock(&self.gate).match_update(live.match_id, live.round);
                 *lock(&self.live) = Some(live.clone());
                 self.set_status(|s| s.live_match = Some(live));
                 self.uploads.set_match_live(true);
                 self.release(released);
             }
             ServerMessage::RoundEnded {
+                match_id,
                 round,
                 winner_team_key,
-                ..
             } => {
-                let released = lock(&self.gate).round_ended(round);
+                // M-3: a round end of another match than the live one is stale.
+                if !lock(&self.gate).is_current(match_id) {
+                    tracing::debug!(round, "RoundEnded for another match ignored");
+                    return;
+                }
+                let released = lock(&self.gate).round_ended(match_id, round);
                 let text = match self.team_name(winner_team_key.as_deref()) {
                     Some(team) => format!("Round {round} won by {team}"),
                     None => format!("Round {round} ended"),
@@ -982,8 +1075,14 @@ impl RealtimeHandler for Core {
                 self.release(released);
             }
             ServerMessage::MatchEnded {
-                winner_team_key, ..
+                match_id,
+                winner_team_key,
             } => {
+                // M-3: a late `MatchEnded` of a previous match must not end the live one.
+                if !lock(&self.gate).is_current(match_id) {
+                    tracing::debug!("MatchEnded for another match ignored");
+                    return;
+                }
                 let text = match self.team_name(winner_team_key.as_deref()) {
                     Some(team) => format!("Match over — {team} won"),
                     None => "Match over".to_owned(),
@@ -1095,16 +1194,43 @@ mod tests {
         }
     }
 
-    fn saved_event(id: ClipId, dir: &Path) -> ClipSavedEvent {
+    fn saved_event(id: ClipId, path: &Path) -> ClipSavedEvent {
         ClipSavedEvent {
             clip_id: id,
-            path: dir.join("x.mp4").display().to_string(),
+            path: path.display().to_string(),
             start_us: 0,
             end_us: 1,
             duration_ms: 10_000,
             size_bytes: 1_000,
             video: video(),
             audio_tracks: vec![],
+        }
+    }
+
+    /// Registers `clip` as requested (as `request_clip` does), writes the file the recorder
+    /// would have written and returns the matching `ClipSaved`.
+    fn requested(core: &Core, id: ClipId, clip: PendingClip) -> ClipSavedEvent {
+        let dir = core.paths.clips_dir(&core.settings.get());
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join(clip_file_name(id, clip.created_at));
+        std::fs::write(&output, b"mp4").unwrap();
+        lock(&core.pending).insert(
+            id,
+            Requested {
+                clip,
+                output: output.clone(),
+                clips_dir: dir,
+            },
+        );
+        saved_event(id, &output)
+    }
+
+    fn clutch() -> PendingClip {
+        PendingClip {
+            created_at: 5,
+            title: "1v3 clutch".into(),
+            highlight: Some(highlight()),
+            match_context: None,
         }
     }
 
@@ -1157,10 +1283,11 @@ mod tests {
         let (core, sink) = core_without_recorder(dir.path()).await;
         sink.take();
         let (out, mut acks) = mpsc::unbounded_channel();
+        let live4 = live(Some(4));
 
         core.message(
             ServerMessage::MatchUpdate {
-                live: live(Some(4)),
+                live: live4.clone(),
             },
             &out,
         );
@@ -1195,16 +1322,7 @@ mod tests {
 
         // A highlight clip saved during the round is stored but hidden.
         let id = ClipId::new();
-        lock(&core.pending).insert(
-            id,
-            PendingClip {
-                created_at: 5,
-                title: "1v3 clutch".into(),
-                highlight: Some(highlight()),
-                match_context: None,
-            },
-        );
-        core.clip_saved(saved_event(id, dir.path()));
+        core.clip_saved(requested(&core, id, clutch()));
         assert!(core.library.get(id).unwrap().is_some());
         assert_eq!(core.list_clips(&ClipQuery::default()).unwrap().total, 0);
         assert!(core.get_clip(id).is_err());
@@ -1218,7 +1336,7 @@ mod tests {
         // Round over: everything is released, with a result line in the feed.
         core.message(
             ServerMessage::RoundEnded {
-                match_id: MatchId::new(),
+                match_id: live4.match_id,
                 round: 4,
                 winner_team_key: Some("b".into()),
             },
@@ -1265,7 +1383,7 @@ mod tests {
 
         core.message(
             ServerMessage::MatchEnded {
-                match_id: MatchId::new(),
+                match_id: live4.match_id,
                 winner_team_key: Some("b".into()),
             },
             &out,
@@ -1276,6 +1394,72 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Ev::Feed(f) if f.text == "Match over — Bravo won"))
         );
+    }
+
+    /// Code review M-3: match A's `MatchEnded` is lost; in match B's round 2 a highlight clip
+    /// stays hidden, and late `RoundEnded`/`MatchEnded` messages of match A change nothing.
+    #[tokio::test]
+    async fn m3_round_gate_is_keyed_by_match_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, sink) = core_without_recorder(dir.path()).await;
+        let (out, _acks) = mpsc::unbounded_channel();
+        let a = live(Some(5));
+        let mut b = live(Some(2));
+        b.match_id = MatchId::new();
+
+        core.message(ServerMessage::MatchUpdate { live: a.clone() }, &out);
+        core.message(
+            ServerMessage::RoundEnded {
+                match_id: a.match_id,
+                round: 5,
+                winner_team_key: None,
+            },
+            &out,
+        );
+        // No MatchEnded for A. Match B, round 2, is live.
+        core.message(ServerMessage::MatchUpdate { live: b.clone() }, &out);
+        sink.take();
+
+        let id = ClipId::new();
+        core.clip_saved(requested(&core, id, clutch()));
+        assert_eq!(core.list_clips(&ClipQuery::default()).unwrap().total, 0);
+
+        // Stale messages of match A: still hidden, match B still live.
+        core.message(
+            ServerMessage::RoundEnded {
+                match_id: a.match_id,
+                round: 6,
+                winner_team_key: None,
+            },
+            &out,
+        );
+        core.message(
+            ServerMessage::MatchEnded {
+                match_id: a.match_id,
+                winner_team_key: None,
+            },
+            &out,
+        );
+        assert_eq!(core.list_clips(&ClipQuery::default()).unwrap().total, 0);
+        assert_eq!(
+            core.status().live_match.map(|m| m.match_id),
+            Some(b.match_id)
+        );
+        assert!(
+            sink.take().iter().all(|e| matches!(e, Ev::Status(_))),
+            "nothing revealed mid-round"
+        );
+
+        // B's round 2 ends: released.
+        core.message(
+            ServerMessage::RoundEnded {
+                match_id: b.match_id,
+                round: 2,
+                winner_team_key: None,
+            },
+            &out,
+        );
+        assert_eq!(core.list_clips(&ClipQuery::default()).unwrap().total, 1);
     }
 
     /// End to end with the real `csl-recorder` (`--features dev-synthetic`, stdio transport):
@@ -1416,7 +1600,13 @@ mod tests {
         assert_eq!(core.recorder_health().state, RecorderProcessState::Stopped);
         sink.take();
         let id = ClipId::new();
-        core.clip_saved(saved_event(id, dir.path()));
+        let manual = PendingClip {
+            created_at: 5,
+            title: "Manual clip".into(),
+            highlight: None,
+            match_context: None,
+        };
+        core.clip_saved(requested(&core, id, manual));
         let evs = sink.take();
         assert!(
             evs.iter()
@@ -1435,6 +1625,110 @@ mod tests {
         assert!(!core.first_run().privacy_acknowledged);
         core.complete_first_run().unwrap();
         assert!(core.first_run().privacy_acknowledged);
+        core.shutdown().await;
+    }
+
+    /// SEC-205: `ClipSaved` paths from the recorder are untrusted.
+    #[tokio::test]
+    async fn sec_205_clip_saved_only_for_requested_clips_at_the_requested_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, sink) = core_without_recorder(dir.path()).await;
+        let outside = dir.path().join("private");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("holiday.mp4");
+        std::fs::write(&victim, b"mp4").unwrap();
+        sink.take();
+
+        // A clip id this desktop never requested.
+        let stray = ClipId::new();
+        core.clip_saved(saved_event(stray, &victim));
+        assert!(core.library.get(stray).unwrap().is_none());
+
+        // A requested id but another file (outside the clips folder).
+        let id = ClipId::new();
+        let ev = requested(&core, id, clutch());
+        core.clip_saved(saved_event(id, &victim));
+        assert!(core.library.get(id).unwrap().is_none());
+        assert!(
+            sink.take()
+                .iter()
+                .any(|e| matches!(e, Ev::Notice(n) if n.title == "Clip not added"))
+        );
+        // The pending entry is consumed: a later correct event is not accepted either.
+        core.clip_saved(ev);
+        assert!(core.library.get(id).unwrap().is_none());
+
+        // Another `.mp4` inside the clips folder is not the requested file.
+        let id = ClipId::new();
+        let ev = requested(&core, id, clutch());
+        let sibling = Path::new(&ev.path).with_file_name("other.mp4");
+        std::fs::write(&sibling, b"mp4").unwrap();
+        core.clip_saved(saved_event(id, &sibling));
+        assert!(core.library.get(id).unwrap().is_none());
+
+        // The requested file is accepted.
+        let id = ClipId::new();
+        core.clip_saved(requested(&core, id, clutch()));
+        assert!(core.library.get(id).unwrap().is_some());
+        assert!(victim.exists());
+        core.shutdown().await;
+    }
+
+    #[test]
+    fn sec_205_verify_saved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips = dir.path().join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let ok = clips.join("clip-1.mp4");
+        std::fs::write(&ok, b"x").unwrap();
+        let s = |p: &Path| p.display().to_string();
+        assert!(verify_saved_path(&s(&ok), &ok, &clips).is_ok());
+        // Wrong extension, missing file, a directory, a traversal out of the folder.
+        let txt = clips.join("clip-1.txt");
+        std::fs::write(&txt, b"x").unwrap();
+        assert!(verify_saved_path(&s(&txt), &txt, &clips).is_err());
+        let missing = clips.join("missing.mp4");
+        assert!(verify_saved_path(&s(&missing), &missing, &clips).is_err());
+        let sub = clips.join("d.mp4");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(verify_saved_path(&s(&sub), &sub, &clips).is_err());
+        let out = dir.path().join("out.mp4");
+        std::fs::write(&out, b"x").unwrap();
+        let dotdot = clips.join("..").join("out.mp4");
+        assert!(verify_saved_path(&s(&dotdot), &dotdot, &clips).is_err());
+        #[cfg(unix)]
+        {
+            // A symlink inside the folder pointing outside it.
+            let link = clips.join("link.mp4");
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            assert!(verify_saved_path(&s(&link), &link, &clips).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn sec_205_delete_file_only_inside_the_clips_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _sink) = core_without_recorder(dir.path()).await;
+        let outside = dir.path().join("elsewhere.mp4");
+        std::fs::write(&outside, b"mp4").unwrap();
+        let mut clip = crate::library::tests::clip("imported", 1);
+        clip.local_path = Some(outside.display().to_string());
+        core.library.upsert(&clip).unwrap();
+        assert_eq!(
+            core.delete_clip(clip.id, true).await.unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        assert!(outside.exists());
+        // Removing it from the library only still works.
+        core.delete_clip(clip.id, false).await.unwrap();
+        assert!(outside.exists());
+
+        // A clip inside the folder is deleted with its file.
+        let id = ClipId::new();
+        let ev = requested(&core, id, clutch());
+        core.clip_saved(ev.clone());
+        core.delete_clip(id, true).await.unwrap();
+        assert!(!Path::new(&ev.path).exists());
         core.shutdown().await;
     }
 

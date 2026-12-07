@@ -374,7 +374,18 @@ impl Supervisor {
             Ok(Ok(None)) => return exit_reason(child, "recorder exited before Hello").await,
             Ok(Ok(Some(ev))) => ev,
         };
-        match check_hello(&first) {
+        let hello = check_hello(&first);
+        // SEC-205: `Hello.pid` is self-reported; it must be the process we started.
+        if let (Ok((_, pid)), Some(spawned)) = (&hello, child.as_ref().and_then(|c| c.id()))
+            && *pid != spawned
+        {
+            return kill(
+                child,
+                format!("recorder Hello names process {pid} but {spawned} was started"),
+            )
+            .await;
+        }
+        match hello {
             Ok((build, pid)) => {
                 tracing::info!(build, pid, "recorder connected");
                 let build = build.to_owned();
