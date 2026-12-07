@@ -356,3 +356,90 @@ Fix SEC-201 and SEC-203 (release blockers), then a round 3 after the desktop cha
 ### Recommended next steps
 Fix SEC-301 before any pilot, then run checklist items 28–32 on a Windows PC with EAC. Fix
 SEC-302/303 before the first public build. Then do a short round-3 re-check of those three items.
+
+## 2026-12-07 — T2.27 round-3 status update and privacy inventory
+
+Base `fc382d4`. Commits: `aa1d7ee` (tests), `e0ea446` (inventory), `ba78f00` (review), and this
+report.
+
+### Tasks completed
+1. **Re-verified against the code at `fc382d4`**, with file:line evidence in
+   `docs/reviews/security-2026-12-round3.md`, "2026-12-07 status update":
+   * SEC-301 recorder and audio: **fixed**. Only "not supported" errors change the route, the
+     fallback is opt-in, and its frames are labelled `{Game, Voice}` / `Game (system loopback)`.
+   * SEC-301 desktop UI: **open** (T2.24). No privacy impact today, because the fallback cannot be
+     switched on from the app.
+   * SEC-302, SEC-303, SEC-312, SEC-306, SEC-309 and SEC-313: **fixed**.
+   * SEC-304: (a) **fixed**, (c) **mitigated**, (b) R2 wildcard **open**.
+2. **New Info items:**
+   * SEC-314: the refusal text blames "Voice in the mix" for a system-loopback clip, and there is
+     no desktop `Game (system loopback)` gate test.
+   * SEC-315: SEC-302 residuals. An `owner_unknown` item is adopted by whoever presses Resume, and
+     `upload_local` outlives cancel and account deletion.
+3. **Still open (listed in the review):** SEC-301 UI, 305, 307, 308, 310, 311, the R2 wildcard and
+   the Windows hardware run (steps 28-35). Revised blocker proposal: the Windows run before the
+   pilot; the toggle ships only with the warning.
+4. **`docs/security/privacy-data-inventory.md`:**
+   * Row 13 now describes the opt-in fallback, which is off by default and labelled and stripped
+     as voice when on.
+   * Row 14 and §3.1 no longer describe SEC-201 as an open gap.
+   * New rows: 23, the desktop upload owner record (SEC-302); 24, the revoked old session
+     (SEC-312); 25, the server's `contains_private_audio`, derived at read time from
+     client-declared metadata (SEC-305 limit).
+5. **`tests/integration/tests/security_round3.rs`:**
+   * 7 new passing pins (SEC-301 ×4, SEC-302/303/312, SEC-306, SEC-309).
+   * 3 new `#[ignore]` tests that reproduce the open items (SEC-301 desktop UI, SEC-304(b),
+     SEC-310) and fail today.
+
+### Files modified
+* `tests/integration/tests/security_round3.rs`
+* `docs/security/privacy-data-inventory.md`
+* `docs/reviews/security-2026-12-round3.md`
+* `docs/agents/AGENT-11-security.md`
+
+### Tests performed
+```
+cargo fmt --all --check                                   # clean
+cargo clippy --workspace --all-targets -- -D warnings     # Finished, no warnings
+cargo test -p csl-integration-tests --test security_round3 --test security_round2
+  # security_round2: ok. 8 passed; 0 failed
+  # security_round3: ok. 13 passed; 0 failed; 3 ignored
+cargo test -p csl-integration-tests --test security_round3 -- --ignored
+  # 3 failed (SEC-301 UI, SEC-304b, SEC-310), as intended
+cargo test -p csl-audio -p csl-capture -p csl-contracts --features csl-capture/dev-synthetic -- <SEC-301 filters>
+  # csl-audio 7 passed; csl-capture 4 passed; csl-contracts 2 passed
+(apps/desktop/src-tauri) cargo test --lib -- sec_302 sec_303 relogin_revokes revocation_of_a_replaced sec_211_uploader sec_201
+  # ok. 8 passed; 0 failed
+cargo check --target x86_64-pc-windows-msvc -p csl-capture -p csl-audio   # exit 0
+```
+Not run: the desktop and admin TypeScript suites, and `cargo test --workspace` (this task
+changed only one integration test file and docs). `target/` was deleted afterwards (root and
+`apps/desktop/src-tauri`).
+
+### Outstanding issues
+* The pins for csl-audio, csl-capture and the desktop are source scans, because those crates are
+  not dependencies of the integration package. The behaviour is tested in the owning crates.
+* The Windows runtime of SEC-301, SEC-309, SEC-205 and SEC-206 is still unverified.
+
+### Dependencies on other agents
+* **Agent 07:**
+  * SEC-301 UI (T2.24): the toggle with "captures every app's sound, including voice chat", and
+    the warning for `system_loopback`/`unknown`. Then un-ignore `sec3_301_desktop_*`.
+  * SEC-314: a fallback-specific refusal text, and a desktop `sec_301_*` gate test.
+  * SEC-315: confirm before adopting `owner_unknown` items; delete `upload_local` on cancel,
+    upload and account deletion.
+* **Agents 06/07/13: SEC-304(b).** A build-time R2 account host instead of the wildcard. Then
+  un-ignore `sec3_304_*`.
+* **Agents 07/09: SEC-310.** Remove or `lstat` the destination before `writeFileSync`. Then
+  un-ignore `sec3_310_*`.
+* **Agent 08:** SEC-305, SEC-307 and SEC-308 (unchanged).
+* **Lead:**
+  * Mark SEC-PRIV done (inventory row 13 and the new rows 23-25).
+  * Record SEC-314/315 in TASKS.md.
+  * Adopt the revised blocker proposal.
+  * SEC-311 is still a human item.
+
+### Recommended next steps
+1. Land T2.24 (the toggle and warning together).
+2. Run Windows checklist steps 28-35 on hardware with EAC before the pilot.
+3. Fix SEC-304(b) and SEC-310. Both are small.
