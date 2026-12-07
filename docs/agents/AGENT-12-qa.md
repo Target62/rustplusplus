@@ -427,3 +427,25 @@ None new. The T2.9 behaviour matched API.md in every checked respect.
 ### F-39 addendum: merged state (ec47f12, includes 8b3d55c)
 * `security_round2.rs` (Agent 11, now owned by QA) compiles and passes alongside the F-39 changes: 6 passed, 0 failed, 1 ignored (SEC-206, a known open issue with an ignore reason).
 * `tools/qa/e2e.sh --strict` on the merged state: 1 passed, 0 failed in 65.5 s; findings reproduced: 0.
+
+## 2026-12-07 T2.56 (F-72): e2e isolation for concurrent runs
+
+### Tasks completed
+* `e2e.sh`: database defaults to `csl_qa_e2e_<pid>_<epoch>_<rnd>` (override `CSL_QA_E2E_DB`), dropped at exit unless `CSL_QA_KEEP_DB=1`; moto port defaults to a free port (bind-tested + machine-wide claim dir), always started and stopped by the run; `CSL_QA_E2E_PORT` explicit keeps the old reuse-and-leave-running behaviour.
+* `pg.sh prune <prefix> [hours]`: drops `csl_qa_<prefix>_<pid>_<epoch>_<rnd>` databases older than 6 h (default) whose pid is gone (`kill -0`); live-pid or recent databases are never touched. e2e.sh calls it at start.
+* `common.sh`: `qa_unique_db`, `qa_claim_port`, `qa_release_port`.
+* `verify-all.sh` (had fixed `csl_qa_verify` and port 5102): same isolation (unique DB, dropped at exit; free port, `CSL_QA_S3_PORT` override). Not run end to end (full workspace suite); shellcheck and the shared helpers are exercised by e2e.sh.
+* `tools/qa/README.md` added. `s3-emulator.sh` / `pg.sh` keep explicit-argument defaults (5102) for manual use. `--strict` semantics and `findings reproduced: N` / `test result:` lines unchanged.
+
+### Files
+`tools/qa/common.sh`, `e2e.sh`, `pg.sh`, `verify-all.sh`, `README.md`.
+
+### Tests (CSL_QA_VENV=/home/user/.moto-venv, PG 16)
+* Two `e2e.sh --strict` started 2 s apart: A moto :5177 db csl_qa_e2e_1637_..._7d405f, B moto :5153 db csl_qa_e2e_1760_..._9396b5; both `test result: ok. 1 passed; 0 failed` (56.4 s / 55.9 s), `findings reproduced: 0`, rc 0, both DBs dropped.
+* Explicit `CSL_QA_E2E_DB=csl_qa_e2e_custom CSL_QA_E2E_PORT=5144`: used both, 1 passed, dropped.
+* prune: dead-pid old DB dropped; live-pid old DB and recent dead-pid DB kept.
+* After runs: no leftover csl_qa_e2e_* databases or port claims; the lead's moto on :5121 untouched. `shellcheck -x tools/qa/*.sh` clean.
+
+### Outstanding / dependencies
+* None. A pre-existing `csl_qa_verify` database on this machine (old fixed name) is left alone; drop it manually if unused.
+* Isolation assumes one machine (pid liveness); not valid for a shared remote PG across hosts.

@@ -6,6 +6,8 @@
 #   pg.sh drop <db>       drop csl_qa_* database <db> if present
 #   pg.sh url <db>        print the connection URL for <db> (no side effects)
 #   pg.sh list            list csl_qa_* databases
+#   pg.sh prune <prefix> [hours]  drop stale csl_qa_<prefix>_<pid>_<epoch>_<rnd> databases older than
+#                         [hours] (default 6) whose owning pid is gone; live runs are never touched
 #
 # Environment: PGHOST (127.0.0.1) PGPORT (5432) PGUSER (postgres) PGPASSWORD (postgres)
 #              PG_VERSION (16) PG_CLUSTER (main)
@@ -22,7 +24,7 @@ PG_CLUSTER="${PG_CLUSTER:-main}"
 export PGHOST PGPORT PGUSER PGPASSWORD
 
 usage() {
-  sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -80,12 +82,29 @@ cmd_list() {
   psql_admin -tAc "select datname from pg_database where datname like 'csl\_qa\_%' order by 1"
 }
 
+cmd_prune() {
+  local prefix="${1:-}" hours="${2:-6}" now name pid epoch
+  [[ "$prefix" =~ ^[a-z0-9]{1,20}$ ]] || die "prune: prefix must match ^[a-z0-9]+\$"
+  now="$(date +%s)"
+  cmd_up
+  while IFS= read -r name; do
+    [[ "$name" =~ ^csl_qa_${prefix}_([0-9]+)_([0-9]+)_[a-z0-9]+$ ]] || continue
+    pid="${BASH_REMATCH[1]}"
+    epoch="${BASH_REMATCH[2]}"
+    (( now - epoch > hours * 3600 )) || continue
+    if kill -0 "$pid" 2>/dev/null; then continue; fi
+    log "pruning stale database $name (owner pid $pid gone)"
+    cmd_drop "$name" || true
+  done < <(psql_admin -tAc "select datname from pg_database where datname like 'csl\\_qa\\_${prefix}\\_%'")
+}
+
 case "${1:-}" in
   up) cmd_up ;;
   reset) cmd_reset "${2:-}" ;;
   drop) cmd_drop "${2:-}" ;;
   url) cmd_url "${2:-}" ;;
   list) cmd_list ;;
+  prune) cmd_prune "${2:-}" "${3:-6}" ;;
   -h | --help | help) usage 0 ;;
   *) usage 2 ;;
 esac
