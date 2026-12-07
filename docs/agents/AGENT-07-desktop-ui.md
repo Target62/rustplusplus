@@ -2194,3 +2194,61 @@ The first commit (constant and copy only) was also checked on its own:
 Commits (worktree branch, not pushed):
 - `5397c7e` desktop: replay estimate uses the T2.81 arena overhead, 1.02-1.12x (T2.82)
 - `a417bab` desktop: check replay memory suggestions against installed RAM (T77-11)
+
+## 2026-12-07 - T2.91: Voice apps help text matches F-03d (several voice apps at once)
+
+### Tasks completed
+- The Settings > Audio > "Voice apps" field description was "Executables recorded as voice chat,
+  comma separated." It now reads:
+  > Executable names of your voice chat apps, comma separated, e.g. Discord.exe,
+  > ts3client_win64.exe (TeamSpeak 3) or mumble.exe. Up to 4 running apps are recorded at once,
+  > mixed into the Voice track. An app that launched the game, such as Steam, is never recorded
+  > as voice, so game audio stays out of the Voice track.
+- The claims come from AGENT-03 T2.90. `VOICE_SOURCE_CAP = 4`. Inputs of a role are summed
+  into one Voice track. A root whose process tree contains the game is skipped with a warning.
+  The three names are the real executables: TeamSpeak 3 64-bit `ts3client_win64.exe` and Mumble
+  `mumble.exe`. Matching is case-insensitive (`eq_ignore_ascii_case` in csl-audio `procs.rs`).
+  TeamSpeak 5 `TeamSpeak.exe` and Discord PTB/Canary are left out to keep the line short.
+- Claims I did not make: which app wins when more than 4 are running (a running capture is never
+  pre-empted, so it is not simply list order), and per-app tracks (there is one Voice track).
+- The cap is a named constant `VOICE_APPS_AT_ONCE = 4` in `Settings.tsx`, with a comment
+  pointing at `VOICE_SOURCE_CAP`. The UI showed no other cap or count, so nothing else needed
+  aligning.
+- Validation is unchanged: the client mirror `isExeName` and `settings_store.rs::is_exe_name`.
+  The contracts' 16-name maximum is still enforced only by the core. Its field error is merged
+  into the form on save, as before.
+
+### Files modified
+- `apps/desktop/src/screens/Settings.tsx`: `VOICE_APPS_AT_ONCE`, `VOICE_APPS_HELP`, and the
+  Voice apps row uses them.
+- `apps/desktop/src/screens/Settings.test.tsx`: the new test "F-03d: the voice apps field
+  explains names, the 4-app cap and the launcher exclusion". It checks the accessible
+  description (names, cap of 4, launcher exclusion). It checks that three comma-separated apps
+  are valid. It checks that a non-exe entry shows the existing error, with `aria-invalid` set
+  and the error included in the description.
+
+### Tests performed + results
+```
+pnpm typecheck                     OK
+pnpm lint                          eslint 0 warnings; All matched files use Prettier code style!
+pnpm test                          Test Files 23 passed (23); Tests 416 passed (416)
+pnpm build                         built in 734ms (prod bundle check OK)
+pnpm a11y                          15 pages, OK: no serious or critical axe violations
+                                   (settings-audio 28 rules passed)
+```
+`node_modules` and `dist` were removed afterwards.
+
+### Outstanding issues
+- None for this task. The executable names were not checked on a Windows host. They come from
+  the vendors' install layouts and the AGENT-03 T2.90 list.
+
+### Dependencies on other agents
+- None. Optional, Agent 01: export `VOICE_SOURCE_CAP` (or a `MAX_CAPTURED_VOICE_APPS`)
+  through `csl-contracts`/fixtures. The UI could then read the cap instead of mirroring 4.
+
+### Recommended next steps
+- If the recorder later reports over-cap or game-tree-excluded voice apps in `RecorderStatus`,
+  show them next to the field (for example "steam.exe skipped: it runs the game").
+
+Commits (worktree branch, not pushed):
+- `5415673` desktop: accurate voice apps help (exe names, 4 at once, launcher excluded) (T2.91)
