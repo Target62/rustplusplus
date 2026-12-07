@@ -771,3 +771,74 @@ No contracts, migration or app changes.
 2. ADR for the monitoring credential, then implement.
 3. Consider moving the handler-name vocabulary into csl-contracts (additive) so csl-capture and
    the server share one parser instead of a pinned copy.
+
+## 2026-12-07 — T2.35 SEC-305 wiring (server file audio check)
+
+Base `cfccdec`. Commits: `01b3d28`, `484a064`, `edf83fe` (all `api: ...`).
+
+### Tasks completed
+1. `mp4_tracks.rs` now classifies with `csl_contracts::audio_names` (pinned copy, `NamePrivacy`,
+   `FileAudioVerdict`, `Reconciled` deleted). The scanner is unchanged. New
+   `file_audio_check(&Layout, declared_private) -> FileAudioCheck` maps `UnknownReason` to
+   `FileAudioCheckOutcome` and uses `FileAudioCheck::from_audio_track_names` / `unreadable`.
+   Tests updated: `Voice (Game)`, `Game (none)`, `mix (game)`, `Mix ` are now Unrecognised
+   (counted, still private).
+2. `Store::hash_object_with(key, max_bytes, on_chunk)` (defaulted via
+   `csl_storage::streaming_sha256_with`, 403 -> HEAD disambiguation kept). `hash_object` calls it
+   with a no-op. `MemStore` (`dev_store.rs`, the dev/test double) overrides `hash_object_with`:
+   it feeds the recorded head and then zeros up to `min(size, max_bytes)` (never the sentinel
+   byte), also when a digest override is set.
+3. Verifier: `hash()` builds a fresh `Mp4Scanner` (16 MiB limit) per attempt, taps the stream,
+   and on a hash match produces the `FileAudioCheck` (declared flag from the claimed row's
+   `metadata`; unparsable metadata fails closed to "declared private"). `finish()` persists it with
+   the verdict, guarded by `sha256_verified = 'pending'`. Never rejects or quarantines. A
+   `tracing::warn!` (clip id only) is logged when `declared_understates`. Mismatch, missing and
+   error paths record no check (the object is deleted or unreadable).
+4. Migration `20261212100001_t235_file_audio_check.sql` (forward-only, additive) on `clips`:
+   `file_audio_outcome text NULL`, `file_private_audio boolean NULL`,
+   `file_audio_declared_understates boolean NOT NULL DEFAULT false`,
+   `file_audio_unrecognised integer NOT NULL DEFAULT 0`, `file_audio_checked_at bigint NULL`
+   (Unix ms, like the other `*_at` columns in this schema, not `timestamptz`). Outcome strings are
+   the contract's snake_case names; any other string reads back as `Unknown`.
+5. Admin read path: `item_from_row` fills `file_audio_check` (None when `file_audio_outcome` is
+   NULL) and `contains_private_audio = FileAudioCheck::effective_contains_private_audio(declared,
+   check)`. Staff-only: the columns are selected only through the admin `ITEM_COLS`; user-facing
+   serializers use `clip_from_row`/`CLIP_COLS`, which do not read them (the test asserts
+   `/v1/clips` and `/v1/clips/{id}` contain no `file_audio`, and the admin item returns 403 to a
+   player).
+6. Tests (`services/api/tests/t235_file_audio.rs`, 7 tests, PostgreSQL + MemStore):
+   tap sees every byte once, in order, not the sentinel; clean real MP4 -> `checked`, not
+   understated, not shown to users; real MP4 with a `Voice` track declared clean -> flagged
+   (`declared_understates`, effective flag true), still `verified` and in the queue; declared
+   private + found private is not an understatement; moov beyond the scan limit
+   (`beyond_scan_limit`, declared value kept); truncated / malformed / no-moov recorded as such and
+   never rejected; unknown stored outcome reads back `Unknown`; migration re-applied on a database
+   rolled back to the previous version (existing verified row reads as "never checked").
+
+### Fixtures: real muxer output, not csl-capture as a dev-dependency
+`csl-capture`'s test helpers are `cfg(test)` and need ffmpeg, so it is not added to
+`services/api` dev-dependencies. Instead the two MP4s in `services/api/tests/fixtures/`
+(`t235_clean.mp4` 12 KB: `Video`, `Mix (Game)`, `Game`; `t235_voice.mp4` 17 KB: `Video`,
+`Mix (Game + Voice)`, `Game`, `Voice`) were written once by `csl_capture::mux::write_mp4` (real
+libx264 + AAC, 64x64, 6 frames, 0.3 s) via a temporary, uncommitted test in csl-capture. The
+truncated, malformed, no-moov and beyond-limit cases are cut or built from those bytes.
+
+### Tests performed
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5131 cargo test --workspace`:
+  671 passed, 0 failed, 11 ignored (summed over all `test result` lines).
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: `findings reproduced: 0`,
+  1 passed, 0 failed.
+
+### Outstanding / dependencies on other agents
+* Agent 09 (admin): `AdminClipItem.file_audio_check` is now populated; the dashboard can show
+  "declared vs found" (`declared_understates`, `unrecognised_tracks`, `outcome`).
+* Clips verified before this migration have no check (field absent); an operator can re-queue
+  them with `UPDATE clips SET sha256_verified = 'pending', sha256_attempts = 0 ...` to get one.
+* The 16 MiB scan limit means non-faststart uploads are `beyond_scan_limit`; the muxer always
+  writes faststart. API.md's "Server file audio check" section (lead) can state the column set.
+
+### Recommended next steps
+1. Lead: note the migration and fixtures in TESTING.md/CHANGELOG.md.
+2. Optional: a tiny admin filter `file_audio_understates=true` on the queue if staff want it.
