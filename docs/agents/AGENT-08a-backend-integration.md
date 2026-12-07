@@ -1767,3 +1767,44 @@ No cross-agent request. Tasks 20/21 (phase 2/3) not touched.
 
 ### Outstanding / dependencies / next
 Not done (out of scope): tasks 14, 15, 16, 19, 21; the `serve` postgres refusal remains. No cross-agent change requests beyond the ADR points above (Agent 01 to rule on 1-4). Agent 13: Caddy `health_uri` must be `/health/ready` for N > 1. Next: phase 2b (engine and maintenance roles on top of the plug points).
+
+## 2026-12-07 - T2.104 (step 1: merge, tasks 15/16/19/21, verification)
+
+* Merged main; delivered tasks 15, 16, 19 and 21 (21: delivered-here set for highlight pushes in the `hl` handler and catch-up step 3, commit `029493e`). Merge commit `f590229`.
+* Verification (step 1 portion, repeated at the end of step 2): `cargo test -p csl-contracts` 59 passed; `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5342 cargo test -p csl-api` every suite ok, 0 failed (own moto, stopped afterwards); `CSL_QA_E2E_DB=csl_qa_t2104 CSL_QA_E2E_PORT=18804 tools/qa/e2e.sh --strict`: "findings reproduced: 0", ok.
+
+## 2026-12-07 - T2.104 (step 2: review fixes, rulings 1-4, engine leader, serve in postgres mode)
+
+### Tasks completed
+* (a) R102-01 demotion on every exit path (`DemoteOnDrop` guard, also on panic; restarted task competes again), R102-02 tick priority over fenced writes, R102-03 no re-acquire after demotion in the same tick, R102-06 lease statement checks pid and each held role in `pg_locks`. Demo tests in `adr0018_review_t2102.rs` un-ignored.
+* (b) T2.103 rulings: pool hb is non-durable RE-19 form, never `c`, once per interval (R102-04); latch catch-up gate removed and R102-11 tautology fixed in `adr0018_phase2a.rs`; highlight transaction re-run only on commit-time 54000 after `hl` (R102-05); fenced-statement row errors (class 22/23/54) rolled back, skipped, logged with ids and SQLSTATE only, counted as `fenced_row_errors`, snapshot batch retried row by row, demote-once backstop (10 min, <= 1,024 keys); R102-08 TCP options applied with `SET` after connect.
+* (c) Engine leader fed from `realtime_outbox` (`cluster/engine.rs`, `EngineDriver`); passive `EngineSink` in postgres mode; no snapshot/stats write over the pool in postgres mode (SS12 item 5); fenced flush before `Cluster::shutdown` (`ClusterRuntime::shutdown`).
+* (d) `serve` postgres refusal lifted (memory-store refusal kept); `Cluster::start` wired in `serve_api`; e2e test of the real `serve` path (two `csl-api` processes: one engine leader, one maintenance leader, no guard connection, readiness 200 on both, revocation on A closes the socket on B). Deploy files left at "exactly ONE machine".
+
+### Files
+Created: `services/api/src/cluster/engine.rs`, `services/api/tests/adr0018_phase2b_fenced.rs`, `adr0018_phase2b_engine.rs`, `adr0018_phase2b_serve.rs`.
+Modified: `services/api/src/cluster.rs`, `cluster/runtime.rs`, `cluster/leader.rs`, `cluster/handlers.rs`, `highlights.rs`, `state.rs`, `telemetry.rs`, `main.rs`; tests `adr0018_review_t2102.rs`, `adr0018_phase2a.rs`, `adr0018_phase2b.rs` (ppm assert relaxed to < 100_000: the notification queue is server-wide), `cli.rs` (postgres no longer refused).
+
+### Tests
+* fmt ok; `cargo clippy --workspace --all-targets -- -D warnings` ok; `cargo test -p csl-contracts` 59 passed.
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5342 cargo test -p csl-api`: all suites ok, 0 failed (cli 6, phase1a 29, phase2a 24, phase2b 19, fenced 8, engine 6, serve 1, review_t2102 7).
+* e2e strict: "findings reproduced: 0".
+* Loops x5 per touched file, all green: phase1a 29, phase2a 24, phase2b 19, phase2b_fenced 8, phase2b_engine 6, phase2b_serve 1, review_t2102 7.
+* New tests verified to fail without their fix: latch gate test (gate restored), engine restore-counter test (replay exclusion removed).
+
+### Outstanding
+* Deploy files must stay at "exactly ONE machine" until the lead approves; multi-instance rollout is not enabled by this change.
+
+### Dependencies on other agents
+* Agent 13 (infra/deploy docs): text saying postgres mode is "not implemented yet" is now stale; update when the lead releases multi-instance.
+
+### Next steps
+Lead review of the engine leader; then plan multi-instance rollout and BENCHMARKS measurements (none claimed here).
+
+### ADR ambiguities for Agent 01 (safe reading taken)
+1. Pool hb is gated to 2 x interval of leader-down before it is sent.
+2. Restore for servers with no snapshot starts the outbox watermark at 0.
+3. Row-error handling extends to snapshot, stats and commit-stage errors (skipped, counted, backstop demotion).
+4. The ppm notification queue measure is server-wide, not per database.
+5. Catch-up of the engine runs after step 3 of `run_catch_up`.
+6. Stats row (`engine_stats_snapshots`) refresh cadence: leader writes every 5 s, non-leaders read cached.

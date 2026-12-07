@@ -673,7 +673,12 @@ async fn the_cluster_object_reports_the_cluster() {
     assert_eq!(c["engine_leader_present"], true);
     assert_eq!(c["maintenance_leader_present"], true);
     assert_eq!(c["config_mismatch"], false);
-    assert_eq!(c["notify_queue_ppm"], 0);
+    // The notification queue is server-wide: other tests that run in parallel on the same
+    // PostgreSQL server fill it a little. Almost empty is what is asserted.
+    assert!(
+        c["notify_queue_ppm"].as_u64().is_some_and(|v| v < 100_000),
+        "{c}"
+    );
     assert!(
         c.get("engine_stats_age_s").is_none(),
         "no stats row yet: {c}"
