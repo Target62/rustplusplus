@@ -144,6 +144,6 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ☐ SEC-311 (human) Keep written confirmation of the CSL partnership on file before release
 - ☐ Windows hardware run of SEC-205/206/301 checks (round 3 §6) before pilot (human hardware, Agents 02/12)
 - ☐ P-RERUN Re-run H1/H2 on a quiet host, ≥3 runs each, queue query plans logged; re-run H8 idle; `cpusplit.sh` per-database PG accounting (Agent 10)
-- ▶ (T2.25; SEC-306 badge rule ✅ lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
+- ✅ (T2.25; SEC-306 badge rule lead 868c4f4) F-62 Admin: show `expired_matches` and `state` summary on the telemetry page; per-track badge also for non-Mix `sources` (SEC-306); SEC-301 fallback status if surfaced to staff (Agent 09)
 - ☐ SEC-PRIV Update docs/security/privacy-data-inventory.md row 13 for the SEC-301 opt-in fallback (Agent 11)
 - ☐ R-DEV dev script `tauri dev --features dev-loopback`; never pass --features in release; release `CSL_UPLOAD_HOSTS` explicit list (Agent 13)

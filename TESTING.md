@@ -134,3 +134,18 @@ Merged T2.16 (04dd4be..1af5946) plus lead fix (desktop test literals for `next_r
 - `tools/qa/e2e.sh --strict`: 1 passed, `findings reproduced: 0`.
 - `tools/perf` release build: OK (harness fixed for `EncodedPacket.sources`).
 - Desktop core `cargo check --tests` OK; admin `Tests 231 passed (231)`, build OK; desktop `Tests 339 passed (339)`, build OK.
+
+## 2026-12-07 — lead verification T2.20 (desktop F-59/SEC-302/303/312), T2.23 (SEC-301/313/309), T2.25 (admin F-62)
+
+After T2.20 merge + lead sec3_ok_211 update:
+- Workspace `CSL_REQUIRE_S3=1 cargo test --workspace`: 614 passed, 0 failed, 12 ignored; e2e --strict 1 passed, findings 0.
+- Desktop: `Tests 347 passed (347)`, build OK, a11y OK; core `cargo test` 78 + 2 passed; `cargo audit` 0 vulnerabilities (4 allowed warnings); `cargo deny` all ok; updater config OK; `security_round2` 8 passed; `security_round3` 6 passed (sec3_ok_211 now asserts the desktop `compile_error!` guard and that every `allow_loopback_http` call is feature-gated).
+
+After T2.23 merge + lead integration 868c4f4 (desktop status fixture, TS mirrors for `GameAudioMode`/`allow_system_loopback_fallback`, admin `mayContainVoice` mirrors the contract):
+- fmt/clippy clean; `CSL_REQUIRE_S3=1 cargo test --workspace`: 628 passed, 0 failed, 11 ignored (`sec3_313` un-ignored and passing).
+- Windows-target check for csl-capture/csl-audio OK; `cargo test -p csl-capture --features dev-synthetic`: 65 passed (1 ignored), 1, 6 passed.
+- e2e --strict: 1 passed, `findings reproduced: 0`.
+- Desktop `Tests 349 passed (349)`, build + a11y OK; core 78 + 2 passed; audit/deny/updater OK.
+- Admin `Tests 234 passed (234)`, build OK.
+
+After T2.25 merge: admin typecheck, lint OK; `Tests 242 passed (242)`; build clean; a11y every route `0 violations`.
