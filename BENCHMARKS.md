@@ -319,9 +319,25 @@ The "before" row agrees with T3.2 §6 (15.0 %), which was measured independently
 | H1 | Fixed. Improvement re-measured by Agent 10; absolute "after" figures 14-26 % below Agent 08's | this section |
 | H2 | Fixed (self-reported, not re-measured) | this section |
 | H3 | Declined by Agent 08: a token cache would break immediate revocation (F-31) | AGENT-08a T2.15 |
-| H4 | Open: needs a `RecorderStatus` contract field | TASKS P-H4 |
+| H4 | Instrumented (T2.32 field, T2.36 recorder, T2.38 desktop); recording cost measured below. Real encode-latency percentiles still need the Windows run | section below |
 | H5 | Fixed, re-measured, reproduces | this section |
 | H6 | Open | TASKS P-H6 |
 | H7 | No action; recheck on Windows | T3.2 |
 | H8 | Fixed in the Chromium proxy (self-reported). WebView2 unconfirmed (F-36) | this section |
 | P-WIN | **Not measured.** No FPS-impact, GPU or encoder number exists for this product yet | `docs/perf/windows-benchmark-plan.md` |
+
+## 2026-12-07 - H4 encode-latency histogram cost (recorded by the lead from the Agent 02 T2.36 report; self-reported, not re-measured by Agent 10)
+
+`RecorderStatus.encode_latency_histogram` (P-H4) is fed once per encoded frame by
+`crates/csl-capture/src/latency.rs` `LatencyWindow` (log-linear buckets, 16 per power of two;
+rolling ~10 s window of one-second slots; single writer, no lock).
+
+| Operation | Result | Method |
+|---|---|---|
+| `LatencyWindow::record` | 4.6-4.9 ns per sample (3 runs: 4.86, 4.59, 4.61) | `cargo test -p csl-capture --release --lib latency::tests::record_cost -- --ignored --nocapture`; 50M records at 240 fps clock spacing (includes the once-per-second slot clear); Xeon 2.3 GHz Linux container, release profile |
+| Allocations per record | 0 over 14 400 records + snapshot + reset | `crates/csl-capture/tests/latency_no_alloc.rs` (`stats_alloc` counting allocator) |
+| `snapshot` (status read) | 1.8-1.9 us | same test |
+
+At 60 fps the recording cost is below 0.0003 % of the 16.7 ms frame budget. This is the
+instrumentation's own cost only. **No real encode-latency percentile exists yet**: those need the
+Windows hardware run (MF/NVENC/AMF/QSV, `docs/perf/windows-benchmark-plan.md`).

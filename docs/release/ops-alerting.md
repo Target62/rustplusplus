@@ -78,6 +78,28 @@ the poller itself cannot run.
 
 Exit codes of the script: 0 ok, 1 warn, 2 page, 3 could not poll (page).
 
+## One-off: file audio check for clips verified before SEC-305 (F-67)
+
+Needed once, after deploying the build with migration `20261213100001_t239_file_audio_recheck`,
+for clips verified before `20261212100001_t235_file_audio_check` (staff see "Not checked yet" in
+the admin Audio check). Safe at any time: marked clips stay `verified`, uploaded and in the editor
+queue; players see no change; the check is staff-only and never rejects a clip.
+
+1. `csl-api migrate` (or `CSL_AUTO_MIGRATE`), and make sure at least one API instance runs the
+   sha256 verifier (`CSL_MAINT_SHA256_INTERVAL_S` not 0).
+2. Run `csl-api recheck-file-audio 500` with the production `CSL_DATABASE_URL` from any host that
+   can reach the database (start smaller, e.g. 50, the first time). It prints
+   `marked N clip(s); A marked clip(s) awaiting the verifier; R eligible clip(s) not yet marked`.
+3. The running verifier re-reads each marked object once from R2, within the same per-run byte
+   budget (`CSL_MAINT_SHA256_MAX_BYTES`), so a large backlog takes several minutes per batch.
+   Watch the log lines `file audio recheck run` (`checked`, `retried`, `failed`).
+4. Run the command again (it marks the next batch) until it prints `0 eligible clip(s) not yet
+   marked` and `0 ... awaiting`. Re-running is harmless (idempotent).
+5. Check failures: `SELECT at, target_id, details FROM audit_log WHERE action =
+   'clip.file_audio_recheck_failed' ORDER BY at DESC;` (object missing, or bytes no longer match
+   the recorded sha256: investigate; such clips are not changed and are retried last by the next
+   run). Requests are audited as `clips.file_audio_recheck_requested`.
+
 ## Out of scope
 
 No Prometheus, Grafana or alert manager. If one is introduced later, the same fields should be
