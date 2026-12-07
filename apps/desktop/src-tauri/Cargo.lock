@@ -727,6 +727,7 @@ dependencies = [
 name = "csl-audio"
 version = "0.1.0"
 dependencies = [
+ "csl-clock",
  "csl-contracts",
  "thiserror 2.0.21",
  "tracing",
@@ -741,6 +742,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "csl-audio",
+ "csl-clock",
  "csl-contracts",
  "serde",
  "serde_json",
@@ -785,6 +787,14 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "csl-clock"
+version = "0.1.0"
+dependencies = [
+ "csl-contracts",
+ "windows 0.62.2",
 ]
 
 [[package]]
