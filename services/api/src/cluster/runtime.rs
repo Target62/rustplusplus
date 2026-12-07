@@ -851,7 +851,7 @@ impl ClusterStatus {
         self.report_loss();
     }
 
-    fn on_hb(&self, m: Uuid, instance: Uuid, n: u64, catch_up: bool) {
+    fn on_hb(&self, m: Uuid, instance: Uuid, n: u64, catch_up: u32) {
         if instance == self.bus.instance() {
             #[cfg(debug_assertions)]
             let drop_it = n != 0 && self.drop_echoes.load(Ordering::SeqCst);
@@ -879,9 +879,15 @@ impl ClusterStatus {
                 }
             }
         }
-        if catch_up {
+        if catch_up >= 1 {
             self.flagged_hb_seen.fetch_add(1, Ordering::Relaxed);
-            self.report_loss();
+            // Task 19: the sender's un-notified fact is `c` seconds old (database time), so the
+            // window starts `c` seconds before this instance's `t_lost` (clamped to the 600 s
+            // outbox lifetime: a spoofed `c` costs one bounded range read). No database call
+            // here: `t_lost` is database time no later than this receipt.
+            let age = i64::from(catch_up.min(super::bus::MAX_CATCH_UP_AGE_S)) * 1_000_000;
+            let t = self.current_t_lost().saturating_sub(age);
+            self.report_loss_at(Some(t));
         }
     }
 
@@ -1430,9 +1436,13 @@ impl ClusterStatus {
             Err(e) => return Err(SessionEnd::Failed(format!("lease statement failed: {e}"))),
         };
         *self.lease_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mono_now());
+        // Task 19: the database time of this lease statement anchors the age of a flag raised
+        // from now on, and is `T_L` of the `hb` below.
+        self.bus.set_lease_db_us(t);
         // 2. The `hb`, in its own non-durable transaction (RE-19).
         let n = self.hb_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let flagged = self.bus.catch_up_flag();
+        let age = self.bus.catch_up_age(t);
+        let flagged = age.is_some();
         let mark = self.bus.flag_mark();
         // Registered before the COMMIT: the echo can reach the listener before the COMMIT
         // returns here.
@@ -1448,7 +1458,7 @@ impl ClusterStatus {
         let env = bus::Envelope::new(Message::Hb {
             instance: self.bus.instance(),
             n,
-            catch_up: flagged,
+            catch_up: age.unwrap_or(0),
         });
         match self.send_hb(conn, &env).await {
             Ok(()) => {
@@ -1762,7 +1772,7 @@ impl ClusterStatus {
                 Message::Hb {
                     instance: self.bus.instance(),
                     n,
-                    catch_up: false,
+                    catch_up: 0,
                 },
             ),
         )
@@ -2115,7 +2125,7 @@ impl ClusterStatus {
                 Message::Hb {
                     instance: self.bus.instance(),
                     n: 0,
-                    catch_up: false,
+                    catch_up: 0,
                 },
             )
             .await?;

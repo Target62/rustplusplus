@@ -661,12 +661,27 @@ async fn the_instance_row_carries_roles_and_maintenance_since() {
         }
     })
     .await;
-    let holder_is_a = a.status.holds(Role::Maintenance);
-    let (holder, other) = if holder_is_a { (ia, ib) } else { (ib, ia) };
-    let row_h = instance_row(&app.db, holder).await.unwrap();
-    assert_eq!(row_h.0, ["engine", "maintenance"]);
-    let row_o = instance_row(&app.db, other).await.unwrap();
-    assert!(row_o.0.is_empty() && row_o.1.is_none(), "{row_o:?}");
+    let (sa, sb) = (a.status.clone(), b.status.clone());
+    wait_for(
+        "the holder lists the roles, the other row is empty",
+        async || {
+            let (holder, other) = if sa.holds(Role::Maintenance) {
+                (ia, ib)
+            } else if sb.holds(Role::Maintenance) {
+                (ib, ia)
+            } else {
+                return false;
+            };
+            let (Some(h), Some(o)) = (
+                instance_row(&app.db, holder).await,
+                instance_row(&app.db, other).await,
+            ) else {
+                return false;
+            };
+            h.0 == ["engine", "maintenance"] && o.0.is_empty() && o.1.is_none()
+        },
+    )
+    .await;
     a.stop().await;
     b.stop().await;
     // Shutdown removes the row.
@@ -957,5 +972,415 @@ async fn a_configuration_or_key_mismatch_is_logged_and_reported() {
     .await;
     assert_eq!(cluster_obj(&app, &admin).await["config_mismatch"], true);
     d.stop().await;
+    a.stop().await;
+}
+
+// ================================================================== task 19: the age in `c`
+
+/// A TCP relay between a component and PostgreSQL that can stop forwarding while keeping the
+/// connections open.
+struct Relay {
+    port: u16,
+    paused: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn pipe(
+    mut r: tokio::net::tcp::OwnedReadHalf,
+    mut w: tokio::net::tcp::OwnedWriteHalf,
+    paused: Arc<AtomicBool>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        while paused.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if w.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn relay() -> Relay {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let paused = Arc::new(AtomicBool::new(false));
+    let p = paused.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((c, _)) = l.accept().await else { return };
+            let p = p.clone();
+            tokio::spawn(async move {
+                let Ok(u) = tokio::net::TcpStream::connect("127.0.0.1:5432").await else {
+                    return;
+                };
+                let (cr, cw) = c.into_split();
+                let (ur, uw) = u.into_split();
+                tokio::join!(pipe(cr, uw, p.clone()), pipe(ur, cw, p));
+            });
+        }
+    });
+    Relay { port, paused, task }
+}
+
+fn via_relay(app: &TestApp, r: &Relay) -> String {
+    let mut u = url::Url::parse(app.cfg.session_url()).unwrap();
+    u.set_port(Some(r.port)).unwrap();
+    u.to_string()
+}
+
+/// Handlers that delegate to the real ones (with a scaled catch-up margin) and record the
+/// windows of catch-up steps 2 and 3 once armed.
+struct Rec {
+    inner: StateHandlers,
+    armed: AtomicBool,
+    outbox_windows: std::sync::Mutex<Vec<i64>>,
+    highlight_windows: std::sync::Mutex<Vec<i64>>,
+}
+
+impl Rec {
+    fn new(state: &AppState, margin: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: StateHandlers::new(state.clone()).with_catch_up_margin(margin),
+            armed: AtomicBool::new(false),
+            outbox_windows: Default::default(),
+            highlight_windows: Default::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Handlers for Rec {
+    async fn rf(&self, f: &[Uuid]) -> Result<(), sqlx::Error> {
+        self.inner.rf(f).await
+    }
+    async fn hl(&self, h: Uuid) -> Result<(), sqlx::Error> {
+        self.inner.hl(h).await
+    }
+    async fn cq(&self, c: Uuid) -> Result<(), sqlx::Error> {
+        self.inner.cq(c).await
+    }
+    async fn inbound(&self, o: i64) -> Result<(), sqlx::Error> {
+        self.inner.inbound(o).await
+    }
+    async fn catch_up_revocations(&self) -> Result<(), sqlx::Error> {
+        self.inner.catch_up_revocations().await
+    }
+    async fn catch_up_outbox(&self, w: i64) -> Result<(), sqlx::Error> {
+        if self.armed.load(Ordering::SeqCst) {
+            self.outbox_windows.lock().unwrap().push(w);
+        }
+        self.inner.catch_up_outbox(w).await
+    }
+    async fn catch_up_highlights(&self, w: i64) -> Result<(), sqlx::Error> {
+        if self.armed.load(Ordering::SeqCst) {
+            self.highlight_windows.lock().unwrap().push(w);
+        }
+        self.inner.catch_up_highlights(w).await
+    }
+    async fn listener_outage(&self) -> usize {
+        self.inner.listener_outage().await
+    }
+}
+
+/// Collect the `c` of every `hb` that `sender` sends, on a raw listener.
+fn watch_hb_c(app: &TestApp, sender: Uuid) -> Arc<std::sync::Mutex<Vec<u64>>> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (db, out) = (app.db.clone(), seen.clone());
+    tokio::spawn(async move {
+        let mut l = PgListener::connect_with(&db).await.unwrap();
+        l.listen(CHANNEL).await.unwrap();
+        while let Ok(n) = l.recv().await {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(n.payload()) else {
+                continue;
+            };
+            if v["k"] == "hb"
+                && v["i"] == sender.to_string()
+                && let Some(c) = v["c"].as_u64()
+            {
+                out.lock().unwrap().push(c);
+            }
+        }
+    });
+    seen
+}
+
+/// ADR-0018 task 19: the leader session of A is cut off (a relay stops forwarding) after a
+/// `54000` re-run of an `in` and an `hl` on A, so A's flagged `hb` is late by much more than
+/// the (scaled) catch-up margin. B, whose own echoes keep arriving, still delivers both once
+/// that `hb` arrives, because the `hb` carries the age of the un-notified fact in `c` and B
+/// widens its window by it. The age comes from database times only.
+#[tokio::test]
+async fn a_late_flagged_hb_carries_the_age_and_the_receiver_widens_its_window() {
+    let app = pg_app().await;
+    arm_schema(&app.db).await;
+    let a_state = second_state(&app);
+    let rel = relay().await;
+    let margin = Duration::from_secs(1);
+
+    // The owner of the highlight has a socket on B.
+    let owner = app.login(P1).await;
+    let mut sub = app.state.hub.subscribe(owner.user_id);
+
+    // A: leader session through the relay, slow heartbeat (2 s), short statement timeout.
+    let mut cfg_a = fast(&app);
+    cfg_a.leader_url = via_relay(&app, &rel);
+    cfg_a.hb_interval = Duration::from_secs(2);
+    cfg_a.op_timeout = Duration::from_millis(500);
+    cfg_a.echo_timeout = Duration::from_secs(4);
+    cfg_a.connect_timeout = Duration::from_secs(1);
+    let a = Node::start(
+        &a_state,
+        cfg_a,
+        Arc::new(StateHandlers::new(a_state.clone())),
+    )
+    .await;
+    wait_for("A holds the engine role", async || {
+        a.status.holds(Role::Engine)
+    })
+    .await;
+    let rec = Rec::new(&app.state, margin);
+    let b = Node::start(&app.state, fast(&app), rec.clone()).await;
+    b.wait_listening().await;
+    let c_seen = watch_hb_c(&app, a.status.bus().instance());
+
+    // `hl` and `in` of A commit through a 54000 re-run, without notifications.
+    let hook = Arc::new(AtomicBool::new(false));
+    {
+        let hook = hook.clone();
+        a_state
+            .bus
+            .pg()
+            .unwrap()
+            .set_test_hook(Some(Arc::new(move |m: &Message| match m {
+                Message::Hl { .. } | Message::In { .. } if hook.load(Ordering::SeqCst) => {
+                    Some(FAIL_54000.to_owned())
+                }
+                _ => None,
+            })));
+    }
+    // Act right after one of A's ticks, so the next one (2 s later) is far away.
+    let sent = a.status.hb_sent();
+    wait_for("a tick of A", async || a.status.hb_sent() > sent).await;
+    hook.store(true, Ordering::SeqCst);
+    let ev = kill(2, Some("m"), P1, 76561198000000009);
+    let h = highlight_for(P1, &[&ev], None);
+    let created_ms = now_ms();
+    let row =
+        HighlightRow::from_highlight(&h, Some(owner.user_id.0), None, Uuid::new_v4(), created_ms);
+    let o = a.status.fenced_highlight(row).await.unwrap();
+    assert!(o.inserted && o.rerun_without_notification, "{o:?}");
+    let outbox: i64 = a_state
+        .bus
+        .transact(&a_state.db, async |tx, n| -> Result<i64, sqlx::Error> {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO realtime_outbox (server_id, secret_epoch, seqs)
+                 VALUES (gen_random_uuid(), 0, '{}') RETURNING id",
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+            n.send(tx, Message::In { outbox: id }).await?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    hook.store(false, Ordering::SeqCst);
+    assert_eq!(a_state.bus.stats().full_queue_reruns(), 2);
+    assert!(a_state.bus.pg().unwrap().catch_up_flag());
+    let created_us: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM created_at) * 1000000)::bigint FROM realtime_outbox WHERE id = $1",
+    )
+    .bind(outbox)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    rec.armed.store(true, Ordering::SeqCst);
+    let flagged_before = b.status.flagged_hb_seen();
+
+    // Cut A's leader session off before its next tick; keep it cut for a while.
+    rel.paused.store(true, Ordering::SeqCst);
+    let s = a.status.clone();
+    wait_for("A's leader session fails", async || s.demotions() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        c_seen.lock().unwrap().is_empty(),
+        "no flagged hb went out while the session was cut"
+    );
+    assert_eq!(b.status.flagged_hb_seen(), flagged_before);
+    rel.paused.store(false, Ordering::SeqCst);
+
+    // B delivers the highlight to the owner's socket (the only path: A sent no `hl`).
+    let mut got = false;
+    let end = Instant::now() + Duration::from_secs(20);
+    while !got && Instant::now() < end {
+        if let Ok(Some(csl_contracts::realtime::ServerMessage::HighlightDetected { highlight })) =
+            tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await
+        {
+            got = highlight.id.0 == h.id.0;
+        }
+    }
+    assert!(got, "B delivered the highlight of A's re-run");
+
+    // The flagged hb carried the age: more than the 2 s tick plus the cut, at most 600.
+    let c = *c_seen
+        .lock()
+        .unwrap()
+        .first()
+        .expect("a flagged hb was sent");
+    assert!((4..=600).contains(&c), "c = {c}");
+    // B's step 3 and step 2 windows, widened by `c`, start before the facts (margin 1 s
+    // included); without the age they would start about `c` seconds later than that.
+    wait_for("B's step 2 covers the outbox row", async || {
+        rec.outbox_windows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| *w - 1_000_000 <= created_us)
+    })
+    .await;
+    assert!(
+        rec.highlight_windows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| (*w - 1_000_000) / 1000 <= created_ms),
+        "step 3 covers the highlight"
+    );
+    // And the run that did it records the widened window: the pending value was `t_lost - c`.
+    let st = b.status.clone();
+    wait_for("the run with the widened window completes", async || {
+        st.runs()
+            .iter()
+            .any(|r| r.window_start_us <= created_us + 1_000_000 && r.started_us > created_us)
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A flag raised before any lease statement has succeeded has an unknown anchor: the first
+/// flagged `hb` carries 600.
+#[tokio::test]
+async fn an_unknown_anchor_sends_600() {
+    let app = pg_app().await;
+    arm_schema(&app.db).await;
+    let rel = relay().await;
+    rel.paused.store(true, Ordering::SeqCst); // the leader session cannot connect at all
+    let mut cfg = fast(&app);
+    cfg.leader_url = via_relay(&app, &rel);
+    cfg.connect_timeout = Duration::from_millis(500);
+    let a = Node::plain(&app.state, cfg).await;
+    let c_seen = watch_hb_c(&app, a.status.bus().instance());
+    assert_eq!(a.status.leader_sessions(), 0, "no session yet");
+    app.state
+        .bus
+        .pg()
+        .unwrap()
+        .set_test_hook(Some(Arc::new(|m: &Message| {
+            matches!(m, Message::Cq { .. }).then(|| FAIL_54000.to_owned())
+        })));
+    app.state
+        .bus
+        .transact(&app.db, async |tx, n| -> Result<(), sqlx::Error> {
+            n.send(
+                tx,
+                Message::Cq {
+                    clip: Uuid::new_v4(),
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(app.state.bus.pg().unwrap().catch_up_flag());
+    rel.paused.store(false, Ordering::SeqCst);
+    wait_for("the flagged hb", async || {
+        !c_seen.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(c_seen.lock().unwrap()[0], 600);
+    wait_for("the flag clears", async || {
+        !app.state.bus.pg().unwrap().catch_up_flag()
+    })
+    .await;
+    // The next facts, raised while the session works, carry a small age.
+    app.state
+        .bus
+        .transact(&app.db, async |tx, n| -> Result<(), sqlx::Error> {
+            n.send(
+                tx,
+                Message::Cq {
+                    clip: Uuid::new_v4(),
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    wait_for("the second flagged hb", async || {
+        c_seen.lock().unwrap().len() >= 2
+    })
+    .await;
+    let c2 = c_seen.lock().unwrap()[1];
+    assert!((1..=5).contains(&c2), "c = {c2}");
+    a.stop().await;
+}
+
+/// A spoofed `hb` with a huge `c` is clamped to the 600 s outbox lifetime: the next run's window
+/// starts 600 s before `t_lost`, not further back, and an `hb` with `c = 3` widens by 3 s.
+#[tokio::test]
+async fn a_spoofed_c_is_clamped_and_a_small_c_widens_by_its_value() {
+    let app = pg_app().await;
+    let a = Node::plain(&app.state, fast(&app)).await;
+    a.wait_listening().await;
+    let s = a.status.clone();
+    let spoof = async |c: u32| {
+        wait_for("no loss pending", async || s.pending_loss().is_none()).await;
+        let runs = s.runs().len();
+        let before = s.t_lost();
+        app.state
+            .bus
+            .pg()
+            .unwrap()
+            .send_standalone(
+                &app.db,
+                Message::Hb {
+                    instance: Uuid::new_v4(),
+                    n: 1,
+                    catch_up: c,
+                },
+            )
+            .await
+            .unwrap();
+        wait_for("the run", async || s.runs().len() > runs).await;
+        (before, s.runs().last().unwrap().window_start_us)
+    };
+    let (before, window) = spoof(600_000).await;
+    let widened = before - window;
+    // `before` is read slightly before the receipt; t_lost moves by echoes, only forwards.
+    assert!(
+        (600_000_000 - 2_000_000..=600_000_000 + 1_000).contains(&widened),
+        "widened by {widened} us"
+    );
+    let (before, window) = spoof(3).await;
+    let widened = before - window;
+    assert!(
+        (1_000_000..=3_000_000 + 1_000).contains(&widened),
+        "widened by {widened} us"
+    );
+    // A flag-only sender (c = 1) widens by one second.
+    let (before, window) = spoof(1).await;
+    assert!(before - window <= 1_001_000, "{}", before - window);
     a.stop().await;
 }
