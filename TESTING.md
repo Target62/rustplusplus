@@ -252,3 +252,5 @@ After merging T2.107 (R105 fixes; release build fixed) and T2.108 (CI release ga
 After merging T2.111: the CI release steps run clean locally: `cargo check --release --workspace --locked` and `cargo check --release --locked -p csl-api --all-targets` (no errors).
 
 After merging T2.109 (fenced row-error test log capture made process-wide): `adr0018_phase2b_fenced` 3/3 runs 8 passed (agent: 10/10 loop, 2 full csl-api runs 444 passed).
+
+After merging T2.112/T2.116 (docs, contract doc comments) and T2.113 (R105-08, R102-10, services/api docs): fmt/clippy clean; release check of csl-api (all targets) clean; `CSL_REQUIRE_S3=1 cargo test -p csl-api` (moto 5121) **446 passed, 0 failed, 1 ignored** (doctest). Note: the R105-08 test shows the new ordering is safe but cannot reproduce the old ordering (its pause hook sits after the moved step).
