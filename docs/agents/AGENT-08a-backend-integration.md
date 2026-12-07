@@ -664,3 +664,110 @@ Modified: `crates/csl-contracts/src/api.rs`, `services/api/src/{highlights,store
 
 ### Recommended next steps
 Mark F-60 done. Alert on a growing `state.dedupe_ids`/`state.players` with no traffic, and on `expired_matches` growth.
+
+## 2026-12-07 — T2.30 (SEC-305, SEC-307, SEC-308, F-64 doc)
+
+### Tasks completed
+
+* **SEC-308 (done).** `Hub` has a `closing` flag set by `shutdown_all()` under the connection lock
+  (`services/api/src/hub.rs`). `GET /v1/realtime` answers `503 unavailable` with `Retry-After: 5`
+  once closing (`realtime.rs`, new `ApiErr::unavailable`), checked first, before the rate limit and
+  token lookup. Belt and braces: `subscribe_*` after shutdown returns an already-revoked
+  subscription (`Goodbye{server_shutdown}`) and is not registered, so an upgrade that passed the
+  check just before the flag cannot linger. Tests: `upgrades_after_shutdown_began_are_refused_with_503_retry_after`,
+  `subscribing_after_shutdown_returns_an_already_revoked_subscription` (`tests/t215_backend.rs`).
+* **SEC-307 (done, option "delay").** Per ADR-0012/0012a staff follow the player view, so a live
+  per-server view is out of line. `GET /v1/admin/stats/telemetry` now serves the newest snapshot
+  that is at least 60 s old (`EngineSink::delayed_stats`, `DEFAULT_STATS_DELAY`). A snapshot is
+  recorded on a request, at most every delay/4, so the data is 60-75 s old for a steady poller and
+  never younger than 60 s however rarely or often one polls (polling more often does not shrink
+  the delay). Before any snapshot is old enough the answer is empty (zero totals, no servers).
+  Per-server structure and `pending` are kept: with the delay they no longer reveal "an event
+  just happened" and the alert poller (`infra/deploy/poll-admin-alerts.sh`, which uses deltas over
+  15 min windows) is unaffected apart from a ~1 min lag. I chose delay over totals-only because
+  `servers[]` is what the runbook uses to find the offending game server. No contract change.
+  `EngineSink::live_stats()` remains for tests. Test:
+  `admin_telemetry_counters_are_delayed_so_they_do_not_show_live_round_activity` (2 s delay,
+  time-based assertions). **Residual:** a compromised admin can still see round-level activity
+  with a 60 s lag, which is after the round for most events; ADR-0012a should add one line saying
+  admin telemetry stats are delayed (lead; I did not edit DECISIONS.md).
+* **SEC-305 (partial: parser + tests; verifier wiring left as a follow-up, stated plainly).**
+  `services/api/src/mp4_tracks.rs`: `Mp4Scanner` (incremental, byte-by-byte safe, stops as soon
+  as `moov` ends, buffers only `moov`, skips other boxes by length, 64-bit and size-0 boxes
+  handled, scan limit 16 MiB `DEFAULT_SCAN_LIMIT`, else `Unknown(BeyondLimit)`; track cap 64;
+  truncated/malformed input never panics), `classify_audio_name` (the csl-capture vocabulary,
+  fail closed: bare `Mix`, `Voice`, `Microphone`, `Game (system loopback)`, any list naming
+  Voice/Microphone, and any unrecognised name count as private), `file_verdict` and `reconcile`
+  (`contains_private_audio = declared || found`; unknown keeps the declared value;
+  `declared_understates` is the "log a warning" signal). The name rules are a small copy of
+  `crates/csl-capture/src/mux/handler.rs` (csl-capture is not a dependency); a test pins the full
+  documented vocabulary. 8 unit tests.
+  **Why not wired:** (1) `Store::hash_object` returns only `ObjectDigest`, and `streaming_sha256`
+  lives in `csl-storage` (not my path), so tapping the stream needs either a `csl-storage` hook
+  (e.g. an `on_chunk` callback or `streaming_sha256_with(url, max, &mut impl FnMut(&[u8]))`) or a
+  second `Store` method in services/api that reimplements the GET loop with `StreamHasher`
+  (public); (2) persisting the result needs a forward-only migration (`clips.file_private_audio
+  boolean NULL`, `file_audio_layout text NULL`, e.g. `unknown:beyond_limit`) plus changing the
+  admin read path (`admin.rs` `item_from_row`) and the dev-store double. That is ~half a task, so
+  I stopped at the tested building blocks.
+* **F-64 doc.** `services/api/README.md`: no service account exists, tokens last 15 min, points to
+  `docs/release/ops-alerting.md`; also documents SEC-307 and SEC-308.
+
+### Proposal (NOT implemented): read-only monitoring credential
+
+Goal: a poller that does not hold a staff refresh token (rotation forces a single poller and a
+secret store write per poll) and cannot do anything except read two health endpoints.
+
+* **Principal:** new role `monitor` (not part of the editor/admin ladder; never granted by Steam
+  sign-in). Scope list, not a user: table `monitoring_credentials(id, name, secret_hash, created_by,
+  created_at, last_used_at, revoked_at, expires_at)`; secret = 32 random bytes shown once,
+  stored as SHA-256 (as device codes / server secrets are), created and revoked by an admin via
+  `POST/DELETE /v1/admin/monitoring-credentials` (step-up required, audited).
+* **Use:** `Authorization: Bearer csl_mon_<id>.<secret>` accepted by a dedicated extractor
+  `RequireMonitor` on exactly: `GET /v1/admin/storage`, `GET /v1/admin/stats/telemetry`,
+  `GET /health/ready`. Every other route rejects it (the existing `AuthUser` extractor does not
+  recognise the prefix), so it cannot read clips, users or audit logs or write anything. It
+  never reaches realtime.
+* **Lifetime:** long-lived but bounded (default 90 days, `expires_at` mandatory), rotation by
+  creating a new one and revoking the old (overlap allowed, unlike refresh tokens). Per-credential
+  rate limit (e.g. 30 req/min) and an `audit_log` row on create/revoke/first use per day.
+* **Data exposure:** the two endpoints are the delayed/aggregate views (SEC-307) and contain
+  no personal data; `storage` must be checked to confirm it contains no per-user figures.
+* **Leak handling:** revocation takes effect immediately (lookup per request, hash compare in
+  constant time); `last_used_at` and last IP shown in the admin UI to spot misuse.
+* **Alternative considered:** a static `CSL_MONITOR_TOKEN` env secret. Simpler (no migration) but
+  not revocable without redeploy, not audited, one shared value. Acceptable as a stop-gap only.
+* **Work:** migration, extractor + 3 route guards, admin endpoints, contracts DTOs (additive),
+  runbook update (`ops-alerting.md` Credential section), tests that every other route returns 403.
+
+### Files
+
+Modified: `services/api/src/{hub,realtime,error,highlights,lib}.rs`, `services/api/tests/t215_backend.rs`,
+`services/api/README.md`. Created: `services/api/src/mp4_tracks.rs`. Commits: `api:` x4.
+No contracts, migration or app changes.
+
+### Tests
+
+* `cargo fmt --all --check`: clean.
+* `cargo clippy --workspace --all-targets -- -D warnings`: clean (it caught a mis-split `impl`
+  that had silently moved `tick`/`flush` out of the trait impl; fixed before commit).
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:5184 cargo test --workspace`:
+  647 passed, 0 failed, 13 ignored.
+* `CSL_QA_VENV=/home/user/.moto-venv tools/qa/e2e.sh --strict`: 1 passed, 0 failed, exit 0.
+
+### Outstanding / dependencies on other agents
+
+* Agent 13 / lead: `docs/release/ops-alerting.md` should mention the ~60-75 s lag of
+  `stats/telemetry` and the new "Credential" design once an ADR exists; ADR-0012a note for SEC-307.
+* Agent 06 (csl-storage), optional: a chunk callback on `streaming_sha256` makes the SEC-305
+  wiring a ~30 line change in the verifier.
+* Agent 09 (admin): after the SEC-305 wiring, show "declared vs found" (needs additive contract
+  fields on `AdminClipItem`, lead approval).
+
+### Recommended next steps
+
+1. SEC-305 wiring as described above (hook, migration, verifier, admin item, one e2e test with a
+   real muxed file from csl-capture).
+2. ADR for the monitoring credential, then implement.
+3. Consider moving the handler-name vocabulary into csl-contracts (additive) so csl-capture and
+   the server share one parser instead of a pinned copy.
