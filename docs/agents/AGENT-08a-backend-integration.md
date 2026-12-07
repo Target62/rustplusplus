@@ -535,3 +535,55 @@ file was refused. It is condensed.)
   * back off on WebSocket 429 using Retry-After.
 * **Agent 11:** update the privacy inventory and close the fixed findings.
 * **Agent 01:** consider moving `MIN_THUMBNAIL_BYTES` into contracts.
+
+## 2026-12-07 — T2.15 backend follow-ups: F-45, F-34, F-49, perf H1/H2, code-review minors
+
+(Agent 08. Pasted by the lead from the hand-back; the harness refused the agent's own write. Commits 40e3209..4e6cd72.)
+
+### Tasks completed
+- **F-45** (40e3209): each socket sleeps until its access token's `expires_at`, then sends `Goodbye{token_expired}` and closes 1008. Test: no early send, goodbye 1.4–3 s after a 1.5 s expiry, other sessions unaffected, expired token → 401 at upgrade.
+- **F-34** (7ff0b8e, 9c1803a): `EngineSink` warns when `ignored_stale`/`ignored_clock` rise; admin-only `GET /v1/admin/stats/telemetry` returns `TelemetryEngineStats` (new additive contract type), 404 without an engine; `CSL_HIGHLIGHT_MAX_EVENT_AGE_MS` (60 s..=72 h, default 600000) also overrides restored snapshots; redundant map check removed (`library_rejects_every_invalid_map_name`).
+- **F-49** (f149a79): off-roster editor/admin sockets get 0 feed entries and no `alive` key mid-round; all kill ids in order before `round_ended`.
+- **H1 / m-1** (77a5c04): set-based telemetry persistence — one seq-guard lock per batch (`seqguard::check_and_record_batch`, equivalent to the in-memory guard over 300 random batches), UNNEST insert with `ON CONFLICT DO NOTHING RETURNING seq`, de-duplicated `alive` flush, one fix-up UPDATE.
+- **H2** (9285063, migration `20261211100002_t215_queue_trigram.sql`): pg_trgm GIN indexes on tournament name, `csl_team_names_text(team_names)` and `users.display_name`; `CREATE STATISTICS` on the team expression; queue query unprepared. Explicit `quarantined_at IS NULL` filter added with a test (Agent 10's claim that quarantined clips reached the queue was false: quarantine sets `not_uploaded`).
+- **m-2** (04d63ed) complete/abort race via conditional UPDATE (409 or idempotent). **m-3** (1e49de3) verifier lease accounts for queueing. **m-4** (5ee4743, b1a02a4) maintenance `catch_unwind`, `job_panics()`, `Maintenance::shutdown/abort`; storage analytics gains `sha256_pending`, `sha256_oldest_pending_at` (additive). **m-5** (367645a) `Goodbye{server_shutdown}` + 1001 on shutdown. **m-6** (cbb3dc4) memoised round-ended lookup. **m-7** (b1c6654) 12 FK/anonymisation indexes. **m-8** (4e6cd72) `DELETE /v1/me` deletes objects inline for ≤10 s, maintenance finishes; still 204. **m-10** (4f3aae4) `create_family` in one transaction. **m-11** (70601b3) `PageQuery` from contracts, part planning via `csl_storage::plan_parts_with`, `CSL_PART_SIZE_BYTES` capped at 5 GiB, wire strings from serde names (`wire.rs`). **m-12** (68029e3) no `anyhow` in library code. **m-13** (ceb6c81) drop `tower`, reqwest 0.13 in csl-api. **m-23** (ddf6544) `ratelimit::Limit` table of 12 classes, formulas pinned. **m-25** (7ff0b8e, 554e7b6) `csl_contracts::api::ApiReason` (`#[serde(other)] Unknown`) + `ApiErrorReason`; server emits reasons only via `ApiErr::with_reason`. **n-1/n-2** (2a0bd81) `#![forbid(unsafe_code)]` in csl-api and csl-localdb; `compile_error!` on release + `dev-memory-store`.
+
+### Declined / deferred
+| Item | Decision | Reason |
+|---|---|---|
+| Uploader `ApiReason` → contracts enum | Not switched | `Other(String)` keeps unknown reasons verbatim; the contracts enum folds to `Unknown`. Request to Agent 06. |
+| m-9 refresh grace window | Deferred | Tokens hashed at rest; a replay window weakens reuse detection. Needs ADR + Agent 07. |
+| H3 auth cache | Skipped | Would break immediate revocation (F-31) without cross-instance invalidation (F-08d). |
+| m-23 limits on admin and `/v1/clips` | Not added | Authenticated routes; would throttle perf harness and desktop sync. |
+
+### Files
+Created: `services/api/src/wire.rs`, migrations `20261211100001_t215_fk_indexes.sql`, `20261211100002_t215_queue_trigram.sql`, `services/api/tests/t215_backend.rs` (12 tests). Modified: most of `services/api/src/`, `services/api/tests/{seqguard,telemetry_realtime}.rs`, `services/api/{Cargo.toml,README.md}`, `Cargo.lock`, `crates/csl-contracts/src/api.rs`, `crates/csl-localdb/src/lib.rs`, `API.md`, `SECURITY.md`.
+
+### Tests
+```
+cargo fmt --all --check / clippy -D warnings: clean
+CSL_REQUIRE_S3=1 cargo test --workspace (PG 16 + moto): 549 passed, 0 failed, 9 ignored
+tools/qa/e2e.sh --strict: 1 passed; findings reproduced: 0 (staff saw 0 mid-round, 9 at round end)
+apps/desktop/src-tauri cargo check: ok
+```
+New tests that fail on the old code: m-2 race, m-3 lease, m-4 panic, m-5 shutdown, m-8 slow store.
+
+### Measurements (tools/perf api_load, release, PG 16, 4 vCPU, load 5–9 — noisy)
+Telemetry ingest: 1×1×500 3513/3626 → 7591/10219 ev/s (p50 114/139 → 54.5/41 ms); 4×4×500 3858/4399 → 11343/20806 ev/s; 16×16×500 4437/5288 → 14542/17984 ev/s (p50 1132/935 → 296/273 ms); 16×16×100 4299/5575 → 13405/16842 ev/s.
+Admin queue (100k clips, p50 at 1/8 in flight): tournament no-match 68.3/197.6 → 1.3/3.9 ms; team no-match 231/494.6 → 1.6/3.9 ms; team match 4.1/10.5 → 4.1/13.0 ms; tournament match 3.0/7.7 → 4.1/10.8 ms; player no-match 1.0 → 1.3 ms; newest 1.5 → 1.6 ms.
+
+### Outstanding issues
+reqwest 0.12 still via csl-telemetry, tests/integration, tools/perf; `store.rs` keeps its own HTTP clients and hashing beside csl-storage, two in-memory stores remain; shutdown goodbye is per-instance (F-08d); `job_panics()` not exported.
+
+### Dependencies on other agents
+- Agent 10: record H1/H2 in BENCHMARKS.md, close P-H1/P-H2.
+- Agent 05: csl-telemetry → reqwest 0.13.
+- Agent 06: move streaming SHA-256 / range GET into csl-storage; uploader `ApiReason` delegates to contracts keeping `Other(String)`.
+- Agent 01: optional `as_str()` on `ReviewStatus`, `Role`, `Sha256Verification`.
+- Agent 04: first-class `EngineConfig` override on snapshot restore.
+- Agent 09: admin UI for telemetry stats and `sha256_pending` / `sha256_oldest_pending_at`.
+- Agent 07: `Goodbye{token_expired}` → refresh + reconnect without backoff; `Goodbye{server_shutdown}` → reconnect with backoff.
+- Agent 13: env.example (done by lead).
+
+### Recommended next steps
+Consolidate HTTP clients/in-memory stores (Agent 06); ADR for m-9; alerts on `sha256_oldest_pending_at` age and on `ignored_stale` growth.
