@@ -32,7 +32,7 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 
 ## P3 Hardening (queued)
 - ✅ T3.1b Security audit round 2 (Agent 11) — 0C/0H/3M/9L/7I, docs/reviews/security-2026-12-round2.md; round-1: 20 fixed, 5 partial, 5 open
-- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ☐ T3.2 Benchmarks (Agent 10) · ☐ T3.3 Independent review (Agent 14)
+- ✅ T3.1 Security audit round 1 (Agent 11) — 30 findings (0C/4H/5M/13L/8I), docs/reviews/security-2026-12-round1.md · ▶ T3.2 Benchmarks (Agent 10) · ▶ T3.3 Independent review (Agent 14)
 
 ## Follow-ups from P1 reports
 - ☐ F-06a Backend: idempotent `complete_upload`; `part_size` ≥ 5 MiB equal parts; return `completed_parts` on resume; define 409 body `{existing_clip_id}` for `POST /v1/clips` (fold into T2.0)
@@ -85,11 +85,14 @@ Status legend: ☐ todo · ▶ active · ⛔ blocked · ✅ done (verified by le
 - ⛔ F-42 Verify R2 `x-amz-checksum-sha256` support on multipart (needs developers.cloudflare.com allowed in network policy, or a live R2 test) (Agent 06)
 - ☐ F-43 Staging run of the sha256 verifier against real R2 (cost/throughput) — needs R2 credentials (human, then Agent 08)
 - ☐ F-44 Flaky: csl-audio `engine::tests::threaded_engine_runs_live_volume_and_stops` failed once under heavy parallel load (Agent 03)
+- ▶ T2.13a Backend round-2 fixes: SEC-202/204/207/208/209/219, SEC-013, SEC-021 (Agent 08)
+- ▶ T2.13b Recorder/audio round-2 fixes: SEC-201 (contract), 205, 206/011, 212, 019, F-44 (Agent 02)
+- ☐ T2.13c Desktop round-2 fixes: SEC-201 gate, 203 lockfile+CI, 204/205/206/207/210/211/212/214/215 — after T2.12/T2.13b (Agents 07/13)
 - ✅ F-09c Make admin dev fixtures game-consistent (no 1v3 clutch in 1v1 etc.)
 
 ## Release blockers from security round 2
-- ☐ SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
-- ☐ SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
+- ▶ (T2.13b recorder/contracts → then desktop) SEC-201 Voice can reach uploads via the Mix track when "voice in mix" is on — fail closed (Agents 01/03/07) — before tournament pilot
+- ▶ (T2.13a) SEC-202 Staff sockets get live enemy info — ADR-0012a: staff follow player view (Agent 08) — before tournament pilot
 - ☐ SEC-203 Desktop Cargo.lock advisories + CI must audit it and fail (Agents 07/13) — before first public build
 
 ## Release blockers from security round 1 (must close before pilot)
