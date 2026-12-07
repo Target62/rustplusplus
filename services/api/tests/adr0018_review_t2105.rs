@@ -185,7 +185,6 @@ fn r105_01_the_release_build_of_csl_api_compiles() {
 /// meanwhile. The ADR needs T2 to wait for T1 at the seq guard. It does not: it takes a higher
 /// id and commits first, the leader's feed moves the watermark past T1's row, and T1's row,
 /// committed afterwards, is never fed.
-#[ignore = "R105-02: outbox ids of one server are not in commit order across an epoch change"]
 #[tokio::test]
 async fn r105_02_one_servers_outbox_ids_commit_in_order_across_a_secret_rotation() {
     let (app, sink) = engine_app().await;

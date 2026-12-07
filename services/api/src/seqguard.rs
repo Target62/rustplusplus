@@ -43,6 +43,16 @@ pub async fn check_and_record_batch(
     };
     let to_i64 =
         |s: u64| i64::try_from(s).map_err(|_| SeqGuardError::Storage("seq exceeds i64".into()));
+    // R105-02: one server's batches commit in outbox-id order even across a secret rotation
+    // (the state row below is per `(server, epoch)`, and the epoch is read before the
+    // transaction). A transaction-scoped advisory lock per server, taken before anything else,
+    // serialises them; released at commit/rollback. Uncontended in practice (one plugin per
+    // server), so `single` mode is unchanged apart from one cheap statement.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('CSLSRV'), hashtext($1::text))")
+        .bind(server.0)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
     let mut high: Option<i64> = select_high(conn, server, epoch).await?;
     if high.is_none() {
         sqlx::query(
