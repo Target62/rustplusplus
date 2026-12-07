@@ -434,12 +434,18 @@ async fn the_commit_helper_reruns_once_without_notifications_on_54000() {
     arm.other.store(true, Ordering::SeqCst);
     let runs = AtomicU32::new(0);
     let notifier_on = std::sync::Mutex::new(Vec::new());
+    let backend_pids = std::sync::Mutex::new(Vec::new());
     let out = app
         .state
         .bus
         .transact(&app.db, async |tx, n| {
             runs.fetch_add(1, Ordering::SeqCst);
             notifier_on.lock().unwrap().push(n.enabled());
+            // R94-12: the re-run must stay on the same backend.
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut **tx)
+                .await?;
+            backend_pids.lock().unwrap().push(pid);
             sqlx::query("INSERT INTO t_rerun VALUES (1)")
                 .execute(&mut **tx)
                 .await?;
@@ -465,6 +471,11 @@ async fn the_commit_helper_reruns_once_without_notifications_on_54000() {
         [true, false],
         "the re-run has no notifier"
     );
+    {
+        let pids = backend_pids.lock().unwrap();
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pids[0], pids[1], "the re-run uses the same backend");
+    }
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM t_rerun")
         .fetch_one(&app.db)
         .await
@@ -561,11 +572,13 @@ async fn the_commit_helper_reruns_once_without_notifications_on_54000() {
     assert_eq!(pg.stats().full_queue_reruns(), 1);
 
     // 4. A second failure of the re-run is returned (the body itself fails the second time).
+    // A fresh bus, so that the RE-18 flag of case 1 cannot hide a flag raised by this case
+    // (R94-12: a failed re-run must not raise it).
+    let fresh = Bus::postgres(Uuid::new_v4());
+    install_hook(&fresh, &arm);
     arm.other.store(true, Ordering::SeqCst);
     let runs = AtomicU32::new(0);
-    let e = app
-        .state
-        .bus
+    let e = fresh
         .transact(&app.db, async |tx, n| {
             let k = runs.fetch_add(1, Ordering::SeqCst);
             n.send(
@@ -584,6 +597,30 @@ async fn the_commit_helper_reruns_once_without_notifications_on_54000() {
         .unwrap_err();
     assert_eq!(e.as_database_error().unwrap().code().unwrap(), "55P03");
     assert_eq!(runs.load(Ordering::SeqCst), 2, "re-run once, never twice");
+    assert!(
+        !fresh.pg().unwrap().catch_up_flag(),
+        "a failed re-run raises no flag"
+    );
+
+    // 5. A body that sent nothing is not re-run on a commit-time 54000 (the queue cannot be
+    // the cause): the error is returned after one run, no re-run is counted.
+    let reruns = fresh.pg().unwrap().stats().full_queue_reruns();
+    let runs = AtomicU32::new(0);
+    let e = fresh
+        .transact(&app.db, async |tx, _n| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            sqlx::query(FAIL_54000).execute(&mut **tx).await?;
+            Ok::<_, sqlx::Error>(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.as_database_error().unwrap().code().unwrap(), "54000");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "nothing was sent: no re-run"
+    );
+    assert_eq!(fresh.pg().unwrap().stats().full_queue_reruns(), reruns);
 }
 
 /// A `rf` of 1,000 families goes out as chunks, each a valid payload under the cap, and every
@@ -1267,11 +1304,14 @@ async fn without_a_healthy_peer_readiness_stays_200_and_logs_degraded() {
     a.wait_listening().await;
     rl.paused.store(true, Ordering::SeqCst);
     wait_for("loss detected", async || a.status.listener_losses() >= 1).await;
-    // Past the readiness window: condition 1 holds, condition 2 does not.
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Past the readiness window: condition 1 holds, condition 2 does not. The watchdog logs
+    // without anybody polling readiness (R94-14).
+    wait_for("the degraded log without a poll", async || {
+        a.status.degraded_logs() >= 1
+    })
+    .await;
     assert!(a.status.ready().await);
     assert_eq!(http_ready(&app).await, 200);
-    assert!(a.status.degraded_logs() >= 1);
     assert!(
         logs.text().contains("cluster bus degraded"),
         "{}",
@@ -1400,10 +1440,10 @@ async fn catch_up_closes_a_socket_whose_family_row_is_gone() {
     let (u2, f2) = user_with_family(&app, P2).await;
     let mut live = app.state.hub.subscribe_session(u1, false, Some(f1));
     let mut gone = app.state.hub.subscribe_session(u2, false, Some(f2));
-    let runs = s.catch_up_runs();
+    let runs = s.catch_up_completed();
     s.report_loss();
     wait_for("a run", async || {
-        s.catch_up_runs() > runs && s.pending_loss().is_none()
+        s.catch_up_completed() > runs && s.pending_loss().is_none()
     })
     .await;
     assert!(
@@ -1462,10 +1502,10 @@ async fn an_outbox_row_committed_during_the_gap_is_processed_once() {
 
     let o = outbox_for_match(&app, &admin, "gap-m1").await;
     // Not announced by any notification: only catch-up can find it.
-    let runs = s.catch_up_runs();
+    let runs = s.catch_up_completed();
     s.report_loss();
     wait_for("a run", async || {
-        s.catch_up_runs() > runs && s.pending_loss().is_none()
+        s.catch_up_completed() > runs && s.pending_loss().is_none()
     })
     .await;
     let first = drain(&mut sub.rx, Duration::from_millis(300)).await;
@@ -1475,10 +1515,10 @@ async fn an_outbox_row_committed_during_the_gap_is_processed_once() {
         .count();
     assert_eq!(updates, 1, "{first:#?}");
     // Another run and a late live `in` for the same row deliver nothing more.
-    let runs = s.catch_up_runs();
+    let runs = s.catch_up_completed();
     s.report_loss();
     send(&app.state, Message::In { outbox: o }).await;
-    wait_for("a second run", async || s.catch_up_runs() > runs).await;
+    wait_for("a second run", async || s.catch_up_completed() > runs).await;
     assert!(
         drain(&mut sub.rx, Duration::from_millis(500))
             .await
@@ -1554,10 +1594,10 @@ async fn catch_up_delivers_detected_and_delivered_highlights_of_local_users() {
     let theirs = highlight_for(P2, &[&ev], None); // P2 has no local socket
     store_server_highlight(&app, &theirs).await;
 
-    let runs = s.catch_up_runs();
+    let runs = s.catch_up_completed();
     s.report_loss();
     wait_for("a run", async || {
-        s.catch_up_runs() > runs && s.pending_loss().is_none()
+        s.catch_up_completed() > runs && s.pending_loss().is_none()
     })
     .await;
     let got = drain(&mut sub.rx, Duration::from_millis(400)).await;
@@ -1627,8 +1667,12 @@ async fn handler_errors_during_an_outage_are_delivered_by_the_retry() {
     assert!(s.pending_loss().is_some());
 
     // The database answers again: the retry delivers both.
+    let done = s.catch_up_completed();
     h.fail.store(false, Ordering::SeqCst);
-    wait_for("retry succeeded", async || s.pending_loss().is_none()).await;
+    wait_for("retry succeeded", async || {
+        s.catch_up_completed() > done && s.pending_loss().is_none()
+    })
+    .await;
     let got = drain(&mut sub.rx, Duration::from_millis(400)).await;
     assert_eq!(
         got.iter()
@@ -1702,7 +1746,7 @@ async fn two_losses_within_the_interval_give_one_run() {
     let s = node.status.clone();
     s.report_loss();
     wait_for("the first run", async || {
-        s.catch_up_runs() == 1 && s.pending_loss().is_none()
+        s.catch_up_completed() == 1 && s.pending_loss().is_none()
     })
     .await;
     let first_s = s.runs()[0].started_us;
@@ -1716,9 +1760,10 @@ async fn two_losses_within_the_interval_give_one_run() {
         "merged losses keep the earliest value"
     );
     assert_eq!(s.catch_up_runs(), 1, "not before the interval has passed");
-    wait_for("the merged run", async || s.catch_up_runs() == 2).await;
+    wait_for("the merged run", async || s.catch_up_completed() == 2).await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(s.catch_up_runs(), 2, "two losses, one run");
+    assert_eq!(s.catch_up_completed(), 2);
     let second = s.runs()[1];
     assert_eq!(second.window_start_us, captured);
     assert!(second.started_us > first_s);

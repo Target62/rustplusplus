@@ -196,6 +196,14 @@ struct OutageState {
     sent: bool,
 }
 
+/// A queued message and the `t_lost` of the moment it was received (R94-01): a handler error
+/// must capture that value, not the one of the moment the handler fails, because echoes and
+/// catch-up runs move the current `t_lost` while the message waits in the queue.
+struct Queued {
+    item: Fifo,
+    t_lost_at_receipt: i64,
+}
+
 enum Fifo {
     Hl(Uuid),
     Cq(Uuid),
@@ -222,7 +230,7 @@ pub struct ClusterStatus {
     leader_pid: Mutex<Option<i32>>,
 
     prio_tx: mpsc::Sender<Vec<Uuid>>,
-    fifo_tx: mpsc::Sender<Fifo>,
+    fifo_tx: mpsc::Sender<Queued>,
 
     listener_sessions: AtomicU64,
     listener_losses: AtomicU64,
@@ -233,6 +241,7 @@ pub struct ClusterStatus {
     echoes: AtomicU64,
     overflows: AtomicU64,
     catch_up_runs: AtomicU64,
+    catch_up_completed: AtomicU64,
     catch_up_failures: AtomicU64,
     reconnect_gen: AtomicU64,
     catch_up_ok_gen: AtomicU64,
@@ -339,6 +348,11 @@ impl ClusterStatus {
         self.overflows.load(Ordering::Relaxed)
     }
     /// Catch-up runs started, and failed.
+    /// Catch-up runs that finished successfully (their [`RunRecord`] is recorded). Wait on this,
+    /// not on `catch_up_runs`, for "a run finished" (R94-05).
+    pub fn catch_up_completed(&self) -> u64 {
+        self.catch_up_completed.load(Ordering::SeqCst)
+    }
     pub fn catch_up_runs(&self) -> u64 {
         self.catch_up_runs.load(Ordering::Relaxed)
     }
@@ -415,9 +429,20 @@ impl ClusterStatus {
     /// (the earliest captured value wins) and schedule a catch-up run (RE-21). Components that
     /// detect a loss of their own call this too.
     pub fn report_loss(&self) {
+        self.report_loss_at(None);
+    }
+
+    /// The current `t_lost`.
+    fn current_t_lost(&self) -> i64 {
+        self.loss.lock().unwrap_or_else(|p| p.into_inner()).t_lost
+    }
+
+    /// [`report_loss`](Self::report_loss) with a `t_lost` captured earlier (R94-01): the
+    /// pending value becomes the minimum of itself, `t` and the current `t_lost`.
+    fn report_loss_at(&self, t: Option<i64>) {
         {
             let mut l = self.loss.lock().unwrap_or_else(|p| p.into_inner());
-            let cur = l.t_lost;
+            let cur = t.map_or(l.t_lost, |t| t.min(l.t_lost));
             l.pending = Some(l.pending.map_or(cur, |p| p.min(cur)));
         }
         self.wake.notify_one();
@@ -482,6 +507,7 @@ impl ClusterStatus {
                 });
                 drop(l);
                 self.catch_up_ok_gen.store(epoch, Ordering::SeqCst);
+                self.catch_up_completed.fetch_add(1, Ordering::SeqCst);
             }
             Err(e) => {
                 self.catch_up_failures.fetch_add(1, Ordering::Relaxed);
@@ -521,7 +547,15 @@ impl ClusterStatus {
     }
 
     fn enqueue(&self, item: Fifo, kind: &'static str) {
-        if self.fifo_tx.try_send(item).is_err() {
+        let t_lost_at_receipt = self.current_t_lost();
+        if self
+            .fifo_tx
+            .try_send(Queued {
+                item,
+                t_lost_at_receipt,
+            })
+            .is_err()
+        {
             self.overflow(kind);
         }
     }
@@ -582,6 +616,9 @@ impl ClusterStatus {
                 }
                 SessionEnd::Failed(why) => {
                     tracing::warn!(error = %why, retry_in_ms = backoff.as_millis(), "cluster listener connection failed");
+                    // R94-04: notifications cannot arrive while the listener is down; keep the
+                    // catch-up polling (at most once per interval by construction).
+                    self.report_loss();
                     tokio::select! {
                         biased;
                         () = super::stopped(&mut stop) => return,
@@ -629,6 +666,12 @@ impl ClusterStatus {
             return SessionEnd::Failed(e.to_string());
         }
         let mut kill = self.kill_listener.subscribe();
+        // Sends registered while no listener was connected can never echo (R94-10).
+        self.echo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sent
+            .clear();
         self.listening.send_replace(true);
         if me > 1 {
             // Notifications sent while no listener was connected are gone: catch up again from
@@ -673,7 +716,34 @@ impl ClusterStatus {
         end
     }
 
-    /// Echo watchdog: a successful send with no echo within `echo_timeout` is a loss.
+    /// R94-14: "cluster bus degraded" is logged from the watchdog, not from the readiness
+    /// request, so it does not depend on who polls: condition 1 holds and no peer's bus works.
+    async fn log_degraded_if_due(&self) {
+        if !self.local_fault() {
+            return;
+        }
+        let due = self
+            .ready
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_degraded_log
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        if !due || self.peer_healthy().await {
+            return;
+        }
+        self.ready
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_degraded_log = Some(Instant::now());
+        self.degraded_logs.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            "cluster bus degraded: no heartbeat echo and no healthy peer; serving, \
+             delivery falls back to catch-up and revalidation"
+        );
+    }
+
+    /// Echo watchdog: a successful send with no echo within `echo_timeout` is a loss, and so is every
+    /// period in which the listener is down.
     async fn watchdog_task(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let period = (self.cfg.hb_interval / 2).max(Duration::from_millis(10));
         let mut t = tokio::time::interval(period);
@@ -695,6 +765,13 @@ impl ClusterStatus {
                 self.kill_listener
                     .send_replace(self.listener_sessions.load(Ordering::SeqCst));
             }
+            self.log_degraded_if_due().await;
+            // R94-04: while the listener is down after it has worked (a failed reconnect, or a
+            // connect attempt that itself takes seconds), notifications cannot arrive: keep the
+            // catch-up polling, at most once per `catch_up_interval` by construction.
+            if !self.listening() && self.listener_sessions.load(Ordering::SeqCst) >= 2 {
+                self.report_loss();
+            }
         }
     }
 
@@ -713,7 +790,7 @@ impl ClusterStatus {
                 f = rx.recv() => match f { Some(f) => f, None => return },
             };
             if let Err(e) = self.handlers.rf(&families).await {
-                self.handler_failed("rf", &e);
+                self.handler_failed("rf", &e, None);
             }
         }
     }
@@ -721,7 +798,7 @@ impl ClusterStatus {
     async fn fifo_task(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
-        rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Fifo>>>,
+        rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Queued>>>,
     ) {
         let mut rx = rx.lock().await;
         loop {
@@ -731,14 +808,14 @@ impl ClusterStatus {
                 // Catch-up shares this task: notifications received meanwhile queue behind it.
                 () = self.catch_up_due() => self.run_catch_up().await,
                 item = rx.recv() => {
-                    let Some(item) = item else { return };
+                    let Some(Queued { item, t_lost_at_receipt }) = item else { return };
                     let (kind, r) = match item {
                         Fifo::Hl(h) => ("hl", self.handlers.hl(h).await),
                         Fifo::Cq(c) => ("cq", self.handlers.cq(c).await),
                         Fifo::In(o) => ("in", self.handlers.inbound(o).await),
                     };
                     if let Err(e) = r {
-                        self.handler_failed(kind, &e);
+                        self.handler_failed(kind, &e, Some(t_lost_at_receipt));
                     }
                 }
             }
@@ -747,10 +824,10 @@ impl ClusterStatus {
 
     /// RE-12: a handler whose database read or write fails does not drop its message: it sets
     /// `t_lost` and schedules catch-up, which retries when the database answers.
-    fn handler_failed(&self, kind: &'static str, e: &sqlx::Error) {
+    fn handler_failed(&self, kind: &'static str, e: &sqlx::Error, t_lost_at_receipt: Option<i64>) {
         self.handler_errors.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(kind, error = %e, "cluster handler failed; catch-up scheduled");
-        self.report_loss();
+        self.report_loss_at(t_lost_at_receipt);
     }
 
     // ------------------------------------------------------------------ leader session
@@ -1010,40 +1087,36 @@ impl ClusterStatus {
     /// `/health/ready` for `postgres` mode (RE-10): `false` (503) only when both conditions
     /// hold: this instance's own `hb` sends succeed but no echo comes back (a fault local to
     /// the listener), and another live instance's bus works. Otherwise `true`, with an `error`
-    /// log "cluster bus degraded" when only condition 1 holds. After a 503 the instance returns
+    /// the 503 is not given. After a 503 the instance returns
     /// to `true` only when an echo has arrived again and the post-reconnect catch-up finished.
     pub async fn ready(&self) -> bool {
         let fault = self.local_fault();
-        let peers = fault && self.peer_healthy().await;
+        let latched = self.ready.lock().unwrap_or_else(|p| p.into_inner()).latched;
+        // Condition 2 is evaluated also while latched (R94-02): with no healthy peer the fault is
+        // not local and the last instance must stay routable.
+        let peers = (fault || latched) && self.peer_healthy().await;
         let mut r = self.ready.lock().unwrap_or_else(|p| p.into_inner());
         if r.latched {
-            let echoed = self.echoes() > r.echoes_at_latch;
-            let caught_up = self.catch_up_ok_gen.load(Ordering::SeqCst)
-                == self.reconnect_gen.load(Ordering::SeqCst)
-                && self.pending_loss().is_none();
-            if echoed && caught_up && !fault {
+            if !peers {
                 r.latched = false;
-                return true;
+            } else {
+                // R94-03: the generation comparison alone says "the catch-up after the last
+                // reconnect has finished"; a pending loss (a flood, a peer's flag) must not
+                // keep the instance out.
+                let echoed = self.echoes() > r.echoes_at_latch;
+                let caught_up = self.catch_up_ok_gen.load(Ordering::SeqCst)
+                    >= self.reconnect_gen.load(Ordering::SeqCst);
+                if echoed && caught_up && !fault {
+                    r.latched = false;
+                    return true;
+                }
+                return false;
             }
-            return false;
         }
         if fault && peers {
             r.latched = true;
             r.echoes_at_latch = self.echoes();
             return false;
-        }
-        if fault {
-            let due = r
-                .last_degraded_log
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
-            if due {
-                r.last_degraded_log = Some(Instant::now());
-                self.degraded_logs.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(
-                    "cluster bus degraded: no heartbeat echo and no healthy peer; serving, \
-                     delivery falls back to catch-up and revalidation"
-                );
-            }
         }
         true
     }
@@ -1318,6 +1391,7 @@ impl Cluster {
             echoes: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
             catch_up_runs: AtomicU64::new(0),
+            catch_up_completed: AtomicU64::new(0),
             catch_up_failures: AtomicU64::new(0),
             reconnect_gen: AtomicU64::new(0),
             catch_up_ok_gen: AtomicU64::new(0),

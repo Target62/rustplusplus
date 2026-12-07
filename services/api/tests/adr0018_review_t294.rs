@@ -1,9 +1,8 @@
 //! T2.94 (Agent 11, independent review of ADR-0018 phase 0/1a): tests that demonstrate review
 //! findings in `docs/reviews/review-2026-12-07-adr0018-phase0-1a.md`. Each one fails against the
-//! code as reviewed and is `#[ignore]`d with its finding id; Agent 08 removes the `#[ignore]`
-//! with the fix (or moves the test into `adr0018_phase1a.rs`).
-//!
-//! Run them with `cargo test -p csl-api --test adr0018_review_t294 -- --ignored`.
+//! code as reviewed. T2.95 (Agent 08) fixed R94-01 and R94-02 and removed their `#[ignore]`;
+//! the requirement assertions are unchanged. The scaled R94-01 variant, the R94-03 and the
+//! R94-04 tests were added with their fixes.
 mod common;
 
 use async_trait::async_trait;
@@ -136,14 +135,28 @@ async fn outbox_row(app: &TestApp, admin: &Session, key: &str) -> i64 {
 /// when handlers also fail), the catch-up window starts after the outbox row and the batch is
 /// never delivered on this instance. Real time: about 65 s.
 #[tokio::test]
-#[ignore = "R94-01: handler-error loss captures t_lost at failure instead of at receipt"]
 async fn r94_01_a_handler_error_after_a_long_queue_wait_is_still_delivered() {
+    r94_01(Duration::from_secs(65), None, 100).await;
+}
+
+/// The same scenario with the catch-up margin scaled down (the fix does not depend on its size):
+/// 4 s of queueing against a 1 s margin.
+#[tokio::test]
+async fn r94_01_scaled_the_receipt_time_t_lost_is_used_for_any_margin() {
+    r94_01(Duration::from_secs(4), Some(Duration::from_secs(1)), 10).await;
+}
+
+async fn r94_01(queued: Duration, margin: Option<Duration>, min_echoes: u64) {
     let app = TestApp::spawn_with(|c| c.cluster_mode = ClusterMode::Postgres).await;
     let admin = app.login_as(76561198000000099, &[Role::Admin]).await;
     let p1 = app.login(P1).await;
     let mut sub = app.state.hub.subscribe(p1.user_id);
+    let mut inner = StateHandlers::new(app.state.clone());
+    if let Some(m) = margin {
+        inner = inner.with_catch_up_margin(m);
+    }
     let h = Arc::new(Lagging {
-        inner: StateHandlers::new(app.state.clone()),
+        inner,
         block_in: AtomicBool::new(true),
         fail_next_in: AtomicBool::new(true),
     });
@@ -160,19 +173,23 @@ async fn r94_01_a_handler_error_after_a_long_queue_wait_is_still_delivered() {
         .send_standalone(&app.db, Message::In { outbox: o })
         .await
         .unwrap();
-    // 65 s of queueing while echoes keep arriving (the listener and the leader session are
-    // healthy; only the main pool is slow).
+    // Queueing while echoes keep arriving (the listener and the leader session are healthy;
+    // only the main pool is slow).
     let echoes = s.echoes();
-    tokio::time::sleep(Duration::from_secs(65)).await;
-    assert!(s.echoes() > echoes + 100, "echoes kept moving t_lost");
+    tokio::time::sleep(queued).await;
+    assert!(
+        s.echoes() > echoes + min_echoes,
+        "echoes kept moving t_lost"
+    );
     // The handler finally runs and fails with a database error: a loss (RE-12).
+    let completed = s.catch_up_completed();
     h.block_in.store(false, Ordering::SeqCst);
     wait_for("handler failed", Duration::from_secs(10), async || {
         s.handler_errors() >= 1
     })
     .await;
     wait_for("catch-up ran", Duration::from_secs(10), async || {
-        s.pending_loss().is_none() && s.catch_up_runs() >= 1 && !s.runs().is_empty()
+        s.pending_loss().is_none() && s.catch_up_completed() > completed && !s.runs().is_empty()
     })
     .await;
     let mut got = Vec::new();
@@ -249,7 +266,6 @@ async fn relay() -> Relay {
 /// false, so when the healthy peer goes away (crash, or the old instance of a rolling deploy)
 /// the cluster has no ready instance at all, although this one serves HTTP normally.
 #[tokio::test]
-#[ignore = "R94-02: the readiness latch ignores condition 2 once latched"]
 async fn r94_02_a_latched_instance_returns_to_200_when_no_peer_is_healthy() {
     let app = TestApp::spawn_with(|c| c.cluster_mode = ClusterMode::Postgres).await;
     let rl = relay().await;
@@ -307,6 +323,128 @@ async fn r94_02_a_latched_instance_returns_to_200_when_no_peer_is_healthy() {
     assert!(
         sa.ready().await,
         "with no healthy peer the fault is not local; RE-10 keeps the last instance routable"
+    );
+    a.shutdown().await;
+}
+
+/// R94-03: releasing the readiness latch must not depend on `pending_loss()`: a flood (any
+/// `CONNECT` role) keeps a loss pending within microseconds of every catch-up run. Once the echo
+/// is back and the post-reconnect catch-up has finished, the instance returns to 200.
+#[tokio::test]
+async fn r94_03_the_latch_releases_although_a_loss_is_always_pending() {
+    let app = TestApp::spawn_with(|c| c.cluster_mode = ClusterMode::Postgres).await;
+    let rl = relay().await;
+    let b_state = csl_api::build_state(
+        app.cfg.clone(),
+        app.db.clone(),
+        app.state.store.clone(),
+        app.sink.clone(),
+    )
+    .unwrap();
+    let mut cfg = fast(&app);
+    let mut u = url::Url::parse(app.cfg.session_url()).unwrap();
+    u.set_port(Some(rl.port)).unwrap();
+    cfg.listener_url = u.to_string();
+    let a = start(
+        &app.state,
+        cfg,
+        Arc::new(StateHandlers::new(app.state.clone())),
+    )
+    .await;
+    let b = start(
+        &b_state,
+        fast(&app),
+        Arc::new(StateHandlers::new(b_state.clone())),
+    )
+    .await;
+    let (sa, sb) = (a.status(), b.status());
+    wait_for("both echo", Duration::from_secs(15), async || {
+        sa.echoes() >= 1 && sb.echoes() >= 1
+    })
+    .await;
+    wait_for(
+        "B's echo_at is written",
+        Duration::from_secs(15),
+        async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM api_instances WHERE id = $1 AND echo_at IS NOT NULL)",
+            )
+            .bind(b_state.bus.pg().unwrap().instance())
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        },
+    )
+    .await;
+    rl.paused.store(true, Ordering::SeqCst);
+    wait_for("A is 503", Duration::from_secs(15), async || {
+        !sa.ready().await
+    })
+    .await;
+    // A flood keeps a loss pending all the time; then the listener path heals.
+    let flood = {
+        let sa = sa.clone();
+        tokio::spawn(async move {
+            loop {
+                sa.report_loss();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    rl.paused.store(false, Ordering::SeqCst);
+    wait_for(
+        "A is ready again despite the pending loss",
+        Duration::from_secs(6),
+        async || sa.ready().await,
+    )
+    .await;
+    flood.abort();
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// R94-04: a listener that cannot reconnect while the leader session works must not stop the
+/// catch-up polling: every failed reconnect is a loss, so a run happens each interval.
+#[tokio::test]
+async fn r94_04_catch_up_keeps_polling_while_only_the_listener_is_down() {
+    let app = TestApp::spawn_with(|c| c.cluster_mode = ClusterMode::Postgres).await;
+    let rl = relay().await;
+    let mut cfg = fast(&app);
+    let mut u = url::Url::parse(app.cfg.session_url()).unwrap();
+    u.set_port(Some(rl.port)).unwrap();
+    cfg.listener_url = u.to_string();
+    let a = start(
+        &app.state,
+        cfg,
+        Arc::new(StateHandlers::new(app.state.clone())),
+    )
+    .await;
+    let s = a.status();
+    wait_for("echoes", Duration::from_secs(15), async || s.echoes() >= 1).await;
+    // The relay stops accepting (new listener connections are refused) and the established
+    // listener connection is cut; the leader session on the real URL keeps working.
+    rl.task.abort();
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name LIKE 'csl-api-listener%'",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wait_for("listener down", Duration::from_secs(10), async || {
+        !s.listening()
+    })
+    .await;
+    // Let the first detection settle, then count runs while the listener stays down.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (failures, before) = (s.hb_failures(), s.catch_up_completed());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!s.listening(), "the listener stayed down");
+    assert_eq!(s.hb_failures(), failures, "the leader session kept working");
+    let runs = s.catch_up_completed() - before;
+    assert!(
+        runs >= 6,
+        "catch-up polls every interval (250 ms) while the listener is down: {runs} runs in 3 s"
     );
     a.shutdown().await;
 }

@@ -1676,3 +1676,31 @@ Modified: `src/auth/mod.rs`, `src/auth/refresh.rs`, `src/verifier.rs`, `src/tele
 
 ### Recommended next steps
 Phase 2: serve wiring, election and fencing, `hl` delivery and `run_highlights` per instance, step 4 of catch-up.
+
+## 2026-12-07 - T2.95 (fixes for the T2.94 review of ADR-0018 phase 0/1a)
+
+Aligned with the T2.96 amendment (items 5-8, 11). `single` mode untouched, `serve` still refuses postgres, no wire/contract change, task 19 not started, R94-07/08/11/13/14-poll-docs untouched.
+
+### Finding -> fix -> test
+* **R94-01** (t_lost at handler failure): `dispatch` stores `t_lost` in the queued item (`Queued { item, t_lost_at_receipt }`); `handler_failed` calls `report_loss_at(Some(t))` (pending = min(pending, t, current)). `rf` uses the current value (step 1 has no window). `StateHandlers::with_catch_up_margin` lets tests scale the 60 s margin (no `ClusterConfig` field needed: the margin lives in the handlers). Tests: reviewer's `r94_01_a_handler_error_after_a_long_queue_wait_is_still_delivered` (65 s, un-ignored, assertions unchanged; plumbing only: scenario moved into a helper, wait predicate counts completed runs) and new `r94_01_scaled_...` (4 s queue, 1 s margin).
+* **R94-02** (latch ignores condition 2): `ready()` evaluates `peer_healthy()` while latched too; no healthy peer releases the latch and answers 200. Test: reviewer's `r94_02_...` un-ignored, unchanged.
+* **R94-03** (latch needs no pending loss): release = echo since latch, `catch_up_ok_gen >= reconnect_gen`, no fault; `pending_loss()` dropped. Test `r94_03_the_latch_releases_although_a_loss_is_always_pending` (flood of `report_loss`; with the old term it needs 11.8 s, now 1.4 s, so the test limit is 6 s).
+* **R94-04** (failed reconnects report no loss): `SessionEnd::Failed` calls `report_loss()`. Finding while testing: sqlx's pool connect retries inside `connect_timeout`, so one failed attempt can take seconds; the watchdog therefore also reports a loss every period while the listener is down after having worked (`listener_sessions >= 2 && !listening()`). Test `r94_04_catch_up_keeps_polling_while_only_the_listener_is_down` (1 run in 3 s before, >= 6 now).
+* **R94-05** (racy "run finished"): new `ClusterStatus::catch_up_completed()` (incremented with the `RunRecord`). The five predicates in `adr0018_phase1a.rs` (`catch_up_closes_a_socket...`, `an_outbox_row_committed_during_the_gap...`, `catch_up_delivers_detected_and_delivered_highlights...`, `handler_errors_during_an_outage...`, `two_losses_within_the_interval_give_one_run`) and the review test now count completed runs. `adr0018_phase1a`: 10 of 10 passes.
+* **R94-09**: decoder accepts any `c >= 1`; unit test `the_decoder_accepts_any_catch_up_value_from_one`.
+* **R94-10**: `sent` registrations cleared when LISTEN is (re-)established, before `listening` is set (inside the existing tests' behaviour; no dedicated test, covered by the loops).
+* **R94-12**: the re-run now happens only if the body sent at least one notification (`Notifier::sent()`); the 54000 test asserts the same `pg_backend_pid()` in both runs, no flag after a failed re-run (fresh `Bus` so case 1's flag cannot mask it), and that a body that sent nothing is not re-run.
+* **R94-14** (cheap, done): "cluster bus degraded" is logged by the watchdog (`log_degraded_if_due`), no longer by `ready()`; the existing degraded test waits for the log without polling readiness.
+
+### Files
+`services/api/src/cluster/{bus,runtime,handlers}.rs`, `services/api/tests/{adr0018_phase1a,adr0018_review_t294}.rs`. `txn.rs` needed no change.
+
+### Tests performed
+* `cargo fmt --all --check` ok; `cargo clippy --workspace --all-targets -- -D warnings` ok.
+* `adr0018_phase1a` x10: 29 passed each (13.3-14.9 s). `adr0018_phase1b` x5: 23 passed each. `adr0018_review_t294` x5: 5 passed each (~66.7 s, dominated by the 65 s demo).
+* `CSL_REQUIRE_S3=1 CSL_S3_TEST_ENDPOINT=http://127.0.0.1:37795 cargo test -p csl-api` (own moto): all suites ok, 0 failed (lib 79, phase0 11, phase1a 29, phase1b 23, review 5).
+* `CSL_QA_E2E_DB=csl_qa_t295 CSL_QA_E2E_PORT=18795 tools/qa/e2e.sh --strict`: ok.
+
+### Outstanding / dependencies / next
+* Not done: R94-07 (phase 2), R94-08, R94-11, R94-13. Agent 13: Caddy `health_uri` must be `/health/ready` for N > 1.
+* Next: phase 2 (serve wiring, election, fencing, task 19).
