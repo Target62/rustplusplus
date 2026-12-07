@@ -15,6 +15,8 @@ import type {
   ClipMetadata,
   Collection,
   CollectionDetail,
+  MonitoringCredentialCreateRequest,
+  MonitoringCredentialSummary,
   Page,
   ReorderCollectionRequest,
   ReviewStatus,
@@ -32,6 +34,8 @@ import {
   decodeAdminUser,
   decodeMatchPage,
   decodeQueuePage,
+  decodeMonitoringCredentialCreated,
+  decodeMonitoringCredentials,
   decodeServerSecret,
   decodeServers,
   decodeStorage,
@@ -415,4 +419,50 @@ function setCollectionItems(
   return () => {
     if (prev) qc.setQueryData(['collection', id], prev);
   };
+}
+
+// ---- monitoring credentials (ADR-0016) ----------------------------------------------------
+
+/** Newest first is the server's order; the page renders it as given. */
+export function useMonitoringCredentials() {
+  const api = useApi();
+  return useQuery({
+    queryKey: ['monitoring-credentials'],
+    queryFn: ({ signal }) =>
+      api.get('/v1/admin/monitoring-credentials', decodeMonitoringCredentials, undefined, signal),
+  });
+}
+
+/**
+ * Creates a credential. The one-time token is handed to `onToken` and is NOT part of the
+ * mutation result: react-query would keep the result in its mutation cache. `gcTime: 0` drops
+ * the entry as soon as nothing observes it.
+ */
+export function useCreateMonitoringCredential(onToken: (token: string) => void) {
+  const api = useApi();
+  const qc = useQueryClient();
+  return useMutation({
+    gcTime: 0,
+    mutationFn: async (
+      v: MonitoringCredentialCreateRequest,
+    ): Promise<MonitoringCredentialSummary> => {
+      const created = await api.post(
+        '/v1/admin/monitoring-credentials',
+        decodeMonitoringCredentialCreated,
+        v,
+      );
+      onToken(created.token);
+      return created.credential;
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['monitoring-credentials'] }),
+  });
+}
+
+export function useRevokeMonitoringCredential() {
+  const api = useApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.del(`/v1/admin/monitoring-credentials/${id}`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['monitoring-credentials'] }),
+  });
 }

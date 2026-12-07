@@ -20,6 +20,9 @@ import {
   decodeMatchContext,
   decodeMatchPage,
   decodeMe,
+  decodeMonitoringCredential,
+  decodeMonitoringCredentialCreated,
+  decodeMonitoringCredentialStatus,
   decodeQueuePage,
   decodeServerSecret,
   decodeServers,
@@ -106,6 +109,46 @@ describe('contract fixtures are accepted by the hand-mirrored decoders', () => {
     expect(states.sort()).toEqual(['error', 'mismatch', 'pending', 'unknown', 'verified']);
     expect(decodeSha256Verification('rehashing')).toBe('unknown');
     expect(() => decodeSha256Verification(3)).toThrow(DecodeError);
+  });
+
+  it('monitoring credentials (ADR-0016, F-64): every golden fixture is validated', () => {
+    expectAll('api', 'monitoring_credential_summary_', decodeMonitoringCredential);
+    expectAll('api', 'monitoring_credential_created', decodeMonitoringCredentialCreated);
+    expectAll('api', 'monitoring_credential_status_', decodeMonitoringCredentialStatus);
+    const states = byDir('api')
+      .filter(([n]) => n.startsWith('monitoring_credential_status_'))
+      .map(([, v]) => decodeMonitoringCredentialStatus(v));
+    expect(states.sort()).toEqual(['active', 'expired', 'revoked', 'unknown']);
+    const revoked = decodeMonitoringCredential(
+      files['../__fixtures__/contracts/api/monitoring_credential_summary_revoked.json'],
+    );
+    expect(revoked.status).toBe('revoked');
+    expect(revoked.created_by).toBeNull();
+    expect(revoked.last_used_ip).toBe('2001:db8::7');
+    const created = decodeMonitoringCredentialCreated(
+      files['../__fixtures__/contracts/api/monitoring_credential_created.json'],
+    );
+    expect(created.token).toMatch(/^csl_mon_[0-9a-f]{32}\./);
+    expect(created.credential.status).toBe('active');
+    // Requests are encoded by this console: the default-lifetime fixture has no days field.
+    const dflt = files[
+      '../__fixtures__/contracts/api/monitoring_credential_create_request_default_lifetime.json'
+    ] as Record<string, unknown>;
+    expect(dflt.expires_in_days).toBeUndefined();
+  });
+
+  it('monitoring status: unknown strings never throw; wrong types still do', () => {
+    expect(decodeMonitoringCredentialStatus('suspended')).toBe('unknown');
+    expect(() => decodeMonitoringCredentialStatus(7)).toThrow(DecodeError);
+    const c = decodeMonitoringCredential({
+      id: 'x',
+      name: 'n',
+      status: 'from-the-future',
+      created_at: 1,
+      expires_at: 2,
+    });
+    expect(c.status).toBe('unknown');
+    expect(() => decodeMonitoringCredential({ id: 'x' })).toThrow(DecodeError);
   });
 
   it('pages', () => {

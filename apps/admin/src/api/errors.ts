@@ -45,6 +45,12 @@ export class ApiRequestError extends Error {
     if (typeof b !== 'object' || b === null || !('reason' in b)) return null;
     return typeof b.reason === 'string' ? b.reason : null;
   }
+  /** Offending request field of a 400 `validation_failed` body (API.md §1), if named. */
+  get field(): string | null {
+    const b = this.body;
+    if (typeof b !== 'object' || b === null || !('field' in b)) return null;
+    return typeof b.field === 'string' ? b.field : null;
+  }
   /** 409 `reason: quarantined`: the clip's file failed the server's SHA-256 check (T2.9). */
   get isQuarantined(): boolean {
     return this.status === 409 && this.reason === 'quarantined';

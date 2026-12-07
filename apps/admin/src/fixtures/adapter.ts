@@ -5,12 +5,43 @@
  * Fixture sign-in: the refresh token `fixture-refresh-<role>` (role = admin | editor | player)
  * is accepted by `/v1/auth/refresh`, which lets screenshots skip the interactive device flow.
  */
-import type { AdminClipItem, Me, ReviewStatus, Role, TokenPair } from '../api/contracts';
+import type {
+  AdminClipItem,
+  Me,
+  MonitoringCredentialSummary,
+  ReviewStatus,
+  Role,
+  TokenPair,
+} from '../api/contracts';
 import { buildStorage, buildTelemetryStats, buildWorld, uuid, type FixtureWorld } from './data';
 
 const world: FixtureWorld = buildWorld();
 let polls = 0;
 let secretCounter = 0;
+const DAY = 86_400_000;
+// Dev-only mock (fixture mode, compiled out of release builds): monitoring credentials.
+const monitoring: MonitoringCredentialSummary[] = [
+  {
+    id: uuid('0a01', 2),
+    name: 'alerts poller (cron on ops-1)',
+    status: 'active',
+    created_at: Date.now() - 80 * DAY,
+    created_by: uuid('0a02', 1),
+    created_by_name: 'Ops Admin',
+    expires_at: Date.now() + 10 * DAY,
+    last_used_at: Date.now() - 60_000,
+    last_used_ip: '2001:db8::7',
+  },
+  {
+    id: uuid('0a01', 1),
+    name: 'old poller',
+    status: 'revoked',
+    created_at: Date.now() - 120 * DAY,
+    created_by: null,
+    expires_at: Date.now() - 30 * DAY,
+    revoked_at: Date.now() - 80 * DAY,
+  },
+];
 let collectionCounter = 0;
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -286,6 +317,7 @@ async function route(req: Request): Promise<Response> {
     role !== 'admin' &&
     (path === '/v1/admin/storage' ||
       path.startsWith('/v1/admin/servers') ||
+      path.startsWith('/v1/admin/monitoring-credentials') ||
       path.startsWith('/v1/admin/stats') ||
       path.startsWith('/v1/admin/users'))
   ) {
@@ -293,6 +325,38 @@ async function route(req: Request): Promise<Response> {
   }
   if (path === '/v1/admin/storage') return json(200, buildStorage(world));
   if (path === '/v1/admin/stats/telemetry') return json(200, buildTelemetryStats(world));
+  if (path === '/v1/admin/monitoring-credentials' && method === 'GET') {
+    return json(200, monitoring);
+  }
+  if (path === '/v1/admin/monitoring-credentials' && method === 'POST') {
+    const b = await body();
+    const days = typeof b.expires_in_days === 'number' ? b.expires_in_days : 90;
+    const id = uuid('0a01', monitoring.length + 1);
+    const credential: MonitoringCredentialSummary = {
+      id,
+      name: String(b.name),
+      status: 'active',
+      created_at: Date.now(),
+      created_by: uuid('0a02', 1),
+      created_by_name: 'Fixture Admin',
+      expires_at: Date.now() + days * DAY,
+    };
+    monitoring.unshift(credential);
+    return json(201, {
+      credential,
+      token: `csl_mon_${id.replaceAll('-', '')}.FIXTURExONLYxNOTxAxREALxSECRETxxxxxxxxxxxxx`,
+    });
+  }
+  m = /^\/v1\/admin\/monitoring-credentials\/([^/]+)$/.exec(path);
+  if (m?.[1] && method === 'DELETE') {
+    const c = monitoring.find((x) => x.id === m?.[1]);
+    if (!c) return err(404, 'not_found', 'credential not found');
+    if (c.status === 'active') {
+      c.status = 'revoked';
+      c.revoked_at = Date.now();
+    }
+    return json(204, null);
+  }
   if (path === '/v1/admin/servers' && method === 'GET') return json(200, world.servers);
   if (path === '/v1/admin/servers' && method === 'POST') {
     const b = await body();

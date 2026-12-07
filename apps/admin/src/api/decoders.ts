@@ -13,10 +13,13 @@ import {
 } from './decode';
 import {
   HIGHLIGHT_KIND_TAGS,
+  monitoringCredentialStatus,
   fileAudioCheckOutcome,
   sha256Verification as toSha256Verification,
 } from './contracts';
 import type {
+  MonitoringCredentialCreated,
+  MonitoringCredentialSummary,
   AdminClipItem,
   AdminMatch,
   AdminMatchTeam,
@@ -374,3 +377,35 @@ export const decodeMe: Decoder<Me> = obj<Me>({
   ),
 });
 export const decodeApiError: Decoder<ApiErrorBody> = obj({ code: str, message: str });
+
+// ---- monitoring credentials (ADR-0016) ---------------------------------------------------
+
+/** Unknown statuses decode as `unknown` (never throws); a non-string still does. */
+export const decodeMonitoringCredentialStatus: Decoder<MonitoringCredentialSummary['status']> = (
+  v,
+  p = '',
+) => monitoringCredentialStatus(str(v, p));
+
+export const decodeMonitoringCredential: Decoder<MonitoringCredentialSummary> =
+  obj<MonitoringCredentialSummary>({
+    id: str,
+    name: str,
+    status: decodeMonitoringCredentialStatus,
+    created_at: num,
+    created_by: opt(str),
+    created_by_name: opt(str),
+    expires_at: num,
+    last_used_at: opt(num),
+    last_used_ip: opt(str),
+    revoked_at: opt(num),
+  });
+
+export const decodeMonitoringCredentials: Decoder<MonitoringCredentialSummary[]> = arr(
+  decodeMonitoringCredential,
+);
+
+export const decodeMonitoringCredentialCreated: Decoder<MonitoringCredentialCreated> =
+  obj<MonitoringCredentialCreated>({
+    credential: decodeMonitoringCredential,
+    token: str,
+  });
