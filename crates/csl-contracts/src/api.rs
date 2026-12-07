@@ -805,8 +805,8 @@ pub struct StorageAnalytics {
 /// [`crate::monitoring::MonitoringStorageHealth`] (ADR-0018 Decision 7, RE-7; T2.101).
 /// Aggregate health of the API instances sharing one database, as ADR-0016 requires of monitor
 /// views: no user, server or instance identity. Every value is cluster-wide, read from the
-/// database, so any instance gives the same answer (up to the moment it is read). Times are
-/// measured on the database clock.
+/// database, so any instance gives the same answer (up to the moment it is read);
+/// `notify_queue_ppm` is wider still, server-wide. Times are measured on the database clock.
 ///
 /// Additive: a reader ignores fields it does not know. The non-`Option` fields are always
 /// present when the object is.
@@ -843,7 +843,11 @@ pub struct ClusterHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_stats_age_s: Option<u64>,
     /// `pg_notification_queue_usage()` in parts per million, rounded up (so a non-empty queue
-    /// never reads 0), `0..=1_000_000`. An integer because this type derives `Eq`. Alert above
+    /// never reads 0), `0..=1_000_000`. An integer because this type derives `Eq`.
+    /// **Server-wide** (ADR-0018 T2.110): PostgreSQL has one notification queue per server,
+    /// shared by every database on it, so the value includes other databases' traffic and is
+    /// not this deployment's alone. It is still the right alert input, because a full queue
+    /// fails this deployment's `NOTIFY` commits whichever database filled it. Alert above
     /// 10,000 (1 %) and on growth sustained for 5 min.
     pub notify_queue_ppm: u32,
     /// `true` when the `config_fp` or the `key_check` of two live `api_instances` rows differ
@@ -852,9 +856,14 @@ pub struct ClusterHealth {
 }
 
 /// Highlight-engine ingest counters (T2.15, F-34). Counted since the engine for that game
-/// server was created; they survive restarts through the engine snapshot. Process-local: with
-/// several API instances each reports the servers whose telemetry it received (F-08d).
-/// Additive; unknown fields are ignored and missing ones read as 0.
+/// server was created; they survive restarts through the engine snapshot. In the default
+/// `single` cluster mode they are process-local: with several API instances each would report
+/// the servers whose telemetry it received (F-08d). In `postgres` cluster mode (ADR-0018
+/// Decision 7) every instance serves the engine leader's counters. The restore replay after a
+/// leader change is not counted, so events that arrive while no engine leader exists are
+/// missing from them (about 45 s of a server's ingest per failover at most on a direct
+/// connection; ADR-0018 T2.110). Additive; unknown fields are ignored and missing ones read
+/// as 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HighlightEngineCounters {
