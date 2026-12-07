@@ -872,3 +872,115 @@ Recommended changes:
    `single` mode.
 3. Agent 01 adds the `cluster` health object with phase 2 and updates API.md/ARCHITECTURE.md §8
    as phases merge.
+
+## 2026-12-07 — T2.72: ADR-0018 confirmation-review changes RE-9..RE-17 applied
+
+### Tasks completed
+Applied Agent 11's T2.70 confirmation review (`docs/reviews/adr-0018-design-review-2026-12-07.md`,
+addendum A.0–A.8, findings D18-16..D18-23) to ADR-0018 in DECISIONS.md. Status stays
+**Proposed**. Review status line now reads "T2.68 Agent 11: approve with RC-1..RC-6 — applied in
+T2.69; T2.70 Agent 11: approve with RE-9..RE-12 — applied in T2.72". A second review note names
+what was adopted.
+
+Required changes (all applied):
+* **RE-9** (D18-16, Medium): new Decision 2 bullet "A notification never decides whether its
+  fact commits": on SQLSTATE `54000` at commit the sender re-runs the transaction once on the
+  same connection without notifications, logs `error`, counts it; applies to `rf` (all three
+  call sites incl. refresh reuse), `cq`, `hl`, `in`; no demotion for the engine leader. Bound
+  table row 2 adds "or the notification queue is full". Failure-mode row "Listener stalls" now
+  includes a session that `LISTEN`s inside a long transaction, the review's fill rate, and the
+  handling: re-run, alerts > 1 % and growth for 5 min, runbook step to terminate the blocking
+  PID PostgreSQL logs, 8 GB `pg_notify/` volume sizing or disk alert. Security considerations
+  name queue filling in "the worst a connected attacker achieves". Performance budget has a disk
+  line.
+* **RE-10** (D18-17): `hb` handled inline in the receive loop before any queue; overflow
+  schedules catch-up without reconnecting; reconnect only on missing echo, `Ok(None)` or `Err`.
+  `api_instances.echo_at` added. Readiness 503 only when the own `hb` send succeeded with no
+  echo in 15 s **and** another live instance's `echo_at` is < 30 s old; otherwise 200 and
+  `error` "cluster bus degraded"; back to 200 only after an echo and the finished catch-up. The
+  RE-6 `Goodbye{server_shutdown}` uses the same condition. Three new failure-mode rows (handler
+  error, flood, cluster-wide bus fault).
+* **RE-11** (D18-18): Decision 4 "Statement form": every fenced upsert is
+  `INSERT … SELECT … WHERE <pred> ON CONFLICT …` (batches over `unnest`), never the predicate on
+  `DO UPDATE … WHERE` only; the review's verification of both forms is quoted. Task 13 tests an
+  existing and a new key for snapshots and the stats row.
+* **RE-12** (D18-19): a handler's database error sets `t_lost` and schedules catch-up (required
+  for `rf`); task 8 test with a failing pool.
+
+Recommended changes, all adopted:
+* **RE-13**: `postgres`-mode `CSLSINGL` check is a read-only `pg_locks` existence query (SQL in
+  Decision 1); task 11 and Agent 12 test 10 assert no false positive between two `postgres`
+  instances.
+* **RE-14**: `hb` sent on the leader session as a second statement after
+  `SELECT clock_timestamp()` (the lease heartbeat). My choice: two statements instead of one
+  combined `SELECT pg_notify(…), clock_timestamp()`, so a `54000` fails only the `hb` send and
+  is explicitly not a leader-session error (a combined statement would demote every leader when
+  the queue fills, the churn RE-9 removes). Consequence: the leader-session connection is opened
+  in phase 1 to carry `hb`; election uses it in phase 2 (rollout and task 6 updated). `t_lost` is
+  the database time of the last echoed `hb` send, or the start of the last completed catch-up,
+  whichever is later (my addition, so the catch-up window does not grow during a long bus
+  outage). `bigint` ms horizons written as `$now_ms − 300000` / `− 600000` (columns checked:
+  `init.sql:267`, migration `20261209100001`). Lease-check monotonic-clock note (D18-21) added.
+* **RE-15**: `in` handler ignores outbox rows older than 10 min outside catch-up.
+* **RE-16**: "leader present" = live row lists the role and its `leader_pid` holds the lock;
+  a job with no `maintenance_runs` row ages from the leader's tenure (`api_instances.
+  maintenance_since`, new column); disabled jobs reported as disabled. F-77 upload reaper added
+  to the Decision 5 table (safe concurrently per D18-22) and to inventory row 8; task 15 says
+  four jobs.
+* **RE-17**: `config_fp` never covers a secret value; unit test pins the list (task 16).
+
+Other changes I made beyond the review text (for Agent 11 to confirm in the short re-check):
+* A failed `hb` send (queue full, leader session down) schedules catch-up but is not a readiness
+  event, so while the bus is down every instance polls by catch-up every 5 s. This is what lets
+  bound row 2 keep "≤ about 15 s" under a full queue instead of falling back to revalidation.
+* The engine leader replays on every catch-up (not only after a reconnect).
+* `cluster` health: queue usage in **parts per million** instead of per mille (per mille is
+  8 MB per step, too coarse for the growth alert); disabled-job count added. Contract not yet
+  implemented, so this is not a wire change.
+* The RE-3 info note (a `single` instance holding `CSLLDENG` means `postgres` batches reach no
+  engine) added to the mixed-mode failure row.
+
+Task lists: Agent 08 tasks 3–17 updated (commit helper in task 4; listener/heartbeat/readiness
+in 5–6; catch-up 7; 54000 tests in 8, 9, 10, 13; RE-13 in 11; 54000 exception in 12; RE-16/17 in
+16; condition in 17). Agent 12 tests 6 and 10 extended, tests 11 (full queue) and 12 (flood and
+readiness) added; the test-only deferred `54000` trigger is described once above the task lists.
+Agent 13 task 2 (runbook, volume sizing) and task 5 (alerts > 1 % = 10,000 ppm, growth 5 min,
+disk, squatter, missing/disabled jobs). Phase-3 gate and Agent 01 list updated.
+
+### Commits
+* `60c75db` docs: ADR-0018 apply Agent 11 confirmation review RE-9..RE-17 (T2.72)
+* (this report) docs: T2.72 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0018 only), `docs/agents/AGENT-01-architecture.md`.
+* Not changed: code, `csl-contracts`, `API.md`, `ARCHITECTURE.md`, SECURITY.md, the review file,
+  other agents' files.
+
+### Tests
+* `cargo fmt --all --check`: clean (no output). Docs-only change; no code or contract touched,
+  so clippy/test/Windows/pnpm checks are unaffected and were not run.
+* Checked against code: `highlights.created_at bigint` (`init.sql:267`), `clips.quarantined_at
+  bigint` (migration `20261209100001`), F-77 reaper `uploads.rs:515-575` and its interval
+  variable `CSL_MAINT_UPLOAD_REAPER_INTERVAL_S` (default 3,600 s, `maintenance.rs`), review §12
+  items 1–7 plus A.8 items 8–11.
+* Prose lines of the ADR stay within 100 columns (table rows excepted, as before).
+
+### Outstanding issues
+* ADR-0018 stays Proposed. Agent 11 asked for a short re-check of the RE-9..RE-12 edits; the
+  additions listed above (failed `hb` send → catch-up, two-statement heartbeat, `t_lost` advance
+  rule, ppm, `maintenance_since`) should be confirmed in that check.
+* `telemetry_events.match_id` equality with `IngestOutcome.event_matches` still to be confirmed
+  by Agent 08 (from T2.69).
+
+### Dependencies on other agents
+* **Agent 11:** short re-check of RE-9..RE-12 and the additions above.
+* **Lead:** decide on ADR-0018 after that check.
+* **Agent 08 (at implementation):** tasks 1–18 as amended (54000 commit helper, fenced upsert
+  form, ms horizons, `echo_at`/`maintenance_since`, review §12 items 8–11).
+* **Agent 12:** tests 11 (deferred `54000` trigger) and 12 (100 k burst, all/one listener
+  blocked).
+* **Agent 13:** queue-usage alert > 1 % and sustained growth, runbook step for the blocking PID,
+  8 GB `pg_notify/` volume sizing or disk alert, the updated task 5 alerts.
+
+### Recommended next steps
+1. Agent 11 re-checks; lead decides. Phase 0 (`single` unchanged) can start in parallel.
