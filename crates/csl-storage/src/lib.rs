@@ -16,7 +16,7 @@ mod plan;
 mod r2;
 
 pub use config::{R2Config, Secret, env};
-pub use fetch::{ObjectDigest, StreamHasher, ranged_get, streaming_sha256};
+pub use fetch::{ObjectDigest, StreamHasher, ranged_get, streaming_sha256, streaming_sha256_with};
 pub use keys::{
     APPROVED_PREFIX, CLIPS_PREFIX, THUMBS_PREFIX, approved_object_key, clip_object_key,
     parse_clip_key, thumbnail_object_key, validate_object_key,
