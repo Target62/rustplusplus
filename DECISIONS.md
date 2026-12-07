@@ -1577,6 +1577,21 @@ untouched: it has no listener, no leader session and no bus.
     of `sqlx::query` per statement instead of `raw_sql` (a rustc `Send` limit) is code-level
     and covered by T2.99 item 6.
 
+Lead decision on the T2.103 amendment (2026-12-07), taken together with Agent 11's phase-2a
+review (T2.102, docs/reviews/review-2026-12-07-adr0018-phase2a.md): accepted, all four rulings and
+the clarifications. (1) The pool `hb` is adopted (Agent 11 confirmed it is required); a `Goodbye`
+about 50 s after a silent break of the whole session route is the accepted bound, which settles
+R102-07; R102-04 (once per interval) is fixed in phase 2b. (2) The latch releases on the own echo.
+(3) The highlight transaction rules, including the commit-time-only `54000` re-run (R102-05's
+origin defect). (4) Narrowed demotion with row errors of classes 22, 23 and 54 from the fenced
+statement skipped and counted and the demote-once backstop; Agent 11 proposed 22/23 only, and 54
+is kept because an insert-raised `54000` must not be treated as a queue-full commit. (5) One 60 s
+"live" window. Before the role loops of phase 2b merge: R102-01 and R102-02 fixed with their demo
+tests un-ignored; R102-03 and R102-06 with them. Before the `serve` refusal is lifted: everything
+in review §6, including the end-to-end `serve` test in `postgres` mode and Agent 11's phase-2b
+review. R102-08: the TCP options move from the startup `options` parameter to `SET` statements
+after connect, so a session-mode pooler that rejects unknown startup parameters still works.
+
 Context (code at `b8f0cb1`). `services/api` is deployed as exactly one process
 (`infra/deploy/fly.toml.example`: "run exactly ONE machine"; the compose stack has one `api`
 service). Several pieces of state live in process memory and several jobs run on a timer in
