@@ -93,14 +93,14 @@ visible (alert when the oldest pending clip is more than a few minutes old).
 
 **Server file audio check (SEC-305, ADR-0013 amendment 3).** The client's `audio_tracks[].sources`
 are only a declaration. After upload the backend reads the stored MP4's audio track `hdlr` names
-(bounded scan of the leading bytes; `moov` must end within the scan limit) and classifies them
+(during the SHA-256 verification stream; `moov` is found wherever it is and buffered up to 16 MiB) and classifies them
 with `csl_contracts::audio_names::classify_audio_handler_name` (fail closed: unrecognised names
 count as private). The result is `AdminClipItem.file_audio_check` (staff-only; never in a player
 response or the account export):
 
 | Field | Meaning |
 |---|---|
-| `outcome` | `checked` (all tracks read), `beyond_scan_limit` (not faststart), `no_moov`, `truncated`, `malformed`; `unknown` = newer backend |
+| `outcome` | `checked` (all tracks read), `beyond_scan_limit` (`moov` larger than 16 MiB or of unknown length), `no_moov` (no top-level `moov`), `truncated` (the file ends inside a box), `malformed`; `unknown` = newer backend. The server reads `moov` wherever it is in the file: boxes before it are skipped by length while the SHA-256 stream passes (T2.39) |
 | `contains_private_audio` | `true`/`false` from the file when `checked`; `null` = could not tell |
 | `declared_understates` | the file may carry Voice/Microphone audio but the declaration said it does not (logged at warn; show "declared vs found") |
 | `unrecognised_tracks` | audio tracks whose name the recorder never writes (each counts as private) |

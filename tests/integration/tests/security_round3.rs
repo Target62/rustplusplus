@@ -13,6 +13,7 @@
 //! Source scans are deliberately narrow (exact API names, exact manifest sections) so that
 //! they fail on a real regression, not on a refactor.
 
+use csl_contracts::audio_names;
 use csl_contracts::clip::{
     AudioCodec, AudioRole, AudioTrackInfo, tracks_may_contain_private_audio,
 };
@@ -423,23 +424,42 @@ fn sec3_301_game_system_loopback_track_parses_as_game_and_voice_and_is_private()
          SourceSet::only(AudioRole::Game).union(SourceSet::only(AudioRole::Voice));",
         "system loopback carries game and voice",
     );
-    // csl-capture: the handler name is written for that set and parsed back to it.
+    // The handler name for that set (T2.32/T2.36: one vocabulary in csl-contracts, used by the
+    // csl-capture writer and parser and by the server's file audio check, SEC-305): written as
+    // `Game (system loopback)`, parsed back to [game, voice], classified as private.
+    let name = audio_names::audio_track_handler_name(
+        AudioRole::Game,
+        &[AudioRole::Game, AudioRole::Voice],
+    );
+    assert_eq!(name, audio_names::GAME_SYSTEM_LOOPBACK_HANDLER_NAME);
+    assert_eq!(name, "Game (system loopback)");
+    let parsed = audio_names::parse_audio_handler_name(&name).expect("written name parses");
+    assert_eq!(parsed.role, AudioRole::Game);
+    assert_eq!(
+        parsed.sources.as_deref(),
+        Some(&[AudioRole::Game, AudioRole::Voice][..])
+    );
+    assert_eq!(
+        audio_names::classify_audio_handler_name(&name),
+        audio_names::AudioNameClass::Private
+    );
+    // Control: process-loopback Game is clean.
+    let game = audio_names::audio_track_handler_name(AudioRole::Game, &[AudioRole::Game]);
+    assert_eq!(
+        audio_names::classify_audio_handler_name(&game),
+        audio_names::AudioNameClass::Clean
+    );
+    // csl-capture writes and parses through that module (no private copy of the vocabulary).
     let handler = "crates/csl-capture/src/mux/handler.rs";
     assert_has(
         handler,
-        r#"pub(crate) const GAME_SYSTEM_LOOPBACK: &str = "Game (system loopback)";"#,
-        "handler name",
+        "audio_names::audio_track_handler_name(",
+        "writer uses the shared vocabulary",
     );
     assert_has(
         handler,
-        "} else if role == AudioRole::Game && set == SYSTEM_LOOPBACK_SOURCES { \
-         GAME_SYSTEM_LOOPBACK.to_owned()",
-        "writer",
-    );
-    assert_has(
-        handler,
-        "GAME_SYSTEM_LOOPBACK => Some((AudioRole::Game, Some(SYSTEM_LOOPBACK_SOURCES))),",
-        "parser: `Game (system loopback)` reads as [game, voice]",
+        "audio_names::parse_audio_handler_name(",
+        "parser uses the shared vocabulary",
     );
     // The same layout as contract metadata (golden fixture written by the recorder side).
     let fixture: AudioTrackInfo = serde_json::from_str(&read(

@@ -548,11 +548,12 @@ pub enum Sha256Verification {
 pub enum FileAudioCheckOutcome {
     /// Every track's `hdlr` box was read; [`FileAudioCheck::contains_private_audio`] is set.
     Checked,
-    /// `moov` does not end within the server's scan limit (not a faststart file): not read.
+    /// `moov` is larger than the server's 16 MiB buffer cap (or has unknown length): not read.
+    /// Since T2.39 a non-faststart file (`moov` after the media data) is read, not this.
     BeyondScanLimit,
-    /// The object has no `moov` box.
+    /// The object has no top-level `moov` box (including a box that runs to the end of the file).
     NoMoov,
-    /// The object ended inside a box.
+    /// The object ends inside a box, or a box claims more bytes than the object has.
     Truncated,
     /// A box length or structure is invalid (or too many tracks).
     Malformed,
