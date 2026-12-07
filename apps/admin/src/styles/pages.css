@@ -857,3 +857,38 @@ tr.dragging {
 tr.drop-target > td {
   box-shadow: inset 0 2px 0 var(--accent);
 }
+
+/* T2.19: SHA-256 backlog warning, engine health table, SEC-201 voice badge */
+.tile-warn {
+  border-color: rgb(232 178 60 / 0.55);
+  background: var(--warn-soft);
+}
+.tile-warn .tile-value,
+.tile-warn .tile-sub {
+  color: var(--warn-text);
+}
+.warning-box p {
+  margin: 0;
+}
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.engine-flag {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+.voice-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border: 1px solid rgb(232 178 60 / 0.4);
+}

@@ -1,5 +1,6 @@
 import { NavLink, Outlet } from 'react-router-dom';
 import {
+  Activity,
   BarChart3,
   Clapperboard,
   FolderKanban,
@@ -58,6 +59,9 @@ export function Shell() {
               </NavLink>
               <NavLink to="/servers" className={linkClass}>
                 <Server size={16} aria-hidden /> Game servers
+              </NavLink>
+              <NavLink to="/telemetry" className={linkClass}>
+                <Activity size={16} aria-hidden /> Engine health
               </NavLink>
             </nav>
           </>

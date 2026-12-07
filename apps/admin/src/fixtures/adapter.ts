@@ -6,7 +6,7 @@
  * is accepted by `/v1/auth/refresh`, which lets screenshots skip the interactive device flow.
  */
 import type { AdminClipItem, Me, ReviewStatus, Role, TokenPair } from '../api/contracts';
-import { buildStorage, buildWorld, uuid, type FixtureWorld } from './data';
+import { buildStorage, buildTelemetryStats, buildWorld, uuid, type FixtureWorld } from './data';
 
 const world: FixtureWorld = buildWorld();
 let polls = 0;
@@ -91,6 +91,8 @@ function filterQueue(p: URLSearchParams): AdminClipItem[] {
   if (st) xs = xs.filter((i) => i.review_status === st);
   const v = p.get('verified');
   if (v) xs = xs.filter((i) => i.verified === (v === 'true'));
+  const sha = p.get('sha256_verification');
+  if (sha) xs = xs.filter((i) => (i.sha256_verification ?? 'pending') === sha);
   const from = num('created_from');
   if (from !== null) xs = xs.filter((i) => i.clip.created_at >= from);
   const to = num('created_to');
@@ -284,11 +286,13 @@ async function route(req: Request): Promise<Response> {
     role !== 'admin' &&
     (path === '/v1/admin/storage' ||
       path.startsWith('/v1/admin/servers') ||
+      path.startsWith('/v1/admin/stats') ||
       path.startsWith('/v1/admin/users'))
   ) {
     return err(403, 'forbidden', 'admin role required');
   }
   if (path === '/v1/admin/storage') return json(200, buildStorage(world));
+  if (path === '/v1/admin/stats/telemetry') return json(200, buildTelemetryStats(world));
   if (path === '/v1/admin/servers' && method === 'GET') return json(200, world.servers);
   if (path === '/v1/admin/servers' && method === 'POST') {
     const b = await body();

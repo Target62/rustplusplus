@@ -1,13 +1,25 @@
 import type { ReactNode } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { RequireAdmin } from '../../auth/RoleGate';
 import { useStorage } from '../../api/queries';
 import { ErrorState, LoadingBlock, PageHeader } from '../../components/ui';
-import { STATUS_LABEL, formatBytes } from '../../lib/format';
+import { SHA256_PENDING_WARN_MS, formatAge, isPendingStale } from '../../lib/age';
+import { STATUS_LABEL, formatBytes, formatWhenFull } from '../../lib/format';
 import { DailyBytesChart, HBarChart } from './charts';
 
-function Tile({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
+function Tile({
+  label,
+  value,
+  sub,
+  warn = false,
+}: {
+  label: string;
+  value: ReactNode;
+  sub?: ReactNode;
+  warn?: boolean;
+}) {
   return (
-    <div className="tile">
+    <div className={warn ? 'tile tile-warn' : 'tile'}>
       <span className="tile-label">{label}</span>
       <span className="tile-value">{value}</span>
       {sub ? <span className="tile-sub">{sub}</span> : null}
@@ -25,6 +37,8 @@ export function StoragePage() {
 
 function StorageInner() {
   const q = useStorage();
+  const now = q.dataUpdatedAt; // fetch time: keeps render pure
+  const stale = isPendingStale(q.data?.sha256_oldest_pending_at, now);
   return (
     <div className="page">
       <PageHeader
@@ -67,7 +81,28 @@ function StorageInner() {
               value={`${q.data.uploads_in_progress} active`}
               sub={`${q.data.uploads_aborted} aborted`}
             />
+            <Tile
+              label="Hash checks pending"
+              value={q.data.sha256_pending.toLocaleString('en-US')}
+              warn={stale}
+              sub={
+                q.data.sha256_oldest_pending_at == null
+                  ? 'none waiting'
+                  : `oldest uploaded ${formatAge(now - q.data.sha256_oldest_pending_at)} ago`
+              }
+            />
           </div>
+          {stale && q.data.sha256_oldest_pending_at != null ? (
+            <div className="warning-box" role="alert">
+              <AlertTriangle size={16} aria-hidden />
+              <p>
+                <strong>SHA-256 verifier is falling behind.</strong> The oldest unchecked upload (
+                {formatWhenFull(q.data.sha256_oldest_pending_at)}) is more than{' '}
+                {SHA256_PENDING_WARN_MS / 3_600_000} hour old. The verifier normally runs every
+                minute; check that it is enabled and that storage is reachable.
+              </p>
+            </div>
+          ) : null}
           <div className="charts">
             <section className="panel panel-wide" aria-labelledby="day-h">
               <h2 id="day-h">Uploaded per day</h2>

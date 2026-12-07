@@ -74,6 +74,27 @@ describe('QueuePage: filters <-> URL', () => {
     expect(q?.has('from')).toBe(false);
   });
 
+  it('sends sha256_verification from the URL and from the File hash select', async () => {
+    const user = userEvent.setup();
+    const { calls } = renderSignedIn(<QueuePage />, {
+      roles: ['player', 'editor'],
+      handler: handler(),
+      route: '/?integrity=error',
+    });
+    await screen.findByText('First clip');
+    expect(lastQueueCall(calls)?.query.get('sha256_verification')).toBe('error');
+    expect(screen.getByLabelText('File hash')).toHaveValue('error');
+    await user.selectOptions(screen.getByLabelText('File hash'), 'verified');
+    await waitFor(() => {
+      expect(lastQueueCall(calls)?.query.get('sha256_verification')).toBe('verified');
+    });
+    expect(screen.getByTestId('location')).toHaveTextContent('integrity=verified');
+    await user.selectOptions(screen.getByLabelText('File hash'), '');
+    await waitFor(() => {
+      expect(lastQueueCall(calls)?.query.has('sha256_verification')).toBe(false);
+    });
+  });
+
   it('changing controls updates the URL (and refetches)', async () => {
     const user = userEvent.setup();
     const { calls } = renderSignedIn(<QueuePage />, {

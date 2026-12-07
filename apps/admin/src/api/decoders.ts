@@ -38,7 +38,9 @@ import type {
   Role,
   ServerSecret,
   Sha256Verification,
+  HighlightEngineCounters,
   StorageAnalytics,
+  TelemetryEngineStats,
   TeamFormat,
   TokenPair,
   UploadStatus,
@@ -213,6 +215,9 @@ export const decodeCollectionDetail: Decoder<CollectionDetail> = obj<CollectionD
 
 export const decodeDownloadUrl: Decoder<DownloadUrl> = obj({ url: str, expires_at: num });
 
+/** serde `#[serde(default)] u64`: absent reads as 0; a wrong type is still a decode error. */
+const num0: Decoder<number> = (v, p = '') => (v === undefined ? 0 : num(v, p));
+
 export const decodeStorage: Decoder<StorageAnalytics> = obj<StorageAnalytics>({
   total_clips: num,
   uploaded_clips: num,
@@ -223,6 +228,24 @@ export const decodeStorage: Decoder<StorageAnalytics> = obj<StorageAnalytics>({
   by_review_status: arr(obj({ review_status: reviewStatus, clips: num, bytes: num })),
   top_users: arr(obj({ user_id: str, display_name: str, clips: num, bytes: num })),
   by_day: arr(obj({ day: str, clips: num, bytes: num })),
+  sha256_pending: num0,
+  sha256_oldest_pending_at: opt(num),
+});
+
+const engineCounters = {
+  received: num0,
+  accepted: num0,
+  ignored_clock: num0,
+  ignored_stale: num0,
+  ignored_late: num0,
+  ignored_duplicate: num0,
+  ignored_outside_match: num0,
+  pending: num0,
+};
+export const decodeTelemetryStats: Decoder<TelemetryEngineStats> = obj<TelemetryEngineStats>({
+  max_event_age_ms: num,
+  totals: obj<HighlightEngineCounters>(engineCounters),
+  servers: arr(obj({ server_id: str, ...engineCounters }), true),
 });
 
 export const decodeServerSecret: Decoder<ServerSecret> = obj({ server_id: str, secret: str });

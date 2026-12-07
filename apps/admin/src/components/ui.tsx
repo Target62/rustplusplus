@@ -10,6 +10,7 @@ import {
   XCircle,
   Wrench,
   Clock,
+  Mic,
 } from 'lucide-react';
 import type { HighlightKind, ReviewStatus, Sha256Verification } from '../api/contracts';
 import { describeError } from '../api/errors';
@@ -237,6 +238,18 @@ export function IntegrityBadge({
       {compact
         ? 'Hash unverified'
         : `Hash unverified (${s === 'pending' ? 'check pending' : s === 'error' ? 'check failed' : 'unknown state'})`}
+    </span>
+  );
+}
+
+/** SEC-201: flags audio that may carry voice chat or the player's microphone. */
+export function VoiceBadge() {
+  return (
+    <span
+      className="voice-badge"
+      title="This track may contain player voice chat or microphone audio. Review before sharing."
+    >
+      <Mic size={12} aria-hidden /> May contain voice/mic
     </span>
   );
 }

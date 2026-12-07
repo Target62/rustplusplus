@@ -241,6 +241,12 @@ export const SHA256_VERIFICATIONS = [
   'unknown',
 ] as const;
 export type Sha256Verification = (typeof SHA256_VERIFICATIONS)[number];
+/**
+ * Values the queue's `sha256_verification` filter offers: the contract's serde names except
+ * `unknown` (a placeholder for states this build cannot name, never a server-side state).
+ */
+export const SHA256_FILTER_VALUES = ['pending', 'verified', 'mismatch', 'error'] as const;
+export type Sha256FilterValue = (typeof SHA256_FILTER_VALUES)[number];
 /** Maps any wire value onto the known union (ADR-0011 forward compatibility). */
 export function sha256Verification(v: string): Sha256Verification {
   return (SHA256_VERIFICATIONS as readonly string[]).includes(v)
@@ -344,6 +350,33 @@ export interface StorageAnalytics {
   by_review_status: StorageByStatus[];
   top_users: StorageByUser[];
   by_day: StorageByDay[];
+  /** Uploaded clips whose declared sha256 is still `pending` (T2.15). Missing on older backends = 0. */
+  sha256_pending: number;
+  /** `uploaded_at` (Unix ms) of the oldest of those clips; absent when there is none. */
+  sha256_oldest_pending_at?: number | null;
+}
+
+/** Highlight-engine ingest counters (T2.15, F-34). Missing fields read as 0. */
+export interface HighlightEngineCounters {
+  received: number;
+  accepted: number;
+  ignored_clock: number;
+  ignored_stale: number;
+  ignored_late: number;
+  ignored_duplicate: number;
+  ignored_outside_match: number;
+  pending: number;
+}
+
+export interface ServerEngineCounters extends HighlightEngineCounters {
+  server_id: Uuid;
+}
+
+/** `GET /v1/admin/stats/telemetry` (admin). 404 `not_found` when no engine is attached. */
+export interface TelemetryEngineStats {
+  max_event_age_ms: number;
+  totals: HighlightEngineCounters;
+  servers: ServerEngineCounters[];
 }
 
 export interface RegisterServerRequest {

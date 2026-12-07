@@ -9,6 +9,7 @@ import {
 import { useApi } from './ApiContext';
 import { isUnsupported, noteUnsupported, type Feature } from './capabilities';
 import type { QueryValue } from './client';
+import { isApiError } from './errors';
 import type {
   AdminClipItem,
   ClipMetadata,
@@ -18,6 +19,7 @@ import type {
   ReorderCollectionRequest,
   ReviewStatus,
   Role,
+  TelemetryEngineStats,
   UpdateCollectionRequest,
 } from './contracts';
 import {
@@ -33,6 +35,7 @@ import {
   decodeServerSecret,
   decodeServers,
   decodeStorage,
+  decodeTelemetryStats,
   decodeTournamentPage,
   decodeUserPage,
 } from './decoders';
@@ -166,6 +169,27 @@ export function useStorage(enabled = true) {
     queryKey: ['storage'],
     enabled,
     queryFn: ({ signal }) => api.get('/v1/admin/storage', decodeStorage, undefined, signal),
+  });
+}
+
+/**
+ * `GET /v1/admin/stats/telemetry`. The API's own `404 not_found` means no highlight engine is
+ * attached: that is a normal state (`data: null`), not an error. An unrouted 404 / 405 (older
+ * backend) stays an error so the page can say the backend is too old.
+ */
+export function useTelemetryStats(enabled = true) {
+  const api = useApi();
+  return useQuery({
+    queryKey: ['telemetry-stats'],
+    enabled,
+    queryFn: async ({ signal }): Promise<TelemetryEngineStats | null> => {
+      try {
+        return await api.get('/v1/admin/stats/telemetry', decodeTelemetryStats, undefined, signal);
+      } catch (e) {
+        if (isApiError(e) && e.status === 404 && e.code === 'not_found') return null;
+        throw e;
+      }
+    },
   });
 }
 
