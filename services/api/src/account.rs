@@ -383,8 +383,31 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser) -> ApiResult<
         .await?;
     tx.commit().await?;
 
-    // Stage 3: delete the objects now; leftovers are retried by the maintenance hook.
-    let left = delete_queued(&state, &keys).await?;
+    // Stage 3: delete the objects now, within a time budget (m-8: a user with many clips or
+    // a slow store must not hit the request timeout after the account is already gone);
+    // leftovers stay queued and are retried by the maintenance hook. Cancelling mid-way is
+    // safe: a key's queue row is removed only after its object is gone.
+    let left = match tokio::time::timeout(
+        state.cfg.account_delete_inline_budget,
+        delete_queued(&state, &keys),
+    )
+    .await
+    {
+        Ok(left) => left?,
+        Err(_) => {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pending_object_deletions WHERE object_key = ANY($1)",
+            )
+            .bind(&keys)
+            .fetch_one(&state.db)
+            .await?;
+            tracing::info!(
+                objects_pending = left,
+                "account deletion: object deletion continues in the background job"
+            );
+            usize::try_from(left).unwrap_or(0)
+        }
+    };
     audit::record(
         &state,
         None,

@@ -678,3 +678,57 @@ async fn maintenance_survives_a_panicking_run_and_stops_on_shutdown() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(sha_state(&app, later.id.0).await, "pending");
 }
+
+// ------------------------------------------------------------------ m-8
+
+#[tokio::test]
+async fn account_deletion_answers_within_its_budget_on_a_slow_store() {
+    const MIB: u64 = 1024 * 1024;
+    let app = TestApp::spawn_with(|c| {
+        c.account_delete_inline_budget = Duration::from_millis(300);
+    })
+    .await;
+    let p1 = app.login(P1).await;
+    let mut keys = vec![];
+    for i in 0..3u64 {
+        let mut c = sample_clip(0, 5 * MIB + i);
+        c.sha256 = Some(mem_store::synthetic_sha256(c.size_bytes));
+        c.created_at += i as i64;
+        register_clip(&app, &p1, &c).await;
+        upload_clip(&app, &p1, &c).await;
+        keys.push(format!("clips/{}/{}.mp4", p1.user_id, c.id));
+    }
+    // Every delete takes 200 ms: the 9 objects (clip, approved copy, thumbnail per clip)
+    // would take ~1.8 s inline.
+    app.store
+        .delete_delay_ms
+        .store(200, std::sync::atomic::Ordering::Relaxed);
+    let t = Instant::now();
+    assert_eq!(app.delete(&p1, "/v1/me").await.status(), 204);
+    assert!(
+        t.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(app.get(&p1, "/v1/me").await.status(), 401);
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_object_deletions")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(pending > 0, "the rest stays queued");
+    // The maintenance job finishes the erasure.
+    app.store
+        .delete_delay_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    csl_api::maintenance::run_pending_deletions(&app.state)
+        .await
+        .unwrap();
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_object_deletions")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+    for k in &keys {
+        assert!(app.store.object_size(k).is_none(), "{k} deleted");
+    }
+}

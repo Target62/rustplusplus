@@ -149,6 +149,10 @@ pub struct Config {
     /// Active uploads created longer ago than this no longer count towards the cap (abandoned;
     /// the bucket lifecycle aborts them) (`CSL_UPLOAD_INFLIGHT_STALE_S`, default 12 h).
     pub upload_inflight_stale: Duration,
+    /// m-8: how long `DELETE /v1/me` spends deleting the account's objects before it answers;
+    /// what is left stays queued for the maintenance job. Below the 30 s request timeout so a
+    /// slow store never turns an erasure into a 504. Not an environment variable (tests).
+    pub account_delete_inline_budget: Duration,
 
     pub access_ttl_s: u64,
     pub refresh_ttl_s: u64,
@@ -235,6 +239,7 @@ impl Config {
             maintenance: crate::maintenance::MaintenanceConfig::default(),
             upload_inflight_max_bytes: 256 * GIB,
             upload_inflight_stale: Duration::from_secs(12 * 3600),
+            account_delete_inline_budget: Duration::from_secs(10),
             access_ttl_s: 15 * 60,
             refresh_ttl_s: 60 * 24 * 3600,
             device_code_ttl_s: 600,
