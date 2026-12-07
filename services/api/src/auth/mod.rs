@@ -170,6 +170,9 @@ const STAFF_ROLES_SQL: &str = "EXISTS (SELECT 1 FROM user_roles r WHERE r.user_i
 pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
     let now = now_ms();
+    // m-10: insert and staff clamp in one transaction, so a staff family never exists with
+    // the player lifetime (not even after a crash between the two statements).
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO token_families (id, user_id, created_at, last_refreshed_at, expires_at)
          VALUES ($1, $2, $3, $3, $4)",
@@ -178,11 +181,11 @@ pub async fn create_family(state: &AppState, user_id: UserId) -> Result<Uuid, sq
     .bind(user_id.0)
     .bind(now)
     .bind(now + to_ms(state.cfg.refresh_ttl_s))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     // Staff sessions get the short absolute lifetime right away.
-    let mut conn = state.db.acquire().await?;
-    clamp_staff_family(&mut conn, id).await?;
+    clamp_staff_family(&mut tx, id).await?;
+    tx.commit().await?;
     Ok(id)
 }
 
