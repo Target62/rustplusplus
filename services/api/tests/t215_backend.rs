@@ -548,3 +548,56 @@ async fn graceful_shutdown_says_goodbye_server_shutdown_to_open_sockets() {
         .unwrap()
         .unwrap();
 }
+
+// ------------------------------------------------------------------ m-3
+
+#[tokio::test]
+async fn verifier_leases_account_for_queueing_inside_the_batch() {
+    const MIB: u64 = 1024 * 1024;
+    let app = TestApp::spawn_with(|c| {
+        c.maintenance.sha256 = csl_api::verifier::VerifierConfig {
+            every: None,
+            batch: 5,
+            max_bytes: 1024 * MIB,
+            concurrency: 2,
+            max_attempts: 5,
+        };
+    })
+    .await;
+    let p1 = app.login(P1).await;
+    let mut ids = vec![];
+    for i in 0..5u64 {
+        let mut c = sample_clip(0, 8 * MIB + i);
+        c.sha256 = Some(mem_store::synthetic_sha256(c.size_bytes));
+        c.created_at += i as i64;
+        c.title = format!("clip {i}");
+        register_clip(&app, &p1, &c).await;
+        upload_clip(&app, &p1, &c).await;
+        ids.push(c.id.0);
+    }
+    let t0 = csl_api::state::now_ms();
+    let r = csl_api::verifier::run_once(&app.state).await.unwrap();
+    let t1 = csl_api::state::now_ms();
+    assert_eq!((r.claimed, r.verified), (5, 5), "{r:?}");
+    // A verified clip keeps the lease its claim wrote. Budget per 8 MiB clip: 120 s timeout
+    // + 60 s margin + 2 s of transfer at 4 MiB/s = 182 s; with 2 workers the clip of rank k
+    // may start (k-1) * 182 / 2 s after the claim.
+    let mut leases: Vec<i64> =
+        sqlx::query_scalar("SELECT sha256_next_attempt_at FROM clips WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    leases.sort_unstable();
+    for (k, lease) in leases.iter().enumerate() {
+        let want = i64::try_from(k).unwrap() * 91_000 + 182_000;
+        assert!(
+            *lease >= t0 + want - 5 && *lease <= t1 + want + 5,
+            "rank {}: lease {} not in [{}, {}]",
+            k + 1,
+            lease - t0,
+            want,
+            t1 - t0 + want
+        );
+    }
+}
