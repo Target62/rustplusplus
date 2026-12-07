@@ -6,15 +6,24 @@
 //! times. The separate-track output is decoded (PCM test encoder) and every marker is located
 //! with sub-sample precision; its offset from the true capture time is exactly the A/V sync
 //! error a viewer would see against video stamped on the same capture clock.
+//!
+//! The engine thread is modelled either as polling on a fixed tick or as the m-19
+//! event-driven thread ([`WakeModel::EventDriven`]): the production [`wake_deadline`] decision,
+//! woken by a notification at each packet delivery and by timed waits that end exactly
+//! (Linux) or on a 15.625 ms timer tick after rounding up to whole ms (Windows default,
+//! T2.84).
 
 use crate::aac::testing::{PcmTestEncoder, PcmTestEncoderFactory};
 use crate::aac::{AAC_FRAME_SAMPLES, EncodedAudioFrame};
-use crate::engine::{CoreConfig, EngineCore};
+use crate::engine::{
+    CoreConfig, EngineCore, STATS_INTERVAL_US, WakeState, source_bit, timed_wait, wake_deadline,
+};
 use crate::resampler::ResamplerQuality;
 use crate::sync::{SourcePacket, SyncConfig};
 use csl_contracts::clip::AudioRole;
 use csl_contracts::settings::AudioSettings;
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 /// xorshift64* — deterministic, dependency-free.
 pub(crate) struct Rng(u64);
@@ -80,6 +89,10 @@ pub(crate) struct SimSource {
     marker_every: u64,
     discontinuity: bool,
     rng: Rng,
+    /// [`SimSource::next_delivery`] state (independent of `next_frame`): first frame of the
+    /// packet after the announced one, and the announced delivery time.
+    notify_frame: u64,
+    notify_at: Option<f64>,
     /// True capture times (µs, absolute) of markers that were delivered.
     pub delivered_markers: Vec<f64>,
 }
@@ -97,7 +110,30 @@ impl SimSource {
             marker_every,
             discontinuity: false,
             rng,
+            notify_frame: 0,
+            notify_at: None,
             delivered_markers: Vec::new(),
+        }
+    }
+
+    /// Capture time of the first packet delivery after `after_us` (a packet is delivered when
+    /// its last frame has been captured, as in [`SimSource::generate`]; packets lost to an
+    /// outage are never delivered). `after_us` must not decrease between calls.
+    fn next_delivery(&mut self, after_us: f64) -> f64 {
+        if let Some(at) = self.notify_at
+            && at > after_us
+        {
+            return at;
+        }
+        loop {
+            let n0 = self.notify_frame;
+            let n1 = n0 + self.cfg.packet_frames as u64;
+            self.notify_frame = n1;
+            let at = self.frame_time(n1);
+            if at > after_us && self.outage_at(self.frame_time(n0)).is_none() {
+                self.notify_at = Some(at);
+                return at;
+            }
         }
     }
 
@@ -268,6 +304,54 @@ impl MarkerAnalyzer {
 pub(crate) struct SimResult {
     pub per_source: Vec<SourceResult>,
     pub stats: crate::engine::AudioStats,
+    pub wake: WakeFigures,
+}
+
+/// How the engine thread ran.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct WakeFigures {
+    /// Engine runs (poll + process steps).
+    pub wakeups: u64,
+    /// Largest `now − overdue time` of a block emitted at its deadline (a source missing),
+    /// over runs not displaced by an engine hiccup: how late the backstop timer fired.
+    pub overdue_late_max_us: i64,
+    /// Runs that emitted an overdue block.
+    pub overdue_runs: u64,
+}
+
+/// When the simulated engine thread runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WakeModel {
+    /// Every `tick_us` (the engine with a pull source).
+    Polling,
+    /// The m-19 event-driven thread with the given timer behaviour.
+    EventDriven(TimerModel),
+}
+
+/// When a timed condvar wait ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TimerModel {
+    /// At its timeout (Linux: within tens of µs).
+    Exact,
+    /// Windows (std `Condvar::wait_timeout`): the timeout is rounded up to whole milliseconds
+    /// and the wait ends on the first system timer tick at or after that (`tick_us` grid).
+    Tick { tick_us: u64 },
+}
+
+impl TimerModel {
+    /// Default Windows timer resolution (64 Hz).
+    pub(crate) const WINDOWS_DEFAULT: Self = Self::Tick { tick_us: 15_625 };
+
+    fn expiry(self, now: i64, wait: Duration) -> i64 {
+        let wait_us = wait.as_micros() as u64;
+        match self {
+            Self::Exact => now + wait_us as i64,
+            Self::Tick { tick_us } => {
+                let due = now as u64 + wait_us.div_ceil(1_000) * 1_000;
+                (due.div_ceil(tick_us) * tick_us) as i64
+            }
+        }
+    }
 }
 
 pub(crate) struct SourceResult {
@@ -286,6 +370,83 @@ pub(crate) struct SimParams {
     pub engine_hiccups: Vec<(f64, f64)>,
     pub priming: u32,
     pub sources: Vec<SimSourceCfg>,
+    pub wake: WakeModel,
+}
+
+/// The simulated engine thread's state.
+struct SimEngine {
+    core: EngineCore,
+    sources: Vec<SimSource>,
+    analyzers: HashMap<AudioRole, MarkerAnalyzer>,
+    seen_markers: HashMap<AudioRole, usize>,
+    packets: Vec<SourcePacket>,
+    frames: Vec<EncodedAudioFrame>,
+    epoch_us: i64,
+    out_rate: u32,
+    priming: u32,
+}
+
+impl SimEngine {
+    /// One run of the engine thread at capture time `now`: poll every source, process, and
+    /// analyse the frames. Returns `now − overdue time` when a block lacking a source's data
+    /// is emitted at its deadline in this run.
+    fn step(&mut self, now: f64) -> Option<i64> {
+        let now_i = now as i64;
+        for (i, src) in self.sources.iter_mut().enumerate() {
+            src.generate(now, &mut self.packets);
+            for pkt in self.packets.drain(..) {
+                self.core.push(i, &pkt, now_i);
+            }
+            // Register newly delivered markers with the analyzer.
+            let role = src.cfg.role;
+            let seen = self.seen_markers.get_mut(&role).expect("role registered");
+            let an = self.analyzers.get_mut(&role).expect("role registered");
+            for t in &src.delivered_markers[*seen..] {
+                an.pending
+                    .push_back((t - self.epoch_us as f64) * self.out_rate as f64 / 1e6);
+            }
+            *seen = src.delivered_markers.len();
+        }
+        let nb = self.core.next_block();
+        let overdue = (nb.missing != 0 && now_i >= nb.overdue_us).then(|| now_i - nb.overdue_us);
+        self.core.process(now_i, &mut self.frames).expect("process");
+        for f in self.frames.drain(..) {
+            if let Some(an) = self.analyzers.get_mut(&f.role) {
+                an.feed(&f, self.priming);
+            }
+        }
+        overdue
+    }
+
+    /// When the event-driven engine thread runs next after running at `now`: the production
+    /// [`wake_deadline`] decision, a notification at every packet delivery, and timed waits
+    /// that end as `timer` says.
+    fn next_wake(&mut self, now: i64, last_stats: i64, timer: TimerModel) -> i64 {
+        let plan = self.core.next_block();
+        let mut st = WakeState::default();
+        let mut now = now;
+        while let Some(until) = wake_deadline(&plan, last_stats + STATS_INTERVAL_US, &st, now) {
+            let expiry = timer.expiry(now, timed_wait(until, now));
+            let after = now as f64;
+            let first = self
+                .sources
+                .iter_mut()
+                .map(|s| s.next_delivery(after))
+                .fold(f64::INFINITY, f64::min);
+            if first < expiry as f64 {
+                // Notified: the condvar wait ends at once, whatever the timer resolution.
+                now = first.ceil() as i64;
+                for (i, s) in self.sources.iter_mut().enumerate() {
+                    if s.next_delivery(after) <= now as f64 {
+                        st.delivered |= source_bit(i);
+                    }
+                }
+            } else {
+                now = expiry;
+            }
+        }
+        now
+    }
 }
 
 pub(crate) fn run(p: &SimParams) -> SimResult {
@@ -308,9 +469,9 @@ pub(crate) fn run(p: &SimParams) -> SimResult {
     };
     let roles: Vec<AudioRole> = p.sources.iter().map(|s| s.role).collect();
     let factory = PcmTestEncoderFactory { priming: p.priming };
-    let mut core =
+    let core =
         EngineCore::new(cfg, &settings, &roles, &factory, epoch_us).expect("engine core builds");
-    let mut sources: Vec<SimSource> = p
+    let sources: Vec<SimSource> = p
         .sources
         .iter()
         .map(|c| SimSource::new(c.clone(), epoch_us))
@@ -327,48 +488,77 @@ pub(crate) fn run(p: &SimParams) -> SimResult {
         );
         seen_markers.insert(s.role, 0);
     }
-    let mut packets = Vec::new();
-    let mut frames = Vec::new();
-    let end_us = epoch_us as f64 + p.duration_s * 1e6;
-    let mut now = epoch_us as f64;
-    while now < end_us {
-        now += p.tick_us;
-        let rel = (now - epoch_us as f64) / 1e6;
-        if p.engine_hiccups
+    let mut engine = SimEngine {
+        core,
+        sources,
+        analyzers,
+        seen_markers,
+        packets: Vec::new(),
+        frames: Vec::new(),
+        epoch_us,
+        out_rate: p.out_rate,
+        priming: p.priming,
+    };
+    let mut wake = WakeFigures::default();
+    let note = |overdue: Option<i64>, displaced: bool, wake: &mut WakeFigures| {
+        wake.wakeups += 1;
+        if let Some(late) = overdue {
+            wake.overdue_runs += 1;
+            if !displaced {
+                wake.overdue_late_max_us = wake.overdue_late_max_us.max(late);
+            }
+        }
+    };
+    // End of the engine hiccup (scheduler stall) covering `t_us`, if any.
+    let hiccup_end = |t_us: f64| -> Option<f64> {
+        let rel = (t_us - epoch_us as f64) / 1e6;
+        p.engine_hiccups
             .iter()
-            .any(|(at, d)| rel >= *at && rel < at + d)
-        {
-            continue;
-        }
-        let now_i = now as i64;
-        for (i, src) in sources.iter_mut().enumerate() {
-            src.generate(now, &mut packets);
-            for pkt in packets.drain(..) {
-                core.push(i, &pkt, now_i);
+            .find(|(at, d)| rel >= *at && rel < at + d)
+            .map(|(at, d)| epoch_us as f64 + (at + d) * 1e6)
+    };
+    let end_us = epoch_us as f64 + p.duration_s * 1e6;
+    match p.wake {
+        WakeModel::Polling => {
+            let mut now = epoch_us as f64;
+            let mut displaced = false;
+            while now < end_us {
+                now += p.tick_us;
+                if hiccup_end(now).is_some() {
+                    displaced = true;
+                    continue;
+                }
+                let overdue = engine.step(now);
+                note(overdue, std::mem::take(&mut displaced), &mut wake);
             }
-            // Register newly delivered markers with the analyzer.
-            let role = src.cfg.role;
-            let seen = seen_markers.get_mut(&role).expect("role registered");
-            let an = analyzers.get_mut(&role).expect("role registered");
-            for t in &src.delivered_markers[*seen..] {
-                an.pending
-                    .push_back((t - epoch_us as f64) * p.out_rate as f64 / 1e6);
-            }
-            *seen = src.delivered_markers.len();
         }
-        core.process(now_i, &mut frames).expect("process");
-        for f in frames.drain(..) {
-            if let Some(an) = analyzers.get_mut(&f.role) {
-                an.feed(&f, p.priming);
+        WakeModel::EventDriven(timer) => {
+            let mut now = epoch_us;
+            let mut last_stats = epoch_us;
+            while (now as f64) < end_us {
+                now = engine.next_wake(now, last_stats, timer);
+                // A descheduled thread runs when the hiccup ends.
+                let displaced = match hiccup_end(now as f64) {
+                    Some(resume) => {
+                        now = resume.ceil() as i64;
+                        true
+                    }
+                    None => false,
+                };
+                let overdue = engine.step(now as f64);
+                note(overdue, displaced, &mut wake);
+                if now - last_stats >= STATS_INTERVAL_US {
+                    last_stats = now;
+                }
             }
         }
     }
-    let stats = core.stats();
+    let stats = engine.core.stats();
     let per_source = p
         .sources
         .iter()
         .map(|s| {
-            let an = analyzers.remove(&s.role).expect("role registered");
+            let an = engine.analyzers.remove(&s.role).expect("role registered");
             SourceResult {
                 role: s.role,
                 skew_ppm: s.skew_ppm,
@@ -377,7 +567,11 @@ pub(crate) fn run(p: &SimParams) -> SimResult {
             }
         })
         .collect();
-    SimResult { per_source, stats }
+    SimResult {
+        per_source,
+        stats,
+        wake,
+    }
 }
 
 /// The three-source scenario used by the drift tests: ±300 ppm skews, jitter with late
@@ -571,6 +765,7 @@ mod tests {
             engine_hiccups: vec![(1000.0, 0.12), (7000.0, 0.14), (12_000.0, 0.3)],
             priming: 1024,
             sources: scenario(1.0 / 24.0, duration_s),
+            wake: WakeModel::Polling,
         };
         let res = run(&p);
         let summary = check(&res, duration_s, p.out_rate);
@@ -591,10 +786,158 @@ mod tests {
             engine_hiccups: vec![(1000.0, 0.12), (7000.0, 0.14), (12_000.0, 0.3)],
             priming: 2112,
             sources: scenario(1.0, duration_s),
+            wake: WakeModel::Polling,
         };
         let res = run(&p);
         let summary = check(&res, duration_s, p.out_rate);
         eprintln!("{summary}");
+    }
+
+    fn wake_summary(name: &str, res: &SimResult) -> String {
+        let st = &res.stats;
+        format!(
+            "{name}: {} engine runs for {} blocks ({:.2}/block); {} complete blocks: emission \
+             lateness mean {} µs max {} µs; {} runs emitted an overdue block, timer late by \
+             ≤ {} µs",
+            res.wake.wakeups,
+            st.blocks_emitted,
+            res.wake.wakeups as f64 / st.blocks_emitted.max(1) as f64,
+            st.ready_blocks,
+            st.emit_lateness_mean_us,
+            st.emit_lateness_max_us,
+            res.wake.overdue_runs,
+            res.wake.overdue_late_max_us,
+        )
+    }
+
+    /// One timed wait on the Windows model ends at most this long after its deadline: the
+    /// timeout is rounded up to whole ms (< 1 ms) and the wait ends on the next 15.625 ms tick.
+    const WINDOWS_TIMER_SLACK_US: i64 = 1_000 + 15_625;
+
+    /// T2.84: the Windows timer model ends timed waits on the tick grid, never early, and at
+    /// most one ms round-up plus one tick late.
+    #[test]
+    fn windows_timer_model_rounds_up_to_ms_then_tick() {
+        let t = TimerModel::WINDOWS_DEFAULT;
+        let ms = |v| Duration::from_micros(v);
+        // From a tick boundary, 1 µs .. 15.625 ms all end on the next tick.
+        assert_eq!(t.expiry(15_625, ms(1)), 31_250);
+        assert_eq!(t.expiry(15_625, ms(14_625)), 31_250);
+        // 15 ms + 1 µs rounds up to 16 ms, past the next tick.
+        assert_eq!(t.expiry(15_625, ms(15_001)), 46_875);
+        assert_eq!(TimerModel::Exact.expiry(15_625, ms(1)), 15_626);
+        let mut rng = Rng::new(7);
+        for _ in 0..100_000 {
+            let now = (rng.next_u64() % 10_000_000_000) as i64;
+            let wait = 1 + (rng.next_u64() % 100_000) as i64;
+            let end = t.expiry(now, ms(wait as u64));
+            assert!(end >= now + wait && end - (now + wait) < WINDOWS_TIMER_SLACK_US);
+            assert_eq!(end % 15_625, 0);
+        }
+    }
+
+    /// T2.84 (review T77-08): the same 4-hour scenario as above, driven by the event-driven
+    /// engine on the default Windows timer (timed waits rounded to ms, ending on 15.625 ms
+    /// ticks). A/V sync meets the same bounds as the polling engine: wake-up timing never
+    /// enters `pts_us`, and late timed wake-ups do not accumulate.
+    #[test]
+    fn four_hours_event_driven_windows_timer_scaled_rate() {
+        let duration_s = 4.0 * 3600.0;
+        let p = SimParams {
+            out_rate: 2_000,
+            quality: ResamplerQuality::Linear,
+            duration_s,
+            tick_us: 10_000.0,
+            engine_hiccups: vec![(1000.0, 0.12), (7000.0, 0.14), (12_000.0, 0.3)],
+            priming: 1024,
+            sources: scenario(1.0 / 24.0, duration_s),
+            wake: WakeModel::EventDriven(TimerModel::WINDOWS_DEFAULT),
+        };
+        let res = run(&p);
+        check(&res, duration_s, p.out_rate);
+        eprintln!("{}", wake_summary("windows timer", &res));
+        assert!(res.wake.overdue_late_max_us < WINDOWS_TIMER_SLACK_US);
+        assert!(res.stats.ready_blocks > 9 * res.stats.blocks_emitted / 10);
+    }
+
+    /// Scenario for the wake-up comparison: the drift scenario plus 3 s in which every source
+    /// is silent at once, so blocks go out on the backstop timer alone.
+    fn all_silent_scenario(duration_s: f64) -> Vec<SimSourceCfg> {
+        let mut sources = scenario(1.0, duration_s);
+        for s in &mut sources {
+            s.outages.push(Outage {
+                at_s: 60.0,
+                dur_s: 3.0,
+                kind: OutageKind::Stall,
+            });
+        }
+        sources
+    }
+
+    /// T2.84: 48 kHz timeline (real block and packet durations), event-driven engine, exact
+    /// (Linux) vs Windows default timer. Wake-ups are data-driven: a complete block goes out
+    /// on the notification of the packet that completes it, so the coarse timer adds no
+    /// emission latency to complete blocks, and at most one tick (+ 1 ms round-up) to a block
+    /// emitted at its deadline while every source is silent. A/V figures are unaffected. The
+    /// linear kernel keeps it fast in debug builds; wake-up timing does not depend on it.
+    #[test]
+    fn event_driven_exact_vs_windows_timer_full_rate() {
+        let duration_s = 120.0;
+        let params = |timer| SimParams {
+            out_rate: 48_000,
+            quality: ResamplerQuality::Linear,
+            duration_s,
+            tick_us: 10_000.0,
+            engine_hiccups: vec![],
+            priming: 1024,
+            sources: all_silent_scenario(duration_s),
+            wake: WakeModel::EventDriven(timer),
+        };
+        let (exact, win) = std::thread::scope(|s| {
+            let exact = s.spawn(|| run(&params(TimerModel::Exact)));
+            let win = run(&params(TimerModel::WINDOWS_DEFAULT));
+            (exact.join().expect("exact-timer run"), win)
+        });
+        check(&exact, duration_s, 48_000);
+        check(&win, duration_s, 48_000);
+        eprintln!(
+            "{}\n{}",
+            wake_summary("exact timer", &exact),
+            wake_summary("windows timer", &win)
+        );
+        for res in [&exact, &win] {
+            // About two runs per block (block end + completing packet) plus 10 stats/s.
+            assert!(res.wake.wakeups < 3 * res.stats.blocks_emitted);
+            // The all-silent window emits ~140 blocks at their deadline.
+            assert!(res.wake.overdue_runs > 100);
+        }
+        assert!(exact.wake.overdue_late_max_us <= 1, "{:?}", exact.wake);
+        assert!(
+            win.wake.overdue_late_max_us < WINDOWS_TIMER_SLACK_US,
+            "{:?}",
+            win.wake
+        );
+        assert!(
+            win.wake.overdue_late_max_us > 1_000,
+            "the tick model was not exercised"
+        );
+        // Complete blocks: no extra lateness from the coarse timer.
+        let (e, w) = (&exact.stats, &win.stats);
+        assert!(e.ready_blocks > 4_000 && w.ready_blocks > 4_000);
+        assert!(
+            w.emit_lateness_mean_us <= e.emit_lateness_mean_us + 1_000,
+            "{} vs {}",
+            w.emit_lateness_mean_us,
+            e.emit_lateness_mean_us
+        );
+        assert!(
+            w.emit_lateness_max_us <= e.emit_lateness_max_us + WINDOWS_TIMER_SLACK_US,
+            "{} vs {}",
+            w.emit_lateness_max_us,
+            e.emit_lateness_max_us
+        );
+        // The same timeline is emitted.
+        assert!(e.blocks_emitted.abs_diff(w.blocks_emitted) <= 1);
     }
 
     /// Full 48 kHz production chain over a shorter span (runs in debug).
@@ -609,6 +952,7 @@ mod tests {
             engine_hiccups: vec![(100.0, 0.13)],
             priming: 1024,
             sources: scenario(1.0, duration_s),
+            wake: WakeModel::Polling,
         };
         let res = run(&p);
         let summary = check(&res, duration_s, p.out_rate);
