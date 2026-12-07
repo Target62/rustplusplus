@@ -329,3 +329,20 @@ None. `cargo test --release -p csl-uploader` fails by design (R-13); Agent 12/le
 
 ### Recommended next steps
 Agent 07 applies the desktop change above.
+
+## 2026-12-07 - T2.85 (F-86): `ObjectHead.last_modified`, reaper stale-object check
+
+### Tasks completed
+* `csl-storage`: `ObjectHead.last_modified: Option<SystemTime>`. R2 store fills it from the HEAD `Last-Modified` header (RFC 7231 IMF-fixdate, parsed with `jiff::fmt::rfc2822`; `None` on absence, garbage or out-of-range). In-memory store stamps put/complete time (`set_last_modified` test helper). Trait otherwise unchanged.
+* `services/api` (authorised cross-area change, limited to the new field): `uploads.rs` reaper skips a row as "assembled at provider" only if HEAD size matches AND (`last_modified` is None OR `>= created_at - 5 min`). 7-day hard bound kept. `dev_store.rs` (test double) sets the field and has `set_last_modified`.
+
+### Tests
+* csl-storage unit: `parses_imf_fixdate`, `garbage_is_none` (missing is covered by the `text()` None path and the dev-store None test). moto: `s3_emulator` HEAD asserts `Last-Modified` present and recent (moto does send it: verified).
+* csl-api: `a_same_size_object_older_than_the_upload_does_not_pin_it` (stale reaped; fresh and header-less skipped).
+* fmt clean; clippy --workspace --all-targets -D warnings clean; `cargo test -p csl-storage -p csl-api` with PG16, own moto on 5193, CSL_REQUIRE_S3=1: all pass, 0 failed.
+
+### Outstanding issues
+* A missing `Last-Modified` falls back to size-only (up to the 7-day bound).
+
+### Dependencies on other agents
+* Lead: API.md reaper sentence: "The stuck-upload reaper never aborts an upload the storage provider has already assembled (after a NoSuchUpload it HEADs the object; it counts as assembled only if its size matches and its Last-Modified is not older than the upload's creation minus 5 minutes, otherwise the stale object is ignored and the upload reaped; a matching object never pins an upload beyond 7 days); a provider failure backs that upload off 15 min doubling up to 24 h, and a run stops after 10 provider failures or 10 minutes."

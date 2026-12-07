@@ -345,6 +345,35 @@ async fn a_stale_object_does_not_pin_an_upload_forever() {
     assert!(kept);
 }
 
+/// T2.85: a same-size object older than the upload (an earlier attempt) must not pin it;
+/// a fresh one, or one with no `Last-Modified`, still does.
+#[tokio::test]
+async fn a_same_size_object_older_than_the_upload_does_not_pin_it() {
+    use std::time::{Duration, SystemTime};
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+    let mut ups = vec![];
+    for i in 1..=3u8 {
+        let c = register_clip(&app, &s, &sample_clip(i, 6 * MIB)).await;
+        let u = create(&app, &s, &c).await;
+        let key = upload_key(&app, u.upload_id.0).await;
+        app.store.put_object(&key, 6 * MIB);
+        let pid = provider_id(&app, u.upload_id.0).await;
+        app.store.expire_upload(&pid);
+        backdate(&app, u.upload_id.0, 4).await; // created ~4 days ago
+        ups.push((u, key));
+    }
+    let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+    app.store.set_last_modified(&ups[0].1, Some(old)); // stale
+    // ups[1]: fresh (put just now); ups[2]: provider sent no Last-Modified.
+    app.store.set_last_modified(&ups[2].1, None);
+    let r = reap(&app).await;
+    assert_eq!((r.reaped, r.assembled_at_provider), (1, 2));
+    assert_eq!(state_of(&app, ups[0].0.upload_id.0).await.0, "aborted");
+    assert_eq!(state_of(&app, ups[1].0.upload_id.0).await.0, "created");
+    assert_eq!(state_of(&app, ups[2].0.upload_id.0).await.0, "created");
+}
+
 /// T77-03: permanently failing old uploads must not starve newer ones, and back off.
 #[tokio::test]
 async fn failing_old_uploads_back_off_and_do_not_starve_newer_ones() {

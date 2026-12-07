@@ -29,7 +29,7 @@ struct Upload {
 #[derive(Debug, Default)]
 struct State {
     uploads: HashMap<String, Upload>,
-    objects: HashMap<String, (Vec<u8>, String)>,
+    objects: HashMap<String, (Vec<u8>, String, SystemTime)>,
 }
 
 /// In-memory object store for tests. See the module docs.
@@ -194,7 +194,7 @@ impl InMemoryStore {
 
     /// Bytes of a completed object (test assertions).
     pub fn object_bytes(&self, key: &str) -> Option<Vec<u8>> {
-        self.state().objects.get(key).map(|(b, _)| b.clone())
+        self.state().objects.get(key).map(|(b, _, _)| b.clone())
     }
 
     /// Bytes served for a presigned GET URL.
@@ -222,11 +222,19 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Override an object's `last_modified` (test setup for stale-object cases).
+    pub fn set_last_modified(&self, key: &str, at: SystemTime) {
+        if let Some(o) = self.state().objects.get_mut(key) {
+            o.2 = at;
+        }
+    }
+
     /// Insert an object directly (test setup).
     pub fn put_object(&self, key: &str, bytes: Vec<u8>, content_type: &str) {
-        self.state()
-            .objects
-            .insert(key.to_owned(), (bytes, content_type.to_owned()));
+        self.state().objects.insert(
+            key.to_owned(),
+            (bytes, content_type.to_owned(), SystemTime::now()),
+        );
     }
 }
 
@@ -368,7 +376,8 @@ impl ObjectStore for InMemoryStore {
         }
         let content_type = up.content_type.clone();
         st.uploads.remove(upload_id);
-        st.objects.insert(key.to_owned(), (data, content_type));
+        st.objects
+            .insert(key.to_owned(), (data, content_type, SystemTime::now()));
         Ok(())
     }
 
@@ -414,10 +423,11 @@ impl ObjectStore for InMemoryStore {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectHead>, StorageError> {
-        Ok(self.state().objects.get(key).map(|(b, ct)| ObjectHead {
+        Ok(self.state().objects.get(key).map(|(b, ct, at)| ObjectHead {
             size_bytes: b.len() as u64,
             etag: Some(etag_of(b)),
             content_type: Some(ct.clone()),
+            last_modified: Some(*at),
         }))
     }
 

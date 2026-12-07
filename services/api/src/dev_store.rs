@@ -217,8 +217,16 @@ impl MemStore {
                 size_bytes: size,
                 etag: None,
                 content_type: Some(content_type.into()),
+                last_modified: Some(std::time::SystemTime::now()),
             },
         );
+    }
+
+    /// Override an object's `last_modified` (`None` = provider sent no header).
+    pub fn set_last_modified(&self, key: &str, at: Option<std::time::SystemTime>) {
+        if let Some(o) = self.lock().objects.get_mut(key) {
+            o.last_modified = at;
+        }
     }
 
     /// Keys of all stored objects (account-deletion assertions).
@@ -368,6 +376,7 @@ impl ObjectStore for MemStore {
                 size_bytes: size,
                 etag: Some("\"final\"".into()),
                 content_type: Some(ct),
+                last_modified: Some(std::time::SystemTime::now()),
             },
         );
         Ok(())

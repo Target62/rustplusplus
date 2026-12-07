@@ -52,6 +52,9 @@ pub struct ObjectHead {
     pub size_bytes: u64,
     pub etag: Option<String>,
     pub content_type: Option<String>,
+    /// Provider `Last-Modified` (for R2/S3: when the object was written/assembled). `None` when
+    /// the provider did not send it or it could not be parsed.
+    pub last_modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, thiserror::Error)]
