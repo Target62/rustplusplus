@@ -984,3 +984,96 @@ disk, squatter, missing/disabled jobs). Phase-3 gate and Agent 01 list updated.
 
 ### Recommended next steps
 1. Agent 11 re-checks; lead decides. Phase 0 (`single` unchanged) can start in parallel.
+
+## 2026-12-07 — T2.74: ADR-0018 re-check changes RE-18..RE-23 applied
+
+### Tasks completed
+Applied Agent 11's T2.73 re-check (`docs/reviews/adr-0018-design-review-2026-12-07.md`,
+addendum B.0–B.8, findings D18-24..D18-30) to ADR-0018 in DECISIONS.md. Status stays
+**Proposed**; the heading now says "amended in T2.69, T2.72 and T2.74". Review status line
+appended with "; T2.73 Agent 11: approve with RE-18..RE-20 — applied in T2.74". A third review
+note lists what was adopted.
+
+Required changes (all applied as B.6 specifies):
+* **RE-18** (D18-24): Decision 2, new bullet in the RE-9 block "Un-notified facts are announced
+  on `hb`": the flag after a `54000` re-run, `c: 1` until a flagged `hb` is sent successfully,
+  catch-up on every instance that decodes `c` (own included, 5 s limit). `hb` table row has the
+  optional `c`; the "Other losses" list and bound row 2 mention it; Security considerations
+  (payload contents, spoofed `hb` with `c` = spoofed overflow); task 4 payload test allows `c`;
+  Agent 12 test 11 split into variants (a) trigger on A's fact transactions only, (b) also on
+  every `hb`. My one addition: a re-run that commits after a flagged send has started sets the
+  flag again, so that send does not clear it (otherwise a fact committed during the in-flight
+  send would never be announced). Task 6 tests that case.
+* **RE-19** (D18-25): Decision 4 Heartbeat rewritten. The `hb` is its own transaction
+  (`BEGIN; SET LOCAL synchronous_commit = off; SET LOCAL lock_timeout = '1s';
+  SELECT pg_notify(…); COMMIT`); any SQL error there is a failed send; only a connection failure
+  or the 3 s client timeout demotes; the old `54000`-only exception is replaced. The rationale
+  (40 B WAL commit record, WAL/standby stall) is stated. The Leader-session rule now reads "Any
+  error or timeout on it demotes first (except a failed `hb` send and a `54000` at the commit of
+  a highlight transaction; Heartbeat below, Decision 2) … Neither exception covers a connection
+  failure or a client-side timeout: those always demote and close." New failure-mode row "WAL
+  flush or synchronous-standby stall". Agent 08 task 12 tests: `55P03` and `54000` in the `hb`
+  transaction keep roles and session; `SHOW synchronous_commit` reads `off`. The test-trigger
+  paragraph now says how the hook arms it (a row in a test-only table) and that it can also arm
+  the `hb` transaction.
+* **RE-20** (D18-26): Decision 1 probe text verbatim from B.6; failure rows ("Listener stalls",
+  "Transaction pooler") updated; Agent 08 task 5 test; Agent 13 task 2 runbook bullet.
+
+Recommended changes:
+* **RE-21** adopted: catch-up text "How a pending loss keeps its `t_lost`" with both B.7 rules
+  (captured value, earliest on merge, kept on failed run, echoes never move it; `S` read before
+  step 1, `t_lost` advances to `S` only after every step succeeded). Task 7 tests added.
+* **RE-22** adopted: Decision 4 Engine leader, gap-free per-server feed `watermark_S < id ≤ X`,
+  catch-up step 4 loads every row above the watermark, 1 s feed while the leader's `hb` sends
+  fail, `telemetry_events` replay for restore on acquisition only, restore not counted into
+  `EngineStats` in `postgres` mode. My addition: the starting `watermark_S` is each server's
+  highest outbox id read in the same snapshot as the restore's `telemetry_events` replay (0 for
+  a server without rows), so the hand-over from restore to feed has neither a gap nor a double
+  count. Index `realtime_outbox (server_id, id)`. Task 14 tests.
+* **RE-23** adopted: `highlights (created_at) WHERE status IN ('detected','delivered')` and
+  `realtime_outbox (created_at)` in the migration (task 3, Phase 0 notes the one change
+  `single` mode sees); step 2 selects ids first and loads only new rows.
+* **RE-24** declined, one line in the review note: the doubled fact transactions last only for
+  a full-queue incident, which the alerts and the runbook end within minutes, and a second
+  sender mode adds state to test for little gain at N ≤ 3.
+
+Checklist references updated to §12 items 1–16 (B.8 adds 12–16) in the task intro and the
+phase-3 gate. Performance budget has a catch-up line.
+
+### Commits
+* `944fbea` docs: ADR-0018 apply Agent 11 re-check RE-18..RE-23 (T2.74)
+* (this report) docs: T2.74 report section
+
+### Files
+* Modified: `DECISIONS.md` (ADR-0018 only), `docs/agents/AGENT-01-architecture.md`.
+* Not changed: code, `csl-contracts`, `API.md`, `ARCHITECTURE.md`, SECURITY.md, the review file,
+  other agents' files.
+
+### Tests
+* `cargo fmt --all --check`: clean (exit 0, no output). Docs-only change; no code or contract
+  touched, so clippy/test/Windows/pnpm checks are unaffected and were not run.
+* Added prose lines of the ADR are within 100 columns (checked by script; table rows and the
+  pre-existing heading/status lines excepted, as before).
+
+### Outstanding issues
+* ADR-0018 stays Proposed; lead decision pending.
+* Residual note for Agent 11 (not changed in the ADR): a receiver handles `c` as a loss with its
+  current `t_lost` (RE-21). If the flagged `hb` is delayed by more than about 55 s after the
+  queue drains (the sender's leader session down that long while the main pool works), a
+  receiver whose own echoes kept advancing `t_lost` could miss an un-notified `hl` or `in` in
+  windowed steps 2–3. `rf` is unaffected (step 1 has no window). I judged this within the
+  existing revalidation/catch-up backstops; Agent 11 can ask for a horizon if needed.
+* `telemetry_events.match_id` equality with `IngestOutcome.event_matches` still to be confirmed
+  by Agent 08 (from T2.69).
+
+### Dependencies on other agents
+* **Lead:** decide on ADR-0018 (Agent 11's B.0 verdict is approve once RE-18..RE-20 are in).
+* **Agent 11:** optional confirmation of my two additions (flag re-set during an in-flight
+  flagged send; starting watermark from the restore snapshot) and the residual note above.
+* **Agent 08 (at implementation):** tasks 3–7, 12, 14 as amended (flag, `hb` transaction,
+  background probe, captured `t_lost`, gap-free feed, indexes); review §12 items 12–16.
+* **Agent 12:** test 11 variants (a) and (b).
+* **Agent 13:** runbook line "new instances start without the probe" (task 2).
+
+### Recommended next steps
+1. Lead decides on ADR-0018. Phase 0 (`single` unchanged) can start in parallel.
