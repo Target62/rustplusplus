@@ -6,6 +6,8 @@
 //! csl-api --version   print the version and exit
 //! ```
 
+#![forbid(unsafe_code)]
+
 use anyhow::Context;
 use csl_api::config::Config;
 use csl_api::highlights::{EngineSink, HighlightSink};

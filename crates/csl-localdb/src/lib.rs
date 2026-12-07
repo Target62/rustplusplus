@@ -13,6 +13,8 @@
 //!   further schema work (P2 seam: see [`LocalDb::upload_item`], [`LocalDb::set_upload_session`],
 //!   [`LocalDb::record_upload_part`], [`LocalDb::upload_parts`]).
 
+#![forbid(unsafe_code)]
+
 use csl_contracts::clip::{ClipMetadata, UploadStatus};
 use csl_contracts::desktop::{ClipList, ClipQuery, ClipSort};
 use csl_contracts::ids::ClipId;

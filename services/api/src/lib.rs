@@ -4,6 +4,13 @@
 //! PostgreSQL. See `README.md` for configuration and `docs/agents/AGENT-08-backend.md`
 //! for the endpoint table.
 
+// n-1: no FFI in this crate; the CLAUDE.md `unsafe` rule is compiler-enforced.
+#![forbid(unsafe_code)]
+
+// n-2: the in-memory object store must never ship. Debug builds (tests, local runs) only.
+#[cfg(all(feature = "dev-memory-store", not(debug_assertions)))]
+compile_error!("the `dev-memory-store` feature is dev/test only; never build a release with it");
+
 // Lets `#[path]`-included dev/test modules refer to `csl_api::...` like an external crate.
 extern crate self as csl_api;
 
