@@ -28,9 +28,15 @@ as SEC-0NN are in `docs/reviews/security-2026-12-round1.md`, SEC-2NN in
   the backend pushed live enemy alive-counts and a kill feed to players (SEC-003). **Round 2: fixed
   for players** (ADR-0012; server `services/api/src/realtime.rs:300-311,355-367,571-632`, desktop
   `apps/desktop/src-tauri/src/core.rs:953-1003` strips `alive` and drops `FeedEvent` again).
-  **Still open for staff sockets (SEC-202)**: editor/admin connections that are not on the match
-  roster receive enemy alive counts and the kill feed live. No shipped UI shows it, but anyone with
-  a staff token can read it; this must be closed or explicitly approved by CSL before live use.
+  **Staff sockets, fixed 2026-12-07 (SEC-202, ADR-0012a, T2.13a)**: editor/admin connections get
+  the same player view as players: no alive counts anywhere (WebSocket or REST), `MatchUpdate`
+  only at match/round boundaries, and the kill feed only when the round has ended
+  (`services/api/src/realtime.rs:361-362,395-421,544-560`); `GET /v1/matches/live` returns `null`
+  to anyone not playing in the match. Covered by the e2e (staff observer socket receives 0 entries
+  mid-round, all at round end; `tests/integration/tests/e2e_server_pipeline.rs:1084-1088`), which
+  passes in `tools/qa/e2e.sh --strict`. The admin dashboard therefore has no live mid-round enemy
+  information. A caster/observer view with a broadcast delay is **not** implemented and would
+  need a CSL decision (who gets it, how long the delay is) and a new ADR before any code.
 * Round-2 re-check of the merged code found **no** process-memory access, injection, hooks,
   overlays or input synthesis anywhere in `crates/` or `apps/desktop/src-tauri/src` (§2a).
 
@@ -122,7 +128,7 @@ already tolerates for OBS and Overwolf, but tolerance is a vendor decision, not 
 | Yellow capture border / capture consent | `SetIsBorderRequired(false)` is honoured for unpackaged desktop apps on Windows 11; on Windows 10 the border may show. Not an AC risk. | — | — |
 | Unsigned binaries | EAC and Windows Defender reputation treat unsigned executables that open handles to the game with more suspicion. | Medium until signed | Authenticode-sign `csl-recorder.exe` and the desktop app (EV cert) before any public build (Agent 13). |
 | Server push of live match state to **players** | Round 1 (SEC-003): alive counts and kill feed pushed live to both teams. **Fixed (ADR-0012)**: players get boundary-only `MatchUpdate` without `alive`, kills only after `RoundEnded`; desktop strips/drops again. Pinned by backend test `telemetry_realtime::match_updates_and_feed_events_reach_rostered_players`, QA e2e (0 feed entries mid-round) and `tests/integration/tests/security_round2.rs::sec2_ok_adr0012_*`. | Low (residual) | Keep both layers; re-run this analysis on any realtime payload change. |
-| Server push of live match state to **staff sockets** | SEC-202: editor/admin connections not on the roster get enemy alive counts and the live kill feed (`services/api/src/realtime.rs:527-538,575-582,655-663`). Not shown by any shipped UI, but readable with a staff token. Contradicts ADR-0012 ("staff … after the round"). | **Medium (integrity)** | Send staff the player view until `RoundEnded`, or a CSL-approved, delayed caster view behind a per-tournament flag. |
+| Server push of live match state to **staff sockets** | Round 2 (SEC-202): editor/admin connections not on the roster got enemy alive counts and the live kill feed. **Fixed in T2.13a (ADR-0012a)**: staff receive the player view (no alive counts, no kill feed until `RoundEnded`; `services/api/src/realtime.rs:361-362,411-421,544-560`). Pinned by the QA e2e (staff observer: 0 feed entries mid-round, all at round end). Residual: only the e2e covers a staff socket; an in-crate test is recommended. | Low (residual) | Keep the single player-view path for every subscriber. A delayed caster view needs a CSL decision and a new ADR first. |
 | Highlight timing as signal | `HighlightDetected` for the player's own actions arrives after post-roll; the desktop holds its notification and hides the clip until `RoundEnded` (`apps/desktop/src-tauri/src/core.rs:646-682,837-875`). Residual (SEC-218): the file appears in the clips folder mid-round and the socket message is readable by a modified client; whether a highlight can follow an event the player did not see (e.g. a downed enemy bleeding out out of sight) depends on the engine rules. | Low | CSL to confirm; option: hold such kinds server-side until round end. |
 
 ## 6. Approval status and confirmation path
@@ -146,7 +152,7 @@ With **Facepunch / EAC** (via CSL's contact or EAC developer support), in writin
 With **CSL / 8v8.gg** (tournament organiser), in writing:
 5. The recorder is permitted in CSL events, and players may run it during official matches.
 6. The realtime data policy: players get no enemy alive counts, positions or kill feed until the
-   round ends (ADR-0012), and **staff live data (SEC-202)**: none, or a delayed caster view only.
+   round ends (ADR-0012), and **staff live data**: none today (ADR-0012a, interim and fail-closed); confirm that CSL does not need a delayed caster view, or define it (who, delay length).
 7. The residual in SEC-218 (own-highlight message mid-round, clip file appears mid-round) is
    acceptable, or the highlight push must be held until round end.
 8. CSL runs the telemetry plugin on its servers and accepts the privacy notice items in

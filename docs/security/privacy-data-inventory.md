@@ -1,6 +1,6 @@
 # CSL Capture — personal data inventory and GDPR notes
 
-Owner: Agent 11 (Security). Round 1, 2026-12-06 at `f274fe8`; **updated in round 2, 2026-12-06 at
+Owner: Agent 11 (Security). Round 1, 2026-12-06 at `f274fe8`; **updated 2026-12-07 at `d738d1f` for the T2.13a fixes** (SEC-207/208/209, SEC-013; F-48); earlier **update in round 2, 2026-12-06 at
 `cedd244`** (SEC-009 retention/erasure/export implemented, desktop and admin apps merged, F-19 map
 name, thumbnails, crash reports, sha256 verification). Not legal advice: CSL's data-protection
 counsel must confirm controller/processor roles, lawful bases and the privacy notice before EU
@@ -29,24 +29,24 @@ env-configurable, `0` disables a rule; applied hourly by the maintenance loop).
 | 1 | SteamID64 | users | Steam OpenID callback `services/api/src/auth/routes.rs` | `users.steam_id` | identity, roster linking | contract (Art. 6(1)(b)) | account lifetime | row deleted | delete account (desktop Settings › Account) |
 | 2 | Steam display name, avatar URL | users | Steam Web API `services/api/src/auth/steam.rs` | `users` | UI, admin queue | contract | refreshed on login | deleted | change on Steam |
 | 3 | Login/refresh token hashes, device-flow requests incl. **requester IP + User-Agent** (shown on the confirmation page, SEC-005) | users | `services/api/src/auth/*` | `access_tokens`, `refresh_tokens`, `token_families`, `device_auth_requests` | authentication, anti-phishing | contract / legitimate interest | pruned after expiry (device requests: 10 min TTL; `maintenance.rs:113-129`) | revoked + cascaded | logout revokes the family |
-| 4 | IP address + actor + action | users, staff, anonymous visitors | `ClientIp` `services/api/src/state.rs`; `audit::record` | `audit_log.ip` | security audit, abuse | legitimate interest (Art. 6(1)(f)) | `auth.*` 90 d, all 365 d | actor id, IP and `steam_id`/`owner` details nulled (`account.rs:224-245`); `details.editor` of `clip.assign` **not** nulled (SEC-207) | none |
+| 4 | IP address + actor + action | users, staff, anonymous visitors | `ClientIp` `services/api/src/state.rs`; `audit::record` | `audit_log.ip` | security audit, abuse | legitimate interest (Art. 6(1)(f)) | `auth.*` 90 d, all 365 d | actor id, IP and `steam_id`/`owner` details nulled; `details.editor` of `clip.assign` replaced by `editor_deleted: true` (`account.rs:405-433`, SEC-207 fixed) | none |
 | 5 | IP address in process memory (rate limiter keys, IPv6 /64) | all callers | `services/api/src/ratelimit.rs` | RAM, ≤ 2 windows | abuse prevention | legitimate interest | ~1-2 min | — | — |
-| 6 | Reverse-proxy / CDN access logs (URL incl. `?access_token=` if used, IP) | all callers | infrastructure (outside repo) | proxy logs | operations | legitimate interest | unknown | — | strip query strings (SEC-013 still open) |
-| 7 | Tournament telemetry: SteamIDs of attacker/victim/reviver, kills, downs, weapon, distance, headshot, round/match, display name on connect, **map name** (`matches.map`, F-19: `server.level`, 1–64 chars, null for custom maps) | **all players on CSL servers, incl. non-users** | plugin `plugins/oxide-csl-telemetry/CSLTelemetry.cs`, ingest `services/api/src/telemetry.rs` | `telemetry_events` (payload JSON), `matches`, `rounds` | highlight detection, clip verification | legitimate interest of CSL — must be in the CSL event privacy notice | raw events 90 d; `matches`/`rounds` **indefinite** (no rule) | **kept** (game-server data keyed by SteamID, not by account) — up to 90 d for events | none |
-| 8 | Match rosters: SteamID ↔ team, alive state | all rostered players | telemetry ingest | `match_players` | ADR-0012 views, quota tier (rostered), clip verification | legitimate interest | **indefinite** (no rule) | **kept** (SEC-207) | none |
+| 6 | Reverse-proxy / CDN access logs (URL, IP; the WebSocket no longer accepts the token in the URL (400, SEC-013 fixed), so new logs carry no token) | all callers | infrastructure (outside repo) | proxy logs | operations | legitimate interest | unknown | — | none needed for new requests; old logs may hold tokens of requests made by older clients (≤ 15 min validity) |
+| 7 | Tournament telemetry: SteamIDs of attacker/victim/reviver, kills, downs, weapon, distance, headshot, round/match, display name on connect, **map name** (`matches.map`, F-19: `server.level`, 1–64 chars, null for custom maps) | **all players on CSL servers, incl. non-users** | plugin `plugins/oxide-csl-telemetry/CSLTelemetry.cs`, ingest `services/api/src/telemetry.rs` | `telemetry_events` (payload JSON), `matches`, `rounds` | highlight detection, clip verification | legitimate interest of CSL — must be in the CSL event privacy notice | raw events 90 d (`CSL_RETENTION_TELEMETRY_DAYS`); `matches`/`rounds` **indefinite** (no rule yet; CSL decision pending, F-46) | **kept on purpose** (game-server data keyed by SteamID, not by account): events up to 90 d, `matches`/`rounds` until a retention rule exists | none |
+| 8 | Match rosters: SteamID ↔ team, alive state | all rostered players | telemetry ingest | `match_players` | ADR-0012 views, quota tier (rostered), clip verification | legitimate interest | **indefinite** (no rule yet; CSL decision pending, F-46) | **kept on purpose** (SEC-207), listed in the export (`matches`) | none |
 | 9 | Plugin spill files (queued events incl. SteamIDs, names) | players on the server | `CSLTelemetry.cs` | game server `oxide/data/CSLTelemetry/spill_*` | delivery reliability | legitimate interest | until delivered; bounded ring | — | — |
-| 10 | Highlights (player SteamID, kinds, score, window, event ids, match) | players incl. non-users | highlight engine `services/api/src/highlights.rs` | `highlights` | auto-clipping, verified clips | contract / legitimate interest | 90 d after creation unless a clip references it | **kept until 90 d after creation** (clip rows cascade, so the highlight becomes unreferenced) — **F-32** | none |
+| 10 | Highlights (player SteamID, kinds, score, window, event ids, match) | players incl. non-users | highlight engine `services/api/src/highlights.rs` | `highlights` | auto-clipping, verified clips | contract / legitimate interest | 90 d after creation unless a clip references it | **deleted** with the account (`account.rs:369-375`, rows with the SteamID or `user_id`; SEC-207 fixed) | none; export lists them |
 | 11 | Clip metadata (title, tags, durations, sha256, highlight copy, match context incl. **map**, review status, editor assignment) | users (+ staff) | `POST /v1/clips` `services/api/src/clips.rs` (`RegisterClipRequest`: no local path) | `clips` | library, admin queue | contract | until the user deletes it; row removed when the object has expired (HEAD), quarantined rows after 90 d | deleted (cascade) | delete clip |
 | 12 | **Clip video**: gameplay incl. other players' names/characters on screen | users + third parties | recorder (`crates/csl-capture`) | local disk; R2 `clips/{user}/{clip}.mp4`; `approved/…` after approval | content production | consent for upload (explicit action or auto-upload setting, default off) | local: until the user deletes; R2 `clips/` 90 d lifecycle; `approved/` until clip deletion | objects queued and deleted (`pending_object_deletions`, retried) | delete clip / account |
 | 13 | **Game audio track**: includes Rust in-game proximity voice of other players | users + third parties | WASAPI process loopback `crates/csl-audio/src/win/capture.rs` | local MP4 Game track + Mix; R2 on upload | clip audio | consent (user) / legitimate interest (third parties — weak) | as #12 | as #12 | warn in UI |
 | 14 | **Voice chat track (Discord loopback)** | **third parties who never consented** | `AudioSettings.voice` (**default off**, ADR-0013) | local Voice track; Mix only with "Voice in the mix" | team comms in clips | consent of every speaker — not obtainable by the app | as #12 | as #12 | off by default; stripped on upload unless "Upload voice tracks"; **but kept in the uploaded Mix when "Voice in the mix" is on (SEC-201)** |
 | 15 | **Microphone track** | users (+ household) | `AudioSettings.microphone` (**default off**) | local Mic track; Mix as #14 | commentary | consent | as #12 | as #12 | as #14 |
-| 16 | **Thumbnails** (640×360 JPEG poster frame rendered by the UI: on-screen names, gameplay) | users + third parties on screen | desktop `set_clip_thumbnail` (`apps/desktop/src-tauri/src/uploads.rs:489-532`), API `POST /v1/clips/{id}/thumbnail` (`services/api/src/clips.rs:531-604`) | local `<app data>/thumbnails/<clip>.jpg`; R2 `thumbs/{user}/{clip}.jpg` (no bucket lifecycle rule) | admin queue preview | as #12 | local: until clip deletion; R2: deleted with the clip, with clip-row expiry and on account deletion; **not on quarantine** (SEC-209) | queued and deleted | delete clip |
+| 16 | **Thumbnails** (640×360 JPEG poster frame rendered by the UI: on-screen names, gameplay) | users + third parties on screen | desktop `set_clip_thumbnail` (`apps/desktop/src-tauri/src/uploads.rs:489-532`), API `POST /v1/clips/{id}/thumbnail` (`services/api/src/clips.rs:543-633`; 128 B to 512 KiB; at complete a ranged read must show a JPEG SOI with JFIF/Exif header, else the object is deleted; 409 for a quarantined clip, SEC-209) | local `<app data>/thumbnails/<clip>.jpg`; R2 `thumbs/{user}/{clip}.jpg` (no bucket lifecycle rule) | admin queue preview | as #12 | local: until clip deletion; R2: deleted with the clip, with clip-row expiry, on quarantine (`verifier.rs:366-395`, `has_thumbnail` cleared) and on account deletion | queued and deleted | delete clip |
 | 17 | Local library DB (clip paths incl. Windows user name, titles, match context, settings, upload state: upload id/parts, **no URLs or tokens**) | users | `crates/csl-localdb` | `%APPDATA%\gg.csl.capture\csl-capture.db` (profile ACL) | app function | contract | until uninstall | **kept locally** (upload status of clips not reset) | delete clips; uninstall |
 | 18 | Local logs (desktop + recorder stderr) | users | `apps/desktop/src-tauri/src/logging.rs` | `%LOCALAPPDATA%\gg.csl.capture\logs`, daily, 7 files | diagnostics | legitimate interest | 7 days | kept locally | — |
 | 19 | **Crash reports** (recorder): JSON (build, OS, thread, panic message/location — may contain clip paths with the Windows user name —, backtrace, last `RecorderStatus`: encoder, resolution, fps, target process name, audio levels); **minidump** (`MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory`: stack-referenced heap — settings, paths, possibly small fragments of video/audio buffers incl. voice if enabled); WER LocalDumps (`DumpType 1`) for per-machine installs | users (+ voices if enabled) | `crates/csl-capture/src/crash.rs`, `src/win/crash.rs`; NSIS hook | `%LOCALAPPDATA%\CSL Capture\crashes\` (+ `…\crashdumps` via WER) | diagnostics | legitimate interest; **upload only with per-report consent** (no upload exists yet) | local, rotated (design: 5 files / 100 MB) | kept locally | delete folder (SEC-217) |
 | 20 | Access/refresh tokens on the client | users | desktop `apps/desktop/src-tauri/src/token_store.rs` | refresh: Windows Credential Manager (DPAPI, `CSL Capture/<api origin>`); access: memory only. Admin SPA: refresh in `sessionStorage`, access in memory | session | contract | until logout/expiry (players 60 d, staff 12 h idle / 7 d) | revoked server-side; local entry cleared | sign out |
-| 21 | Staff review data (reviewer id, note, assignment) | staff | `services/api/src/admin.rs` | `clips.review_*`, `assigned_editor`, `audit_log` | workflow | legitimate interest / employment | audit 365 d; clip fields with the clip | staff account deletion nulls actor/IP; `details.editor` kept (SEC-207) | — |
+| 21 | Staff review data (reviewer id, note, assignment) | staff | `services/api/src/admin.rs` | `clips.review_*`, `assigned_editor`, `audit_log` | workflow | legitimate interest / employment | audit 365 d; clip fields with the clip | staff account deletion nulls actor/IP and anonymises `details.editor` (SEC-207) | — |
 | 22 | sha256 verification and quarantine (declared and actual hash, size, owner) | users | `services/api/src/verifier.rs` | `clips.sha256_*`, `audit_log` (`clip.quarantine`, no IP) | upload integrity | legitimate interest | audit 365 d | `owner` removed from audit details | — |
 
 No IP address, hardware identifier, location or payment data is collected by the plugin or the
@@ -54,36 +54,54 @@ recorder (verified: no `IPAddress`/`Connection.ip` access in `CSLTelemetry.cs`; 
 nothing to the network). Local paths are never sent: `RegisterClipRequest` has no path field and
 the uploader strips `local_path` (`crates/csl-uploader/src/worker.rs`).
 
-### 2a. What remains after account deletion (F-32)
+### 2a. What remains after account deletion (F-32, SEC-207)
 
-`DELETE /v1/me` (`services/api/src/account.rs:130-222`) revokes sessions, aborts uploads, queues
-and deletes every clip/approved/thumbnail object, anonymises the audit trail and deletes the
-`users` row (cascading to roles, sessions, device requests, clips, uploads, collection items).
-**Kept**, because it is tournament-server data keyed by SteamID rather than account data:
+`DELETE /v1/me` (`services/api/src/account.rs`, needs a sign-in ≤ 10 min old, SEC-204) revokes
+sessions, aborts uploads, queues and deletes every clip/approved/thumbnail object, **deletes the
+highlights detected for the user's SteamID** (`account.rs:369-375`), anonymises the audit trail and
+deletes the `users` row (cascading to roles, sessions, device requests, clips, uploads, collection
+items). In the audit trail, actor id and IP of the user's own actions are nulled, `steam_id` and
+`owner` details are removed, and the user as the assigned editor in `clip.assign` rows is replaced
+by `editor_deleted: true` (`account.rs:405-433`); the assignment history stays, the person is not
+named.
 
-* `highlights` rows naming the SteamID — until `CSL_RETENTION_HIGHLIGHT_DAYS` (default 90 d)
-  after their creation (QA T2.6 observation);
-* `telemetry_events` payloads with the SteamID — until `CSL_RETENTION_TELEMETRY_DAYS` (90 d);
-* `match_players` rosters, `matches`, `rounds` — **no retention rule** (lead/CSL decision);
-* `audit_log` rows remain with actor/IP nulled; `clip.assign` rows keep `details.editor`.
+**Kept on purpose**, because it is tournament-server data keyed by SteamID about every player
+(users and non-users), not account data:
 
-The desktop's confirmation text ("deletes your cloud account, uploaded clips and highlights")
-over-promises; SEC-207 asks for accurate copy. The privacy notice must state these periods.
-Local data (clips, thumbnails, localdb, logs, crash reports, the Credential Manager entry is
-cleared) stays on the PC; the UI says local clips are kept.
+* `telemetry_events` payloads with the SteamID — until `CSL_RETENTION_TELEMETRY_DAYS` (default
+  **90 days**);
+* `match_players` rosters, `matches`, `match_teams`, `rounds` (results) — **no retention rule
+  yet**. This is pending a CSL decision (retention period or pseudonymisation of deleted users,
+  F-46); until then they are kept indefinitely.
+
+Open: the desktop confirmation text (`apps/desktop/src/screens/Settings.tsx:1318`, "deletes your
+cloud account, uploaded clips and highlights") is now accurate for highlights but does not mention
+the kept match records (Agent 07). The privacy notice must state both periods. Local data (clips,
+thumbnails, localdb, logs, crash reports) stays on the PC; the Credential Manager entry is cleared;
+the UI says local clips are kept.
 
 ### 2b. What the export contains (Art. 15/20)
 
-`GET /v1/me/export` → `AccountExport` (`crates/csl-contracts/src/api.rs:745-783`), saved by the
-desktop to `Downloads/csl-capture-export-<stamp>.json`:
-`format_version`, `exported_at`; `profile` (user id, SteamID, display name, avatar URL, roles,
-created/last login); `clips` (full `ClipMetadata` of every registered clip: title, tags,
-durations, video/audio track info, size, sha256, highlight copy, match context incl. team names
-and map, upload status — **no video bytes, no local paths**); `sessions` (token families:
-created, last refreshed, expiry, revocation; **no tokens**); `highlights` (≤ 10 000 detected for
-the user's SteamID). **Missing** (SEC-208): the user's audit-log entries and IP addresses, match
-rosters/telemetry naming the SteamID, review status/notes, thumbnail presence. Rate-limited to
-2/min per user.
+`GET /v1/me/export` → `AccountExport` (`crates/csl-contracts/src/api.rs`), `format_version` **2**
+(`services/api/src/account.rs:58-151`), saved by the desktop to
+`Downloads/csl-capture-export-<stamp>.json`:
+
+* `format_version`, `exported_at`; `profile` (user id, SteamID, display name, avatar URL, roles,
+  created/last login);
+* `clips`: full `ClipMetadata` of every registered clip (title, tags, durations, track info, size,
+  sha256, highlight copy, match context incl. team names and map, upload status; **no video bytes,
+  no local paths**);
+* `clip_states` (v2): per clip review status and note, thumbnail presence, integrity check;
+* `sessions`: token families (created, last refreshed, expiry, revocation; **no tokens**);
+* `highlights`: up to 10 000 detected for the user's SteamID;
+* `audit` (v2): the user's own audit entries **with their IP addresses**, and entries about the
+  account where another person acted (without the actor); capped at 10 000;
+* `matches` (v2): matches whose roster names the SteamID, with teams and round results; capped at
+  5 000;
+* `telemetry_events_count` (v2): the **number** of telemetry events naming the SteamID, not the
+  events themselves.
+
+Rate-limited to 2/min per user. Test: `security_round2::sec_208_export_has_clip_state_audit_matches_and_telemetry_count`.
 
 ## 3. GDPR-relevant gaps (EU events)
 
@@ -95,9 +113,10 @@ rosters/telemetry naming the SteamID, review status/notes, thumbnail presence. R
    sign-up terms) that server telemetry keyed by SteamID (incl. map, kills, rosters) is processed
    by CSL Capture, why, and for how long. The plugin README should carry this notice for server
    operators.
-3. **Erasure and access (Art. 15, 17, 20)** — implemented (SEC-009). Remaining: export
-   completeness (SEC-208), retention of rosters (SEC-207), accurate deletion copy (SEC-207),
-   step-up before deletion (SEC-204).
+3. **Erasure and access (Art. 15, 17, 20)** — implemented (SEC-009). Fixed in T2.13a: export completeness (SEC-208), highlight erasure and
+   editor anonymisation (SEC-207), step-up before deletion (SEC-204). Remaining: retention of
+   rosters/results (F-46, CSL decision), the telemetry export is a count only, accurate deletion
+   copy in the desktop (SEC-207, Agent 07).
 4. **Storage limitation (Art. 5(1)(e))** — implemented for audit, telemetry, highlights and clip
    rows. Open: `matches`/`match_players`/`rounds` (no rule), registered clips that were never
    uploaded (row + thumbnail kept until the user deletes them), `approved/` objects (kept until
