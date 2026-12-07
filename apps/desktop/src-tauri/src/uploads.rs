@@ -355,6 +355,7 @@ fn load_blocking(db: &LocalDb, gate: Option<&LoadGate>) -> Result<Vec<UploadItem
             registered: meta.registered,
             session,
             completed_parts,
+            owner: None,
         });
     }
     Ok(out)
@@ -1484,6 +1485,7 @@ mod tests {
             registered: false,
             session: None,
             completed_parts: Vec::new(),
+            owner: None,
         }
     }
 

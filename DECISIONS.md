@@ -252,3 +252,6 @@ player view while a round is live: no alive counts, no kill feed until `RoundEnd
 (who gets it, delay length); that is a product decision for the owner/CSL.
 Consequences: the admin dashboard has no live mid-round enemy information; post-round data is
 unchanged. QA's e2e "staff saw 9 live" positive control is inverted to "staff saw 0 mid-round".
+Addendum (lead, SEC-307, 2026-12-07): admin telemetry engine stats (`GET /v1/admin/stats/telemetry`)
+are served from a snapshot at least 60 s old (60–75 s for a steady poller), so per-server
+counters cannot signal live round activity. Alert thresholds tolerate the lag.
