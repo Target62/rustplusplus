@@ -496,3 +496,63 @@ changed only one integration test file and docs). `target/` was deleted afterwar
 1. Lead decision on RC-1 (in-memory key ring, versus supersede).
 2. Agent 08 implementation, then an Agent 11 code review of the PR against §7 of the review.
 3. Separate ADR later: proof-of-possession refresh on the desktop (CNG/TPM key).
+
+## 2026-12-07 — T2.51 ADR-0017 follow-up design check (lock order, erasure, details 1–7)
+
+### Tasks completed
+* Checked the amended ADR-0017 (T2.47, at `47d63c2`) against RC-1..RC-10 and PostgreSQL 16 READ
+  COMMITTED behaviour.
+* **Verdict:** approve for implementation, with required edits:
+  * RE-1 (Low): the `prune` erasure must use `FOR UPDATE SKIP LOCKED`. As written it deadlocks
+    with a replay, and in one ordering the aborted transaction is the reuse revocation.
+  * RE-2 (Info): the (d) branch runs the family-wide erasure and commits. This restores RC-4:
+    without it, a revocation can leave nonces armed in a revoked family until `prune`.
+  * RE-3 (Info): text on the pre-existing cascade-delete deadlock, and a race-test matrix that
+    includes logout, revoke-all and prune.
+  * RE-4: implementation notes for checklist 3.
+* Details (1)–(7) accepted. None weakens RC-1..RC-10 once RE-1 and RE-2 are applied.
+
+### Files created/modified
+* `docs/reviews/adr-0017-design-review-2026-12-07.md`: new section "T2.51 follow-up".
+* `SECURITY.md`: the three ADR-0017 rows (reason codes, `SKIP LOCKED` erasure with holder-side
+  erasure, the cost of (g), the legacy-proxy gap). Status stays "planned".
+
+### Tests performed + results
+* PostgreSQL 16.15, scratch database `csl_a11_t251`, created and dropped (`csl_test` untouched).
+  Schema: init token tables plus ADR-0017 checklist 1 verbatim. Paths were psql scripts in the
+  Decision 6 order.
+* Forced interleavings:
+  * T1 and T2 (replay vs rotation): no deadlock. Outcomes: replay then rotation, or
+    `successor_used`.
+  * T3 and T7 (replay vs logout): no deadlock and a fresh `revoked_at`, but armed rows were left
+    behind.
+  * T4 (replay vs plain prune): 40P01, with the replay as victim and the family left live.
+  * T5 (rotation vs cascading family delete): 40P01, pre-existing.
+  * T6 (self-FK cascade): clean.
+  * T8 (literal RC-4): 40P01.
+* Stress, 150 rounds per configuration, replay, rotation, logout and prune with 0–20 ms jitter:
+
+  ```
+  prune SKIP LOCKED, (d) rollback, R1 unused:        deadlocks=0  armed-in-revoked rounds=26
+  prune SKIP LOCKED, (d) rollback, R1 used+armed:    deadlocks=0  armed-in-revoked rounds=41
+  prune SKIP LOCKED, (d) erase+commit, R1 unused:    deadlocks=0  armed-in-revoked rounds=0
+  prune SKIP LOCKED, (d) erase+commit, R1 used+armed: deadlocks=0 armed-in-revoked rounds=0
+  prune plain,       (d) rollback, R1 used+armed:    deadlocks=23 armed-in-revoked rounds=20
+  ```
+
+* `cargo fmt --all --check`: exit 0. Documentation only; no code changed,
+  so clippy, the test suites and the Windows check were not run.
+
+### Outstanding issues
+* RE-1..RE-3 are not yet in DECISIONS.md.
+* The SECURITY.md rows still describe a planned control.
+
+### Dependencies on other agents
+* **Lead / Agent 01:** apply RE-1, RE-2 and RE-3 to ADR-0017 (exact text in the review section).
+* **Agent 08:** implement with RE-1..RE-4, including the logout-during-replay erasure test and
+  the five-path race matrix.
+
+### Recommended next steps
+1. Lead applies RE-1..RE-3; Agent 08 implements.
+2. Agent 11 reviews the implementation PR against RC-1..RC-10 and RE-1..RE-4, and re-verifies the
+   SECURITY.md rows.
