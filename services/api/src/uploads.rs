@@ -501,6 +501,9 @@ pub struct ReapReport {
     /// Uploads left alone because the provider had already assembled the object (a `complete`
     /// is in flight or its answer was lost); see [`reap_stale_uploads`].
     pub assembled_at_provider: u64,
+    /// Uploads reaped although an object of the declared size exists at the key, because they
+    /// passed the hard bound ([`REAP_ASSEMBLED_GRACE`]); the object is kept.
+    pub assembled_object_kept: u64,
 }
 
 /// Lease a claimed row holds against other reaper runs while the provider is being called.
@@ -514,7 +517,12 @@ const REAP_MAX_FAILURES_PER_RUN: u64 = 10;
 /// request timeout on top).
 const REAP_RUN_BUDGET: Duration = Duration::from_secs(10 * 60);
 
-type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64);
+/// An upload this much older than the reap age is reaped even if an object exists at its key
+/// (a stale object of an earlier attempt must not pin the upload, its quota and the clip's
+/// `uploading` state forever). The object is kept.
+const REAP_ASSEMBLED_GRACE: Duration = Duration::from_secs(7 * 86_400);
+
+type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64, i64);
 
 /// Maintenance (F-77): abort uploads still in `created`/`uploading` more than `older_than`
 /// after they were created (the bucket's abort-incomplete-multipart lifecycle would drop the
@@ -533,6 +541,12 @@ type ReapClaim = (Uuid, Uuid, Uuid, String, String, String, i64);
 ///    `created`/`uploading` (a `complete` or client abort may have won meanwhile), then, like
 ///    a client abort, the row becomes `aborted`, the clip returns to `not_uploaded` unless it
 ///    has another active upload, and an `upload.reaped` audit row is written.
+///
+/// `ObjectStore::head` returns only size, etag and content type (no `Last-Modified`), so "the
+/// object belongs to this upload" is judged by its size equalling the upload's declared size,
+/// bounded by age: an upload older than `older_than` + [`REAP_ASSEMBLED_GRACE`] is reaped
+/// even if such an object exists (the object is kept, the audit row says
+/// `assembled_object_kept`), so a stale object cannot pin an upload for good.
 ///
 /// A run ends after `batch` uploads were handled (reaped or skipped as assembled), after
 /// [`REAP_MAX_FAILURES_PER_RUN`] provider failures, or after [`REAP_RUN_BUDGET`].
@@ -553,6 +567,7 @@ pub async fn reap_stale_uploads_within(
 ) -> Result<ReapReport, sqlx::Error> {
     let cutoff = now_ms() - i64::try_from(older_than.as_millis()).unwrap_or(i64::MAX);
     let started = std::time::Instant::now();
+    let hard_cutoff = cutoff - i64::try_from(REAP_ASSEMBLED_GRACE.as_millis()).unwrap_or(i64::MAX);
     let mut report = ReapReport::default();
     let mut handled: i64 = 0;
     while handled < batch
@@ -568,30 +583,38 @@ pub async fn reap_stale_uploads_within(
                            ORDER BY created_at
                            LIMIT 1
                              FOR UPDATE SKIP LOCKED)
-          RETURNING id, clip_id, owner_id, object_key, provider_upload_id, state, created_at",
+          RETURNING id, clip_id, owner_id, object_key, provider_upload_id, state, created_at,
+                    size_bytes",
         )
         .bind(cutoff)
         .bind(now)
         .bind(now + REAP_LEASE_MS)
         .fetch_optional(&state.db)
         .await?;
-        let Some((id, clip_id, owner_id, key, provider_id, prev_state, created_at)) = claimed
+        let Some((id, clip_id, owner_id, key, provider_id, prev_state, created_at, declared)) =
+            claimed
         else {
             break;
         };
+        let mut kept = false;
         let provider = match state.store.abort_multipart(&key, &provider_id).await {
             Ok(()) => Ok(false),
-            Err(StorageError::NotFound) => state.store.head(&key).await.map(|h| h.is_some()),
+            Err(StorageError::NotFound) => state
+                .store
+                .head(&key)
+                .await
+                .map(|h| h.is_some_and(|h| i64::try_from(h.size_bytes) == Ok(declared))),
             Err(e) => Err(e),
         };
         match provider {
             Ok(false) => {}
-            Ok(true) => {
+            Ok(true) if created_at >= hard_cutoff => {
                 tracing::info!(upload = %id, "stale upload already assembled at the provider; leaving it for complete");
                 report.assembled_at_provider += 1;
                 handled += 1;
                 continue;
             }
+            Ok(true) => kept = true,
             Err(e) => {
                 tracing::warn!(upload = %id, error = %e, "stale upload: provider call failed; backing off");
                 sqlx::query(
@@ -642,11 +665,13 @@ pub async fn reap_stale_uploads_within(
             "owner_id": owner_id,
             "state": prev_state,
             "age_s": (now - created_at) / 1000,
+            "assembled_object_kept": kept,
         }))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         report.reaped += 1;
+        report.assembled_object_kept += u64::from(kept);
         handled += 1;
     }
     Ok(report)

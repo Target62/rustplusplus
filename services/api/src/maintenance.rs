@@ -448,6 +448,7 @@ pub fn spawn(state: AppState) -> Maintenance {
                             reaped = r.reaped,
                             provider_abort_failed = r.provider_abort_failed,
                             assembled_at_provider = r.assembled_at_provider,
+                            assembled_object_kept = r.assembled_object_kept,
                             "reaped stuck uploads"
                         );
                     }

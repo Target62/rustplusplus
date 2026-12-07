@@ -299,6 +299,52 @@ async fn an_upload_assembled_at_the_provider_is_not_reaped() {
     assert!(app.store.object_size(&key).is_some(), "object untouched");
 }
 
+/// An object at the key that does not match the upload (stale, other size) must not pin it;
+/// a matching one does until the hard bound (reap age + 7 days), then it is reaped and the
+/// object is kept.
+#[tokio::test]
+async fn a_stale_object_does_not_pin_an_upload_forever() {
+    let app = TestApp::spawn().await;
+    let s = app.login(P1).await;
+    let stale = register_clip(&app, &s, &sample_clip(1, 6 * MIB)).await;
+    let fresh = register_clip(&app, &s, &sample_clip(2, 6 * MIB)).await;
+    let su = create(&app, &s, &stale).await;
+    let fu = create(&app, &s, &fresh).await;
+    let skey = upload_key(&app, su.upload_id.0).await;
+    let fkey = upload_key(&app, fu.upload_id.0).await;
+    // An older attempt left an object of another size; the other upload's object matches.
+    app.store.put_object(&skey, 3 * MIB);
+    app.store.put_object(&fkey, 6 * MIB);
+    for u in [&su, &fu] {
+        let pid = provider_id(&app, u.upload_id.0).await;
+        app.store.expire_upload(&pid);
+        backdate(&app, u.upload_id.0, 4).await;
+    }
+    let r = reap(&app).await;
+    assert_eq!((r.reaped, r.assembled_at_provider), (1, 1));
+    assert_eq!(state_of(&app, su.upload_id.0).await.0, "aborted");
+    assert_eq!(state_of(&app, fu.upload_id.0).await.0, "created");
+    // Past reap age + 7 days the matching object no longer pins it; the object stays.
+    backdate(&app, fu.upload_id.0, 8).await;
+    sqlx::query("UPDATE uploads SET reap_next_at = 0") // the skip's 10 min lease is over
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let r = reap(&app).await;
+    assert_eq!((r.reaped, r.assembled_object_kept), (1, 1));
+    assert_eq!(state_of(&app, fu.upload_id.0).await.0, "aborted");
+    assert!(app.store.object_size(&fkey).is_some(), "object kept");
+    let kept: bool = sqlx::query_scalar(
+        "SELECT (details->>'assembled_object_kept')::bool FROM audit_log
+          WHERE action = 'upload.reaped' AND target_id = $1",
+    )
+    .bind(fu.upload_id.0.to_string())
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(kept);
+}
+
 /// T77-03: permanently failing old uploads must not starve newer ones, and back off.
 #[tokio::test]
 async fn failing_old_uploads_back_off_and_do_not_starve_newer_ones() {

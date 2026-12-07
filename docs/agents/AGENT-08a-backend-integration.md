@@ -1523,3 +1523,10 @@ maintenance.rs, state.rs, main.rs}`, `services/api/Cargo.toml` (`hmac 0.12`, `ze
 
 ### Recommended next steps
 * None required.
+
+### T2.80 follow-up: stale object must not pin an upload (coordinator review)
+* `ObjectStore::head` returns only `size_bytes`, `etag`, `content_type`: no `Last-Modified`, so the requested timestamp check is not possible without adding a field to `csl-storage` (not my path, not invented). Used instead: (1) skip only if the HEAD size equals the upload's declared `size_bytes`; (2) hard bound: an upload older than reap age + 7 days (`REAP_ASSEMBLED_GRACE`) is reaped even if a matching object exists; the object is kept, audit details carry `assembled_object_kept: true`, and `ReapReport.assembled_object_kept` counts it.
+* Residual: a stale object of the same size from an older attempt still delays the reap by up to 7 days (quota held meanwhile), then resolves.
+* Test `a_stale_object_does_not_pin_an_upload_forever` (memory store: wrong-size object reaped; matching object skipped; past the hard bound reaped, object kept, audit flag set). The moto test (matching size, skipped) still passes; moto has no Last-Modified in `ObjectHead`, so no moto timestamp test.
+* Results: fmt clean, clippy clean, `cargo test -p csl-api` (PG16 + moto 5187, CSL_REQUIRE_S3=1): 278 passed, 0 failed, 1 ignored.
+* Request for Agent 06/storage owner (optional): expose `last_modified` in `ObjectHead` to allow the `created_at - 5 min` check.
