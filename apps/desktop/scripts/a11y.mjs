@@ -32,6 +32,10 @@ const PAGES = [
   { name: 'home-whole-pc', query: { game_audio: 'system_loopback' }, hash: '/' },
   { name: 'settings-audio', query: { game_audio: 'unavailable' }, hash: '/settings/audio' },
   { name: 'first-run', query: { first_run: '1' }, hash: '/' },
+  // P-H6: memory estimate and the 1440p144 / 4K60 sizing guide table.
+  { name: 'settings-replay', hash: '/settings/replay' },
+  // F-81: recorder restarting after a crash, with the "Open crash folder" link.
+  { name: 'home-crashed', scenario: 'crashed', hash: '/' },
   // SEC-315: the account confirmation for an upload queued before accounts were tracked.
   {
     name: 'uploads-adopt',

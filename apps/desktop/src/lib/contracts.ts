@@ -591,11 +591,13 @@ export interface AppInfo {
   data_dir: string;
   logs_dir: string;
   clips_dir: string;
+  /** F-81: recorder crash reports and minidumps (`csl_capture::crash::crash_dir()`). */
+  crash_dir: string;
   /** CSL Capture cloud origin; `null` when this build has no endpoint configured. */
   api_base_url: string | null;
 }
 
-export type FolderKind = 'clips' | 'logs' | 'data';
+export type FolderKind = 'clips' | 'logs' | 'data' | 'crashes';
 
 // ---------------------------------------------------------------- desktop-local (contracts_ext.rs)
 

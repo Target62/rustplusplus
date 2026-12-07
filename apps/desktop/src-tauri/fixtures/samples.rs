@@ -800,6 +800,7 @@ pub fn all() -> Vec<(&'static str, Value)> {
                 data_dir: "C:\\Users\\player\\AppData\\Roaming\\gg.csl.capture".into(),
                 logs_dir: "C:\\Users\\player\\AppData\\Local\\gg.csl.capture\\logs".into(),
                 clips_dir: "C:\\Users\\player\\Videos\\CSL Capture".into(),
+                crash_dir: "C:\\Users\\player\\AppData\\Local\\CSL Capture\\crashes".into(),
                 api_base_url: Some("https://api.example.invalid".into()),
             })),
         ),

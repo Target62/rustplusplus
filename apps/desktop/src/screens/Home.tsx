@@ -126,6 +126,22 @@ function BufferHero() {
             {state.key === 'error' && 'The recorder reported an error and is trying to recover.'}
             {state.key === 'loading' && 'Reading the recorder status…'}
           </p>
+          {state.key === 'offline' && health?.state === 'restarting' && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={FolderOpen}
+              className="hero__crash-link"
+              title="Crash reports and dumps stay on this PC"
+              onClick={() =>
+                void api
+                  .openFolder('crashes')
+                  .catch((e: unknown) => toastError('Could not open folder', e))
+              }
+            >
+              Open crash folder
+            </Button>
+          )}
         </div>
         <div className="hero__actions">
           <SaveClipButton />

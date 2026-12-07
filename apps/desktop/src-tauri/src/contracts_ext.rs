@@ -119,18 +119,24 @@ pub struct AppInfo {
     pub logs_dir: String,
     /// Effective clips folder (settings `clips.output_dir` or the default).
     pub clips_dir: String,
+    /// F-81: recorder crash reports and minidumps (`csl_capture::crash::crash_dir()`, shared by
+    /// the in-process handler and the WER fallback).
+    pub crash_dir: String,
     /// Backend origin this build talks to (`None`: cloud features unavailable).
     #[serde(default)]
     pub api_base_url: Option<String>,
 }
 
-/// `open_folder` argument (desktop addition).
+/// `open_folder` argument (desktop addition). Only these fixed folders can be opened; the
+/// command never takes a path from the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderKind {
     Clips,
     Logs,
     Data,
+    /// F-81: `csl_capture::crash::crash_dir()` (recorder crash reports, minidumps, WER dumps).
+    Crashes,
 }
 
 /// `app://feed` payload (desktop addition). ADR-0012: only items that are public once a round
