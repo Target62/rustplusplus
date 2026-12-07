@@ -5,6 +5,12 @@
 # uploader guard may fire first). If either build succeeds, or fails for an unrelated reason,
 # this script fails.
 #
+# Limit (review R-07): because the desktop feature enables csl-uploader/dev-loopback, the uploader
+# guard fires before the desktop crate compiles, so this build cannot prove that the desktop's own
+# guard exists. That is pinned statically instead: tests/integration/tests/security_round3.rs
+# `sec3_ok_211` requires the `#[cfg(all(feature = "dev-loopback", not(debug_assertions)))]`
+# `compile_error!` in apps/desktop/src-tauri/src/lib.rs.
+#
 #   assert-release-guard.sh
 #
 # Needs the same prerequisites as the desktop-check job (Tauri system libraries, built frontend
