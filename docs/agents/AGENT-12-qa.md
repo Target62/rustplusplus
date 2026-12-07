@@ -449,3 +449,37 @@ None new. The T2.9 behaviour matched API.md in every checked respect.
 ### Outstanding / dependencies
 * None. A pre-existing `csl_qa_verify` database on this machine (old fixed name) is left alone; drop it manually if unused.
 * Isolation assumes one machine (pid liveness); not valid for a shared remote PG across hosts.
+
+## 2026-12-07 — T2.66 / F-79 (m-15): `#[ignore]` placeholder tests removed
+
+Tasks completed: deleted the four `#[ignore]` tests in `tests/integration/tests/e2e_pipeline.rs`
+(they only called `pending(...)`, which always errors) plus the unused scaffolding (`pending`,
+`World`, `RealtimeProbe`, `SimulatedRecorder`, `truth_clutch`). The non-ignored
+`e2e_environment_report` is kept; module doc updated.
+
+Disposition (verified by grep of the covering code, not by trusting reports):
+* `e2e_clutch_from_telemetry_to_admin_dashboard`: server side covered by `e2e_server_pipeline.rs`
+  (register server, signed telemetry, pushed highlight scored vs oracle, upload, admin queue/
+  download/review). The recorder + real desktop part is hardware-bound: release-checklist section 5
+  "End to end" item.
+* `e2e_upload_resume_and_dedupe`: covered in `e2e_server_pipeline.rs` `upload_flow` (resume returns
+  `completed_parts == [1,3]`, same id idempotent 200, same content new id 409 `duplicate_clip`).
+  Throttle +-20 % is a desktop-uploader measurement (BENCHMARKS.md), not server E2E.
+* `e2e_rbac_matrix`: covered in `e2e_server_pipeline.rs` (`admin_flow` 403 for player reviewing,
+  401 cases, `revocation` refresh-token reuse 401 + `Goodbye{SessionRevoked}`) and services/api
+  `admin.rs`.
+* `e2e_clock_skew_alignment`: offset estimation/mapping unit-tested in
+  `apps/desktop/src-tauri/src/timesync.rs` and `csl-contracts` `ClockMapping`; real-recorder
+  alignment is hardware-bound.
+
+Files modified: `tests/integration/tests/e2e_pipeline.rs`, this report.
+
+Tests: fmt --check clean; clippy -p csl-integration-tests --all-targets -D warnings clean; cargo test -p csl-integration-tests: 100 passed, 0 failed, 0 ignored (e2e_pipeline 1, e2e_server_pipeline 1 self-skips without env).
+
+Dependencies on other agents (Agent 13/lead owns docs/release/release-checklist.md): add under
+section 5 a bullet: "- [ ] **Clip window and clock alignment**: with the desktop clock offset by
+-30 s, +2 s and +45 s, a highlight's saved clip (real recorder, `ClockMapping::server_unix_to_capture`)
+contains the peak moment within pre/post-roll (+-1 s) after time sync (min-RTT over >=5 pings)."
+The "End to end" bullet already covers clutch -> upload -> admin playback.
+
+Outstanding: none. Next steps: none for F-79.
